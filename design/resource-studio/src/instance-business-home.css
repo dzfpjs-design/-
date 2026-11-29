@@ -1,0 +1,28 @@
+.instance-business-home {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(16rem, 1fr);
+  align-items: start;
+  gap: 1.25rem;
+}
+.instance-business-home h2, .instance-business-home h3 { margin: 0 0 .65rem; }
+.instance-business-filters { display: flex; flex-wrap: wrap; gap: .45rem; }
+.instance-business-home button {
+  font: inherit;
+  cursor: pointer;
+  color: #203954;
+  background: white;
+  border: 1px solid #becfdf;
+  border-radius: .45rem;
+  padding: .4rem .65rem;
+  text-align: start;
+}
+.instance-business-filters button[aria-pressed="true"] { color: #123e74; background: #e8f1fc; border-color: #6591c4; }
+.instance-business-flow { margin-top: 1rem; }
+.instance-business-flow p { margin: .25rem 0; }
+.instance-business-flow ol { padding-inline-start: 1.45rem; }
+.instance-business-flow li { margin: .45rem 0; }
+.instance-business-flow li span, .instance-business-tasks button span { display: block; color: #40576e; font-size: .9em; }
+.instance-business-tasks { list-style: none; display: grid; gap: .35rem; padding: 0; margin: 0; }
+.instance-business-tasks button { width: 100%; overflow-wrap: anywhere; }
+.instance-business-home button:disabled { opacity: .65; cursor: wait; }
+@media (max-width: 760px) { .instance-business-home { grid-template-columns: minmax(0, 1fr); } }

@@ -51,6 +51,8 @@ class NoResources extends ResourceLoader{fetch(){throw Error('External resources
 
 async function harness(run,settings={}){
  const data=fixture();if(settings.numericRaw)data.metadata.user_input_schema.properties.count.type='number';const errors=[],unexpected=[],calls=[],windows=[],events=[],state={task:null,request:null,postBody:null,failWrites:false,failRelease:false,holdStorageEvents:true,objectOriginal:null,objectRow:null,objectRetired:null,me:null,switchAfterObjectLookup:false},nativeResponse=globalThis.Response;
+ const actor=settings.viewer?{...account,role:'viewer'}:account;
+ if(settings.viewer)state.me=actor;
  const corePaths=['/api/instances','/api/instances/'+instanceId+'/releases','/api/instances/'+instanceId+'/objects',...['tasks','observations','daily'].map(name=>'/api/workspace/instances/'+instanceId+'/'+name)],coreGates=new Set();
  function holdCore({name=data.instance.name,failRelease=false}={}){
   // Delay only the six real bucket transports. Each reply captures this
@@ -251,7 +253,7 @@ async function harness(run,settings={}){
   activate(windows[0]);assign('fetch',fetchSynthetic);
   const {createRoot}=await import('react-dom/client'),{BusinessWorkspace,Btn,Field}=await components();
   function Probe({tab}){useEffect(()=>{tab.probe.setup++;return()=>{tab.probe.cleanup++;};},[tab]);return null;}
-  async function mount(tab){activate(tab);assert.equal(tab.root,null);tab.root=createRoot(tab.container,{onUncaughtError:error=>errors.push(error),onCaughtError:error=>errors.push(error),onRecoverableError:error=>errors.push(error)});await act(async()=>tab.root.render(React.createElement(React.StrictMode,null,React.createElement(Probe,{tab}),React.createElement(BusinessWorkspace,{instanceId,account,Btn,Field,onBack(){},onRegisterGuard:value=>{tab.guard=value;}}))));await settle();}
+  async function mount(tab){activate(tab);assert.equal(tab.root,null);tab.root=createRoot(tab.container,{onUncaughtError:error=>errors.push(error),onCaughtError:error=>errors.push(error),onRecoverableError:error=>errors.push(error)});await act(async()=>tab.root.render(React.createElement(React.StrictMode,null,React.createElement(Probe,{tab}),React.createElement(BusinessWorkspace,{instanceId,account:actor,Btn,Field,onBack(){},onRegisterGuard:value=>{tab.guard=value;}}))));await settle();}
   async function unmount(tab){if(!tab.root)return;activate(tab);const root=tab.root;tab.root=null;await act(async()=>root.unmount());await settle();}
   function field(tab,label){const value=tab.container.querySelector('[aria-label="'+label+'"]');assert.ok(value,tab.name+' actual DOM field '+label);return value;}
   function button(tab,label){const value=[...tab.container.querySelectorAll('button')].find(n=>n.textContent.trim()===label);assert.ok(value,tab.name+' actual DOM button '+label);return value;}
@@ -548,3 +550,29 @@ test('V347 a dismissed candidate remains readable with an explicit warning',asyn
  await h.mount(h.A);assert.match(h.A.container.textContent,/此视频线索已被核查排除/);
  assert.match(h.A.container.textContent,/原任务和画面保留/);assert.equal(h.calls.some(call=>call.method==='POST'),false);
 },{videoCandidate:true,videoDismissed:true}));
+
+test('instance business home shows the enabled workflow and opens its saved task from the first panel',async()=>harness(async h=>{
+ await h.mount(h.A);
+ const home=h.A.container.querySelector('section[aria-label="业务办理"]');
+ assert.ok(home);
+ assert.equal(h.A.container.querySelector('.business-workspace section'),home);
+ assert.equal(home.querySelector('ol'),null);
+ await h.click(h.A,'来源绑定业务核对');
+ const flow=home.querySelector('ol');
+ assert.match(flow.textContent,/核对业务对象/);assert.match(flow.textContent,/负责人/);assert.match(flow.textContent,/核对说明/);
+ const open=home.querySelector('.instance-business-tasks button');
+ assert.ok(open);assert.match(open.textContent,/原普通人工核查任务/);
+ const prior=h.calls.length;
+ await act(async()=>open.click());await h.settle();
+ assert.equal(new URLSearchParams(h.A.dom.window.location.search).get('task'),taskId);
+ assert.ok(h.A.container.querySelector('h2')&&[...h.A.container.querySelectorAll('h2')].some(n=>n.textContent==='原普通人工核查任务'));
+ assert.ok(h.calls.slice(prior).some(row=>row.path==='/api/workspace/tasks/'+taskId&&row.method==='GET'));
+ assert.ok(h.calls.slice(prior).every(row=>row.method==='GET'));
+},{ordinaryTask:true}));
+
+test('instance business home lets a viewer inspect a workflow with no tasks or writes',async()=>harness(async h=>{
+ await h.mount(h.A);const home=h.A.container.querySelector('section[aria-label="业务办理"]');
+ assert.ok(home);assert.match(home.textContent,/暂无待办任务/);await h.click(h.A,'来源绑定业务核对');
+ assert.match(home.querySelector('ol').textContent,/负责人/);
+ assert.ok(h.calls.every(row=>row.method==='GET'));assert.equal(home.querySelector('input,textarea'),null);
+},{viewer:true}));

@@ -3,6 +3,7 @@ import {AudioStreamWorkspacePanel} from './AudioSourcePanel';
 import WorkflowAbilityRecovery from './WorkflowAbilityRecovery';
 import BusinessDataStudio from './BusinessDataStudio';
 import RuntimeDocumentStudio from './RuntimeDocumentStudio';
+import InstanceBusinessHome from './InstanceBusinessHome';
 import InstanceCapabilityOverview from './InstanceCapabilityOverview';
 import GraphTaskPanel from './GraphTaskPanel';
 import NativeSensorEvidence from './NativeSensorEvidence';
@@ -476,8 +477,24 @@ export default function BusinessWorkspace({instanceId,account,Btn,Field,onBack,o
  const comparisonReceipt=[...(task?.workflow_runtime?.receipts||[])].reverse().find(r=>r.output?.spatial_comparison);
  const spatialReceipt=[...(task?.workflow_runtime?.receipts||[])].reverse().find(r=>r.output?.spatial_segmentation);
  const latestAbilityResult=[...(task?.workflow_runtime?.receipts||[])].reverse().find(r=>'output' in r);
+ const businessHomeScope=useRef(null);
+ businessHomeScope.current={key:dualIdentityKey,releaseId:release?.id,ready:questionDirectory.tasks===dualIdentityKey&&!materialIdentityDenied,tasks};
+ function openBusinessHomeTask(id){
+  const expectedRelease=release?.id,owner=workspaceReader.current;
+  const check=()=>{
+   const current=businessHomeScope.current;
+   if(!owner||owner.disposed||workspaceReader.current!==owner||current.key!==dualIdentityKey||!current.ready||current.releaseId!==expectedRelease||
+      !current.tasks.some(row=>row.id===id&&row.instance_id===instanceId)){
+    throw Error('任务清单已变化，请重新选择。');
+   }
+  };
+  return act(async()=>{check();if(live.current.task?.id===id){taskPanel.current?.scrollIntoView({block:'start'});return;}await choose(id,false,check);});
+ }
  if(originalFormScope.current!==dualIdentityKey||materialIdentityDenied)return <main className="business-workspace"><p role="alert">账号、工作区或权限已变化。原账号输入保留在原范围内，请重新打开对应工作区。</p><Btn onClick={onBack}>返回实例配置</Btn></main>;
  return <main className="business-workspace"><div className="page-heading"><div><h1>{instance?.name||'业务工作区'}</h1><p>{instance?.domain} · {loading?'正在读取已保存的实例配置':instance?(canRun?'已启用确认的业务流程':'新任务接收已暂停'):'实例配置尚未读到，请重试'}</p></div><Btn onClick={onBack}>返回实例配置</Btn></div>
+ {instance?.id===instanceId&&release?.instance_id===instanceId&&release.id===instance.active_release_id&&['active','partially_active'].includes(instance.status)&&
+  <InstanceBusinessHome key={dualIdentityKey+':'+release.id} {...{instance,release,tasks,loading,statuses,busy}}
+   tasksReady={questionDirectory.tasks===dualIdentityKey} onOpen={openBusinessHomeTask}/>}
  <InstanceCapabilityOverview key={dualIdentityKey+':'+(release?.id||'')} {...{instanceId,instance,release,account,Btn}} onObservation={()=>openRetainedOverviewTarget(observationOverviewTarget)} onDevice={()=>openRetainedOverviewTarget(deviceOverviewTarget)} onDocuments={openOverviewDocuments} onTasks={openOverviewTasks}/>
 <div className="actions"><Btn onClick={toggleAudioStreams}>{audioStreamOpen?'收起设备音轨':'设备音轨与声音监测'}</Btn><Btn onClick={toggleMaterialQuery}>{materialQueryOpen?'收起资料与观测问答':'资料与观测问答'}</Btn><Btn onClick={toggleDaily}>{dailyOpen?'收起每日资料自动任务':'每日资料自动任务'}</Btn><Btn onClick={toggleRuntimeDocuments}>{runtimeDocumentsOpen?'收起运行期资料':'管理运行期资料'}</Btn><Btn onClick={toggleBusinessData}>{businessDataOpen?'收起业务数据':'接入业务数据'}</Btn><Btn onClick={toggleApprovalSettings}>{approvalSettingsOpen?'收起组织与审批设置':'组织与审批设置'}</Btn><Btn onClick={()=>setSimulationOpen(value=>!value)}>{simulationOpen?'收起模拟设备验证':'模拟设备验证'}</Btn></div>
  {audioStreamMounted&&release?.id&&<div hidden={!audioStreamOpen}><AudioStreamWorkspacePanel key={[account.user_id,account.workspace_id,instanceId].join(':')} account={account} instanceId={instanceId} releaseID={release?.id} Btn={Btn} Field={Field} onRegisterGuard={registerAudioStreamGuard} focusStreamId={focusAudioStream} onFocusConsumed={id=>setFocusAudioStream(value=>value===id?null:value)}/></div>}
