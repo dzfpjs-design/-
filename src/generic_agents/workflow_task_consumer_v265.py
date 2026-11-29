@@ -40,9 +40,10 @@ def _uuid(value):
     except (ValueError, TypeError, AttributeError): return False
 
 
-def _scope(workspace_id, instance_id, family, task_id=None, limit=20):
+def _scope(workspace_id, instance_id, family, task_id=None, limit=20, mode=None):
     need(_uuid(workspace_id) and _uuid(instance_id) and type(family) is str and family in KINDS
-        and (task_id is None or _uuid(task_id)) and type(limit) is int and 1 <= limit <= 50)
+        and (task_id is None or _uuid(task_id)) and type(limit) is int and 1 <= limit <= 50
+        and (mode is None or (mode == 'jobs' and family == 'compact')))
 
 
 def _stopped(event): return event is not None and event.is_set()
@@ -171,7 +172,7 @@ def _task_query(workspace_id, instance_id, task_id=None):
     return query
 
 
-def _page(db, workspace_id, instance_id, family, task_id, after, limit):
+def _page(db, workspace_id, instance_id, family, task_id, after, limit, mode=None):
     tasks = _task_query(workspace_id, instance_id, task_id).correlate(None)
     # Reverse hints discover damaged forward pointers. They are restrictions,
     # never proof: every selected row must still pass _prove before claim.
@@ -189,6 +190,8 @@ def _page(db, workspace_id, instance_id, family, task_id, after, limit):
             and_(m.Job.kind == 'execute_full_semantic_graph_node', m.Job.status == PHASE),
             and_(m.Job.status == 'running',
             or_(m.Job.lease_until.is_(None), m.Job.lease_until < func.clock_timestamp()))))
+    if mode == 'jobs':
+        base = base.where(m.Job.status.in_(['queued', 'running']))
     query = base.where(or_(m.Job.available_at > after[0], and_(m.Job.available_at == after[0], m.Job.id > after[1]))) if after else base
     rows = list(db.execute(query.order_by(m.Job.available_at, m.Job.id).limit(limit)))
     if not rows and after: rows = list(db.execute(base.order_by(m.Job.available_at, m.Job.id).limit(limit)))
@@ -363,8 +366,8 @@ def _delivery_page(db, workspace_id, instance_id, task_id, after, limit):
     return rows
 
 
-def step(workspace_id, instance_id, *, family, task_id=None, after=None, delivery_after=None, limit=20, stop_event=None):
-    _scope(workspace_id, instance_id, family, task_id, limit)
+def step(workspace_id, instance_id, *, family, task_id=None, after=None, delivery_after=None, limit=20, stop_event=None, mode=None):
+    _scope(workspace_id, instance_id, family, task_id, limit, mode)
     result = {'processed': False, 'after': after, 'delivery_after': delivery_after, 'waiting': [], 'errors': [], 'delivered': 0}
     if _stopped(stop_event): return result
     with Session(engine()) as db:
@@ -377,7 +380,7 @@ def step(workspace_id, instance_id, *, family, task_id=None, after=None, deliver
             if actual != family:
                 result['errors'].append({'job_id': None, 'reason': ERROR})
                 return result
-        deliveries = _delivery_page(db, workspace_id, instance_id, task_id, delivery_after, limit)
+        deliveries = () if mode == 'jobs' else _delivery_page(db, workspace_id, instance_id, task_id, delivery_after, limit)
     for identity, created_at in deliveries:
         if _stopped(stop_event): return result
         result['delivery_after'] = (created_at, identity)
@@ -390,7 +393,7 @@ def step(workspace_id, instance_id, *, family, task_id=None, after=None, deliver
             result['delivered'] += drain_task(workspace_id, instance_id, family, identity, stop_event=stop_event)
         except (HTTPException, KeyError, ValueError, TypeError, AttributeError, OSError):
             result['errors'].append({'job_id': None, 'reason': ACK_ERROR})
-    with Session(engine()) as db: rows = _page(db, workspace_id, instance_id, family, task_id, after, limit)
+    with Session(engine()) as db: rows = _page(db, workspace_id, instance_id, family, task_id, after, limit, mode)
     for identity, available_at in rows:
         if _stopped(stop_event): break
         result['after'] = (available_at, identity)
@@ -400,6 +403,8 @@ def step(workspace_id, instance_id, *, family, task_id=None, after=None, deliver
                 from .workflow_provenance_wait_v197 import PHASE
                 selected_task_id, service_wait = task.id, job.status == 'waiting_service'
                 provenance_wait = job.status == PHASE
+                if mode == 'jobs' and job.status not in {'queued','running'}:
+                    continue
             if _stopped(stop_event): break
             if service_wait:
                 from .workflow_service_poll_v195 import schedule_once
@@ -415,7 +420,7 @@ def step(workspace_id, instance_id, *, family, task_id=None, after=None, deliver
             if process_once(job_id=identity, kinds=list(KINDS[family]), deliver=False,
                     workspace_id=workspace_id, _stop_event=stop_event):
                 result['processed'] = True
-                if not _stopped(stop_event):
+                if mode is None and not _stopped(stop_event):
                     try: result['delivered'] += drain_task(workspace_id, instance_id, family, selected_task_id, stop_event=stop_event)
                     except (HTTPException, KeyError, ValueError, TypeError, AttributeError, OSError):
                         result['errors'].append({'job_id': identity, 'reason': ACK_ERROR})
@@ -457,8 +462,8 @@ def admission_reason(db, p, task, job):
     except (KeyError, ValueError, TypeError, AttributeError, OSError): return ERROR
 
 
-def run(workspace_id, instance_id, *, family, task_id=None, stop_event=None):
-    _scope(workspace_id, instance_id, family, task_id)
+def run(workspace_id, instance_id, *, family, task_id=None, stop_event=None, mode=None):
+    _scope(workspace_id, instance_id, family, task_id, mode=mode)
     stop = stop_event if stop_event is not None else threading.Event()
     need(threading.current_thread() is threading.main_thread() or stop_event is not None)
     previous = {}; after = delivery_after = None
@@ -470,7 +475,7 @@ def run(workspace_id, instance_id, *, family, task_id=None, stop_event=None):
         while not stop.is_set():
             try:
                 value = step(workspace_id, instance_id, family=family, task_id=task_id,
-                    after=after, delivery_after=delivery_after, stop_event=stop)
+                    after=after, delivery_after=delivery_after, stop_event=stop, mode=mode)
                 after, delivery_after = value['after'], value['delivery_after']
                 for error in value['errors']: print(error['reason'], flush=True)
                 if not value['processed']: stop.wait(1 if not value['errors'] else 2)

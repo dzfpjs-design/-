@@ -39,7 +39,7 @@ def main():
     parser.add_argument('--subscription-id', type=job_uuid, metavar='UUID', help='仅供automation-task-worker：进一步限定原授权')
     parser.add_argument('--instance-id', type=job_uuid, metavar='UUID', help='工作流或对象投影处理器：明确实例')
     parser.add_argument('--family', choices=['compact','graph','http_mapped_v177'], help='明确工作流或HTTP观测合同族')
-    parser.add_argument('--consumer-mode', choices=['jobs','receipts'], help='仅供http-observation-task-worker：任务处理或独立收件')
+    parser.add_argument('--consumer-mode', choices=['jobs','receipts'], help='HTTP 观测任务可选 jobs 或 receipts；普通实例流程可选 jobs，仅处理已入队步骤')
     parser.add_argument('--task-id', type=job_uuid, metavar='UUID', help='仅供workflow-task-worker：进一步限定原任务')
     parser.add_argument('--entity-id', type=job_uuid, metavar='UUID', help='仅供state-projection-worker：进一步限定对象')
     parser.add_argument('--source-id', type=job_uuid, metavar='UUID', help='仅供state-projection-worker：进一步限定实际来源')
@@ -61,6 +61,8 @@ def main():
     if args.command == 'workflow-task-worker':
         if args.workspace_id is None or args.instance_id is None or args.family not in {'compact','graph'} or args.job_id is not None:
             parser.error('workflow-task-worker 必须明确 --workspace-id、--instance-id、--family，不能无范围扫描')
+        if args.consumer_mode is not None and (args.family != 'compact' or args.consumer_mode != 'jobs'):
+            parser.error('仅 --family compact 支持 --consumer-mode jobs')
     elif args.command == 'http-observation-task-worker':
         if any(value is None for value in (args.workspace_id,args.instance_id,args.task_id,args.consumer_mode)) or args.family != 'http_mapped_v177' or args.job_id is not None:
             parser.error('HTTP观测处理器必须明确工作区、实例、任务、http_mapped_v177合同族及jobs或receipts模式')
@@ -69,8 +71,8 @@ def main():
             parser.error('state-projection-worker 必须明确 --workspace-id 和 --instance-id，不能领取其他类型任务')
     elif any(value is not None for value in (args.instance_id,args.family,args.task_id)):
         parser.error('--instance-id/--family/--task-id 仅适用于 workflow-task-worker')
-    if args.consumer_mode is not None and args.command != 'http-observation-task-worker':
-        parser.error('--consumer-mode 仅适用于 http-observation-task-worker')
+    if args.consumer_mode is not None and args.command not in {'workflow-task-worker','http-observation-task-worker'}:
+        parser.error('--consumer-mode 仅适用于工作流或 HTTP 观测任务处理器')
     if args.command != 'state-projection-worker' and any(value is not None for value in (
             args.entity_id,args.source_id,args.observation_id,args.projection_job_id)):
         parser.error('对象、来源、登记和投影原号范围仅适用于 state-projection-worker')
@@ -122,7 +124,8 @@ def main():
         raise SystemExit(run_automations(args.workspace_id,subscription_id=args.subscription_id))
     elif args.command == 'workflow-task-worker':
         from .workflow_task_consumer_v265 import run as run_workflows
-        raise SystemExit(run_workflows(args.workspace_id,args.instance_id,family=args.family,task_id=args.task_id))
+        raise SystemExit(run_workflows(args.workspace_id,args.instance_id,family=args.family,task_id=args.task_id,
+                                     mode=args.consumer_mode))
     elif args.command == 'http-observation-task-worker':
         from .http_observation_task_consumer_v270 import run as run_http_observations
         raise SystemExit(run_http_observations(args.workspace_id,args.instance_id,args.task_id,

@@ -466,6 +466,36 @@ def test_consumer_recovers_original_job_after_real_finalizer_lease_loss(compact_
     _finish_human(s, final)
 
 
+def test_steps_only_processes_its_instance_and_leaves_receipts_to_their_consumer(paired_compact_scene, monkeypatch):
+    s = paired_compact_scene
+    def reject_delivery(*args, **kwargs):
+        pytest.fail('Steps-only worker inventoried or delivered an event')
+    monkeypatch.setattr(consumer, '_delivery_page', reject_delivery)
+    monkeypatch.setattr(consumer, 'drain_task', reject_delivery)
+    monkeypatch.setattr(worker, 'deliver_events', reject_delivery)
+    before = _queue_and_call_stock(s.workspace_id, except_tasks=[s.task_id])
+    result = consumer.step(s.workspace_id, s.release['instance_id'], family='compact', mode='jobs')
+    assert result['processed'] and not result['errors'] and result['delivered'] == 0
+    _one_sdk(s.parent_id)
+    assert _queue_and_call_stock(s.workspace_id, except_tasks=[s.task_id]) == before
+
+
+def test_steps_only_leaves_jobs_waiting_for_an_external_service_untouched(compact_scene, monkeypatch):
+    s = compact_scene
+    with Session(engine()) as db:
+        db.get(m.Job, s.parent_id).status = 'waiting_service'
+        db.commit()
+    from generic_agents import workflow_service_poll_v195 as service_poll
+    def reject_poll(*args, **kwargs):
+        pytest.fail('Queued-step worker polled a waiting service or attempted a claim')
+    monkeypatch.setattr(service_poll, 'schedule_once', reject_poll)
+    monkeypatch.setattr(worker, 'process_once', reject_poll)
+    before = _queue_and_call_stock(s.workspace_id)
+    result = consumer.step(s.workspace_id, s.release['instance_id'], family='compact', mode='jobs')
+    assert not result['processed'] and not result['errors']
+    assert _queue_and_call_stock(s.workspace_id) == before
+
+
 def test_stopped_consumer_run_and_step_do_not_issue_another_sdk(compact_scene):
     s = compact_scene
     stop = ThreadEvent()
@@ -476,9 +506,15 @@ def test_stopped_consumer_run_and_step_do_not_issue_another_sdk(compact_scene):
     assert _queue_and_call_stock(s.workspace_id) == before
 
 
-def test_run_finishes_current_real_job_without_claiming_queued_child_after_stop(compact_scene):
+@pytest.mark.parametrize('mode', [None, 'jobs'])
+def test_run_finishes_current_real_job_without_claiming_queued_child_after_stop(compact_scene, monkeypatch, mode):
     s = compact_scene
     stop = ThreadEvent()
+    if mode == 'jobs':
+        def reject_delivery(*args, **kwargs):
+            pytest.fail('Steps-only worker inventoried or delivered an event')
+        monkeypatch.setattr(consumer, '_delivery_page', reject_delivery)
+        monkeypatch.setattr(consumer, 'drain_task', reject_delivery)
 
     def stop_after_original_current_job(db):
         if any(isinstance(row, m.Job) and row.id == s.parent_id and row.data.get('task_id') == s.task_id
@@ -491,7 +527,7 @@ def test_run_finishes_current_real_job_without_claiming_queued_child_after_stop(
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(consumer.run, s.workspace_id, s.release['instance_id'],
-                family='compact', task_id=s.task_id, stop_event=stop)
+                family='compact', task_id=s.task_id, stop_event=stop, mode=mode)
             try:
                 future.result(timeout=45)
             finally:

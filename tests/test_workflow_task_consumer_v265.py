@@ -54,7 +54,22 @@ def test_cli_passes_exact_scope_without_global_or_setup_fallback(monkeypatch, fa
     with pytest.raises(SystemExit) as result:
         cli.main()
     assert result.value.code == 0
-    assert calls == [((WORKSPACE, INSTANCE), {'family': family, 'task_id': task_id})]
+    assert calls == [((WORKSPACE, INSTANCE), {'family': family, 'task_id': task_id, 'mode': None})]
+
+
+@pytest.mark.parametrize('family,mode,accepted', [
+    ('compact','jobs',True), ('compact','receipts',False),
+    ('graph','jobs',False), ('graph','receipts',False),
+])
+def test_jobs_only_cli_requires_ordinary_instance_flow(monkeypatch, family, mode, accepted):
+    monkeypatch.setattr(sys, 'argv', ['ga', 'workflow-task-worker','--workspace-id',WORKSPACE,
+        '--instance-id',INSTANCE,'--family',family,'--consumer-mode',mode])
+    calls = []
+    monkeypatch.setattr(consumer,'run',lambda *args,**kwargs: calls.append((args,kwargs)) or 0)
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == (0 if accepted else 2)
+    assert calls == ([((WORKSPACE,INSTANCE), {'family':'compact','task_id':None,'mode':'jobs'})] if accepted else [])
 
 
 @pytest.mark.parametrize('command,args', [
