@@ -2,6 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {runtimeSource,runtimeFunctionSource} from './helpers/runtime-functions.mjs';
 import {setupSessionIdentity,sameSetupSession,prepareSetupSession} from '../src/setup-session-contract.mjs';
 import {reviewJournalKey,readReviewJournal,readScopedReviewJournal,saveReviewRequest} from '../src/automation-review-contract.mjs';
+import {verifyWorkspaceSwitch} from '../src/workspace-switch-contract.mjs';
 import {savedConfigurationWire} from '../src/configuration-numeric-wire.mjs';
 
 // Execute actual login -> boot -> detach functions. Only the transport and React setters are synthetic.
@@ -9,14 +10,16 @@ const id=n=>'c0000000-0000-4000-8000-'+String(n).padStart(12,'0'),A={user_id:id(
 const blocks=['captureQuoteMemory','captureReportMemory','captureFullMemory','captureOCRMemory','pendingReview','busyReview','detachSetupView','boot','login'].map(name=>runtimeFunctionSource(name,runtimeSource)).join('\n');
 const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
 function storage(){const values=new Map();return {getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,String(v)),removeItem:k=>values.delete(k),get length(){return values.size;},key:i=>[...values.keys()][i]??null};}
-function fixture({search=target,loginUser=A,authenticated=false,instances=[{id:instance}],review=null,meError=null,loginError=null}={}){
+function fixture({search=target,loginUser=A,authenticated=false,instances=[{id:instance}],review=null,meError=null,loginError=null,recoveryFor=null}={}){
  const state={account:null,workspaceInstance:new URLSearchParams(search).get('instance')||'',step:5,w:null,loading:false,error:'',reauth:false},calls=[],localStorage=storage(),sessionStorage=storage(),location={search};let principal=authenticated?loginUser:null,nextLogin=loginUser,hold=null;
  const refs={bootEpoch:{current:0},bootMounted:{current:true},accountRef:{current:null},sync:{current:null},key:{current:null},guard:{current:null},live:{current:null},reviewLock:{current:{pending:null,busy:false,error:''}},unloadDraftError:{current:false},materialRequests:{current:0},foregroundMaterialRequests:{current:0},quoteCaptureWorking:{current:null},quoteMemoryDrafts:{current:[]},fullCaptureWorking:{current:null},fullMemoryDrafts:{current:[]},fullOpenEpoch:{current:0},fullCloseGuard:{current:null},reportCloseGuard:{current:null},reportCaptureWorking:{current:null},reportMemoryDrafts:{current:[]},ocrCloseGuard:{current:null},ocrCaptureWorking:{current:null},ocrMemoryDrafts:{current:[]}};
  if(review)saveReviewRequest(localStorage,reviewJournalKey(loginUser),review);
  localStorage.setItem('unrelated-human-work','其他账号已保存的人工末字，不得改动');
  function setSession(csrf,workspace,userID,username){sessionStorage.setItem('ga-setup-csrf',csrf);for(const [key,value] of [['workspace',workspace],['user',userID],['username',username]])if(value)sessionStorage.setItem('ga-setup-csrf-'+key,value);else sessionStorage.removeItem('ga-setup-csrf-'+key);}
- const json=async(path,options={})=>{calls.push([path,structuredClone(options)]);const requestUser=principal;if(path===hold?.path){hold.started.resolve();await hold.wait.promise;}if(path==='/login'){assert.equal(options.method,'POST');if(loginError)throw loginError;principal=nextLogin;return {...principal,csrf_token:token};}if(path==='/me'){if(meError)throw meError;if(!principal)throw Object.assign(Error('请登录'),{status:401});return structuredClone(principal);}if(!requestUser)throw Object.assign(Error('请登录'),{status:401});if(path==='/setup/draft')return {revision:3,configuration:{businesses:['此身份保存的业务'],materials:[],instanceProfile:{name:'同工作区配置'}},automation_review:{version:1,businesses:[]}};if(path==='/setup/materials?limit=500')return [];if(path==='/instances'){assert.equal(options.headers['X-Workspace-ID'],requestUser.workspace_id);return structuredClone(typeof instances==='function'?instances(requestUser):instances);}throw Error('unexpected synthetic transport '+path);};
- const dependencies={...refs,location,localStorage,sessionStorage,json,readRuntimeDraft:()=>json('/setup/draft'),savedConfigurationWire,setupSessionIdentity,sameSetupSession,prepareSetupSession:(user,options)=>prepareSetupSession(user,{...options,restore:async()=>({...principal,csrf_token:token})}),setSession,readDraftRecovery:()=>({local:null,candidates:[],own:null}),fresh:()=>({businesses:[],materials:[]}),readReviewJournal,readScopedReviewJournal,reviewJournalKey,checkReviewView:x=>x,username:'synthetic-login',password:'synthetic-only-not-a-credential',history:{replaceState:(_a,_b,path)=>{state.replaced=path;location.search=path;}},configureMaterialBackend(){},uploadRemote(){},readRemote(){},remoteURL(){},DraftSync:class{constructor(_store,key,revision){this.key=key;this.revision=revision;this.suspended=false;}suspend(){this.suspended=true;}},setAccount:v=>state.account=v,setW:v=>state.w=v,setStep:v=>state.step=v,setWorkspaceInstance:v=>state.workspaceInstance=v,setError:v=>state.error=v,setLoading:v=>state.loading=v,setReauth:v=>state.reauth=v,setReviewPending:v=>state.reviewPending=v,setReviewBusy:v=>state.reviewBusy=v};
+ const json=async(path,options={})=>{calls.push([path,structuredClone(options)]);const workspace=options.headers?.['X-Workspace-ID']||sessionStorage.getItem('ga-setup-csrf-workspace');
+ const membership=principal?.workspaces?.find(item=>item.id===workspace);
+ const requestUser=membership?{...principal,workspace_id:membership.id,role:membership.role}:principal;if(path===hold?.path){hold.started.resolve();await hold.wait.promise;}if(path==='/login'){assert.equal(options.method,'POST');if(loginError)throw loginError;principal=nextLogin;return {...principal,csrf_token:token};}if(path==='/me'){if(meError)throw meError;if(!principal)throw Object.assign(Error('请登录'),{status:401});return structuredClone(requestUser);}if(!requestUser)throw Object.assign(Error('请登录'),{status:401});if(path==='/setup/draft')return {revision:3,configuration:{businesses:['此身份保存的业务'],materials:[],instanceProfile:{name:'同工作区配置'}},automation_review:{version:1,businesses:[]}};if(path==='/setup/materials?limit=500')return [];if(path==='/instances'){assert.equal(options.headers['X-Workspace-ID'],requestUser.workspace_id);return structuredClone(typeof instances==='function'?instances(requestUser):instances);}throw Error('unexpected synthetic transport '+path);};
+ const dependencies={...refs,verifyWorkspaceSwitch,location,localStorage,sessionStorage,json,readRuntimeDraft:()=>json('/setup/draft'),savedConfigurationWire,setupSessionIdentity,sameSetupSession,prepareSetupSession:(user,options)=>prepareSetupSession(user,{...options,restore:async()=>({...setupSessionIdentity(principal),csrf_token:token})}),setSession,readDraftRecovery:(_s,key)=>({local:key.endsWith(':'+recoveryFor)?{pending:true}:null,candidates:[],own:null}),fresh:()=>({businesses:[],materials:[]}),readReviewJournal,readScopedReviewJournal,reviewJournalKey,checkReviewView:x=>x,username:'synthetic-login',password:'synthetic-only-not-a-credential',history:{replaceState:(_a,_b,path)=>{state.replaced=path;location.search=path;}},configureMaterialBackend(){},uploadRemote(){},readRemote(){},remoteURL(){},DraftSync:class{constructor(_store,key,revision){this.key=key;this.revision=revision;this.suspended=false;}suspend(){this.suspended=true;}},setAccount:v=>state.account=v,setW:v=>state.w=v,setStep:v=>state.step=v,setWorkspaceInstance:v=>state.workspaceInstance=v,setError:v=>state.error=v,setLoading:v=>state.loading=v,setReauth:v=>state.reauth=v,setReviewPending:v=>state.reviewPending=v,setReviewBusy:v=>state.reviewBusy=v};
  for(const setter of ['setMaterialStatusRead','setOCRMaterial','setOCRMemoryToken','setReportDraft','setReportNotice','setFullReading','setDocumentCopyMaterial','setMaterialRefreshing','setRecovery','setHistoryRows','setUnderstanding','setVoice','setReviewStorageError','setDraftView','setMaterials','setMaterialReads','setSave','setPassword','setOCRMemoryVersion','setReportMemoryVersion','setQuoteMemoryVersion','setFullMemoryVersion'])dependencies[setter]=value=>{const key=setter[3].toLowerCase()+setter.slice(4);state[key]=typeof value==='function'?value(state[key]||0):value;};
  const handlers=new Function(...Object.keys(dependencies),blocks+';return {boot,login,detachSetupView};')(...Object.values(dependencies));
  return {...handlers,state,calls,refs,localStorage,sessionStorage,location,setPrincipal:value=>principal=value,setLoginUser:value=>nextLogin=value,defer(path){hold={path,started:deferred(),wait:deferred()};return hold;}};
@@ -36,3 +39,34 @@ test('first visit 401 is an ordinary login screen without an error',async()=>{co
 test('expired prior session has a Chinese message and keeps saved user work',async()=>{const f=fixture({meError:Object.assign(Error('Authentication required'),{status:401})});f.sessionStorage.setItem('ga-setup-csrf','old-token');const before=f.localStorage.getItem('unrelated-human-work');await f.boot();assert.equal(f.state.account,null);assert.match(f.state.error,/会话已失效.*重新登录/);assert.equal(f.localStorage.getItem('unrelated-human-work'),before);assert.equal(f.sessionStorage.getItem('ga-setup-csrf'),'old-token');});
 test('network failure stays visible and does not masquerade as unauthenticated',async()=>{const f=fixture({meError:Error('暂时无法连接服务器，请核对连接后重试。')});await f.boot();assert.match(f.state.error,/无法连接服务器/);assert.equal(f.state.reauth,true);});
 test('failed login remains visible and is not swallowed as a first visit',async()=>{const f=fixture({loginError:Object.assign(Error('账号或密码错误'),{status:401})});await f.boot();assert.equal(f.state.error,'');await login(f);assert.equal(f.state.error,'账号或密码错误');assert.equal(f.calls.filter(([path])=>path==='/login').length,1);});
+
+const otherWorkspace=id(78), memberships=[{id:A.workspace_id,role:A.role},{id:otherWorkspace,role:'viewer'}];
+const accountWithAccess={...A,workspaces:memberships};
+const scopedTarget=target+'&workspace='+otherWorkspace;
+test('scoped instance link after fresh login uses authorized workspace before reading instances',async()=>{
+ const f=fixture({search:scopedTarget,loginUser:accountWithAccess});
+ await f.boot();await login(f);
+ assert.equal(f.state.account.workspace_id,otherWorkspace);assert.equal(f.state.account.role,'viewer');
+ assert.equal(f.state.workspaceInstance,instance);assert.equal(f.state.step,5);assert.equal(f.location.search,scopedTarget);
+ const reads=f.calls.filter(([p])=>p==='/instances');assert.equal(reads.length,1);
+ assert.equal(reads[0][1].headers['X-Workspace-ID'],otherWorkspace);
+ assert.equal(f.calls.filter(([p,o])=>o.method==='POST'&&p!=='/login').length,0);
+});
+test('unauthorized, missing and ambiguous workspace links never open an instance from the default workspace',async()=>{
+ for(const value of [id(79),'',otherWorkspace+'&workspace='+A.workspace_id]){
+  const f=fixture({search:target+'&workspace='+value,loginUser:accountWithAccess,authenticated:true});await f.boot();
+  assert.equal(f.state.step,4);assert.equal(f.state.workspaceInstance,'');assert.match(f.state.error,/无效|无权/);
+  assert.equal(f.state.account.workspace_id,A.workspace_id);assert.equal(f.calls.some(([p])=>p==='/instances'),false);
+ }
+});
+test('old workspace draft recovery takes precedence over a member workspace link',async()=>{
+ const f=fixture({search:scopedTarget,authenticated:true,loginUser:accountWithAccess,recoveryFor:A.workspace_id});
+ await f.boot();assert.equal(f.state.account.workspace_id,A.workspace_id);assert.equal(f.state.workspaceInstance,'');
+ assert.equal(f.calls.some(([p])=>p==='/instances'),false);assert.match(f.state.error,/恢复/);
+});
+test('a scoped link to a missing instance never falls back to the default workspace',async()=>{
+ const f=fixture({search:scopedTarget,authenticated:true,loginUser:accountWithAccess,
+   instances:user=>user.workspace_id===otherWorkspace?[]:[{id:instance}]});
+ await f.boot();assert.equal(f.state.account.workspace_id,otherWorkspace);assert.equal(f.state.step,4);
+ assert.equal(f.state.workspaceInstance,'');assert.match(f.state.error,/实例/);
+});
