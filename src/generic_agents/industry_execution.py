@@ -1,0 +1,178 @@
+"""Execute the next authorized agent step. Human signatures and observations are distinct inputs."""
+from collections import defaultdict
+from datetime import timedelta, timezone
+import re
+
+from fastapi import HTTPException
+from sqlalchemy import select
+
+from .contracts import digest
+from .industry_automation import enqueue, is_agent
+from .industry_coordination import _record, _summary, describe
+from .industry_reasoning import reason
+from .industry_sheets import _query, recommendation, submitted
+from .industry_task_models import IndustryTask
+from .industry_tasks import _business, _current, _stamp
+from .models import now
+from .services import audit
+from .setup_trial import _edges
+
+
+class InputNeeded(Exception):
+    def __init__(self, fields, message='请补充办理资料', *, watch=False):
+        self.detail = {'missing':fields, 'message':message, 'watch':watch}
+
+
+class ModelPending(Exception):
+    pass
+
+
+def _facts(text, fields, all_fields):
+    """Only a unique, explicitly labeled fact can fill a field. Never parse instructions or choices."""
+    lines = defaultdict(list)
+    names = defaultdict(set)
+    for f in all_fields:
+        names[f['label']].add(f['key'])
+    for line in text.splitlines():
+        pair = re.split(r'[：:]', line.strip(), 1)
+        if len(pair)==2 and pair[1].strip() and len(pair[1].strip())<=600:
+            lines[pair[0].strip()].append(pair[1].strip())
+    return {f['key']:lines[f['label']][0] for f in fields
+            if len(names[f['label']])==1 and len(lines[f['label']])==1}
+
+
+def _prior(db, row):
+    # Only the final signed decision for this subject and workflow. Never a
+    # draft, model answer, adjacent parcel, or another application's memory.
+    past = db.scalar(select(IndustryTask).where(
+        IndustryTask.workspace_id==row.workspace_id, IndustryTask.app_id==row.app_id,
+        IndustryTask.release_id==row.release_id, IndustryTask.business_key==row.business_key,
+        IndustryTask.subject==row.subject, IndustryTask.status=='completed',
+        IndustryTask.completed_at < row.created_at, IndustryTask.id!=row.id,
+        IndustryTask.completed_at >= row.created_at-timedelta(days=365)
+    ).order_by(IndustryTask.completed_at.desc(), IndustryTask.id).limit(1))
+    if not past or not past.history:
+        return []
+    item = past.history[-1]
+    if not item.get('user_id') or item.get('agent') or not item.get('note','').strip():
+        return []
+    day = past.completed_at.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+    return [dict(id=past.id, date=day, note=item['note'])]
+
+
+def _observed(observations, supplement):
+    by_source = defaultdict(set)
+    for item in observations:
+        if item['source'] in ('camera','sensor','satellite'):
+            by_source[item['source']].add(item['verdict'])
+    for key, value in supplement.items():
+        by_source[key].add(value)
+    out = {}
+    conflicts = []
+    for source, options in by_source.items():
+        valid = options - {'unknown'}
+        out[source] = next(iter(valid)) if len(valid)==1 else 'unknown'
+        if len(valid)>1:
+            conflicts.append(source)
+    return out, conflicts
+
+
+def _form_report(db, app, row, business, step, work):
+    form = business.get('sheet')
+    if not form or form['code']=='smoke':
+        return {}, ''
+    fields = form['fields'][business['steps'].index(step)]
+    existing = work.supplied.get('answers')
+    answers = existing if existing is not None else _facts(
+        row.description, fields, [f for group in form['fields'] for f in group])
+    missing = [f['label'] for f in fields if f.get('required') and not answers.get(f['key'])]
+    if missing:
+        raise InputNeeded(missing)
+    try:
+        sheet = db.scalar(_query(row))
+        if not sheet:
+            raise HTTPException(409, '业务表单不可用。')
+        clean, suggestion = recommendation(db, app, row, answers, sheet=sheet)
+    except HTTPException as exc:
+        if exc.status_code == 422 or (exc.status_code == 409 and '设备' in exc.detail):
+            raise InputNeeded([f['label'] for f in fields], str(exc.detail)) from None
+        raise
+    return {'answers':clean, 'suggestion':suggestion}, suggestion
+
+
+def execute(db, p, app, row, work):
+    from .industry_observation import read_observations
+    steps, step, _ = _current(app, row)
+    if (not is_agent(app, step) or step['id']!=work.step_id or work.agent!=step['agent']
+            or row.status!='pending' or row.accepted_by or work.state!='queued'):
+        raise HTTPException(409, '任务已变化。')
+    started = now()
+    supplied = {k:v for k,v in work.supplied.items() if k!='previous'}
+    choice = supplied.get('condition_met')
+    edges = _edges(steps)
+    if (step['id'],choice) not in edges:
+        raise InputNeeded([step['condition']], '请确认流程分支')
+    destination = edges[step['id'],choice]
+    if destination and any(item['step_id']==destination for item in row.history):
+        raise HTTPException(409,'流程存在重复步骤。')
+    business = _business(app, row.business_key)
+    report, suggestion = _form_report(db, app, row, business, step, work)
+    views = read_observations(db,p,app,row)
+    coord = _record(db,row)
+    stage = coord.stages.get(step['id']) if coord else None
+    if stage == 'observe':
+        findings, conflicts = _observed(views, supplied.get('findings', {}))
+        if not findings:
+            raise InputNeeded(['摄像头、传感器或遥感影像'], '暂无匹配的观测，请补充核查结果', watch=True)
+        report['findings'] = findings
+        suggestion = describe(findings)+'。'
+        if conflicts:
+            suggestion += '同一来源的结论不一致，请现场核实。'
+    elif stage in ('collect','assess'):
+        suggestion = _summary(row, coord, None)['suggestion']
+    elif step['agent']=='多模感知智能体' and not (views or report or supplied.get('note')):
+        raise InputNeeded(['观测结果'], '暂无匹配的观测，请补充核查结果')
+    records = list(row.history)
+    if supplied:
+        records.append(supplied)
+    if not suggestion and not records and not views and not row.description:
+        raise InputNeeded([step['output']], '请补充办理依据')
+    if not records and row.description:
+        records = [dict(note=row.description)]
+    prior = _prior(db,row) if step['agent']=='业务智能体' else []
+    context = dict(records=records, answers={**submitted(row), **report.get('answers', {})},
+                   experience=prior, observations=views, suggestion=suggestion,
+                   entity_ids=list(dict.fromkeys(v['entity_id'] for v in views if v.get('entity_id'))))
+    if step['agent']=='多模感知智能体':
+        summary = '；'.join(dict.fromkeys(v['summary'] for v in views[:8] if v.get('summary')))
+        text = '\n'.join(dict.fromkeys(i for i in [suggestion, summary, supplied.get('note')] if i))
+        result = dict(note=text, method='observations' if views else 'submitted_evidence')
+    else:
+        result = reason(db,p,app,row,step,context)
+    if result.get('model_status') in ('unavailable','uncertain'):
+        raise ModelPending(result['model_status'])
+    if result.get('missing'):
+        raise InputNeeded(result['missing'])
+    if not result.get('note','').strip():
+        raise InputNeeded([step['output']])
+    completed = now()
+    if stage == 'assess' and result.get('assessment'):
+        report['assessment'] = {**result['assessment'], 'at': _stamp(completed),
+                                'observed_at': max((v['observed_at'] for v in views),default=None)}
+    receipt = {k:result[k] for k in ('method','model_status','call_id','evidence_counts') if k in result}
+    receipt.update(observations=[v['observation_id'] for v in views], basis=digest(context),
+                   version=row.version, revision=app['automation_revision'])
+    if prior:
+        receipt['experience_id'] = prior[0]['id']
+    item = dict(step_id=step['id'], role=step['agent'], agent=step['agent'], method=result['method'],
+                note=result['note'], condition_met=choice, attachment_ids=supplied.get('attachment_ids',[]),
+                accepted_at=_stamp(started), completed_at=_stamp(completed), **report)
+    if supplied.get('note') and supplied['note'] not in item['note']:
+        item['note'] += '\n补充资料：'+supplied['note']
+    row.history = [*row.history, item]
+    row.current_step_id, row.version = destination, row.version+1
+    if not destination:
+        row.status, row.completed_at = 'completed', completed
+    work.state,work.finished_at,work.receipt,work.waiting = 'complete',completed,receipt,{}
+    audit(db,p,'industry.agent.completed',row.id,dict(step_id=work.step_id, agent=work.agent, **receipt))
+    enqueue(db,app,row)

@@ -1,6 +1,6 @@
 import React, {useState,useEffect} from 'react';
 
-const sources={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像',field:'现场核查'};
+const sources={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像',field:'现场核查',other:'其他来源'};
 const conclusions={alarm:'发现异常',clear:'未见异常',unknown:'无法核实'};
 export function Findings({values}){
   const entries=Object.entries(values||{});
@@ -70,7 +70,7 @@ function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
 export function Coordination({task,locked,dirty,run,patch,draft,base,requestJSON,hold}){
   const c=task.coordination;
   if(!c||c.stage==='intake')return null;
-  const actor=task.can_handle&&task.status==='in_progress';
+  const actor=!task.automation&&task.can_handle&&task.status==='in_progress';
   const scheduling=c.stage==='dispatch';
   const adopt=()=>{
     if(!draft.note)patch({note:c.suggestion});

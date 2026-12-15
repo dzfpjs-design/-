@@ -118,6 +118,8 @@ def exercise(app_id: str, task_id: str, body: FlightCommand, p: P, db: DB, respo
 
     response.headers['Cache-Control'] = 'no-store'
     app = load_app(db, p, app_id, for_write=True)
+    if app.get('execution') == 'agents':
+        raise HTTPException(409, '请使用当前应用的设备服务。')
     row = _one(db, app, p, task_id, lock=True)
     request_id = str(body.request_id)
     signature = digest({'flight_task': row.id, 'body': body.model_dump(mode='json')})

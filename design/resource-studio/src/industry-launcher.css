@@ -111,3 +111,5 @@ dialog.industry-list-only {width:min(550px,calc(100vw - 28px));height:min(550px,
   .industry-bottom label {font-size:12px}
   .industry-primary {min-height:42px}
 }
+.industry-auto{display:flex;gap:5px;flex-wrap:wrap;padding:5px 0 10px}
+.industry-auto span{background:#eaf6f3;color:#156559;font-size:12px;padding:3px 7px;border-radius:5px}

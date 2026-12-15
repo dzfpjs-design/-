@@ -199,6 +199,10 @@ from .industry_flight import router as industry_flight_router
 app.include_router(industry_flight_router)
 from .industry_sheets import router as industry_sheet_router
 app.include_router(industry_sheet_router)
+from .industry_automation import router as industry_automation_router
+app.include_router(industry_automation_router)
+from .industry_observation import router as industry_observation_router
+app.include_router(industry_observation_router)
 from .public_observations import router as public_observations_router
 app.include_router(public_observations_router)
 from .instance_observation_catalog import router as instance_observation_catalog_router

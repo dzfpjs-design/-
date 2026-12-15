@@ -22,14 +22,8 @@ function creationTime(value) {
   });
 }
 
-function roleFor(step) {
-  switch (step.agent) {
-    case '人工确认': return text(step.role);
-    case '多模感知智能体': return '观测核对人员';
-    case '数据管理智能体': return '资料核对人员';
-    default: return '业务负责人';
-  }
-}
+const human = step=>step.agent==='人工确认';
+const roleFor = step=>text(step.role);
 
 function reviewedFlows(workspace, initialBusiness) {
   const active = Array.isArray(workspace.businesses)
@@ -42,7 +36,7 @@ function reviewedFlows(workspace, initialBusiness) {
         || !sameSignature(review.signature, draftContentSignature(workspace, flow, name))) continue;
     const unresolved = [flow,...flow.steps].some(step => step.candidateUnresolvedSources?.length);
     const issue = unresolved ? '需先核对原文依据' :
-      flow.steps.some(step => !roleFor(step)) ? '需先填写人工岗位' : '';
+      flow.steps.some(step => human(step)&&!roleFor(step)) ? '需先填写人工岗位' : '';
     const item = {name, flow, key: flow.candidateKey, issue};
     if (name === initialBusiness) items.unshift(item);
     else items.push(item);
@@ -88,7 +82,7 @@ function FlowChoice({item, checked, disabled, onChange}) {
       {flow.trigger && <p>启动条件　{flow.trigger}</p>}
       <ol>{flow.steps.map((step,i) => <li key={step.id || i}>
         <strong>{text(step.name)||'待填写步骤'}</strong>
-        <p>{step.agent==='人工确认' ? roleFor(step) : roleFor(step)+' · '+step.agent}</p>
+        <p>{human(step) ? roleFor(step) : step.agent}</p>
         {step.output && <p>产出　{step.output}</p>}
         {step.condition?.trim() ? <p>{step.condition} → {destinationLabel(flow.steps,step)}，否则 → {destinationLabel(flow.steps,step,true)}</p>
           :step.nextId && step.nextId!=='auto' && step.nextId!==flow.steps[i+1]?.id && <p>→ {destinationLabel(flow.steps,step)}</p>}
@@ -106,7 +100,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
   const items = useMemo(() => admin ? reviewedFlows(workspace,initialBusiness) : [],[workspace,initialBusiness,admin]);
   const available = items.filter(item => !item.issue);
   const apps = useDirectory(request,'/industry-apps',true);
-  const members = useDirectory(request,'/instances/members',admin && !!available.length);
+  const members = useDirectory(request,'/instances/members',admin && available.some(item=>item.flow.steps.some(human)));
   const [fresh, setFresh] = useState([]);
   const rows = [...fresh, ...apps.rows.filter(app => !fresh.some(newApp => newApp.id===app.id))];
   const [name, setName] = useState(() => text(workspace.instanceProfile?.name));
@@ -131,7 +125,9 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
   const [error, setError] = useState('');
   const [created, setCreated] = useState(null);
   const selected = available.filter(item => keys.includes(item.key));
-  const roles = [...new Set(selected.flatMap(item => item.flow.steps.map(roleFor)))];
+  const steps=selected.flatMap(item=>item.flow.steps);
+  const agents=[...new Set(steps.filter(step=>!human(step)).map(step=>step.agent))];
+  const roles=[...new Set(steps.filter(human).map(roleFor))];
   const options = members.rows.filter(member => ['admin','operator'].includes(member.role));
   const choices = options.map(member => <option key={member.id} value={member.id}>
     {memberLabel(member, account, options)}
@@ -142,12 +138,12 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
       Object.hasOwn(saved,role) && saved[role] ? saved[role] : account.user_id;
     return [role,options.some(m => m.id===id) ? id : ''];
   }));
-  const draft = {revision,name:text(name),domain:text(domain),keys:selected.map(item => item.key),bindings};
+  const draft = {revision,execution:'agents',name:text(name),domain:text(domain),keys:selected.map(item => item.key),bindings};
   const signature = JSON.stringify(draft);
   const alreadyCreated = created?.signature===signature;
   const valid = admin && Number.isSafeInteger(revision) && revision>0 && validLength(name) && validLength(domain)
-    && selected.length>0 && selected.length<=20 && !members.error && !members.loading
-    && roles.length>0 && roles.every(role => !!bindings[role]);
+    && selected.length>0 && selected.length<=20
+    && (!roles.length || (!members.error && !members.loading && roles.every(role => !!bindings[role])));
 
   useEffect(() => {
     const el = dialog.current;
@@ -236,7 +232,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
         {rows.map(app=><button type="button" key={app.id} className="industry-app"
           disabled={!!busy} onClick={()=>submit(app.id)}>
           <strong>{app.name}</strong>
-          <span>{app.domain} · {app.business_count} 项业务</span>
+          <span>{app.domain} · {app.business_count} 项业务{app.execution==='agents'?' · 智能体协作':''}</span>
           <b>{busy===app.id?'进入中…':'进入 →'}</b>
           {app.created_at && <time dateTime={app.created_at}>{creationTime(app.created_at)}</time>}
         </button>)}
@@ -279,7 +275,11 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
                   {choices}
                 </select>}
             </div>
-            {!selected.length ? <p>勾选业务后，在这里分配办理人员。</p> :
+            {agents.length>0&&<div className="industry-auto" aria-label="自动办理">
+              {agents.map(agent=><span key={agent}>{agent} · {steps.filter(step=>step.agent===agent).length} 步</span>)}
+            </div>}
+            {!selected.length ? <p>请选择业务</p> :
+             !roles.length ? <p>无需分配人工岗位</p> :
              members.loading ? <p role="status">正在读取工作区成员…</p> :
              members.error || !options.length ? <div><p role="alert">{members.error||'暂无可分配的工作区成员。'}</p>
               <button type="button" className="industry-link" onClick={members.refresh}>重新读取成员</button></div> :
@@ -298,7 +298,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
     {admin&&<div className="industry-bottom">
       <label><input type="checkbox" checked={consent===signature} disabled={!!busy||alreadyCreated||!valid}
         onChange={e=>setConsent(e.target.checked?signature:'')}/>
-        <span>已确认岗位分配</span></label>
+        <span>{roles.length?'已确认岗位分配':'已确认办理方式'}</span></label>
       {busy==='create'&&<button type="button" className="industry-link" onClick={stopWaiting}>停止等待</button>}
       <button type="button" className="industry-primary" disabled={!!busy||(!alreadyCreated&&(!valid||consent!==signature))}
         onClick={()=>submit(alreadyCreated?created.id:null)}>

@@ -1,0 +1,225 @@
+"""Scoped job runner. Each unit of work and its receipt commit together."""
+from dataclasses import dataclass
+from datetime import timedelta
+import logging
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .db import engine
+from .industry_automation import IndustryAlarm, IndustryAutomation, IndustryWork, enqueue
+from .industry_coordination import _create_coordination
+from .industry_execution import InputNeeded, ModelPending, execute, _observed
+from .industry_observation import IndustryObservationGrant, list_smoke_signals, read_observations
+from .industry_preview import _ACTIVE, _app, _member_names, _validate_source
+from .industry_sheets import create_sheet
+from .industry_task_models import IndustryTask
+from .industry_tasks import _one
+from .models import DomainInstance, InstanceRelease, now
+from .services import audit
+
+
+@dataclass(frozen=True)
+class _Authority:
+    # A revocable release grant, not a browser session or human signature.
+    workspace_id: str
+    user_id: str
+    role: str = 'admin'
+
+
+def _authorized(db, p, instance, opt):
+    release = db.scalar(select(InstanceRelease).where(InstanceRelease.id==opt.release_id,
+                        InstanceRelease.workspace_id==p.workspace_id).with_for_update(read=True))
+    if not release:
+        raise HTTPException(409)
+    app = _app(instance, release, p)
+    if app.get('execution')!='agents':
+        raise HTTPException(409)
+    _validate_source(db,p,app['source'])
+    members = _member_names(db,p,{r['user_id'] for r in app['roles'].values()},lock=False,worker=True)
+    if any(members[r['user_id']]!=r['username'] for r in app['roles'].values()):
+        raise HTTPException(403)
+    return {**app,'reasoning_model_id':opt.reasoning_model_id,'automation_revision':opt.revision}
+
+
+def _alarms(db, p, app):
+    business = next((b for b in app['businesses'] if b.get('sheet',{}).get('code')=='smoke'),None)
+    if not business or business['key'] not in app['coordination']:
+        return False
+    pending = list_smoke_signals(db,p,app)
+    if not pending:
+        return False
+    old = set(db.scalars(select(IndustryAlarm.signal_id).where(IndustryAlarm.workspace_id==p.workspace_id,
+        IndustryAlarm.release_id==app['release_id'], IndustryAlarm.signal_id.in_([s['signal_id'] for s in pending]))))
+    created = 0
+    before_observation = [step for step,stage in app['coordination'][business['key']].items()
+                          if stage in ('intake','dispatch','observe')]
+    for sign in pending:
+        key = sign['signal_id']
+        if key in old:
+            continue
+        subject = sign['subject']
+        # Multiple authorized devices can observe the same incident. Preserve
+        # every signal but do not open parallel, competing dispatches.
+        row = db.scalar(select(IndustryTask).join(IndustryAlarm, IndustryAlarm.task_id==IndustryTask.id)
+            .where(IndustryTask.workspace_id==p.workspace_id,IndustryTask.app_id==app['id'],
+                   IndustryTask.release_id==app['release_id'],IndustryTask.business_key==business['key'],
+                   IndustryTask.subject==subject,IndustryTask.current_step_id.in_(before_observation),
+                   IndustryTask.created_at>=now()-timedelta(minutes=15))
+            .order_by(IndustryTask.created_at.desc()).limit(1))
+        new = row is None
+        if new:
+            row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
+                business_key=business['key'],created_by=p.user_id, title=('疑似烟雾 · '+subject)[:300],subject=subject,
+                description=sign['summary']+' · '+sign['observed_at'],urgent=True,
+                current_step_id=business['steps'][0]['id'])
+            db.add(row)
+            db.flush()
+            create_sheet(db,p,app,row,None)
+            _create_coordination(db,app,row)
+            enqueue(db,app,row)
+        db.add(IndustryAlarm(workspace_id=p.workspace_id,release_id=app['release_id'],signal_id=key,task_id=row.id))
+        audit(db,p,'industry.alert.created' if new else 'industry.alert.linked',row.id,dict(app_id=app['id'],signal_id=key))
+        old.add(key)
+        created += 1
+        if created>=20:
+            break
+    return bool(created)
+
+
+def _waiting(db, p, app):
+    # Never replace a person's active draft on arrival of a new observation.
+    q = select(IndustryWork, IndustryTask).join(IndustryTask,IndustryTask.id==IndustryWork.task_id).where(
+        IndustryWork.workspace_id==p.workspace_id,IndustryWork.release_id==app['release_id'],
+        IndustryWork.state=='needs_input',IndustryWork.agent=='多模感知智能体',
+        IndustryTask.workspace_id==p.workspace_id,IndustryTask.app_id==app['id'],
+        IndustryTask.release_id==app['release_id'],IndustryTask.status=='pending',
+        IndustryTask.current_step_id==IndustryWork.step_id)
+    for work, row in db.execute(q):
+        if (not work.waiting.get('watch') or
+                app['coordination'].get(row.business_key,{}).get(work.step_id)!='observe'):
+            continue
+        readings = read_observations(db,p,app,row)
+        if _observed(readings, {})[0]:
+            work.state, work.waiting = 'queued', {}
+
+
+def _handle(db, p, app, work):
+    row = _one(db,app,p,work.task_id,lock=True)
+    work.attempts += 1
+    try:
+        with db.begin_nested():
+            execute(db,p,app,row,work)
+        return
+    except InputNeeded as exc:
+        work.state,work.waiting = 'needs_input',exc.detail
+    except ModelPending as exc:
+        work.state = 'failed'
+        work.waiting = dict(message='模型回执待核对' if str(exc)=='uncertain' else '研判模型不可用，请检查模型设置。')
+    except Exception as exc:
+        logging.getLogger(__name__).warning('industry step failed: %s',type(exc).__name__)
+        work.state,work.waiting = 'failed',dict(message='办理未完成，请核对资料或重试。')
+    row.version += 1
+    audit(db,p,'industry.agent.'+work.state,row.id,dict(agent=work.agent,step_id=work.step_id,
+          attempt=work.attempts,reason=work.waiting.get('message')))
+
+
+def process_app(workspace_id, app_id):
+    """One scheduler tick. The instance row serializes claims, revocation and manual commands."""
+    with Session(engine()) as db, db.begin():
+        instance = db.scalar(select(DomainInstance).where(DomainInstance.workspace_id==workspace_id,
+            DomainInstance.id==app_id,DomainInstance.status==_ACTIVE).with_for_update(skip_locked=True))
+        if not instance:
+            return False
+        opt = db.scalar(select(IndustryAutomation).where(IndustryAutomation.workspace_id==workspace_id,
+            IndustryAutomation.app_id==app_id, IndustryAutomation.release_id==instance.active_release_id,
+            IndustryAutomation.enabled.is_(True)).with_for_update())
+        if not opt:
+            return False
+        q = select(IndustryWork).join(IndustryTask,IndustryTask.id==IndustryWork.task_id).where(
+            IndustryWork.workspace_id==workspace_id,IndustryWork.release_id==opt.release_id,
+            IndustryWork.app_id==app_id,IndustryWork.state=='queued').order_by(
+            IndustryTask.urgent.desc(),IndustryWork.created_at,IndustryWork.id).limit(1)
+        monitor = db.scalar(select(IndustryObservationGrant.id).where(
+            IndustryObservationGrant.workspace_id==workspace_id,
+            IndustryObservationGrant.release_id==opt.release_id,
+            IndustryObservationGrant.bound.is_(True)).limit(1))
+        if not monitor and not db.scalar(q):
+            if not opt.checked_at or now()-opt.checked_at > timedelta(minutes=1):
+                opt.checked_at = now()
+            return False
+        p = _Authority(workspace_id, opt.owner_id)
+        try:
+            app = _authorized(db,p,instance,opt)
+        except HTTPException:
+            opt.issue='应用授权或资料已变化，请管理员核对。'
+            opt.checked_at=now()
+            return False
+        opt.issue,opt.checked_at = None,now()
+        created = False
+        if monitor:
+            created = _alarms(db,p,app)
+            _waiting(db,p,app)
+        work = db.scalar(q.with_for_update())
+        if work is not None:
+            _handle(db,p,app,work)
+        return work is not None or created
+
+
+def process_workspace(workspace_id):
+    with Session(engine()) as db:
+        keys = list(db.scalars(select(IndustryAutomation.app_id).where(
+            IndustryAutomation.workspace_id==workspace_id, IndustryAutomation.enabled.is_(True))))
+    count = 0
+    for key in keys:
+        try:
+            count += int(process_app(workspace_id,key))
+        except Exception as exc:
+            logging.getLogger(__name__).error('industry worker: %s',type(exc).__name__)
+    return count
+
+
+def cycle(workspace_id, *, daily=False):
+    """Run only existing, authorized observation jobs; never dispatch a device command."""
+    from .worker import process_once
+    from .workspace_observation_intake import workspace, reconcile_daily, deliver_pending
+    workspace_id = workspace(workspace_id)
+    processed = process_once(workspace_id=workspace_id, kinds=['process_observation',
+        'process_local_observation', 'process_reported_observation'], deliver=False)
+    count = process_workspace(workspace_id)
+    if daily:
+        reconcile_daily(workspace_id)
+    if processed or daily:
+        deliver_pending(workspace_id)
+    return bool(count or processed)
+
+
+def run(workspace_id, *, once=False):
+    from time import monotonic, sleep
+    from .workspace_observation_intake import workspace
+    workspace(workspace_id)
+    next_daily = 0
+    while True:
+        try:
+            due = monotonic() >= next_daily
+            busy = cycle(workspace_id, daily=due)
+            if due:
+                next_daily = monotonic()+900
+            if once:
+                return
+            sleep(0.25 if busy else 3)
+        except Exception as exc:
+            if once:
+                raise
+            logging.getLogger(__name__).error('industry cycle: %s',type(exc).__name__)
+            sleep(10)
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='运行工作区的观测归集与业务办理')
+    parser.add_argument('--workspace', required=True)
+    parser.add_argument('--once', action='store_true')
+    args = parser.parse_args()
+    run(args.workspace, once=args.once)

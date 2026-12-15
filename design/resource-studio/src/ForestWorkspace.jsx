@@ -93,10 +93,10 @@ export function Entry({biz,task,step,base,requestJSON,draft,patch,locked}){
   }
   return <div className="fw-entry">
     <div className="fw-fields">{fields.map(f=><FormField key={f.key} field={f} value={answers[f.key]} update={v=>change(f.key,v)}/>)}</div>
-    <div className="fw-review"><button type="button" onClick={review} disabled={waiting||locked}>
+    {!task.automation&&<div className="fw-review"><button type="button" onClick={review} disabled={waiting||locked}>
       {waiting?'正在核对…':warning?'重新核对':'核对并生成建议'}</button>
       {text&&draft.note===text&&<small role="status">建议已填入，可修改后提交</small>}
-    </div>
+    </div>}
     {warning&&<div role="alert">{warning}</div>}
     {text&&draft.note!==text&&!draft.note.includes(text)&&<div className="ia-route">{text}
       <button type="button" disabled={draft.note.length+text.length>=5000}

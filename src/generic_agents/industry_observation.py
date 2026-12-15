@@ -1,0 +1,322 @@
+"""Read processed, explicitly bound observations without contacting a sensor.
+
+An observation represents a reported measurement, not a confirmed emergency.
+Only a named smoke measurement can initiate smoke verification. Public imagery
+has a separate grants table and is never read through this path.
+"""
+from datetime import datetime, timedelta
+from math import isfinite
+from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Response
+from pydantic import Field, StrictBool, model_validator
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, UniqueConstraint, func, select
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .contracts import Contract, digest
+from .industry_preview import load_app
+from .instance_observation_catalog import ensure_current_principal
+from .models import Base, Capability, DomainInstance, Entity, Membership, Observation, Payload, Row, Scoped, User, now
+from .observation_integrity import CHECK_ERRORS, checked_report
+from .observation_time_anchor_v135 import processing_anchor
+from .services import audit, published, require, scoped
+from .setup_api import DB, P
+from .setup_content_review import _lock_actor
+from .simulation_observation_origin_v177 import guard as simulation_guard
+
+
+router = APIRouter(prefix='/api/industry-apps/{app_id}/observation-grants')
+_KINDS = {'camera': '摄像头', 'sensor': '传感器', 'satellite': '遥感影像', 'field': '现场', 'other': '观测点'}
+_METRICS = {'smoke_detected': '烟雾信号', 'smoke_concentration': '烟雾浓度',
+            'smoke_probability': '烟雾概率', 'anomaly': '一般异常'}
+_CHANGED = '授权或来源已变更，请刷新后重新核对。'
+
+
+class IndustryObservationGrant(Row, Scoped, Payload, Base):
+    __tablename__ = 'industry_observation_grants'
+    __table_args__ = (UniqueConstraint('workspace_id', 'app_id', 'release_id', 'entity_id',
+                                       'source_id', 'extractor_id'),)
+    app_id: Mapped[str] = mapped_column(ForeignKey('domain_instances.id'))
+    release_id: Mapped[str] = mapped_column(ForeignKey('domain_instance_releases.id'))
+    entity_id: Mapped[str] = mapped_column(ForeignKey('resource_entities.id'))
+    source_id: Mapped[str] = mapped_column(ForeignKey('capabilities.id'))
+    extractor_id: Mapped[str] = mapped_column(ForeignKey('capabilities.id'))
+    actor_id: Mapped[str] = mapped_column(ForeignKey('users.id'))
+    enabled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    bound: Mapped[bool] = mapped_column(Boolean)
+
+
+class Binding(Contract):
+    entity_id: UUID
+    source_id: UUID
+    extractor_id: UUID
+    source: Literal['camera', 'sensor', 'satellite', 'field', 'other']
+    metric: Literal['smoke_detected', 'smoke_concentration', 'smoke_probability', 'anomaly']
+    threshold: float | None = Field(default=None, strict=True, gt=0, allow_inf_nan=False)
+    max_age_seconds: int = Field(strict=True, ge=60, le=86400)
+    bound: StrictBool
+    version: int = Field(strict=True, ge=0, le=2147483647)
+
+    @model_validator(mode='after')
+    def valid_cutoff(self):
+        numeric = self.metric in ('smoke_probability', 'smoke_concentration')
+        if numeric != (self.threshold is not None):
+            raise ValueError('请为浓度或概率指定阈值，开关量无需指定。')
+        if self.metric == 'smoke_probability' and self.threshold > 1:
+            raise ValueError('烟雾概率上限为 1。')
+        return self
+
+
+def _grants(p, app):
+    g = IndustryObservationGrant
+    return select(g).where(g.workspace_id == p.workspace_id, g.app_id == app['id'],
+                           g.release_id == app['release_id'])
+
+
+def _eligible(cap):
+    """Restrict to the ordinary extraction pipeline, not maps, demos or previews."""
+    data = cap.data
+    execution = data.get('execution', {})
+    adapter = execution.get('adapter')
+    if 'perception' not in data.get('allowed_agent_roles', []):
+        return False
+    if (cap.namespace == 'public_observation' or _excluded(data.get('specification', {}))
+            or _excluded(data.get('data_policy', {})) or _excluded(execution)):
+        return False
+    if cap.kind == 'source':
+        return adapter in ('upload', 'mqtt_source', 'media_source')
+    return (cap.kind in ('tool', 'specialist_model') and
+            ((adapter == 'builtin' and execution.get('handler') == 'numeric_rules') or
+             adapter in ('cloud_extractor', 'local_specialist')))
+
+
+def _excluded(data):
+    return (any(data.get(key) for key in ('simulation', 'simulation_origin', 'simulated', 'public',
+                                           'public_reference', 'demo', 'replay', 'test_only', 'candidate_only'))
+            or data.get('origin_kind') in ('simulated_equipment', 'public', 'demo', 'replay')
+            or data.get('source_type') in ('public', 'simulated', 'demo', 'replay'))
+
+
+def _entity_ok(entity):
+    return (bool(entity.external_id.strip()) and entity.external_id == entity.external_id.strip()
+            and (not entity.valid_until or entity.valid_until > now()) and not _excluded(entity.data))
+
+
+def _pins(db, p, entity_id, source_id, extractor_id, source_kind):
+    entity = scoped(db, Entity, entity_id, p)
+    package = published(db, p, entity.schema_capability_id, 'domain_package')
+    source = published(db, p, source_id, 'source')
+    extractor = published(db, p, extractor_id)
+    declared = source.data['specification'].get('source_type')
+    if (not _entity_ok(entity) or not _eligible(source) or not _eligible(extractor)
+            or (declared in _KINDS and source_kind != declared)):
+        raise HTTPException(409, '请选择可用的监测对象、观测来源和提取器。')
+    basis = {'subject': entity.external_id, 'entity_type': entity.entity_type, 'entity_id': entity.id,
+             'capabilities': [[cap.id, cap.version, cap.content_hash] for cap in (source, extractor, package)]}
+    return entity.external_id, digest(basis)
+
+
+def _valid(db, p, grant):
+    if not grant.bound:
+        return False
+    active = db.scalar(select(User.id).join(Membership, User.id == Membership.user_id).where(
+        User.id == grant.actor_id, User.active.is_(True), Membership.workspace_id == p.workspace_id,
+        Membership.role == 'admin'))
+    if not active:
+        return False
+    try:
+        subject, pin = _pins(db, p, grant.entity_id, grant.source_id, grant.extractor_id, grant.data['source'])
+        return subject == grant.data['subject'] and pin == grant.data['pin']
+    except CHECK_ERRORS:
+        return False
+
+
+def _view(grant, available):
+    return dict(entity_id=grant.entity_id, source_id=grant.source_id, extractor_id=grant.extractor_id,
+                bound=grant.bound, version=grant.version, available=available,
+                **{k: grant.data[k] for k in ('source', 'metric', 'threshold', 'max_age_seconds', 'subject')})
+
+
+def _active(app):
+    if app.get('execution') != 'agents':
+        raise HTTPException(409, '请先启用业务应用的智能办理。')
+
+
+@router.get('')
+def choices(app_id: UUID, p: P, db: DB, response: Response):
+    require(p, 'admin')
+    ensure_current_principal(db, p)
+    response.headers['Cache-Control'] = 'no-store'
+    app = load_app(db, p, str(app_id))
+    _active(app)
+    result = {'sources': [], 'extractors': [], 'entities': [], 'grants': []}
+    for cap in db.scalars(select(Capability).where(
+            Capability.workspace_id == p.workspace_id, Capability.status == 'published',
+            Capability.kind.in_(('source', 'specialist_model', 'tool'))).order_by(Capability.created_at)):
+        try:
+            if _eligible(published(db, p, cap.id)):
+                key = 'sources' if cap.kind == 'source' else 'extractors'
+                result[key].append({'id': cap.id, 'name': cap.data['description'][:120]})
+        except CHECK_ERRORS:
+            continue
+    for entity in db.scalars(select(Entity).where(Entity.workspace_id == p.workspace_id).order_by(Entity.external_id)):
+        try:
+            if _entity_ok(entity) and published(db, p, entity.schema_capability_id, 'domain_package'):
+                result['entities'].append({'id': entity.id, 'name': entity.external_id})
+        except CHECK_ERRORS:
+            continue
+    for grant in db.scalars(_grants(p, app).order_by(IndustryObservationGrant.created_at)):
+        result['grants'].append(_view(grant, _valid(db, p, grant)))
+    return result
+
+
+@router.put('')
+def authorize(app_id: UUID, body: Binding, p: P, db: DB):
+    require(p, 'admin')
+    scoped(db, DomainInstance, str(app_id), p, True)
+    app = load_app(db, p, str(app_id), for_write=body.bound)
+    _active(app)
+    _lock_actor(db, p)
+    ensure_current_principal(db, p)
+    key = {k: str(getattr(body, k)) for k in ('source_id', 'extractor_id', 'entity_id')}
+    grant = db.scalar(_grants(p, app).filter_by(**key).with_for_update())
+    if (grant.version if grant else 0) != body.version or (not body.bound and not (grant and grant.bound)):
+        raise HTTPException(409, _CHANGED)
+    if body.bound:
+        subject, pin = _pins(db, p, **key, source_kind=body.source)
+        for other in db.scalars(_grants(p, app).filter_by(bound=True)):
+            if other.entity_id != key['entity_id'] and other.data['subject'] == subject:
+                raise HTTPException(409, '对象编号重复，请先停用同名对象的授权。')
+        if not grant:
+            grant = IndustryObservationGrant(workspace_id=p.workspace_id, app_id=app['id'],
+                                             release_id=app['release_id'], **key)
+            db.add(grant)
+        grant.data = dict(subject=subject, pin=pin, source=body.source, metric=body.metric,
+                          threshold=body.threshold, max_age_seconds=body.max_age_seconds)
+        grant.enabled_at = now()
+    grant.actor_id = p.user_id
+    grant.version = body.version + 1
+    grant.bound = body.bound
+    db.flush()
+    result = _view(grant, body.bound)
+    audit(db, p, 'industry.observation.grant', grant.id,
+          {'app_id': app['id'], 'release_id': app['release_id'], 'binding': result})
+    db.commit()
+    return result
+
+
+def _evaluate(data, attributes):
+    """Do not infer a smoke event from arbitrary anomaly tags or untyped text."""
+    metric = data['metric']
+    value = attributes.get(metric)
+    if metric in ('anomaly', 'smoke_detected'):
+        if type(value) is not bool:
+            return 'unknown', '未取得有效' + _METRICS[metric]
+        if metric == 'anomaly':
+            return ('alarm', '发现一般异常') if value else ('clear', '未发现一般异常')
+        return ('alarm', '疑似烟雾') if value else ('clear', '未检测到烟雾')
+    threshold = data['threshold']
+    if (type(value) not in (float, int) or value < 0 or not isfinite(value)
+            or (metric == 'smoke_probability' and value > 1)):
+        return 'unknown', '未取得有效' + _METRICS[metric]
+    return ('alarm' if value >= threshold else 'clear',
+            f'{_METRICS[metric]} {value:g}，阈值 {threshold:g}')
+
+
+def _reading(db, p, grant, obs):
+    original = obs.data.get('original_request')
+    if (not original or original.get('startup_mode') not in ('automatic', 'manual')
+            or not original.get('observed_at') or obs.data.get('original_acquisition_reception_only')
+            or _excluded(obs.data) or _excluded(obs.data.get('attributes', {}))
+            or simulation_guard(db, p, obs) is not None):
+        return None
+    report = checked_report(db, p, obs)
+    if obs.data.get('mqtt_receipt_id'):
+        from .mqtt_observations import guard
+        guard(db, p, obs, execution=True, result=report['extracted'])
+    if (report['review'] == 'rejected' or _excluded(report['attributes'])
+            or (obs.data.get('human_verification') and not report['review'])):
+        return None
+    processing_anchor(db, p, obs)
+    verdict, result = _evaluate(grant.data, report['attributes'])
+    source = grant.data['source']
+    return dict(source=source, verdict=verdict, summary=f'{_KINDS[source]}：{result}',
+                metric=grant.data['metric'], entity_id=obs.entity_id, subject=grant.data['subject'],
+                signal_id=obs.id, observation_id=obs.id, observed_at=obs.observed_at.isoformat(),
+                source_id=obs.source_id, invocation_id=report['invocation_id'],
+                grant_id=grant.id, grant_version=grant.version)
+
+
+def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False):
+    if app.get('execution') != 'agents':
+        return []
+    current = load_app(db, p, app['id'])
+    if current.get('execution') != 'agents' or current['release_id'] != app['release_id']:
+        return []
+    from .industry_automation import IndustryAlarm, settings_for
+    if not settings_for(db, current, p.workspace_id).enabled:
+        return []
+    if isinstance(since, str):
+        since = datetime.fromisoformat(since)
+    if since is not None and (not isinstance(since, datetime) or since.tzinfo is None):
+        raise ValueError('请提供含时区的观测起始时间。')
+    smoke = alarms_only or any(b['key'] == business_key and b.get('sheet', {}).get('code') == 'smoke'
+                               for b in current['businesses'])
+    until = now()
+    grants = _grants(p, current).filter_by(bound=True)
+    if subject is not None:
+        grants = grants.where(IndustryObservationGrant.data['subject'].as_string() == subject)
+    answers = []
+    for grant in db.scalars(grants.execution_options(populate_existing=True)):
+        if smoke and grant.data['metric'] == 'anomaly':
+            continue
+        if not _valid(db, p, grant):
+            continue
+        start = until - timedelta(seconds=grant.data['max_age_seconds'])
+        if since is not None:
+            start = max(since, start)
+        records = select(Observation).where(
+            Observation.workspace_id == p.workspace_id, Observation.entity_id == grant.entity_id,
+            Observation.source_id == grant.source_id, Observation.status == 'processed',
+            Observation.data['extractor_id'].as_string() == grant.extractor_id,
+            Observation.observed_at >= start,
+            Observation.observed_at <= until).order_by(Observation.observed_at.desc(), Observation.id.desc())
+        if alarms_only:
+            # An authorization never retroactively creates notifications.
+            # Cheap database filters only prune work; receipt validation and
+            # strict metric typing are still required before any notification.
+            recorded = select(IndustryAlarm.id).where(
+                IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == app['release_id'],
+                IndustryAlarm.signal_id == Observation.id).exists()
+            metric = grant.data['metric']
+            reading = Observation.data['extracted']['attributes'][metric]
+            records = records.where(Observation.created_at >= grant.enabled_at, ~recorded)
+            if metric == 'smoke_detected':
+                records = records.where(reading.astext == 'true')
+            else:
+                records = records.where(func.jsonb_typeof(reading) == 'number',
+                                        reading >= func.to_jsonb(grant.data['threshold']))
+        for obs in db.scalars(records.execution_options(populate_existing=True)):
+            try:
+                item = _reading(db, p, grant, obs)
+            except CHECK_ERRORS + (OverflowError, AttributeError):
+                continue
+            if item and (not alarms_only or item['verdict'] == 'alarm'):
+                answers.append(item)
+                if not alarms_only:
+                    # Per source and object, use the latest valid receipt only.
+                    break
+    return sorted(answers, key=lambda item: (item['observed_at'], item['signal_id']), reverse=True)
+
+
+def read_observations(db, p, app, row, *, since=None):
+    if ((row.workspace_id, row.app_id, row.release_id) != (p.workspace_id, app['id'], app['release_id'])
+            or not row.subject):
+        return []
+    return _read(db, p, app, subject=row.subject, business_key=row.business_key, since=since)
+
+
+def list_smoke_signals(db, p, app):
+    """Return unclaimed smoke notifications only; task evidence remains readable."""
+    return _read(db, p, app, alarms_only=True)

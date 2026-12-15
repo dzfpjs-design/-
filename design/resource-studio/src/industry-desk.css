@@ -21,7 +21,7 @@
 .ia-desk :focus-visible,.runtime-steps .industry-entry:focus-visible{outline:3px solid #75a9ec;outline-offset:2px}
 .ia-filters button{border:1px solid transparent;background:#f3f6fa;color:#475e79}
 .ia-filters button[aria-pressed=true]{background:#e7f0ff;color:#114da8;border-color:#8cb3f0;font-weight:600}
-.ia-desk .ia-list select{width:min(310px,100%)}
+.ia-desk .ia-list .ia-actions>select{width:300px;max-width:100%}
 .ia-empty{text-align:center;padding:24px 12px 20px;color:#5b7087}
 .ia-empty h3{color:#203753}
 .ia-desk .ia-rows{margin-top:16px;border-top:1px solid #e0e9f2}
@@ -56,6 +56,7 @@
 .ia-history article:last-child{padding-bottom:0}
 .ia-history p,.ia-work p,.ia-sources p{margin-top:7px;white-space:pre-wrap}
 .ia-history small{margin-top:2px}
+.ia-history details>summary{margin-top:7px;color:#1454a5;cursor:pointer;font-size:14px}
 .ia-done{border-radius:5px;display:inline-block;color:#07684e;background:#e0f7ed;padding:4px 10px;margin-bottom:10px}
 .ia-sources{margin-top:13px;padding:14px 20px}
 .ia-sources small{margin-top:9px}
@@ -149,3 +150,17 @@
   .ia-desk .ia-new{padding:14px 18px}
   .ia-desk .ia-new fieldset{row-gap:9px}
 }
+.ia-desk .ia-control{width:min(660px,96vw);max-height:94dvh;padding:20px;overflow:auto;color:#173452;border:1px solid #dce7f0;border-radius:13px}
+.ia-control::backdrop{background:#18304b68}
+.ia-control .ia-filters{margin:12px 0}
+.ia-totals{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 18px}
+.ia-totals div{flex:1 0 96px;min-width:0;background:#f3f7fb;border-radius:8px;padding:12px}
+.ia-totals dt{color:#506986;font-size:13px}
+.ia-totals dd{margin:4px 0 0;font-size:22px;font-weight:600}
+.ia-desk .ia-list .ia-control label select{width:100%}
+.ia-control .ia-check{display:flex;gap:9px;align-items:center}
+.ia-control .ia-check input{margin:0;min-height:0;width:17px;height:17px}
+.ia-grant{padding:13px 0;margin-top:7px;border-top:1px solid #e2eaf3}
+.ia-grant-fields{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr))}
+.ia-grant-fields label{min-width:0}
+@media(max-width:900px){.ia-desk .ia-list .ia-actions>select{width:177px}}

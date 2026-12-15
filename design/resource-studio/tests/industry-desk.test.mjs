@@ -41,12 +41,12 @@ const accepted={...task,status:'in_progress',version:2,accepted_at:at};
 const receipt={step_id:'start',role:'受理岗',username:'甲',accepted_at:at,completed_at:at,note:'需实地复查',
   condition_met:true,attachment_ids:[photo]};
 
-async function mount(t,request,{actor='first',direct=true,file,application=app}={}){
+async function mount(t,request,{actor='first',direct=true,file,application=app,role='operator'}={}){
   history.replaceState(null,'',direct?'?task='+id:'?view=industry');
   const container=document.createElement('div');document.body.append(container);
   const root=createRoot(container),calls=[],photos=[],unexpected=[],back=[];
   let guard;
-  const props={appId:app.id,account:{user_id:actor,workspace_id:'scope',role:'operator'},
+  const props={appId:app.id,account:{user_id:actor,workspace_id:'scope',role},
     onRegisterGuard:fn=>{guard=fn;},onApps(){},async onBack(){back.push(await guard());},
     async requestJSON(url,init={}){
       const method=init.method||'GET';
@@ -352,4 +352,203 @@ test('only the initial satellite date can use a dated archive on upstream failur
   assert.equal(calls,3);
   assert.ok(h.button('重试读取'));
   assert.ok(!h.find('button[aria-label="放大画面"]'));
+});
+
+const autoAgent='多模感知智能体';
+const autoApp={...app,execution:'agents',businesses:[{...app.businesses[0],steps:[
+  {...app.businesses[0].steps[0],role:autoAgent,agent:autoAgent,support_role:'受理岗',condition:null},
+  {...app.businesses[0].steps[1],agent:'人工确认'}]}]};
+const queued={...task,can_handle:false,automation:{state:'queued',agent:autoAgent,missing:[],message:'等待办理'}};
+function stubTimer(t){
+  const original=window.setTimeout,clear=window.clearTimeout;
+  let poll=null;
+  window.setTimeout=(f,delay,...args)=>{
+    if(delay!==2500&&delay!==12000)return original(f,delay,...args);
+    poll=f;return 999;
+  };
+  window.clearTimeout=id=>{if(id===999)poll=null;else clear(id);};
+  const originalVisibility=Object.getOwnPropertyDescriptor(document,'visibilityState');
+  Object.defineProperty(document,'visibilityState',{configurable:true,value:'visible'});
+  t.after(()=>{
+    window.setTimeout=original;window.clearTimeout=clear;
+    if(originalVisibility)Object.defineProperty(document,'visibilityState',originalVisibility);
+    else delete document.visibilityState;
+  });
+  return {tick:()=>act(async()=>poll()),waiting:()=>!!poll};
+}
+test('queued work follows the agent into the next human step without exposing debugging fields',async t=>{
+  const timer=stubTimer(t);
+  let row=queued;
+  const h=await mount(t,url=>url===path?row:undefined,{application:autoApp});
+  assert.ok(timer.waiting());
+  assert.ok(!h.find('textarea')&&!h.button('签收任务'));
+  assert.match(h.container.textContent,/等待办理/);
+  row={...task,current_step_id:'visit',version:2,history:[{...receipt,agent:autoAgent,attachment_ids:[],
+    role:'hidden_runner',username:'internal_name',method:'provider_model'}]};
+  await timer.tick();
+  assert.ok(h.button('签收任务'));
+  assert.match(h.find('.ia-history').textContent,/多模感知智能体/);
+  assert.doesNotMatch(h.container.textContent,/hidden_runner|internal_name|provider_model/);
+  assert.equal(timer.waiting(),false);
+});
+
+test('when agent needs a reading, submit just the missing observation, never a made-up human opinion',async t=>{
+  const timer=stubTimer(t), sent=[];
+  let row={...queued,can_handle:true,automation:{state:'needs_input',agent:autoAgent,missing:['摄像头结果']},
+    coordination:{stage:'observe',inventory:'待补充'}};
+  const h=await mount(t,(url,method,body)=>{
+    if(url!==path)return;
+    if(method==='POST'){
+      const request=JSON.parse(body);sent.push(request);
+      row=request.action==='accept'?{...row,status:'in_progress',version:2}:{...queued,version:3};
+    }
+    return row;
+  },{application:autoApp});
+  assert.match(h.find('.ia-work').textContent,/摄像头结果/);
+  await h.click('签收并补充资料');
+  assert.equal(timer.waiting(),false);
+  assert.ok(h.button('提交补充资料').disabled);
+  await h.change('[aria-label="摄像头结果"]','alarm');
+  assert.ok(!await h.canLeave());
+  await h.click('提交补充资料');
+  assert.deepEqual(sent.map(r=>r.action),['accept','advance']);
+  assert.equal(sent[1].note,'');assert.deepEqual(sent[1].findings,{camera:'alarm'});
+  assert.ok(timer.waiting());
+  assert.ok(!h.find('textarea'));
+});
+test('failed work retries just its current step, paused steps cannot be signed',async t=>{
+  let row={...queued,automation:{...queued.automation,state:'failed',can_retry:true,message:'影像读取失败'}};
+  const h=await mount(t,(url,method,data)=>{
+    if(url!==path)return;
+    if(method==='POST'){
+      const {request_id,...rest}=JSON.parse(data);assert.ok(request_id);
+      assert.deepEqual(rest,{action:'retry',version:1,step_id:'start'});
+      row={...queued,version:2,automation:{...queued.automation,state:'paused'}};
+    }
+    return row;
+  },{application:autoApp});
+  assert.match(h.find('[role=alert]').textContent,/影像读取失败/);
+  await h.click('重新办理');
+  assert.match(h.find('.ia-work').textContent,/已暂停/);
+  assert.equal(h.find('.ia-work button,.ia-work textarea'),null);
+});
+async function management(t,request){
+  const h=await mount(t,(url,...rest)=>url.startsWith(base+'/tasks?')?{items:[queued]}:request(url,...rest),
+    {direct:false,role:'admin',application:autoApp});
+  const proto=window.HTMLDialogElement.prototype,show=proto.showModal,close=proto.close;
+  proto.showModal=function(){this.open=true;};proto.close=function(){this.open=false;};
+  t.after(()=>{proto.showModal=show;proto.close=close;});
+  await h.click('智能体管理');
+  return h;
+}
+
+const summary={enabled:true,reasoning_model_id:null,models:[{name:'DeepSeek',id:'selected-model'}],processed:8,
+  queued:3,waiting:2,failed:0,learned:0,automatic_alerts:1,revision:1};
+test('only administrators in a connected application can open automation settings',async t=>{
+  const h=await mount(t,()=>({items:[queued]}),{direct:false,application:autoApp});
+  assert.equal(h.button('智能体管理'),undefined);
+  assert.match(h.find('.ia-row').textContent,/等待办理/);
+  assert.doesNotMatch(h.find('.ia-row').textContent,/待我签收|等待签收/);
+});
+test('the operator sees the stored model and state only after saving and rereading; version conflicts recover',async t=>{
+  let payload=summary,stale=true;
+  const h=await management(t,(url,method,data)=>{
+    if(url!==base+'/automation')return;
+    if(method==='POST'){
+      if(stale){stale=false;payload={...summary,revision:2};throw Object.assign(Error('conflict'),{status:409});}
+      const value=JSON.parse(data);
+      assert.deepEqual(value,{enabled:false,reasoning_model_id:'selected-model',revision:2});
+      payload={...payload,...value,revision:3};
+    }
+    return payload;
+  });
+  assert.match(h.find('dialog').textContent,/已办理步骤8/);
+  await h.click(h.find('dialog input[type=checkbox]'));
+  await h.click('保存设置');
+  assert.match(h.find('[role=alert]').textContent,/记录已更新/);
+  await h.click('重新读取');
+  assert.ok(h.find('dialog input[type=checkbox]').checked);
+  await h.change('[aria-label="业务研判"]','selected-model');
+  await h.click(h.find('dialog input[type=checkbox]'));
+  await h.click('保存设置');
+  assert.match(h.find('dialog').textContent,/已保存/);
+  await h.click('关闭');await h.click('智能体管理');
+  assert.equal(h.find('dialog input[type=checkbox]').checked,false);
+  assert.equal(h.find('[aria-label="业务研判"]').value,'selected-model');
+});
+test('monitoring refuses invalid probability thresholds, confirms configuration, and can disable and restore it',async t=>{
+  const data={sources:[{id:'src',name:'林区摄像头'}],extractors:[{id:'det',name:'烟雾检测'}],
+    entities:[{id:'obj',name:'山口'}],grants:[]};
+  const h=await management(t,(url,method,body)=>{
+    if(url===base+'/automation')return summary;
+    if(url!==base+'/observation-grants')return;
+    if(method==='PUT'){
+      const command=JSON.parse(body);
+      assert.deepEqual(command,{entity_id:'obj',source_id:'src',extractor_id:'det',source:'camera',metric:'smoke_probability',
+        threshold:0.74,max_age_seconds:1800,version:data.grants[0]?.version||0,bound:!data.grants[0]?.bound});
+      data.grants=[{...command,available:command.bound,subject:'山口',version:command.version+1}];
+      return data.grants[0];
+    }
+    return data;
+  });
+  await h.click('监测来源');
+  await h.click('添加监测来源');
+  for(const [label,value] of [['监测设备','src'],['识别能力','det'],['监测对象','obj'],['监测指标','smoke_probability'],
+    ['数据有效期','1800'],['告警阈值','1.04']])await h.change('[aria-label="'+label+'"]',value);
+  assert.ok(h.button('保存来源').disabled);
+  await h.change('[aria-label="告警阈值"]','0');
+  assert.ok(h.button('保存来源').disabled);
+  await h.change('[aria-label="告警阈值"]','0.74');
+  await h.click('保存来源');
+  assert.match(h.find('dialog').textContent,/山口.*已启用/);
+  await h.click('添加监测来源');
+  for(const [label,value] of [['监测设备','src'],['识别能力','det'],['监测对象','obj']])
+    await h.change('[aria-label="'+label+'"]',value);
+  assert.match(h.find('dialog').textContent,/此来源已绑定/);
+  assert.ok(h.button('保存来源').disabled);
+  await h.click('取消');
+  await h.click('停用');
+  assert.match(h.find('dialog').textContent,/已停用/);
+  await h.click('启用');
+  assert.equal(data.grants[0].version,3);
+  assert.match(h.find('dialog').textContent,/已启用/);
+});
+
+test('an unavailable advisor does not block pausing or silently select the local rules',async t=>{
+  let payload={...summary,reasoning_model_id:'retired',checked_at:'2000-01-01T00:00:00Z'};
+  let sent;
+  const h=await management(t,(url,method,data)=>{
+    if(url!==base+'/automation')return;
+    if(method==='POST'){
+      sent=JSON.parse(data);
+      payload={...payload,...sent,revision:2};
+    }
+    return payload;
+  });
+  assert.match(h.find('dialog').textContent,/自动办理服务未响应/);
+  await h.click(h.find('dialog input[type=checkbox]'));
+  await h.click('保存设置');
+  assert.deepEqual(sent,{enabled:false,revision:1});
+  assert.match(h.find('dialog').textContent,/已保存/);
+  assert.equal(h.find('[aria-label="业务研判"]').value,'retired');
+  assert.doesNotMatch(h.find('dialog').textContent,/自动办理服务未响应/);
+  await h.click(h.find('dialog input[type=checkbox]'));
+  assert.ok(h.button('保存设置').disabled);
+  await h.change('[aria-label="业务研判"]','selected-model');
+  assert.equal(h.button('保存设置').disabled,false);
+});
+
+test('alarm origin uses the business clock and keeps the original review separate from the latest advice',async t=>{
+  const row={...task,current_step_id:'visit',title:'疑似烟雾 · 一号站点',
+    description:'传感器：烟雾浓度 73，阈值 50 · 2026-12-14T22:45:31.144487-08:00',
+    history:[{...receipt,agent:'数据管理智能体',note:'待复核。\n原核查记录　此前未发现异常。\n建议复查位置。\n关联对象 1 个，资料缺口 0 处，冲突 0 处。',attachment_ids:[]}]};
+  const h=await mount(t,url=>url===path?row:undefined,{application:autoApp});
+  const record=h.find('.ia-history');
+  assert.match(record.textContent,/传感器：烟雾浓度 73，阈值 50/);
+  assert.match(record.textContent,/观测时间.*2026.*12.*15.*14:45:31/);
+  assert.doesNotMatch(record.textContent,/T22:45|144487/);
+  assert.match(record.querySelector('details').textContent,/此前未发现异常/);
+  assert.doesNotMatch(record.querySelector('details').textContent,/建议复查位置/);
+  assert.match(record.textContent,/待复核。.*建议复查位置。/s);
+  assert.match(record.textContent,/档案内冲突 0 处/);
 });

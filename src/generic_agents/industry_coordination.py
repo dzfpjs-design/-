@@ -90,6 +90,11 @@ def _summary(row, record, flight):
         files += len(item.get('attachment_ids', []))
     status, reason = _advice(values)
     stage = record.stages.get(row.current_step_id, 'archived')
+    if stage in ('decide','archived'):
+        assessment = next((s['assessment'] for s in reversed(row.history)
+                           if s.get('agent')=='业务智能体' and s.get('assessment')), None)
+        if assessment:
+            status, reason = assessment['status'], assessment['reason']
     information = describe(values) or '尚未提交观测'
     inventory = f'{information}。已提交 {files} 张附件。'
     if flight:

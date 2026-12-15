@@ -1,4 +1,4 @@
-"""Multi-user manual test tasks. There is no workflow dispatch or device access here."""
+"""Application task inbox, human decisions and durable agent handoffs."""
 from datetime import timezone
 from typing import Annotated, Literal
 from uuid import UUID
@@ -10,8 +10,9 @@ from sqlalchemy import select, tuple_
 from .contracts import Contract, digest
 from .db import session
 from .industry_preview import load_app
-from .industry_sheets import Answers, create_sheet, record_answers, sheet_view, submitted
-from .industry_coordination import _create_coordination, classify, coordinated_view
+from .industry_automation import IndustryWork, describe_work, enqueue, gate, is_agent
+from .industry_sheets import _query, Answers, create_sheet, record_answers, sheet_view, submitted
+from .industry_coordination import _create_coordination, _record, classify, coordinated_view
 from .industry_task_models import IndustryTask, IndustryTaskRequest
 from .models import now
 from .security import Principal, authenticated
@@ -41,7 +42,7 @@ class IndustryStep(Contract):
     request_id: UUID
     version: int = Field(strict=True, ge=1, le=2147483647)
     step_id: str = Field(min_length=1, max_length=256, pattern=_TEXT)
-    action: Literal['accept', 'save', 'advance']
+    action: Literal['accept', 'save', 'advance', 'retry']
     note: str = Field(default='', max_length=5000, pattern=_TEXT)
     condition_met: bool | None = Field(default=None, strict=True)
     findings: dict[Literal['camera', 'sensor', 'satellite', 'field'], Literal['alarm', 'clear', 'unknown']] = Field(default_factory=dict)
@@ -55,10 +56,16 @@ def _business(app, key):
     return business
 
 
+def _responsible(app, step):
+    if is_agent(app, step) and not step.get('support_role'):
+        return {'user_id': app['supervisor_id']}
+    return app['roles'].get(step.get('support_role', step['role']))
+
+
 def _current(app, task):
     steps = _business(app, task.business_key)['steps']
     step = next((s for s in steps if s['id'] == task.current_step_id), None)
-    actor = step and app['roles'].get(step['role'])
+    actor = step and _responsible(app, step)
     if not actor or task.accepted_by and actor['user_id'] != task.accepted_by:
         raise HTTPException(409, '当前步骤与岗位不一致，请核对原流程。')
     return steps, step, actor
@@ -70,16 +77,17 @@ def _stamp(value):
     return value.astimezone(timezone.utc).isoformat() if value else None
 
 
-def _view(app, p, row):
+def _view(db, app, p, row):
     can_handle = row.status != 'completed' and _current(app, row)[2]['user_id'] == p.user_id
     private = can_handle and row.accepted_by == p.user_id
-    return dict(id=row.id, version=row.version, business_key=row.business_key, title=row.title,
+    result = dict(id=row.id, version=row.version, business_key=row.business_key, title=row.title,
                 subject=row.subject, description=row.description, urgent=row.urgent, status=row.status,
                 current_step_id=row.current_step_id, accepted_at=_stamp(row.accepted_at), created_at=_stamp(row.created_at),
                 can_handle=can_handle, note=row.note if private else '',
                 condition_met=row.condition_met if private else None,
                 attachment_ids=row.attachment_ids if private else [],
                 due_at=submitted(row).get('due_at'), history=[{k: v for k, v in step.items() if k != 'user_id'} for step in row.history])
+    return describe_work(db, app, p, row, result)
 
 
 def _scoped(app, p):
@@ -100,10 +108,13 @@ def _advance(db, p, app, row, body):
     if row.status == 'completed':
         raise HTTPException(409, '任务已归档，不能再次处理。')
     steps, step, actor = _current(app, row)
-    if actor['user_id'] != p.user_id:
+    if actor['user_id'] != p.user_id and not (p.role == 'admin' and body.action == 'retry'):
         raise HTTPException(403, '请由当前步骤的负责人办理。')
     if row.version != body.version or step['id'] != body.step_id:
         raise HTTPException(409, _STALE)
+    work = gate(db, app, p, row, body, step, actor)
+    if body.action == 'retry':
+        return
 
     if body.action == 'accept':
         if row.status != 'pending':
@@ -111,6 +122,16 @@ def _advance(db, p, app, row, body):
         if body.note or body.condition_met is not None or body.attachment_ids or body.findings or body.answers:
             raise HTTPException(422, '请先签收，再填写结果或上传附件。')
         row.status, row.accepted_by, row.accepted_at = 'in_progress', p.user_id, now()
+        if work and work.supplied.get('by') == p.user_id:
+            # A subsequent validation may ask for more than the initial request.
+            # Restore only this signer's input; retain prior signed revisions.
+            prior = work.supplied
+            row.note, row.condition_met = prior['note'], prior['condition_met']
+            row.attachment_ids = list(prior['attachment_ids'])
+            if prior.get('answers'):
+                db.scalar(_query(row)).draft = dict(prior['answers'])
+            if prior.get('findings'):
+                _record(db,row).draft = dict(prior['findings'])
         return
 
     if row.status != 'in_progress' or row.accepted_by != p.user_id:
@@ -134,13 +155,24 @@ def _advance(db, p, app, row, body):
     if body.action == 'save':
         row.note, row.condition_met, row.attachment_ids = note, choice, files
         return
-    if not note.strip():
+    if not note.strip() and not (work and (report.get('answers') or report.get('findings') or choice is not None)):
         raise HTTPException(422, '请填写本步处理结果。')
     if key not in edges:
         raise HTTPException(422, '请判断当前步骤的条件是否满足。')
     destination = edges[key]
     if destination and any(item['step_id'] == destination for item in row.history):
         raise HTTPException(409, '无法重复进入已提交的步骤，请核对流程。')
+    if work:
+        # Supplementary facts are a signed input, never an agent's decision.
+        earlier = work.supplied.get('previous', [])
+        if work.supplied:
+            earlier = [*earlier, {k:v for k,v in work.supplied.items() if k!='previous'}]
+        work.supplied = dict(previous=earlier, by=p.user_id, submitted_at=_stamp(now()), note=note, condition_met=choice,
+                             attachment_ids=files, **report)
+        work.state, work.waiting = 'queued', {}
+        row.accepted_by = row.accepted_at = None
+        row.note, row.condition_met, row.attachment_ids, row.status = '', None, [], 'pending'
+        return
     finished = now()
     row.history = [*row.history, dict(step_id=step['id'], role=step['role'], user_id=row.accepted_by,
                                       username=actor['username'], accepted_at=_stamp(row.accepted_at),
@@ -167,7 +199,7 @@ def _write(db, p, app_id, body, task_id=None):
         if receipt.actor_id != p.user_id or receipt.request_hash != signature:
             raise HTTPException(409, '此请求已用于其他操作，请重新读取任务。')
         # Return current actor-scoped state, never replay an old private draft.
-        return _view(app, p, _one(db, app, p, receipt.task_id))
+        return _view(db, app, p, _one(db, app, p, receipt.task_id))
     if task_id is None:
         if not body.title.strip() or not body.subject.strip():
             raise HTTPException(422, '请填写任务名称和办理对象。')
@@ -187,13 +219,14 @@ def _write(db, p, app_id, body, task_id=None):
     db.flush()
     if task_id is None:
         create_sheet(db, p, app, row, body.parent_id)
-        if body.coordinated:
+        if body.coordinated or (app.get('execution')=='agents' and body.business_key in app['coordination']):
             _create_coordination(db, app, row)
+    enqueue(db, app, row)
     db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app_id, task_id=row.id,
                                actor_id=p.user_id, request_id=request_id, request_hash=signature))
     audit(db, p, 'industry.task.' + action, row.id,
           {'app_id': app_id, 'request_id': request_id, 'version': row.version, 'status': row.status})
-    result = _view(app, p, row)
+    result = _view(db, app, p, row)
     db.commit()
     return result
 
@@ -215,13 +248,17 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
     if bucket == 'mine':
         # Step identifiers may be reused by different business flows.
         assigned = [(b['key'], s['id']) for b in app['businesses'] for s in b['steps']
-                    if app['roles'][s['role']]['user_id'] == p.user_id]
+                    if _responsible(app,s)['user_id'] == p.user_id]
         query = query.where(tuple_(IndustryTask.business_key, IndustryTask.current_step_id).in_(assigned))
+        if app.get('execution') == 'agents':
+            query = query.where(~select(IndustryWork.id).where(
+                IndustryWork.task_id == IndustryTask.id, IndustryWork.step_id == IndustryTask.current_step_id,
+                IndustryWork.state.not_in(['failed','needs_input'])).exists())
     rows = db.scalars(query.order_by(
         closed, (IndustryTask.urgent & ~closed).desc(),
         IndustryTask.completed_at.desc().nulls_last(), IndustryTask.created_at, IndustryTask.id
     ).offset(offset).limit(limit + 1)).all()
-    return {'items': [_view(app, p, row) for row in rows[:limit]], 'has_more': len(rows) > limit}
+    return {'items': [_view(db, app, p, row) for row in rows[:limit]], 'has_more': len(rows) > limit}
 
 
 @router.post('/{app_id}/tasks')
@@ -235,7 +272,7 @@ def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
     response.headers['Cache-Control'] = 'no-store'
     app = load_app(db, p, app_id)
     row = _one(db, app, p, task_id)
-    result = coordinated_view(db, p, app, row, _view(app, p, row))
+    result = coordinated_view(db, p, app, row, _view(db, app, p, row))
     return sheet_view(db, app, p, row, result)
 
 

@@ -21,7 +21,7 @@ def _formal_instance(db, identity, p, lock=False):
     instance = scoped(db, DomainInstance, identity, p, lock)
     # Trial packages never exist. In particular a formal new_release or
     # pause must not convert a trial namespace into a production instance.
-    if instance.status == 'trial' or instance.namespace.startswith('trial_'):
+    if instance.status in ('trial', 'industry_active') or instance.namespace.startswith(('trial_', 'industry_')):
         raise HTTPException(404, '找不到此业务实例')
     return instance
 
@@ -42,7 +42,7 @@ def view(row):
     return value
 
 def release_view(row):
-    if row.status == 'trial':
+    if row.status in ('trial','industry_active'):
         raise HTTPException(404, '找不到此业务版本')
     return {**view(row),'created_at':row.created_at.astimezone(timezone.utc).isoformat(),
     'instance_id':row.instance_id,'release_number':row.release_number,
@@ -118,7 +118,7 @@ def generate(body:Generate,p:P,db:DB):
         if body.generation_intent is None:
             prior=db.scalar(select(InstanceRelease).where(InstanceRelease.workspace_id==p.workspace_id,
                 InstanceRelease.configuration_hash==signature))
-            if prior and prior.status!='trial':return release_view(prior)
+            if prior and prior.status not in ('trial','industry_active'):return release_view(prior)
         identity=uid();instance=DomainInstance(id=identity,workspace_id=p.workspace_id,namespace='instance_'+identity.replace('-',''),
             data={'name':snapshot['profile']['name'],'domain':snapshot['profile']['domain']});db.add(instance);db.flush()
     prior=db.scalar(select(InstanceRelease).where(InstanceRelease.instance_id==instance.id,InstanceRelease.configuration_hash==signature))
@@ -175,7 +175,7 @@ def generation_request(request_id:UUID,p:P,db:DB):
 @router.get('')
 def instances(p:P,db:DB):
     return [{**view(x),'active_release_id':x.active_release_id} for x in db.scalars(select(DomainInstance)
-        .where(DomainInstance.workspace_id==p.workspace_id, DomainInstance.status!='trial',
+        .where(DomainInstance.workspace_id==p.workspace_id, DomainInstance.status.not_in(['trial','industry_active']),
                ~DomainInstance.namespace.startswith('trial_',autoescape=True)).order_by(DomainInstance.created_at.desc(),DomainInstance.id.desc()).limit(100))]
 
 @router.get('/{identity}/releases')
@@ -184,7 +184,7 @@ def releases(identity:str,p:P,db:DB):
     require_config(db,p)
     _formal_instance(db,identity,p)
     return [release_view(x) for x in db.scalars(select(InstanceRelease).where(InstanceRelease.workspace_id==p.workspace_id,
-        InstanceRelease.instance_id==identity,InstanceRelease.status!='trial').order_by(InstanceRelease.release_number.desc()).limit(100))]
+        InstanceRelease.instance_id==identity,InstanceRelease.status.not_in(['trial','industry_active'])).order_by(InstanceRelease.release_number.desc()).limit(100))]
 
 class Activate(Contract):
     version:int=Field(ge=1)

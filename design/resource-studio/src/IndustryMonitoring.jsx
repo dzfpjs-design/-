@@ -1,0 +1,167 @@
+import React,{useEffect,useRef,useState} from 'react';
+
+const metrics={smoke_detected:'检测到烟雾',smoke_probability:'烟雾概率',smoke_concentration:'烟雾浓度',anomaly:'一般异常'};
+const kinds={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像',field:'现场核查',other:'其他'};
+const totals={queued:'等待办理',processed:'已办理步骤',waiting:'待补资料',failed:'办理失败',learned:'经验复用',automatic_alerts:'自动告警'};
+const modelName=name=>name.replace(/^deepseek-v(\d+)-(pro|flash)(?= · |$)/i,
+  (_,version,edition)=>'DeepSeek V'+version+' '+(edition.toLowerCase()==='pro'?'Pro':'Flash'));
+const dimensions=[['sources','source_id','监测设备'],['extractors','extractor_id','识别能力'],['entities','entity_id','监测对象']];
+const numbered=metric=>['smoke_probability','smoke_concentration'].includes(metric);
+const sourceName=(rows,id)=>rows.find(r=>r.id===id)?.name||'不可用';
+const newGrant=()=>({source_id:'',extractor_id:'',entity_id:'',metric:'smoke_detected',
+  source:'camera',threshold:'',max_age_seconds:3600,bound:true,version:0});
+
+function Summary({data,save,busy}){
+  const [enabled,setEnabled]=useState(data.enabled);
+  const [model,setModel]=useState(data.reasoning_model_id||'');
+  const models=data.models||[];
+  const changed=enabled!==data.enabled||model!==(data.reasoning_model_id||'');
+  const missing=model&&!models.some(m=>m.id===model);
+  const stale=data.enabled&&data.checked_at&&Date.now()-Date.parse(data.checked_at)>180000;
+  return <>
+    <dl className="ia-totals">{Object.entries(totals).map(([key,name])=>
+      <div key={key}><dt>{name}</dt><dd>{data[key]??'—'}</dd></div>)}</dl>
+    {(data.issue||stale)&&<p className="ia-warn" role="alert">{data.issue||'自动办理服务未响应'}</p>}
+    <fieldset disabled={busy}>
+      <label className="ia-check"><input type="checkbox" checked={enabled} onChange={e=>setEnabled(e.target.checked)}/>自动办理</label>
+      <label>业务研判<select aria-label="业务研判" value={model} onChange={e=>setModel(e.target.value)}>
+        <option value="">本地业务规则</option>
+        {missing&&<option value={model} disabled>原模型不可用</option>}
+        {models.map(item=><option key={item.id} value={item.id}>{modelName(item.name)}</option>)}
+      </select></label>
+      <div className="ia-actions">
+        <button className="ia-primary" disabled={!changed||(enabled&&!!missing)} onClick={()=>save({
+          enabled,revision:data.revision,...(missing?{}:{reasoning_model_id:model||null})})}>保存设置</button>
+      </div>
+    </fieldset>
+  </>;
+}
+
+function GrantEditor({row,data,busy,save,cancel}){
+  const [draft,setDraft]=useState(row);
+  const patch=next=>setDraft({...draft,...next});
+  const numeric=numbered(draft.metric),probability=draft.metric==='smoke_probability';
+  const seconds=Number(draft.max_age_seconds),threshold=Number(draft.threshold);
+  const duplicate=!row.version&&data.grants.some(other=>dimensions.every(([,key])=>other[key]===draft[key]));
+  const valid=!duplicate&&dimensions.every(([rows,key])=>data[rows].some(r=>r.id===draft[key]))&&
+    Number.isInteger(seconds)&&seconds>=60&&seconds<=86400&&
+    (!numeric||draft.threshold!==''&&draft.threshold!=null&&Number.isFinite(threshold)&&threshold>0&&(!probability||threshold<=1));
+  return <fieldset disabled={busy}>
+    <div className="ia-grant-fields">
+      {dimensions.map(([rows,key,label])=><label key={key}>{label}
+        <select aria-label={label} disabled={row.version>0} value={draft[key]} onChange={e=>patch({[key]:e.target.value})}>
+          <option disabled value="">请选择</option>
+          {data[rows].map(r=><option key={r.id} value={r.id}>{r.name}</option>)}
+        </select></label>)}
+      <label>来源类型<select aria-label="来源类型" value={draft.source} onChange={e=>patch({source:e.target.value})}>
+        {Object.entries(kinds).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+      </select></label>
+      <label>监测指标<select aria-label="监测指标" value={draft.metric} onChange={e=>patch({metric:e.target.value,threshold:''})}>
+        {Object.entries(metrics).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+      </select></label>
+      {numeric&&<label>告警阈值{probability?'（大于 0，至多 1）':''}
+        <input type="number" aria-label="告警阈值" min={0} max={probability?1:undefined} step="any"
+          value={draft.threshold??''} onChange={e=>patch({threshold:e.target.value})}/>
+      </label>}
+      <label>数据有效期（秒）<input type="number" aria-label="数据有效期" min={60} max={86400}
+        value={draft.max_age_seconds} onChange={e=>patch({max_age_seconds:e.target.value})}/></label>
+    </div>
+    {(!Number.isInteger(seconds)||seconds<60||seconds>86400)&&<small>有效期需为 60 至 86400 秒的整数</small>}
+    {draft.metric==='anomaly'&&<small>一般异常不触发火情告警</small>}
+    {duplicate&&<small>此来源已绑定，请返回列表修改</small>}
+    <div className="ia-actions">
+      <button onClick={cancel}>取消</button>
+      <button className="ia-primary" disabled={!valid} onClick={()=>save({...draft,
+        threshold:numeric?threshold:null,max_age_seconds:seconds,bound:true})}>{row.bound?'保存来源':'保存并启用'}</button>
+    </div>
+  </fieldset>;
+}
+
+function Monitoring({data,busy,save}){
+  const [editing,edit]=useState(null);
+  const missing=dimensions.filter(([rows])=>!data[rows].length).map(entry=>entry[2]);
+  if(editing)return <GrantEditor row={editing} {...{data,busy,save}} cancel={()=>edit(null)}/>;
+  return <>
+    {missing.length>0?<p className="ia-route">暂无可用的{missing.join('、')}</p>:
+      <div className="ia-actions"><button className="ia-primary" onClick={()=>edit(newGrant())}>添加监测来源</button></div>}
+    {!data.grants.length&&!missing.length&&<p className="ia-empty">暂未设置监测来源</p>}
+    {data.grants.map((item,i)=>{
+      const {subject,available,...row}=item;
+      const unavailable=dimensions.some(([rows,key])=>!data[rows].some(r=>r.id===row[key]));
+      return <div className="ia-bar ia-grant" key={i}>
+        <div><strong>{subject||sourceName(data.entities,row.entity_id)} · {sourceName(data.sources,row.source_id)}</strong>
+          <small>{sourceName(data.extractors,row.extractor_id)} · {metrics[row.metric]}{numbered(row.metric)&&' ≥ '+row.threshold}</small>
+          <small>{!row.bound?'已停用':available===false?'来源不可用':'已启用'} · 数据有效期 {row.max_age_seconds} 秒</small>
+        </div>
+        <div className="ia-actions">
+          <button disabled={busy||unavailable} onClick={()=>edit(row)}>修改</button>
+          <button disabled={busy||(!row.bound&&unavailable)} onClick={()=>save({...row,bound:!row.bound})}>{row.bound?'停用':'启用'}</button>
+        </div>
+      </div>;
+    })}
+  </>;
+}
+
+function Panel({base,requestJSON,onSaved,onClose}){
+  const modal=useRef(null);
+  const [sources,showSources]=useState(false),[attempt,refresh]=useState(0);
+  const [saved,reset]=useState(0);
+  const [data,setData]=useState(null),[busy,setBusy]=useState(false);
+  const [error,warn]=useState(''),[notice,say]=useState('');
+  const url=base+(sources?'/observation-grants':'/automation');
+  const load=()=>requestJSON(url,{cache:'no-store'});
+  useEffect(()=>{
+    const dialog=modal.current;
+    dialog.showModal();return ()=>dialog.close();
+  },[]);
+  useEffect(()=>{
+    const controller=new AbortController();
+    requestJSON(url,{cache:'no-store',signal:controller.signal}).then(status=>{
+      if(!controller.signal.aborted)setData(status);
+    }).catch(()=>{if(!controller.signal.aborted)warn('读取失败，请重试。');});
+    return ()=>controller.abort();
+  },[url,attempt,requestJSON]);
+  function read(next){
+    setData(null);warn('');say('');showSources(next);refresh(n=>n+1);
+  }
+  async function save(body){
+    if(busy)return;
+    setBusy(true);warn('');say('');
+    let written=false;
+    try{
+      await requestJSON(url,{method:sources?'PUT':'POST',body:JSON.stringify(body)});
+      written=true;
+      const latest=await load();
+      const expectedModel='reasoning_model_id' in body?body.reasoning_model_id:data.reasoning_model_id;
+      if(sources?!latest.grants.some(item=>Object.entries(body).every(([key,value])=>
+        key==='version'?item.version>value:item[key]===value)):
+        latest.enabled!==body.enabled||(latest.reasoning_model_id??null)!==(expectedModel??null)){
+        throw Error();
+      }
+      setData(latest);reset(n=>n+1);say('已保存');onSaved();
+    }catch(e){
+      warn(written?'已提交，暂时无法核对结果。':e.status===409?'记录已更新，请重新读取。':
+        e.status===422?'请核对所选内容和填写的数值。':'暂时无法确认保存结果，请重新读取。');
+    }finally{setBusy(false);}
+  }
+  return <dialog className="ia-control" ref={modal} aria-label="智能体管理" onCancel={e=>{e.preventDefault();if(!busy)onClose();}}>
+    <div className="ia-bar"><h2>智能体管理</h2><button disabled={busy} onClick={onClose}>关闭</button></div>
+    <div className="ia-filters" aria-label="管理内容">{['办理设置','监测来源'].map((label,i)=>
+      <button key={label} disabled={busy} aria-pressed={sources===!!i}
+        onClick={()=>{if(sources!==!!i)read(!!i);}}>{label}</button>)}</div>
+    {error&&<div role="alert">{error}<button disabled={busy} onClick={()=>read(sources)}>重新读取</button></div>}
+    {busy&&<p role="status">正在保存…</p>}
+    {notice&&<p className="ia-notice" role="status">{notice}</p>}
+    {!data&&!error&&<p role="status">正在读取…</p>}
+    {data&&(sources?<Monitoring key={saved} {...{data,busy,save}}/>:
+      <Summary key={data.revision} {...{data,busy,save}}/>)}
+  </dialog>;
+}
+
+export default function AgentManagement(props){
+  const [opened,open]=useState(false);
+  return <>
+    <button disabled={props.locked} onClick={()=>open(true)}>智能体管理</button>
+    {opened&&<Panel {...props} onClose={()=>open(false)}/>}
+  </>;
+}

@@ -87,18 +87,20 @@ test('only current reviews are offered, initial business is selected and only it
   assert.equal(h.all('.industry-choice').length,2);
   assert.match(h.get('.industry-choice').textContent,/异常核查/);
   assert.ok(h.get('.industry-choice input').checked);
-  assert.equal(h.all('.industry-binding').length,3);
+  assert.equal(h.all('.industry-binding').length,1);
   assert.equal(h.all('select option').some(opt=>opt.value==='read'),false);
   await h.click(h.get('.industry-choice summary'));
-  assert.match(h.get('details[open]').textContent,/观测核对人员 · 多模感知智能体/);
+  assert.match(h.get('details[open]').textContent,/多模感知智能体/);
   assert.match(h.get('details[open]').textContent,/步骤产出0/);
+  assert.doesNotMatch(h.container.textContent,/观测核对人员|资料核对人员|业务负责人/);
+  assert.match(h.get('.industry-auto').textContent,/多模感知智能体 · 1 步/);
   assert.match(h.get('details[open]').textContent,/业务成果.*异常核查结论/);
   assert.equal(h.get('dialog h2').textContent,'业务应用');
   assert.equal(h.get('.industry-bottom button').textContent,'生成业务应用');
   assert.match(h.get('.industry-bottom label').textContent,/已确认岗位分配/);
   assert.doesNotMatch(h.container.textContent,/测试|演练|模拟|代填|试办|联调/);
   await h.click(h.all('.industry-choice input')[1]);
-  assert.equal(h.all('.industry-binding').length,4);
+  assert.equal(h.all('.industry-binding').length,1);
   await h.click(h.all('.industry-choice input')[1]);
   await h.click(h.get('.industry-bottom input'));
   assert.equal(h.get('.industry-primary').disabled,false);
@@ -109,8 +111,8 @@ test('only current reviews are offered, initial business is selected and only it
   assert.equal(h.requests.length,1);
   const {request_id,...body}=h.requests[0];
   assert.match(request_id,/^[0-9a-f-]{36}$/);
-  assert.deepEqual(body,{revision:12,name:'巡查试办',domain:'资源',keys:['verify'],confirm_manual:true,
-    bindings:{观测核对人员:'one',资料核对人员:'one',值班岗:'two'}});
+  assert.deepEqual(body,{revision:12,name:'巡查试办',domain:'资源',keys:['verify'],confirm_manual:true,execution:'agents',
+    bindings:{值班岗:'two'}});
   assert.deepEqual(h.entries,['new']);assert.deepEqual(w,before);
 });
 
@@ -160,7 +162,7 @@ test('member lookup error is recoverable and never prevents opening saved apps',
   await h.click(h.get('.industry-app'));assert.deepEqual(h.entries,['old']);
   assert.ok(h.get('.industry-bottom input').disabled);
   await h.click(h.get('.industry-plan section:last-child button'));
-  assert.equal(h.all('.industry-binding').length,3);
+  assert.equal(h.all('.industry-binding').length,1);
   assert.equal(h.get('.industry-bottom input').disabled,false);
 });
 
@@ -216,7 +218,7 @@ test('on a narrow screen select 15 reviewed businesses, assign all then adjust o
   await h.click(assign);
   assert.equal(business.hidden,true);
   assert.equal(staff.hidden,false);
-  assert.equal(h.all('.industry-binding select').length,17);
+  assert.equal(h.all('.industry-binding select').length,14);
   await h.click(h.get('.industry-bottom input'));
   const bulk=h.get('select[aria-label="统一分配所选业务的岗位"]');
   await h.field(bulk,'two');
@@ -233,7 +235,7 @@ test('on a narrow screen select 15 reviewed businesses, assign all then adjust o
   await h.click(h.get('.industry-bottom .industry-primary'));
   assert.equal(h.requests[0].keys.length,15);
   assert.equal(h.requests[0].bindings['办理岗13'],'one');
-  assert.equal(Object.values(h.requests[0].bindings).filter(v=>v==='two').length,16);
+  assert.equal(Object.values(h.requests[0].bindings).filter(v=>v==='two').length,13);
   assert.deepEqual(h.entries,['new']);
 });
 
@@ -241,7 +243,7 @@ test('technical logins never appear in individual or shared selectors, but assig
   const names=['ga_ui_admin_2026_1201','ga_ui_operator_2026_1202'];
   const h=await mount(t,{members:()=>members.map((m,i)=>({...m,name:names[i]||m.name}))});
   const controls=h.all('.industry-plan select');
-  assert.equal(controls.length,4);
+  assert.equal(controls.length,1);
   for(const select of controls){
     for(const name of names)assert.equal(select.textContent.includes(name),false);
     const self=select.querySelector('option[value="one"]');
@@ -254,5 +256,19 @@ test('technical logins never appear in individual or shared selectors, but assig
   await h.click(h.get('.industry-bottom input'));
   await h.click(h.get('.industry-bottom .industry-primary'));
   assert.equal(h.requests[0].bindings['值班岗'],'two');
-  assert.equal(h.requests[0].bindings['观测核对人员'],'one');
+  assert.deepEqual(Object.keys(h.requests[0].bindings),['值班岗']);
+});
+
+test('an entirely automatic workflow needs no human assignee or member lookup',async t=>{
+  const workspace=draft(), business='异常核查', flow=workspace.flows[business];
+  workspace.businesses=[business];flow.steps.pop();
+  flow.candidateContentReview.signature=JSON.stringify({
+    business,flow:JSON.parse(flowSignature(workspace,flow)),candidateKey:flow.candidateKey,candidateBasisHash:flow.candidateBasisHash});
+  const h=await mount(t,{workspace});
+  assert.ok(!h.calls.includes('/instances/members'));
+  assert.match(h.container.textContent,/无需分配人工岗位/);
+  await h.click(h.get('.industry-bottom input'));
+  await h.click(h.get('.industry-primary'));
+  assert.deepEqual(h.requests[0].bindings,{});
+  assert.equal(h.requests[0].execution,'agents');
 });
