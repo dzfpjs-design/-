@@ -157,7 +157,9 @@ def test_history_overhead_is_rejected_by_final_configuration_limit_without_mutat
     from fastapi import HTTPException
     tree = ast.parse((Path(__file__).resolve().parents[1] / 'src/generic_agents/setup_api.py').read_text())
     function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'validate_configuration')
-    namespace = {'json': json, 'HTTPException': HTTPException}
+    # Keep package-relative validation imports available in the extracted function.
+    namespace = {'__name__': 'generic_agents.setup_api', '__package__': 'generic_agents',
+                 'json': json, 'HTTPException': HTTPException}
     exec(compile(ast.Module(body=[function], type_ignores=[]), 'shipping-configuration-validation', 'exec'), namespace)
     validate = namespace['validate_configuration']
     before = configuration(); before.update(version=1, resources=[], connections=[], padding='')

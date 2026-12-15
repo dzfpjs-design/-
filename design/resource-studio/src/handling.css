@@ -1,0 +1,70 @@
+.handling-preview,.handling-detail{color:#17335a;overflow-wrap:anywhere;line-height:1.55}
+dialog.handling-preview{max-width:95vw;width:min(990px,95vw);border:none;max-height:92dvh;background:#f3f7fc;border-radius:16px;box-shadow:0 26px 68px #0c224530;margin:auto;padding:20px 24px;font-size:15px}
+.handling-preview::backdrop{background:#12294369}
+.handling-dialog-head,.handling-detail-head,.handling-brief>div:first-child{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px}
+.handling-dialog-head h2,.handling-detail-head h2{margin:3px 0;font-size:21px}
+.handling-dialog-head span,.handling-preview .handling-foot,.handling-detail-head p{font-size:14px;color:#526780;margin:0}
+.handling-preview .handling-foot{margin-top:14px}
+.handling-next,.handling-next button{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.handling-next strong{width:100%}
+.handling-next{margin-top:12px}
+.handling-preview button,.handling-nav{cursor:pointer;background:white;color:#155bc0;border:1px solid #aac5e9;border-radius:8px;padding:8px 12px;font:inherit;text-align:left}
+.handling-preview :focus-visible,.handling-nav:focus-visible,.handling-detail summary:focus-visible{outline:3px solid #286ce5;outline-offset:2px}
+.handling-preview textarea{background:#f8faff;border:1px solid #d4deea;padding:12px;width:100%;border-radius:8px;font-size:15px;resize:vertical;margin-top:6px}
+.handling-path{display:flex;gap:8px;position:relative;overflow:auto;padding:4px;margin:12px -4px;list-style:none;scrollbar-width:thin}
+.handling-path li{flex-shrink:0;display:flex;max-width:82%;font-size:14px}
+.handling-path li>div,.handling-path li>button{display:flex;align-items:center;gap:7px;border-radius:8px;background:#edf2fa;color:#455e7c;padding:8px 11px;border:1px solid transparent;line-height:1.45}
+.handling-path li span{min-width:20px;height:20px;text-align:center;background:white;color:#46607d;border-radius:50%;font-size:13px}
+.handling-path li[aria-current]>*,.handling-preview button:hover{background:#e5efff;color:#084fb7;border-color:#6196f7}
+.handling-path li[aria-current] span{background:#115cce;color:white}
+.handling-columns{display:grid;grid-template-columns:minmax(0,1.24fr) minmax(0,1fr);gap:16px;align-items:start}
+.handling-card{min-width:0;background:#fff;border-radius:12px;border:1px solid #dae4f1;padding:18px}
+.handling-card h3,.handling-brief h3{font-weight:650;font-size:19px;margin:8px 0}
+.handling-card h4{font-size:14px;margin:12px 0 3px;color:#456182}
+.handling-card p,.handling-brief p{margin:4px 0 12px}
+.handling-kicker,.handling-owner{color:#115bab;font-weight:600;font-size:14px}
+.handling-owner{font-weight:500;color:#375473}
+.handling-output{color:#445c77;font-size:14px}
+.handling-output strong{margin-right:8px}
+@media(max-width:800px){.handling-columns{grid-template-columns:minmax(0,1fr)}.handling-preview{padding:16px}.handling-card{padding:14px}}
+.handling-workspace .page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.handling-menu{display:flex;flex-wrap:wrap;gap:8px}
+.handling-workspace .handling-detail{scroll-margin:12px;background:#f6f9fe;outline:none}
+.handling-detail .handling-evidence{grid-column:2;grid-row:1}
+.handling-detail .handling-actions{grid-column:1;grid-row:1}
+.handling-detail .handling-brief h3{font-size:20px;margin:6px 0}
+.handling-detail .handling-card .media-form{margin:8px 0;padding:12px}
+.handling-detail .handling-hints{padding:12px 14px;background:#fff6e5;color:#834408;border-radius:9px}
+.handling-detail .handling-hints p{margin:4px 0}
+.handling-detail .handling-raw{margin:12px 0}
+.handling-detail .ability-values{display:block}
+.handling-detail .ability-values dd{margin:2px 0 9px}
+.handling-detail summary,.handling-workspace .handling-folder>summary{font-weight:600;cursor:pointer;color:#234977}
+.handling-detail .handling-folder{border-top:1px solid #dbe6f5;padding-top:14px;margin-top:14px}
+.handling-workspace details[open].handling-folder>summary{margin-bottom:12px}
+.handling-detail .handling-nav{font-size:14px}
+.handling-workspace .handling-actions .actions{gap:8px;flex-wrap:wrap}
+.handling-detail .handling-actions .actions button{margin:0;min-height:38px}
+.handling-detail .handling-actions label{display:block;margin:10px 0}
+.handling-detail .handling-actions textarea{display:block;margin:6px 0;font-size:16px;resize:vertical}
+.handling-workspace details{scroll-margin:12px}
+@media(max-width:800px){.handling-detail .handling-evidence{grid-column:1;grid-row:2}.handling-workspace.business-workspace{padding:12px}.handling-workspace .handling-detail{padding:12px}.handling-menu{gap:6px}.handling-menu .btn{font-size:13px;padding:7px 9px}}
+dialog.handling-preview .handling-brief{display:block;height:auto;position:static;padding:0;background:transparent;border:none}
+dialog.handling-preview .handling-brief>div,.handling-detail .handling-brief>div{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+dialog.handling-preview .handling-dialog-head{display:flex;height:auto;gap:12px;padding:0}
+dialog.handling-preview .handling-next button{white-space:normal}
+dialog.handling-preview .trial-primary{color:white;background:#155bc0;border-color:#155bc0}
+.scenario-trial [role=alert]{background:#fff2e9;color:#9a3715;padding:12px;margin:10px 0;line-height:1.6}
+.scenario-trial button:disabled{opacity:.55;cursor:default}
+.scenario-trial textarea:enabled{background:#fff}
+.scenario-trial select{display:block;width:100%;padding:8px}
+.scenario-trial [role=status]{color:#086457;margin-top:12px}
+.scenario-trial aside p{white-space:pre-wrap}
+.handling-path li b{font-weight:500;min-width:0;max-width:16em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.handling-path li span{flex-shrink:0}
+.handling-notice{color:#075749;background:#e4f8f0;border-radius:6px;padding:8px}
+.flow-review-page>footer .draft-content-review{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;font-size:13px}
+.flow-review-page>footer .draft-content-review small{color:#536985}
+@media(max-width:1200px){.flow-review-page>footer .draft-content-review small{max-width:12em}}
+.handling-workspace .task-contents:not([hidden]){display:contents}
+.handling-workspace .task-contents[hidden]{display:none}

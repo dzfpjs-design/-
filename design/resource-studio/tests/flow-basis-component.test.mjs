@@ -85,3 +85,53 @@ test('business page connects saved report candidates to the existing draft commi
   assert.equal(entry.props.onCommit({...value,businesses:['核查业务','新业务']}),true);assert.deepEqual(saved.businesses,['核查业务','新业务']);
  }finally{ui?.unmount();Object.assign(globalThis,previous);await rm(directory,{recursive:true,force:true});}
 });
+
+test('step selection, role edits and preview use the current draft; only explicit confirmation survives a reload',async()=>{
+ const directory=await mkdtemp(join(tmpdir(),'flow-review-'));
+ const previous=Object.fromEntries(['location','history','window'].map(key=>[key,globalThis[key]]));
+ Object.assign(globalThis,{location:{search:''},history:{replaceState(){}},window:{addEventListener(){},removeEventListener(){}}});
+ let ui;
+ try{
+  const Setup=await component(directory),initial=workspace();
+  initial.flows.核查业务.steps[0].nextId='second';
+  let saved=initial,calls=0;
+  const props={runtime:true,step:1,account,workspace:initial,
+   onCommit(value){calls++;saved=structuredClone(value);return true;},
+   onRegisterGuard(){},Icon:'span',Btn:'button',Field:'label',Dialog:'section'};
+  ui=mount(Setup,props);await ui.flush();
+  await ui.click('确认当前业务流程');
+  assert.ok(flowConfirmed(saved,saved.flows.核查业务));
+  function selected(){return nodes(ui.render()).filter(x=>x.props.className?.startsWith?.('setup-node '));}
+  assert.deepEqual(selected().map(x=>x.props['aria-pressed']),[true,false]);
+  selected()[1].props.onClick();await ui.flush();
+  assert.deepEqual(selected().map(x=>x.props['aria-pressed']),[false,true]);
+  const role=nodes(ui.render()).find(x=>x.props.label==='人工确认角色').props.children;
+  role.props.onChange({target:{value:'值班主管'}});await ui.flush();
+  assert.equal(saved.flows.核查业务.confirmedSignature,null);
+  const note=nodes(ui.render()).find(x=>x.props['aria-label']==='业务流程修改要求');
+  note.props.onChange({target:{value:'保留另一项修改要求'}});await ui.flush();
+  await ui.click('撤销流程修改');
+  assert.equal(saved.setupNotes.核查业务,'保留另一项修改要求');
+  assert.equal(saved.flows.核查业务.steps[1].role,'负责人');
+  nodes(ui.render()).find(x=>x.props.label==='人工确认角色').props.children.props.onChange({target:{value:'值班主管'}});
+  await ui.flush();
+  const writes=calls;
+  await ui.click('预览办理界面');
+  const preview=nodes(ui.render()).find(x=>x.type?.name==='HandlingPreview');
+  assert.equal(preview.props.selectedStepId,'second');
+  assert.equal(preview.props.businessName,'核查业务');
+  assert.equal(preview.props.flow.steps[1].role,'值班主管');
+  preview.props.onClose();await ui.flush();
+  assert.equal(calls,writes);
+  const move=nodes(ui.render()).find(x=>x.props['aria-label']==='上移步骤 2');
+  move.props.onClick();await ui.flush();
+  assert.equal(saved.flows.核查业务.steps[0].id,'second');
+  assert.equal(saved.flows.核查业务.steps[0].nextId,'first');
+  assert.equal(saved.flows.核查业务.steps[1].nextId,'end');
+  await ui.click('确认当前业务流程');
+  assert.ok(flowConfirmed(saved,saved.flows.核查业务));
+  ui.unmount();ui=mount(Setup,{...props,workspace:JSON.parse(JSON.stringify(saved))});await ui.flush();
+  assert.equal(nodes(ui.render()).find(x=>x.props.label==='人工确认角色').props.children.props.value,'值班主管');
+  assert.equal(ui.button('确认当前业务流程').props.disabled,true);
+ }finally{ui?.unmount();Object.assign(globalThis,previous);await rm(directory,{recursive:true,force:true});}
+});

@@ -373,6 +373,24 @@ P = Annotated[Principal, Depends(authenticated)]
 DB = Annotated[object, Depends(session)]
 
 
+@router.post('/candidates/from-material')
+def from_material(body: CandidateMaterial, p: P, db: DB):
+    from .material_scenarios import suggest_from_material
+
+    require(p, 'admin', 'operator')
+    material = material_snapshot(db, p, body)
+    # A native DOCX can have complete paragraphs but unresolved drawings
+    # or revisions. This is the existing content-only review path. Never
+    # upgrade its status, authorize actions, or weaken publication checks.
+    partial = material['status'] == 'needs_input' and material['engine'] == 'native-docx-v1'
+    if not material['blocks'] or (material['status'] != 'parsed' and not partial):
+        raise HTTPException(409, '资料正文尚未读取完成，请稍后重试')
+    result = suggest_from_material(material)
+    if partial:
+        result['warnings'].insert(0, '仅根据可读取的正文提出建议。图表、修订等内容尚未核对，暂不能直接发布。')
+    return result
+
+
 @router.post('/candidates/preview')
 def candidate_preview(body: CandidateBundle, p: P, db: DB):
     return preview_bundle(db, p, body)
@@ -528,3 +546,8 @@ def revalidate_candidates(body: RevalidateCandidates, p: P, db: DB):
         return {'draft': draft_view(row), 'preview': preview, 'recheck': recheck}
     result = _save_candidates(db, p, row, value, 'setup.candidates.revalidate')
     return {'draft': result, 'preview': preview, 'recheck': recheck}
+
+
+# A separate, non-executing record. Never call the release or task services.
+from .setup_trial import install as _install_trial_routes
+_install_trial_routes(router)

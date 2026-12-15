@@ -230,6 +230,16 @@ def authorize_step(p,release,step,override=''):
     if p.user_id!=actor and (p.role!='admin' or not override.strip()):
         raise HTTPException(403,'请由已指定的负责人处理；管理员代为处理需说明原因')
 
+@router.get('/instances/{identity}/open-tasks')
+def open_tasks(identity: str, p: P, db: DB,
+               business_id: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+               offset: Annotated[int, Query(ge=0, le=2147483647)] = 0,
+               limit: Annotated[int, Query(ge=1, le=50)] = 10):
+    from .workspace_open_tasks import open_task_page
+    instance = scoped(db, DomainInstance, identity, p)
+    return open_task_page(db, p, instance, business_id, offset, limit)
+
+
 @router.get('/instances/{identity}/tasks')
 def tasks(identity:str,p:P,db:DB):
     scoped(db,DomainInstance,identity,p)

@@ -52,15 +52,15 @@ export default function SignalDualInbox({instanceId,account,Btn,onViewTask,selec
  if(ownerKey!==session.key||!session.scope)return <section><h2>响应与核验待办</h2><p>正在核对当前账号范围…</p></section>;
  const showing=loadedKey===target?view:null,empty=!error&&showing&&!showing.items.length&&!showing.integrity_failures.length;
  function pagination(position){return showing&&<nav className="media-actions" aria-label={'双路待办'+position+'分页'}><span>第{pageState.current.number}页</span>{pageState.current.number>1&&<Btn disabled={busy} aria-label={'双路待办'+position+'上一页'} onClick={previous}>{pageState.current.number===2?'返回首屏并刷新':'读取上一页双路待办'}</Btn>}{showing.next_cursor&&<Btn disabled={busy} aria-label={'双路待办'+position+'下一页'} onClick={next}>读取下一页双路待办</Btn>}</nav>;}
+ const noPending=empty&&mine&&mode==='pending'&&!showing.next_cursor&&pageState.current.number===1&&!refreshNotice&&!pending.length;
  return <section className="local-model-card" aria-label="双路人工待办">
   <div className="section-title"><h2 ref={titleRef} tabIndex={-1} aria-label="响应与核验待办标题">响应与核验待办</h2><Btn disabled={busy} onClick={()=>load(null,1,undefined,[],true)}>刷新待办并返回首屏</Btn></div>
-  <p>当前步骤由正式流程绑定的账号处理；首步接收与后续换步分开记录。应用内建单不代表本人已收到。</p>
-  <details aria-label="双路待办清单" open={!selectedTaskId||expandedTask===selectedTaskId} onToggle={e=>{if(selectedTaskId)setExpandedTask(e.currentTarget.open?selectedTaskId:'');}}>
-   <summary>{selectedTaskId?'其他待办与历史（展开查看）':'待办与历史清单'}</summary>
+  <details aria-label="双路待办清单" open={selectedTaskId?expandedTask===selectedTaskId:!noPending} onToggle={e=>{if(selectedTaskId)setExpandedTask(e.currentTarget.open?selectedTaskId:'');}}>
+   <summary>{selectedTaskId?'其他待办与历史':noPending?'暂无待我处理的事项 · 查看历史与筛选':'待办与历史清单'}</summary>
    <div className="media-actions"><label>处理状态<select aria-label="双路待办处理状态" value={mode} onChange={e=>filter(e.target.value,mine)}><option value="pending">{mine?'待我处理':'待处理'}</option><option value="history">历史参与</option></select></label><label>查看范围<select aria-label="双路待办查看范围" value={mine?'mine':'all'} onChange={e=>filter(mode,e.target.value==='mine')}><option value="mine">我的</option><option value="all">本实例全部</option></select></label></div>
    {!showing?<p>{error?'当前筛选尚未读取成功，不能判断是否有待办。':'正在核对当前筛选的待办…'}</p>:<>
     {pagination('顶部')}
-    <p>每页最多20条。记录按登记顺序由新到旧显示。{pageState.current.number>1?'返回首屏会重新读取最新范围。':''}</p>
+    {pageState.current.number>1&&<p>按登记时间从新到旧排列。刷新可查看最新待办。</p>}
     {empty&&<p>{showing.next_cursor?'本页没有可显示记录，可继续读取下一页。':mode==='pending'?(mine?'当前筛选没有待我处理的响应或核验事项。':'当前筛选没有待处理的响应或核验事项。'):'当前筛选没有历史参与记录。'}</p>}
     {showing.items.map(item=><DualInboxRow key={item.handoff.id} item={item} mode={mode} actorId={session.scope.actor_id} Btn={Btn} onViewTask={open}/>)}
     {showing.integrity_failures.map(failure=><p role="alert" key={failure.id}>{failure.message}。该记录已隔离，不能据此判断没有待办；其他记录仍可处理。</p>)}

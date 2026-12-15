@@ -126,6 +126,20 @@ async function harness(run,settings={}){
    if(path==='/api/instances/'+instanceId+'/releases')return state.failRelease?response({detail:'合成发布版本列表暂不可读；原任务与请求保留。'},503):response([state.replacementActive?{...data.release,id:id(40),number:5}:data.release]);
    if(path==='/api/instances/'+instanceId+'/objects')return response(data.objects);
    if(path==='/api/workspace/instances/'+instanceId+'/tasks')return response(state.task?[state.task]:[]);
+   if(path==='/api/workspace/instances/'+instanceId+'/open-tasks'&&
+      ['?offset=0&limit=5','?offset=0&limit=5&business_id='+businessId].includes(parsed.search)&&
+      options.headers?.['X-Workspace-ID']===account.workspace_id&&options.headers?.['X-CSRF-Token']==='synthetic-workspace-csrf'&&
+      options.body===undefined){
+    const business_id=parsed.searchParams.get('business_id'),task=state.task,items=[];
+    if(task&&(!business_id||task.business_id===business_id)&&
+       !['workflow_completed','workflow_cancelled','workflow_stopped','approval_accepted'].includes(task.status)){
+     const step=task.business.flow.steps.find(item=>item.id===task.workflow_runtime?.current_step_id);
+     items.push({id:task.id,instance_id:task.instance_id,instance_release_id:task.instance_release_id,
+      business_id:task.business_id,business_name:task.business_name,title:task.title,status:task.status,
+      stages:step&&task.status==='workflow_waiting'?[{name:step.name,role:step.role}]:[],signal_rank:0,deadline:null});
+    }
+    return response({instance_id:instanceId,release_id:state.replacementActive?id(40):releaseId,business_id,items,offset:0,has_more:false});
+   }
    if(['/api/workspace/instances/'+instanceId+'/observations','/api/workspace/instances/'+instanceId+'/daily'].includes(path))return response([]);
    if(path==='/api/workspace/instances/'+instanceId+'/graph-task-inputs'){assert.equal(parsed.searchParams.get('release_id'),state.replacementActive?id(40):releaseId);assert.equal(parsed.searchParams.get('business_id'),businessId);return response(state.replacementActive?{...data.metadata,release_id:id(40)}:data.metadata);}
    if(path==='/api/workspace/instances/'+instanceId+'/pixel-change/task-options'){assert.equal(parsed.searchParams.get('release_id'),state.replacementActive?id(40):releaseId);assert.equal(parsed.searchParams.get('business_id'),businessId);return response({schema:'workflow-pixel-task-options-v250',instance_id:instanceId,release_id:state.replacementActive?id(40):releaseId,business_id:businessId,pixel_pair_required:false,provider:'task_pixel_pair_refs',single_entity:true,execution_mode:'confirmed_graph_workflow',capabilities:[],legacy_images_allowed:false,legacy_image_provider:null});}
@@ -558,6 +572,9 @@ test('instance business home shows the enabled workflow and opens its saved task
  assert.equal(h.A.container.querySelector('.business-workspace section'),home);
  assert.equal(home.querySelector('ol'),null);
  await h.click(h.A,'来源绑定业务核对');
+ assert.ok(h.calls.some(row=>row.method==='GET'&&row.path==='/api/workspace/instances/'+instanceId+'/open-tasks'&&
+   row.query==='?offset=0&limit=5&business_id='+businessId));
+ await h.toggle(h.A,'查看办理流程');
  const flow=home.querySelector('ol');
  assert.match(flow.textContent,/核对业务对象/);assert.match(flow.textContent,/负责人/);assert.match(flow.textContent,/核对说明/);
  const open=home.querySelector('.instance-business-tasks button');
@@ -568,11 +585,25 @@ test('instance business home shows the enabled workflow and opens its saved task
  assert.ok(h.A.container.querySelector('h2')&&[...h.A.container.querySelectorAll('h2')].some(n=>n.textContent==='原普通人工核查任务'));
  assert.ok(h.calls.slice(prior).some(row=>row.path==='/api/workspace/tasks/'+taskId&&row.method==='GET'));
  assert.ok(h.calls.slice(prior).every(row=>row.method==='GET'));
+ const pane=h.A.container.querySelector('.task-contents');
+ assert.equal(pane.hidden,false);
+ const extra=[...pane.querySelectorAll('details')].find(row=>row.querySelector('summary')?.textContent==='补充资料与智能分析');
+ assert.ok(extra&&!extra.open);
+ await h.edit(h.A,'业务步骤处理结果','保留核查草稿');
+ await h.click(h.A,'↑ 返回任务清单');
+ assert.equal(pane.hidden,true);
+ assert.equal(new URLSearchParams(h.A.dom.window.location.search).has('task'),false);
+ await act(async()=>open.click());await h.settle();
+ assert.equal(pane.hidden,false);
+ assert.equal(new URLSearchParams(h.A.dom.window.location.search).get('task'),taskId);
+ assert.equal(pane.querySelector('[aria-label="业务步骤处理结果"]').value,'保留核查草稿');
+ assert.ok(h.calls.slice(prior).every(row=>row.method==='GET'));
 },{ordinaryTask:true}));
 
 test('instance business home lets a viewer inspect a workflow with no tasks or writes',async()=>harness(async h=>{
  await h.mount(h.A);const home=h.A.container.querySelector('section[aria-label="业务办理"]');
  assert.ok(home);assert.match(home.textContent,/暂无待办任务/);await h.click(h.A,'来源绑定业务核对');
+ await h.toggle(h.A,'查看办理流程');
  assert.match(home.querySelector('ol').textContent,/负责人/);
  assert.ok(h.calls.every(row=>row.method==='GET'));assert.equal(home.querySelector('input,textarea'),null);
 },{viewer:true}));

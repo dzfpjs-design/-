@@ -1,0 +1,12 @@
+.runtime-header nav .current{color:#1256c9;font-weight:650}
+.runtime-save .setup-more{position:relative;flex:0 0 auto;margin-left:auto}
+.runtime-save .setup-more summary,.setup-fold>summary,.scenario-advanced summary{cursor:pointer;color:#174f9a}
+.runtime-save .setup-more>div{display:grid;gap:8px;position:absolute;z-index:20;right:0;top:100%;padding:10px;width:230px;background:white;border-radius:8px;box-shadow:0 8px 24px #16386725;border:1px solid #d7e3f4}
+.runtime-save .setup-more>div .btn{margin:0;text-align:left}
+.runtime-review .setup-launch,.runtime-review .setup-fold{background:#fff;border:1px solid #cfdbed;border-radius:12px;padding:15px 18px;margin:12px 0}
+.runtime-review .setup-launch{background:#f6faff;border-color:#b6d4fa;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.setup-launch strong{font-size:18px}
+.setup-launch p{font-size:14px;margin:6px 0 0;color:#425f85}
+.setup-fold>summary{font-weight:600}
+.scenario-advanced{font-size:14px;margin:8px 0}
+details.runtime-material-status>summary{font-weight:600;color:#174f9a;cursor:pointer;padding:7px 0}

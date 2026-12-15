@@ -1,0 +1,211 @@
+/* The process diagram stays visible while the selected step is edited. */
+.flow-review-page {
+  --flow-padding: clamp(12px, 1.1vw, 20px);
+  --flow-subtle: #526b94;
+}
+.flow-review-page .page-heading {padding: 9px var(--flow-padding)}
+.flow-review-page .page-heading h1 {font-size: 22px}
+.flow-review-page .page-heading .btn:last-child {border-color: #7aa6ff; background:#f1f6ff}
+.flow-review-page .setup-workbench {
+  grid-template-columns: minmax(192px, 20%) minmax(0, 1fr) minmax(300px, 29%);
+  height: calc(100dvh - 418px);
+  min-height: 398px;
+  overflow: hidden;
+}
+.flow-review-page .setup-workbench > * {
+  min-width: 0;
+  padding: var(--flow-padding);
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: #c4d2ea transparent;
+}
+.flow-review-page .setup-workbench h2 {font-size: 17px; line-height:1.4}
+.flow-review-page .setup-workbench .section-title {margin-bottom: 10px}
+.flow-review-page .setup-workbench :is(button,summary):focus-visible,
+.flow-review-page .flow-return:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+.flow-review-page .setup-businesses .section-title {gap: 4px}
+.flow-review-page .setup-businesses .section-title .btn {font-size: 12px; min-height: 26px; padding: 3px}
+.flow-review-page .setup-businesses .category {gap: 5px; padding: 10px; color: #253d6b; line-height:1.4}
+.flow-review-page .setup-businesses .category:hover {background: #f4f8ff}
+.flow-review-page .setup-businesses .category.active {color: #074cde; background: #e8f1ff; font-weight: 600}
+.flow-review-page .category .flow-chevron {font-size: 22px; line-height: 1; font-weight: 400; flex: none}
+.flow-review-page .category small {font-weight: 400; font-size: 12px; color: var(--flow-subtle)}
+.flow-review-page .category .flow-checked {color: #137755}
+.flow-review-page .setup-flow {background: #fbfcff}
+.flow-review-page .flow-scope .field {
+  display: grid;
+  grid-template-columns: max-content minmax(0,1fr);
+  align-items: center;
+  gap: 10px;
+  margin: 5px 0;
+  font-size: 13px;
+  color: var(--flow-subtle);
+}
+.flow-review-page .flow-scope input,
+.flow-review-page .setup-step-detail .field :is(input:not([type="checkbox"]),select,textarea) {
+  min-width: 0; max-width:100%; padding: 5px 8px; font-size: 13px; line-height:1.5;
+}
+.flow-review-page .flow-scope input {text-overflow: ellipsis}
+.flow-review-page .setup-flow-nodes {padding: 12px 0}
+.flow-review-page .setup-flow-node {max-width: 548px}
+.flow-review-page .setup-node {
+  min-height: 40px;
+  gap: 10px;
+  padding: 7px 12px;
+  border-color: #d1def0;
+  border-radius: 7px;
+  color: #223b69;
+}
+.flow-review-page .setup-node:hover {border-color: #77a6ff}
+.flow-review-page .setup-node.active {border-color: var(--blue); color: #064ad6; background: #edf4ff}
+.flow-review-page .setup-node strong {font-size:14px; font-weight:550; min-width: 0}
+.flow-review-page .setup-node small {max-width: 42%; font-size: 12px; color: var(--flow-subtle); text-align:right}
+.flow-review-page .flow-number {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  border-radius: 50%;
+  background:#eaf0fb;
+  color:#3e5986;
+  font-size:12px;
+  font-weight:600;
+}
+.flow-review-page .active .flow-number {color: white; background: var(--blue)}
+.flow-review-page .setup-step-arrow {line-height: 17px; font-size:15px; color:#607eae; margin: 0}
+.flow-review-page .route-choice {font-size:12px; padding: 4px 0; color:#795020}
+.flow-review-page .flow-add-row {max-width:548px; margin:0 auto; justify-content:center}
+.flow-review-page .flow-add-row .btn:first-child {width:100%; min-height:32px; padding: 4px; border-style:dashed}
+.flow-review-page .flow-return {display:none}
+.flow-review-page .flow-move {gap: 4px; font-size:13px}
+.flow-review-page .flow-move strong {margin-right:auto; color:var(--blue)}
+.flow-review-page .flow-move .btn {padding:4px 8px; min-height:28px; font-size:13px}
+.flow-review-page .flow-move .btn:last-child {color:#ac3644}
+.flow-review-page .setup-step-detail .field {gap:3px; margin: 8px 0}
+.flow-review-page .setup-step-detail textarea {min-height:48px; resize:vertical}
+.flow-review-page .setup-step-detail :is(.flow-proof,.setup-routing,.flow-tools) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  font-size:13px;
+}
+.flow-review-page .setup-step-detail :is(.flow-proof,.setup-routing,.flow-tools)>summary {
+  padding: 8px 1px;
+  color:#174da8;
+  cursor:pointer;
+}
+.flow-review-page .setup-step-detail summary small {float:right; font-size:12px; color:var(--flow-subtle)}
+.flow-review-page .flow-proof blockquote {margin: 6px 0; padding: 8px; line-height:1.65}
+.flow-review-page .flow-proof .btn {white-space:normal; text-align:left; overflow-wrap:anywhere}
+.flow-review-page .flow-warning {color:#895410; background: #fff6e5; padding: 6px 8px; font-size: 13px}
+.flow-review-page .composer {padding: 10px var(--flow-padding)}
+.flow-review-page .composer .row:first-child {margin:0}
+.flow-review-page .composer h2 {font-size: 15px}
+.flow-review-page .composer .row textarea {min-height: 40px; height: 40px; max-height: 150px; padding:8px 10px; resize:vertical}
+.flow-review-page footer {padding-top:10px; border-top:0}
+.flow-review-page footer>.row:first-child {min-width:0; flex:1; flex-wrap:nowrap}
+.flow-review-page .flow-confirm-state {font-size:13px; color:var(--flow-subtle); overflow-wrap:anywhere}
+.flow-review-page > details.media-form {margin: 12px 0 0; padding: 6px; font-size:13px; color:var(--flow-subtle)}
+.flow-review-page > details.media-form>summary {cursor:pointer}
+@media(max-width:1100px) {
+  .flow-review-page .setup-workbench {grid-template-columns: 178px minmax(0,1fr) 282px}
+  .flow-review-page .composer h2 {display:none}
+  .flow-review-page .setup-businesses .section-title {flex-direction:column;align-items:flex-start}
+  .flow-review-page .setup-node {padding:7px; gap:7px}
+}
+@media(max-width:960px) {
+  .flow-review-page .setup-workbench {
+    grid-template-columns: minmax(0,1fr) 300px;
+    grid-template-rows: auto minmax(0,1fr);
+    height: calc(100dvh - 310px);
+    min-height: 500px;
+  }
+  .flow-review-page .setup-businesses {
+    grid-column:1 / -1; display:flex; gap:10px; align-items:center;
+    padding: 7px 10px; border-bottom: 1px solid var(--line);
+  }
+  .flow-review-page .setup-businesses .section-title {margin:0; flex-shrink:0}
+  .flow-review-page .setup-businesses h2 {font-size: 14px}
+  .flow-review-page .flow-business-options {display:flex;gap:6px;overflow-x:auto}
+  .flow-review-page .setup-businesses .category {flex:none; width:auto; max-width:215px; margin:0; padding:6px 10px; white-space:normal}
+  .flow-review-page .flow-chevron {display:none}
+  .flow-review-page .setup-workbench>section {border-top:0}
+  .flow-review-page .setup-step-detail {border-left:1px solid var(--line)}
+  .flow-review-page .composer .row textarea {min-width: 170px}
+}
+@media(max-width:760px) {
+  .flow-review-page .setup-workbench {display:block; min-height:0; height:auto}
+  .flow-review-page .setup-workbench>section {border-left:0; border-top:1px solid var(--line)}
+  .flow-review-page .setup-step-detail {background:white}
+  .flow-review-page .flow-return {display:block; color: var(--blue); border:0; background:none; padding:6px}
+  .flow-review-page .page-heading {gap:8px}
+  .flow-review-page .page-heading h1 {font-size:20px}
+  .flow-review-page .page-heading .row,.flow-review-page .composer .row {gap: 6px}
+  .flow-review-page .btn {font-size:13px; padding:7px 9px; min-height: 36px}
+  .flow-review-page .flow-move .btn {min-height: 36px}
+  .flow-review-page .composer .row textarea {min-width:100%; height:62px}
+  .flow-review-page footer>.row:first-child {flex-basis:100%}
+  .flow-review-page footer>.row:last-child {justify-content:flex-end}
+}
+.flow-review-page .flow-group {padding: 4px 0}
+.flow-review-page .flow-group>summary {position:relative; cursor:pointer; padding:6px 29px 6px 3px; color:#24436f; font-weight:600}
+.flow-review-page .flow-group>summary small {
+  position:absolute; top:7px; right:2px; min-width:21px;
+  padding-inline:4px; margin:0; border-radius:10px; text-align:center;
+  font-size:12px; line-height:19px; font-weight:500;
+  background:#eef3fb; color:var(--flow-subtle);
+}
+.flow-review-page .flow-group>div {margin-left: 8px; padding-left: 8px; border-left:1px solid var(--line)}
+.flow-review-page .flow-group .category {padding:7px 9px}
+@media(max-width:960px) {
+  .flow-review-page .flow-business-options:has(.flow-group) {display:block; max-height:150px; overflow:auto; flex:1}
+  .flow-review-page .flow-group>div {display:flex; gap:6px; overflow:auto}
+  .flow-review-page .flow-business-options:has(.flow-group)>.category {display:inline-flex; margin-right:6px}
+}
+/* Keep the document's other suggestions within reach without inserting a
+   separate full-width section ahead of the flow. */
+.flow-review-page .setup-businesses>section[aria-label="已整理的业务候选"] {
+  padding:0; border:0; margin:0 0 8px; font-size:12px;
+}
+.flow-review-page .setup-businesses>section[aria-label="已整理的业务候选"]>.section-title h2 {display:none}
+.flow-review-page .setup-businesses>section[aria-label="已整理的业务候选"]>.section-title .row {gap:4px}
+.flow-review-page .setup-businesses>section[aria-label="已整理的业务候选"]>.section-title .btn {padding:4px 6px}
+@media(max-width:960px) {
+  .flow-review-page .setup-businesses>section[aria-label="已整理的业务候选"] {flex:0 0 92px; margin:0}
+  .flow-review-page .setup-businesses>section[aria-label="已整理的业务候选"]>.section-title {margin:0}
+}
+@media(max-width:500px) {
+  .flow-review-page .setup-businesses {flex-wrap:wrap; gap:6px}
+  .flow-review-page .setup-businesses>.section-title {flex-direction:row; align-items:center}
+  .flow-review-page .setup-businesses>section[aria-label="已整理的业务候选"] {flex:1 1 120px}
+  .flow-review-page .setup-businesses .flow-business-options {flex-basis:100%; min-width:0}
+}
+
+/* Keep the editor, request box and confirmation actions together on desktop.
+   The three columns scroll independently. Expanded options, longer notices and
+   validation errors can still grow the document normally. */
+@media(min-width:961px) {
+  body:has(.flow-review-page) .runtime-header {
+    height:auto; min-height:50px; padding-block:5px;
+  }
+  body:has(.flow-review-page) .runtime-steps {padding-block:6px}
+  body:has(.flow-review-page) .runtime-steps .btn,
+  .flow-review-page .page-heading .btn,
+  .flow-review-page .composer>.row .btn,
+  .flow-review-page>footer .btn {min-height:34px; padding-block:5px}
+  body:has(.flow-review-page) .runtime-save {padding-block:4px}
+  .flow-review-page {padding-bottom:6px}
+  .flow-review-page .page-heading {padding-block:5px}
+  body:has(.runtime-header) .flow-review-page .setup-workbench {
+    margin-top:6px; height:calc(100dvh - 326px); min-height:320px;
+  }
+  .flow-review-page .composer {margin-top:6px; padding-block:5px}
+  .flow-review-page .composer>.row textarea {height:36px; min-height:36px; padding-block:6px}
+  .flow-review-page>footer {padding-top:7px}
+  .flow-review-page>details.media-form {margin-top:5px; padding-block:4px}
+}

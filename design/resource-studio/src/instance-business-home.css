@@ -26,3 +26,27 @@
 .instance-business-tasks button { width: 100%; overflow-wrap: anywhere; }
 .instance-business-home button:disabled { opacity: .65; cursor: wait; }
 @media (max-width: 760px) { .instance-business-home { grid-template-columns: minmax(0, 1fr); } }
+.instance-business-home details { margin-top: .65rem; }
+.instance-business-home summary { color: #1258a6; cursor: pointer; }
+.instance-business-tasks button:not(:disabled):hover { background: #f4f9ff; border-color: #518dcc; }
+.instance-business-tasks button strong { line-height: 1.55; }
+.instance-business-tasks button time { font-size: .85em; color: #40576e; }
+.instance-business-tasks .signal-rank {
+  color: #7c4009;
+  background: #fff1d4;
+  padding: .12rem .38rem;
+  font-size: .82em;
+  margin-inline-end: .4rem;
+  border-radius: .3rem;
+}
+.instance-business-tasks .signal-rank-3 { background: #ffebea; color: #b21d2a; }
+.instance-business-home .inbox-pages {
+  display: flex;
+  gap: .5rem;
+  align-items: center;
+  justify-content: end;
+  flex-wrap: wrap;
+  margin-top: .65rem;
+  font-size: .9rem;
+}
+.instance-business-home .inbox-pages button:disabled { cursor: default; }
