@@ -78,7 +78,7 @@ class SmokeAssessment:
         return self.state == 'review'
 
 
-def _aligned(a: Box, b: Box) -> bool:
+def _aligned(a: Box, b: Box, overlap: float = _MIN_OVERLAP) -> bool:
     width = min(a[2], b[2]) - max(a[0], b[0])
     height = min(a[3], b[3]) - max(a[1], b[1])
     if width <= 0 or height <= 0:
@@ -86,7 +86,7 @@ def _aligned(a: Box, b: Box) -> bool:
     intersection = width * height
     union = ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1])
              - intersection)
-    return union > 0 and intersection >= _MIN_OVERLAP * union
+    return union > 0 and intersection >= overlap * union
 
 
 def _supported(frame: SmokeFrame) -> bool:
@@ -95,18 +95,14 @@ def _supported(frame: SmokeFrame) -> bool:
             and _aligned(frame.box, frame.second_box))
 
 
-def assess_smoke(current: SmokeFrame, history: Iterable[SmokeFrame] = (), *,
-                 threshold: float = 0.5) -> SmokeAssessment:
-    """Use prior evidence only. A review never raises the original detector score."""
+def _review_candidate(current: SmokeFrame, history: Iterable[SmokeFrame],
+                      threshold: float) -> SmokeFrame | None:
+    """Share the exact same admissibility and matching rules with triage."""
     if not _unit(threshold) or not threshold:
         raise ValueError('The configured alert threshold must be in (0, 1]')
-    identity = (current.frame_id,)
-    if current.score >= threshold:
-        return SmokeAssessment('alarm', '当前影像达到烟雾告警条件。', identity)
-
-    insufficient = SmokeAssessment('insufficient', '现有影像不足以判断是否有烟雾。', identity)
-    if current.score < _WEAK_FLOOR or current.box is None or not current.view_id.strip():
-        return insufficient
+    if (current.score >= threshold or current.score < _WEAK_FLOOR
+            or current.box is None or not current.view_id.strip()):
+        return None
 
     now = current.captured_at.astimezone(timezone.utc)
     candidates = []
@@ -119,7 +115,7 @@ def assess_smoke(current: SmokeFrame, history: Iterable[SmokeFrame] = (), *,
         if age < 0:
             continue
         if previous.frame_id == current.frame_id:
-            return insufficient
+            return None
         digests[previous.frame_id] += 1
         if _MIN_SECONDS <= age <= _MAX_SECONDS:
             times[age] += 1
@@ -132,9 +128,22 @@ def assess_smoke(current: SmokeFrame, history: Iterable[SmokeFrame] = (), *,
             continue
         if previous.score < _WEAK_FLOOR or previous.box is None or not _aligned(previous.box, current.box):
             continue
-        evidence = (previous.frame_id, current.frame_id)
-        if previous.score >= threshold:
-            return SmokeAssessment('review', '先前告警位置仍有疑似烟雾，建议补拍核实。', evidence)
-        if _supported(previous) or _supported(current):
-            return SmokeAssessment('review', '同一位置多次出现疑似烟雾，两种模型均有检出，建议补拍。', evidence)
-    return insufficient
+        if previous.score >= threshold or _supported(previous) or _supported(current):
+            return previous
+    return None
+
+
+def assess_smoke(current: SmokeFrame, history: Iterable[SmokeFrame] = (), *,
+                 threshold: float = 0.5) -> SmokeAssessment:
+    """Use prior evidence only. A review never raises the original detector score."""
+    previous = _review_candidate(current, history, threshold)
+    identity = (current.frame_id,)
+    if current.score >= threshold:
+        return SmokeAssessment('alarm', '当前影像达到烟雾告警条件。', identity)
+
+    if previous is None:
+        return SmokeAssessment('insufficient', '现有影像不足以判断是否有烟雾。', identity)
+    evidence = (previous.frame_id, current.frame_id)
+    if previous.score >= threshold:
+        return SmokeAssessment('review', '先前告警位置仍有疑似烟雾，建议补拍核实。', evidence)
+    return SmokeAssessment('review', '同一位置多次出现疑似烟雾，两种模型均有检出，建议补拍。', evidence)
