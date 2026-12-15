@@ -60,7 +60,7 @@ function shortBasis(item){
   return '';
 }
 
-export default function SetupStudio({runtime=false,onApplyScenarios,onUnderstand,onVoice,onOCR,onOpenReportSource,onOpenFullSemanticReport,onReportDraft,onFullReading,onLegacyFullReading,prepareReportSource,onReportSourceAdopt,onContentReviewAdopt,prepareSemanticMutation,readCurrentSemanticConfiguration,account,canonicalMaterials,materialStatusRead,onRefreshMaterials,authoredWorkflowAPI,onAuthoredAdopted,authoredConfigurationSaved=false,onRegisterCapture,memoryDrafts,onSettleMemory,step,workspace,onCommit,onSave,onGo,onRegisterGuard,Icon,Btn,Field,Dialog}){
+export default function SetupStudio({runtime=false,onIndustry,onApplyScenarios,onUnderstand,onVoice,onOCR,onOpenReportSource,onOpenFullSemanticReport,onReportDraft,onFullReading,onLegacyFullReading,prepareReportSource,onReportSourceAdopt,onContentReviewAdopt,prepareSemanticMutation,readCurrentSemanticConfiguration,account,canonicalMaterials,materialStatusRead,onRefreshMaterials,authoredWorkflowAPI,onAuthoredAdopted,authoredConfigurationSaved=false,onRegisterCapture,memoryDrafts,onSettleMemory,step,workspace,onCommit,onSave,onGo,onRegisterGuard,Icon,Btn,Field,Dialog}){
  const [handlingScope,setHandlingScope]=useState(null);
  const [authoredOpen,setAuthoredOpen]=useState(false),ownedAuthoredReadback=useRef(null);
  const [reportChecks,setReportChecks]=useState({}),[reportRecoveryVersion,setReportRecoveryVersion]=useState(0),[fullReviewRequest,setFullReviewRequest]=useState(null);
@@ -295,7 +295,7 @@ export default function SetupStudio({runtime=false,onApplyScenarios,onUnderstand
    <footer>
      <div className="row">
        <Btn icon="ArrowLeft" onClick={()=>{if(allowQuoteLeave()&&(!canManage||commit(draft)))onGo(step-1);}}>返回领域与资料</Btn>
-       {runtime&&business&&<DraftContentReview key={commitScope+':'+business} account={account} business={business} flow={flow} workspace={draft} liveWorkspace={()=>live.current} canonicalMaterials={canonicalMaterials} materialStatusRead={materialStatusRead} canManage={canManage} prepareDraft={prepareReportSource} onAdopt={onContentReviewAdopt} Btn={Btn}/>}
+       {runtime&&business&&<DraftContentReview onIndustry={onIndustry} key={commitScope+':'+business} account={account} business={business} flow={flow} workspace={draft} liveWorkspace={()=>live.current} canonicalMaterials={canonicalMaterials} materialStatusRead={materialStatusRead} canManage={canManage} prepareDraft={prepareReportSource} onAdopt={onContentReviewAdopt} Btn={Btn}/>}
        {business&&!flow.candidateKey&&<span className="flow-confirm-state" role="status">
          {requiresReview?'请先核对流程来源':flowIssues[0]||(reachable.size<flow.steps.length?'有步骤未接入流程，请检查分支':confirmed?'当前流程已确认':'请核对当前流程')}
        </span>}

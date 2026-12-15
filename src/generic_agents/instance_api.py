@@ -17,6 +17,15 @@ from .instance_semantic_runtime_dispatch import pins as full_semantic_pins
 
 router=APIRouter(prefix='/api/instances')
 
+def _formal_instance(db, identity, p, lock=False):
+    instance = scoped(db, DomainInstance, identity, p, lock)
+    # Trial packages never exist. In particular a formal new_release or
+    # pause must not convert a trial namespace into a production instance.
+    if instance.status == 'trial' or instance.namespace.startswith('trial_'):
+        raise HTTPException(404, '找不到此业务实例')
+    return instance
+
+
 def view(row):
     # The overview is shared with viewers. Actor-private drafts and durable
     # command bodies remain behind their scoped draft/recovery endpoints.
@@ -32,7 +41,10 @@ def view(row):
         value=public_task(value)
     return value
 
-def release_view(row):return {**view(row),'created_at':row.created_at.astimezone(timezone.utc).isoformat(),
+def release_view(row):
+    if row.status == 'trial':
+        raise HTTPException(404, '找不到此业务版本')
+    return {**view(row),'created_at':row.created_at.astimezone(timezone.utc).isoformat(),
     'instance_id':row.instance_id,'release_number':row.release_number,
     'configuration_hash':row.configuration_hash,'package_id':row.package_id}
 
@@ -49,8 +61,8 @@ class Compilation(Contract):
     instance_id:str|None=None
 
 def checked(db,p,body):
+    if body.instance_id:_formal_instance(db,body.instance_id,p)
     configuration=draft(db,p,True);check_version(configuration,body.revision)
-    if body.instance_id:scoped(db,DomainInstance,body.instance_id,p)
     snapshot,signature=compile_configuration(db,p,configuration.data,[x.model_dump() for x in body.objects],body.role_bindings,
         target_instance_id=body.instance_id)
     return configuration,snapshot,signature
@@ -101,12 +113,12 @@ def generate(body:Generate,p:P,db:DB):
         raise HTTPException(422,'需填写实例名称和领域才能保存生成版本')
     from .instance_native_graph_scope_v136 import require_snapshot_instance
     require_snapshot_instance(snapshot,body.instance_id)
-    if body.instance_id:instance=scoped(db,DomainInstance,body.instance_id,p,True)
+    if body.instance_id:instance=_formal_instance(db,body.instance_id,p,True)
     else:
         if body.generation_intent is None:
             prior=db.scalar(select(InstanceRelease).where(InstanceRelease.workspace_id==p.workspace_id,
                 InstanceRelease.configuration_hash==signature))
-            if prior:return release_view(prior)
+            if prior and prior.status!='trial':return release_view(prior)
         identity=uid();instance=DomainInstance(id=identity,workspace_id=p.workspace_id,namespace='instance_'+identity.replace('-',''),
             data={'name':snapshot['profile']['name'],'domain':snapshot['profile']['domain']});db.add(instance);db.flush()
     prior=db.scalar(select(InstanceRelease).where(InstanceRelease.instance_id==instance.id,InstanceRelease.configuration_hash==signature))
@@ -163,15 +175,16 @@ def generation_request(request_id:UUID,p:P,db:DB):
 @router.get('')
 def instances(p:P,db:DB):
     return [{**view(x),'active_release_id':x.active_release_id} for x in db.scalars(select(DomainInstance)
-        .where(DomainInstance.workspace_id==p.workspace_id).order_by(DomainInstance.created_at.desc(),DomainInstance.id.desc()).limit(100))]
+        .where(DomainInstance.workspace_id==p.workspace_id, DomainInstance.status!='trial',
+               ~DomainInstance.namespace.startswith('trial_',autoescape=True)).order_by(DomainInstance.created_at.desc(),DomainInstance.id.desc()).limit(100))]
 
 @router.get('/{identity}/releases')
 def releases(identity:str,p:P,db:DB):
     from .map_access import require_config
     require_config(db,p)
-    scoped(db,DomainInstance,identity,p)
+    _formal_instance(db,identity,p)
     return [release_view(x) for x in db.scalars(select(InstanceRelease).where(InstanceRelease.workspace_id==p.workspace_id,
-        InstanceRelease.instance_id==identity).order_by(InstanceRelease.release_number.desc()).limit(100))]
+        InstanceRelease.instance_id==identity,InstanceRelease.status!='trial').order_by(InstanceRelease.release_number.desc()).limit(100))]
 
 class Activate(Contract):
     version:int=Field(ge=1)
@@ -182,7 +195,7 @@ class Activate(Contract):
 
 @router.post('/{identity}/activate')
 def activate(identity:str,body:Activate,p:P,db:DB):
-    require(p,'admin');instance=scoped(db,DomainInstance,identity,p,True);check_version(instance,body.version)
+    require(p,'admin');instance=_formal_instance(db,identity,p,True);check_version(instance,body.version)
     release=scoped(db,InstanceRelease,body.release_id,p)
     if release.instance_id!=instance.id or release.status!='prepared':raise HTTPException(409,'生成版本尚未就绪或不属于此实例')
     published(db,p,release.package_id,'domain_package');snapshot=release.data['snapshot']
@@ -228,11 +241,11 @@ class Pause(Contract):version:int=Field(ge=1)
 
 @router.post('/{identity}/pause')
 def pause(identity:str,body:Pause,p:P,db:DB):
-    require(p,'admin');instance=scoped(db,DomainInstance,identity,p,True);check_version(instance,body.version)
+    require(p,'admin');instance=_formal_instance(db,identity,p,True);check_version(instance,body.version)
     instance.status='paused';instance.version+=1;audit(db,p,'instance.paused',identity);db.commit();return view(instance)
 
 def active(db,p,identity,lock=False):
-    instance=scoped(db,DomainInstance,identity,p,lock)
+    instance=_formal_instance(db,identity,p,lock)
     if instance.status!='partially_active' or not instance.active_release_id:raise HTTPException(409,'实例尚未启用或已暂停')
     release=scoped(db,InstanceRelease,instance.active_release_id,p);published(db,p,release.package_id,'domain_package')
     from .instance_semantic_runtime_dispatch import verify_release as verify_full_semantics
@@ -241,7 +254,7 @@ def active(db,p,identity,lock=False):
 
 @router.get('/{identity}/objects')
 def objects(identity:str,p:P,db:DB):
-    instance=scoped(db,DomainInstance,identity,p)
+    instance=_formal_instance(db,identity,p)
     context=None;release=None
     if instance.status=='partially_active' and instance.active_release_id:
         try:
@@ -278,7 +291,7 @@ class ObjectCreate(Contract):
 def object_request_state(db,p,identity,body,*,lock=False):
     """Original request history, independent of today's source activation."""
     require(p,'admin','operator')
-    instance=scoped(db,DomainInstance,identity,p,lock)
+    instance=_formal_instance(db,identity,p,lock)
     release=scoped(db,InstanceRelease,body.release_id,p)
     if release.instance_id!=instance.id or not body.request_id:
         raise HTTPException(422,'请保留原登记编号、版本和完整内容')

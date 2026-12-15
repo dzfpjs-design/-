@@ -1,0 +1,231 @@
+"""Multi-user manual test tasks. There is no workflow dispatch or device access here."""
+from datetime import timezone
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import Field
+from sqlalchemy import select, tuple_
+
+from .contracts import Contract, digest
+from .db import session
+from .industry_preview import load_app
+from .industry_task_models import IndustryTask, IndustryTaskRequest
+from .models import now
+from .security import Principal, authenticated
+from .services import audit
+from .setup_trial import _edges
+
+P = Annotated[Principal, Depends(authenticated)]
+DB = Annotated[object, Depends(session)]
+router = APIRouter(prefix='/api/industry-apps')
+_TEXT = r'^[^\x00]*$'
+_STALE = '任务进度已更新，请重新读取后再处理。'
+
+
+class NewIndustryTask(Contract):
+    request_id: UUID
+    business_key: str = Field(min_length=1, max_length=40, pattern=_TEXT)
+    title: str = Field(min_length=1, max_length=300, pattern=_TEXT)
+    subject: str = Field(min_length=1, max_length=300, pattern=_TEXT)
+    description: str = Field(default='', max_length=5000, pattern=_TEXT)
+    urgent: bool = Field(default=False, strict=True)
+
+
+class IndustryStep(Contract):
+    request_id: UUID
+    version: int = Field(strict=True, ge=1, le=2147483647)
+    step_id: str = Field(min_length=1, max_length=256, pattern=_TEXT)
+    action: Literal['accept', 'save', 'advance']
+    note: str = Field(default='', max_length=5000, pattern=_TEXT)
+    condition_met: bool | None = Field(default=None, strict=True)
+    attachment_ids: list[UUID] = Field(default_factory=list, max_length=4)
+
+
+def _business(app, key):
+    business = next((b for b in app['businesses'] if b['key'] == key), None)
+    if not business or not business['steps']:
+        raise HTTPException(409, '当前应用中找不到这项业务，请重新选择。')
+    return business
+
+
+def _current(app, task):
+    steps = _business(app, task.business_key)['steps']
+    step = next((s for s in steps if s['id'] == task.current_step_id), None)
+    actor = step and app['roles'].get(step['role'])
+    if not actor or task.accepted_by and actor['user_id'] != task.accepted_by:
+        raise HTTPException(409, '当前步骤与岗位不一致，请核对原流程。')
+    return steps, step, actor
+
+
+def _stamp(value):
+    # PostgreSQL reloads a timestamp in the session's timezone. Keep idempotent
+    # replies and the acceptance timestamp in the final receipt byte-stable.
+    return value.astimezone(timezone.utc).isoformat() if value else None
+
+
+def _view(app, p, row):
+    can_handle = row.status != 'completed' and _current(app, row)[2]['user_id'] == p.user_id
+    private = can_handle and row.accepted_by == p.user_id
+    return dict(id=row.id, version=row.version, business_key=row.business_key, title=row.title,
+                subject=row.subject, description=row.description, urgent=row.urgent, status=row.status,
+                current_step_id=row.current_step_id, accepted_at=_stamp(row.accepted_at), created_at=_stamp(row.created_at),
+                can_handle=can_handle, note=row.note if private else '',
+                condition_met=row.condition_met if private else None,
+                attachment_ids=row.attachment_ids if private else [],
+                history=[{k: v for k, v in step.items() if k != 'user_id'} for step in row.history])
+
+
+def _scoped(app, p):
+    return select(IndustryTask).where(IndustryTask.workspace_id == p.workspace_id,
+                                      IndustryTask.app_id == app['id'],
+                                      IndustryTask.release_id == app['release_id'])
+
+
+def _one(db, app, p, task_id, *, lock=False):
+    query = _scoped(app, p).where(IndustryTask.id == task_id)
+    row = db.scalar(query.with_for_update() if lock else query)
+    if row is None:
+        raise HTTPException(404, '当前应用没有这项任务。')
+    return row
+
+
+def _advance(db, p, app, row, body):
+    if row.status == 'completed':
+        raise HTTPException(409, '任务已归档，不能再次处理。')
+    steps, step, actor = _current(app, row)
+    if actor['user_id'] != p.user_id:
+        raise HTTPException(403, '请由当前步骤的负责人办理。')
+    if row.version != body.version or step['id'] != body.step_id:
+        raise HTTPException(409, _STALE)
+
+    if body.action == 'accept':
+        if row.status != 'pending':
+            raise HTTPException(409, '当前步骤已签收，请重新读取。')
+        if body.note or body.condition_met is not None or body.attachment_ids:
+            raise HTTPException(422, '请先签收，再填写结果或上传附件。')
+        row.status, row.accepted_by, row.accepted_at = 'in_progress', p.user_id, now()
+        return
+
+    if row.status != 'in_progress' or row.accepted_by != p.user_id:
+        raise HTTPException(409, '请先签收当前步骤。')
+    # Omitting a draft field keeps it. Explicit empty values clear it.
+    supplied = body.model_fields_set
+    note = body.note if 'note' in supplied else row.note
+    choice = body.condition_met if 'condition_met' in supplied else row.condition_met
+    files = [str(v) for v in body.attachment_ids] if 'attachment_ids' in supplied else row.attachment_ids
+    if len(set(files)) != len(files):
+        raise HTTPException(422, '请勿重复添加同一附件。')
+    if files:
+        from .industry_files import validate_attachments
+        validate_attachments(db, p, app['id'], row.id, step['id'], files)
+    edges = _edges(steps)
+    key = (step['id'], choice)
+    if choice is not None and key not in edges:
+        raise HTTPException(422, '当前步骤无需选择分支。')
+    if body.action == 'save':
+        row.note, row.condition_met, row.attachment_ids = note, choice, files
+        return
+    if not note.strip():
+        raise HTTPException(422, '请填写本步处理结果。')
+    if key not in edges:
+        raise HTTPException(422, '请判断当前步骤的条件是否满足。')
+    destination = edges[key]
+    if destination and any(item['step_id'] == destination for item in row.history):
+        raise HTTPException(409, '无法重复进入已提交的步骤，请核对流程。')
+    finished = now()
+    row.history = [*row.history, dict(step_id=step['id'], role=step['role'], user_id=row.accepted_by,
+                                      username=actor['username'], accepted_at=_stamp(row.accepted_at),
+                                      completed_at=_stamp(finished), note=note, condition_met=choice,
+                                      attachment_ids=files)]
+    row.current_step_id = destination
+    row.accepted_by = row.accepted_at = None
+    row.note, row.condition_met, row.attachment_ids = '', None, []
+    row.status = 'pending' if destination else 'completed'
+    if not destination:
+        row.completed_at = finished
+
+
+def _write(db, p, app_id, body, task_id=None):
+    # load_app locks the instance before validating the frozen version, original
+    # material and members. Every command in this app takes that lock first.
+    app = load_app(db, p, app_id, for_write=True)
+    request_id = str(body.request_id)
+    signature = digest({'task_id': task_id, 'body': body.model_dump(mode='json', exclude_unset=True)})
+    receipt = db.scalar(select(IndustryTaskRequest).where(
+        IndustryTaskRequest.workspace_id == p.workspace_id,
+        IndustryTaskRequest.app_id == app_id, IndustryTaskRequest.request_id == request_id))
+    if receipt:
+        if receipt.actor_id != p.user_id or receipt.request_hash != signature:
+            raise HTTPException(409, '此请求已用于其他操作，请重新读取任务。')
+        # Return current actor-scoped state, never replay an old private draft.
+        return _view(app, p, _one(db, app, p, receipt.task_id))
+    if task_id is None:
+        if not body.title.strip() or not body.subject.strip():
+            raise HTTPException(422, '请填写任务名称和办理对象。')
+        steps = _business(app, body.business_key)['steps']
+        _edges(steps)
+        row = IndustryTask(workspace_id=p.workspace_id, app_id=app_id, release_id=app['release_id'],
+                           business_key=body.business_key, created_by=p.user_id, title=body.title.strip(),
+                           subject=body.subject.strip(), description=body.description, urgent=body.urgent,
+                           current_step_id=steps[0]['id'])
+        db.add(row)
+        action = 'create'
+    else:
+        row = _one(db, app, p, task_id, lock=True)
+        _advance(db, p, app, row, body)
+        row.version += 1
+        action = body.action
+    db.flush()
+    db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app_id, task_id=row.id,
+                               actor_id=p.user_id, request_id=request_id, request_hash=signature))
+    audit(db, p, 'industry.task.' + action, row.id,
+          {'app_id': app_id, 'request_id': request_id, 'version': row.version, 'status': row.status})
+    result = _view(app, p, row)
+    db.commit()
+    return result
+
+
+@router.get('/{app_id}/tasks')
+def tasks(app_id: str, p: P, db: DB, response: Response,
+          business_key: Annotated[str | None, Query(min_length=1, max_length=40, pattern=_TEXT)] = None,
+          bucket: Literal['all', 'mine', 'open', 'completed'] = 'all',
+          offset: Annotated[int, Query(ge=0, le=2147483647)] = 0,
+          limit: Annotated[int, Query(ge=1, le=50)] = 20):
+    response.headers['Cache-Control'] = 'no-store'
+    app = load_app(db, p, app_id)
+    query = _scoped(app, p)
+    closed = IndustryTask.status == 'completed'
+    if business_key is not None:
+        query = query.where(IndustryTask.business_key == business_key)
+    if bucket != 'all':
+        query = query.where(closed if bucket == 'completed' else ~closed)
+    if bucket == 'mine':
+        # Step identifiers may be reused by different business flows.
+        assigned = [(b['key'], s['id']) for b in app['businesses'] for s in b['steps']
+                    if app['roles'][s['role']]['user_id'] == p.user_id]
+        query = query.where(tuple_(IndustryTask.business_key, IndustryTask.current_step_id).in_(assigned))
+    rows = db.scalars(query.order_by(
+        closed, (IndustryTask.urgent & ~closed).desc(),
+        IndustryTask.completed_at.desc().nulls_last(), IndustryTask.created_at, IndustryTask.id
+    ).offset(offset).limit(limit + 1)).all()
+    return {'items': [_view(app, p, row) for row in rows[:limit]], 'has_more': len(rows) > limit}
+
+
+@router.post('/{app_id}/tasks')
+def create(app_id: str, body: NewIndustryTask, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    return _write(db, p, app_id, body)
+
+
+@router.get('/{app_id}/tasks/{task_id}')
+def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    app = load_app(db, p, app_id)
+    return _view(app, p, _one(db, app, p, task_id))
+
+
+@router.post('/{app_id}/tasks/{task_id}')
+def handle(app_id: str, task_id: str, body: IndustryStep, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    return _write(db, p, app_id, body, task_id)

@@ -56,6 +56,8 @@ def migrate():
     # Register the additive 104th table without importing API/worker modules.
     from .report_configuration_models import ReportConfigurationRecord
     from .setup_trial_models import CandidateTrial
+    from .industry_task_models import IndustryTask, IndustryTaskRequest
+    from .industry_photo_models import IndustryPhoto
     from .signal_dual_models import SignalDualHandoff
     from .signal_graph_routing_models_v134 import SignalGraphDelivery
     from .signal_approval_models_v247 import SignalApprovalRouteV247,SignalApprovalOccurrenceV247,SignalApprovalCommandV247

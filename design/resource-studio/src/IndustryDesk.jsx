@@ -1,0 +1,341 @@
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {FlowPath, targetFor} from './HandlingPreview';
+import './industry-desk.css';
+
+const stamp = str => str ? new Date(str).toLocaleString('zh-CN', {
+  timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false
+}) : '';
+const status = {pending:'待签收', in_progress:'办理中', completed:'已归档'};
+const getBusiness = (app, task) => app.businesses.find(b=>b.key===task.business_key);
+const getStep = (app, task) => getBusiness(app,task)?.steps.find(s=>s.id===task.current_step_id);
+const owner = (app,step) => step && [step.role,app.roles[step.role]?.username].filter(Boolean).join(' · ');
+const emptyDraft = task => ({note:task.note||'',condition_met:task.condition_met??null,attachment_ids:task.attachment_ids||[]});
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
+const readLocal = key => {
+  try {return JSON.parse(sessionStorage.getItem(key)||'null');}catch{return null;}
+};
+function persist(key,data){
+  if(!data)sessionStorage.removeItem(key);
+  else {
+    const value=JSON.stringify(data);
+    sessionStorage.setItem(key,value);
+    if(sessionStorage.getItem(key)!==value)throw Error('本页暂存失败，请保持页面打开。');
+  }
+}
+function useSafeLeave(onRegisterGuard,locked,onBlock) {
+  const ref=useRef(locked);
+  ref.current=locked;
+  useEffect(()=>{
+    function warn(e){if(ref.current){e.preventDefault();e.returnValue='';}}
+    const guard=async()=>{
+      if(ref.current){onBlock();return false;}
+      return true;
+    };
+    onRegisterGuard(guard);
+    window.addEventListener('beforeunload',warn);
+    return ()=>{window.removeEventListener('beforeunload',warn);onRegisterGuard(null);};
+  },[]);
+  return ()=>{ref.current=false;};
+}
+
+function Photo({url,requestFile,onRemove,locked}){
+  const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
+  const modal=useRef(null);
+  useEffect(()=>{
+    let ok=true,objectURL;
+    const ctrl=new AbortController();
+    fail(false);setSrc('');
+    requestFile(url,{signal:ctrl.signal,cache:'no-store'}).then(res=>res.blob()).then(blob=>{
+      if(ok){objectURL=URL.createObjectURL(blob);setSrc(objectURL);}
+    }).catch(()=>{if(ok)fail(true);});
+    return ()=>{ok=false;ctrl.abort();if(objectURL)URL.revokeObjectURL(objectURL);};
+  },[url,requestFile,attempt]);
+  return <div className="ia-photo">
+    {failed?<button onClick={()=>retry(attempt+1)}>重试查看</button>:src?
+      <button className="ia-thumb" onClick={()=>modal.current.showModal()} aria-label="放大查看现场照片">
+        <img src={src} alt="现场照片"/></button>:<span>读取中…</span>}
+    {onRemove&&<button disabled={locked} onClick={onRemove}>移除</button>}
+    <dialog ref={modal} aria-label="现场照片大图"><button onClick={()=>modal.current.close()}>关闭大图</button>
+      {src&&<img src={src} alt="现场照片大图"/>}</dialog>
+  </div>;
+}
+function Photos({ids,base,requestFile,onRemove,locked}){
+  return ids?.length?<div className="ia-photos">{ids.map(id=><Photo key={id} url={base+'/photos/'+id}
+    {...{requestFile,locked}} onRemove={onRemove?()=>onRemove(id):null}/>)}</div>:null;
+}
+
+function StartTask({app,scope,businessKey,onCancel,submit,locked}){
+  const key=scope+':new:'+businessKey;
+  const [values,setValues]=useState(()=>readLocal(key)||{
+    business_key:businessKey||app.businesses[0].key,subject:'',title:'',description:'',urgent:false
+  });
+  const [error,setError]=useState('');
+  const selected=app.businesses.find(b=>b.key===values.business_key);
+  const patch=changes=>{
+    const next={...values,...changes};setValues(next);
+    try{persist(key,next);setError('');}catch{setError('本页暂存失败，请勿刷新。');}
+  };
+  const canSend=!!(selected&&values.subject.trim()&&values.title.trim());
+  return <form className="ia-card ia-new" onSubmit={e=>{e.preventDefault();if(canSend)submit(values,key);}}>
+    <h2>发起任务</h2>
+    <fieldset disabled={locked}>
+      <label>办理业务<select value={values.business_key} onChange={e=>patch({business_key:e.target.value})}>
+        {app.businesses.map(b=><option key={b.key} value={b.key}>{b.name}</option>)}</select></label>
+      <label>任务名称<input value={values.title} maxLength={300} onChange={e=>patch({title:e.target.value})} required/></label>
+      <label>涉及对象或地点<input value={values.subject} maxLength={300} onChange={e=>patch({subject:e.target.value})} required/></label>
+      <label>情况说明<textarea value={values.description} maxLength={5000} rows={3} onChange={e=>patch({description:e.target.value})}/></label>
+      <label className="ia-inline"><input type="checkbox" checked={values.urgent} onChange={e=>patch({urgent:e.target.checked})}/>紧急，优先处理</label>
+      {selected&&<div className="ia-route">交给 {owner(app,selected.steps[0])} 签收</div>}
+      {error&&<p role="alert">{error}</p>}
+      <div className="ia-actions"><button type="button" onClick={onCancel}>返回清单</button>
+        <button type="submit" className="ia-primary" disabled={!canSend}>发起并查看</button></div>
+    </fieldset>
+  </form>;
+}
+
+function CaseList({app,account,items,more,offset,bucket,businessKey,loading,change,open}){
+  return <section className="ia-card ia-list">
+    <div className="ia-bar">
+      <div className="ia-filters" aria-label="任务范围">
+        {[['all','全部'],['mine','待我办理'],['open','未办结'],['completed','已归档']].map(([id,name])=>
+          <button key={id} disabled={loading} aria-pressed={bucket===id} onClick={()=>change({bucket:id})}>{name}</button>)}
+      </div>
+      <select aria-label="筛选业务" value={businessKey} disabled={loading} onChange={e=>change({businessKey:e.target.value})}>
+        <option value="">全部业务</option>{app.businesses.map(b=><option key={b.key} value={b.key}>{b.name}</option>)}
+      </select>
+    </div>
+    {loading?<p role="status">正在读取任务…</p>:items.length===0?<div className="ia-empty">
+      <h3>{bucket==='mine'?'暂无需要你办理的任务':bucket==='completed'?'暂无已归档任务':'当前范围内还没有任务'}</h3>
+      {bucket==='all'&&!offset&&<p>选择“发起任务”，即可按已确认的流程办理。</p>}
+    </div>:<div className="ia-rows">
+      {items.map(t=>{
+        const step=getStep(app,t),biz=getBusiness(app,t);
+        return <button key={t.id} className="ia-row" onClick={()=>open(t.id)}>
+          <span><strong>{t.urgent&&t.status!=='completed'&&<em>紧急</em>}{t.title}</strong>
+            <small>{t.subject} · {biz?.name}</small></span>
+          <span><b>{step?.name||'流程结束'}</b><small>{step?owner(app,step):'已办理 '+t.history.length+' 步'}</small></span>
+          <span><b className={t.can_handle?'ia-mine':''}>{t.can_handle?(t.status==='pending'?'待我签收':'由我办理'):status[t.status]}</b>
+            <small>{stamp(t.created_at)}</small></span><span aria-hidden="true">›</span>
+        </button>;
+      })}
+    </div>}
+    {!!(offset||more)&&<div className="ia-actions"><button disabled={loading||!offset} onClick={()=>change({offset:offset-20})}>上一页</button>
+      第 {1+offset/20} 页 <button disabled={loading||!more} onClick={()=>change({offset:offset+20})}>下一页</button></div>}
+  </section>;
+}
+
+function Timeline({task,biz,base,requestFile}){
+  return <div className="ia-card ia-history">
+    <h3>办理记录</h3>
+    {[...task.history].reverse().map(r=>{
+      const s=biz.steps.find(s=>s.id===r.step_id);
+      return <article key={r.step_id}>
+        <b>{s?.name}</b><small>{r.role} · {r.username} · {stamp(r.accepted_at)} 签收 · {stamp(r.completed_at)} 完成</small>
+        <p>{r.note}</p>
+        {s?.condition&&r.condition_met!=null&&<p>{s.condition} · {r.condition_met?'满足':'不满足'}</p>}
+        <Photos ids={r.attachment_ids} {...{base,requestFile}}/>
+      </article>;
+    })}
+    <article><b>任务发起</b><small>{stamp(task.created_at)}</small><p>{task.subject}</p>{task.description&&<p>{task.description}</p>}</article>
+  </div>;
+}
+
+function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,uploading,back,changed,setDirty,setError}){
+  const biz=getBusiness(app,task),step=getStep(app,task);
+  const initial=emptyDraft(task);
+  const key=[scope,task.id,task.current_step_id,task.version].join(':');
+  const [draft,setDraft]=useState(()=>task.can_handle&&task.status==='in_progress'?readLocal(key)||initial:initial);
+  const dirty=JSON.stringify(initial)!==JSON.stringify(draft);
+  useEffect(()=>{setDirty(dirty);},[dirty,setDirty]);
+  const act=(action,body=draft)=>send({step_id:step.id,version:task.version,action,...(action==='accept'?{}:body)},key);
+  const patch=changes=>{
+    const next={...draft,...changes};setDraft(next);changed();
+    try{persist(key,next);}catch{setError('无法暂存编辑，请点击“保存草稿”后再离开。');}
+    return next;
+  };
+  async function upload(file){
+    if(!file||locked)return;
+    if(file.size>5*1024*1024||!['image/png','image/jpeg'].includes(file.type)){
+      setError('请选择 5 MB 以内的 JPG 或 PNG 照片。');return;
+    }
+    const data=new FormData();data.append('file',file);
+    uploading(true);setError('');
+    try{
+      const query=new URLSearchParams({step_id:step.id,version:task.version});
+      const result=await requestJSON(base+'/photos?'+query,{method:'POST',body:data});
+      if(!result||!uuid.test(result.id))throw Error('照片没有保存成功，请重试。');
+      if(!draft.attachment_ids.includes(result.id)){
+        const next=patch({attachment_ids:[...draft.attachment_ids,result.id]});
+        await act('save',next);
+      }
+    }catch(e){setError(e.message);}finally{uploading(false);}
+  }
+  const finished=task.status==='completed',waiting=task.status==='pending';
+  const dest=step?targetFor(biz.steps,step,draft.condition_met===false):null;
+  const unanswered=!!step?.condition&&draft.condition_met==null;
+  const quotes=Array.from(new Set([...(step?.citations||[]),...(biz.citations||[])].map(q=>q.quote).filter(Boolean)));
+  return <>
+    <div className="ia-case">
+      <div className="ia-bar">
+        <div><h2>{task.urgent&&!finished&&<em>紧急</em>}{task.title}</h2>
+          <small>{biz.name} · {task.subject} · {status[task.status]}</small></div>
+        <button disabled={locked} onClick={back}>返回任务清单</button>
+      </div>
+      <FlowPath steps={biz.steps} current={step} receipts={task.history}/>
+    </div>
+    <div className="ia-grid">
+      <section className="ia-card ia-work">
+        {finished?<><div className="ia-done">已归档</div><h3>最终办理结果</h3>
+          <p>{task.history.at(-1)?.note}</p><small>{stamp(task.history.at(-1)?.completed_at)} · 已完成 {task.history.length} 个步骤</small></>:<>
+          <small>当前步骤 · {owner(app,step)}</small>
+          <h3>{step.name}</h3>
+          {step.purpose&&step.purpose!==step.name&&<p>{step.purpose}</p>}
+          {step.agent!=='人工确认'&&<div className="ia-route">本步由 {step.role} 代填{step.agent}的预期结果</div>}
+          {!task.can_handle?<div className="ia-route">{waiting?'等待签收':'正在办理'} · {owner(app,step)}
+            {task.accepted_at&&<small>{stamp(task.accepted_at)} 已签收</small>}</div>:
+          waiting?<><p>需提交　{step.output}</p><button disabled={locked} className="ia-primary" onClick={()=>act('accept')}>签收任务</button></>:
+          <fieldset disabled={locked}>
+            <label>{step.output||'处理结果'}<textarea rows={4} maxLength={5000} aria-label="本步处理结果"
+              value={draft.note} onChange={e=>patch({note:e.target.value})} placeholder="填写核查结果和判断依据"/></label>
+            <div className="ia-file-row"><Photos ids={draft.attachment_ids} {...{base,requestFile,locked}}
+              onRemove={id=>patch({attachment_ids:draft.attachment_ids.filter(x=>x!==id)})}/>
+            <label className="ia-upload">添加照片 · {draft.attachment_ids.length}/4
+              <input type="file" accept="image/jpeg,image/png" aria-label="添加现场照片"
+                disabled={locked||draft.attachment_ids.length>=4} onChange={e=>{const file=e.target.files[0];e.target.value='';upload(file);}}/></label></div>
+            {step.condition&&<label>{step.condition}<select aria-label="判断分支条件" value={draft.condition_met==null?'':String(draft.condition_met)}
+              onChange={e=>patch({condition_met:e.target.value===''?null:e.target.value==='true'})}>
+              <option value="">请选择</option><option value="true">满足</option><option value="false">不满足</option>
+            </select></label>}
+            {!unanswered&&<div className="ia-route">{dest?'下一步 · '+dest.name+'　交给 '+owner(app,dest):'提交后归档，保留全部办理记录'}</div>}
+            <div className="ia-actions">
+              <small>{dirty?'草稿未保存':task.note||task.attachment_ids.length?'草稿已保存':''}</small>
+              <button disabled={!dirty||locked} onClick={()=>act('save')}>保存草稿</button>
+              <button disabled={locked||!draft.note.trim()||unanswered} className="ia-primary"
+                onClick={()=>act('advance')}>{dest||unanswered?'提交并交接':'提交并归档'}</button>
+            </div>
+          </fieldset>}
+        </>}
+      </section>
+      <div><Timeline {...{task,biz,base,requestFile}}/>
+        {!!quotes.length&&<details className="ia-card ia-sources"><summary>查看流程依据</summary>
+          <small>{app.source?.name}</small>{quotes.map(q=><p key={q}>{q}</p>)}</details>}
+      </div>
+    </div>
+  </>;
+}
+
+export default function IndustryDesk({appId,account,requestJSON,requestFile,onRegisterGuard,onBack,onApps}){
+  const scope=['ia',account.workspace_id,account.user_id,appId].join(':');
+  const path='/industry-apps/'+appId, pendingKey=scope+':request';
+  const [app,setApp]=useState(null),[task,setTask]=useState(null),[creating,setCreating]=useState(false);
+  const [list,setList]=useState(null),[filter,setFilter]=useState({businessKey:'',offset:0,bucket:'all'});
+  const [busy,setBusy]=useState(false),[dirty,setDirty]=useState(false),[upload,setUpload]=useState(false);
+  const [error,setError]=useState(''),[notice,message]=useState('');
+  const [pending,setPending]=useState(()=>readLocal(pendingKey));
+  const [askLeave,setAskLeave]=useState(null);
+  const seq=useRef(0),mounted=useRef(true),writing=useRef(false),heading=useRef(null);
+  const locked=busy||upload||!!pending;
+  const releaseGuard=useSafeLeave(onRegisterGuard,dirty||locked,
+    ()=>setError('请先保存草稿或核对正在处理的请求，再离开此页。'));
+  function url(id=''){
+    const q=new URLSearchParams({view:'industry',workspace:account.workspace_id,instance:appId});
+    if(id)q.set('task',id);
+    history.replaceState(null,'','?'+q);
+  }
+  const focus=()=>{heading.current?.focus({preventScroll:true});heading.current?.scrollIntoView?.({block:'start'});};
+  function showTask(t){
+    setTask(t);setDirty(false);setCreating(false);setAskLeave(null);url(t.id);focus();
+  }
+  async function read(id='',query=filter,boot=false){
+    const turn=++seq.current;
+    const current=()=>mounted.current&&turn===seq.current;
+    setBusy(true);setError('');message('');
+    try{
+      if(boot||!app){
+        const item=await requestJSON(path,{cache:'no-store'});
+        if(!current())return;
+        if(item.id!==appId||!Array.isArray(item.businesses)||!item.businesses.length)throw Error('应用尚未就绪，请重新进入。');
+        setApp(item);
+      }
+      if(id){
+        if(!uuid.test(id))throw Error('请返回清单重新选择任务。');
+        const row=await requestJSON(path+'/tasks/'+id,{cache:'no-store'});
+        if(current()&&row.id===id)showTask(row);
+      }else{
+        const params=new URLSearchParams({bucket:query.bucket,offset:query.offset,limit:20});
+        if(query.businessKey)params.set('business_key',query.businessKey);
+        const page=await requestJSON(path+'/tasks?'+params,{cache:'no-store'});
+        if(!current())return;
+        setFilter(query);setList(page);setTask(null);setCreating(false);setDirty(false);setAskLeave(null);url();focus();
+      }
+    }catch(e){
+      if(!current())return;
+      if([401,403,404].includes(e.status)){setApp(null);setTask(null);setList(null);}
+      setError(e.message);
+    }finally{if(current())setBusy(false);}
+  }
+  useEffect(()=>{
+    mounted.current=true;
+    read(new URLSearchParams(location.search).get('task')||'',filter,true);
+    return ()=>{mounted.current=false;++seq.current;};
+  },[]);
+  function leave(next){
+    if(dirty){setAskLeave(()=>next);focus();return;}
+    next();
+  }
+  async function write(body,clearKey,retry){
+    if(writing.current||(!retry&&pending))return;
+    writing.current=true;
+    const saved=retry||{taskId:body.action?task.id:null,body:{...body,request_id:crypto.randomUUID()},clearKey};
+    setError('');message('');setBusy(true);setAskLeave(null);++seq.current;
+    let sent=false,accepted=false;
+    try{
+      if((saved.taskId&&!uuid.test(saved.taskId))||!saved.clearKey?.startsWith(scope+':'))throw Error('暂存记录不匹配。');
+      persist(pendingKey,saved);setPending(saved);
+      const route=path+'/tasks'+(saved.taskId?'/'+saved.taskId:'');
+      sent=true;
+      const result=await requestJSON(route,{method:'POST',body:JSON.stringify(saved.body)});
+      accepted=true;
+      if(!mounted.current)return;
+      if(!result.id||saved.taskId&&result.id!==saved.taskId)throw Error('返回的任务不匹配，请重新核对。');
+      const confirmed=await requestJSON(path+'/tasks/'+result.id,{cache:'no-store'});
+      if(!mounted.current)return;
+      if(confirmed.id!==result.id||confirmed.version<result.version)throw Error('还未读到刚保存的结果，请重新核对。');
+      persist(saved.clearKey,null);persist(pendingKey,null);setPending(null);showTask(confirmed);
+      message(confirmed.status==='completed'?'已归档':confirmed.version>result.version?'已读取最新进度':
+        saved.body.action==='save'?'草稿已保存':saved.body.action==='accept'?'已签收':
+        '已交给 '+owner(app,getStep(app,confirmed))+'，等待签收。');
+    }catch(e){
+      if(!mounted.current)return;
+      if(!sent||(!accepted&&[400,403,404,409,413,422].includes(e.status))){
+        setPending(null);try{persist(pendingKey,null);}catch{}
+      }
+      if(e.status===401||e.status===403){setApp(null);setList(null);setTask(null);}
+      setError(accepted?'已收到提交回执，暂时无法核对最新记录。':e.message||'暂时未能保存，请重试。');
+    }finally{writing.current=false;if(mounted.current)setBusy(false);}
+  }
+  return <main className={task?'ia-desk ia-detail':'ia-desk'}>
+    <div className="ia-bar ia-title" ref={heading} tabIndex={-1}>
+      <div><h1>{app?.name||'测试应用'}</h1><small>{app?.domain} · 测试应用 · 仅在应用内交接</small></div>
+    {(busy||upload||notice)&&<p className="ia-notice" role="status">{upload?'正在保存照片…':busy?'正在处理…':notice}</p>}
+      <div className="ia-actions">
+        {!creating&&<button disabled={locked} onClick={()=>leave(()=>read(task?.id))}>刷新</button>}
+        <button disabled={locked} onClick={()=>leave(onApps)}>切换应用</button>
+        <button disabled={locked} onClick={()=>leave(onBack)}>返回配置</button>
+        {app&&!task&&!creating&&<button className="ia-primary" disabled={locked} onClick={()=>{setCreating(true);message('');setError('');}}>发起任务</button>}
+      </div>
+    </div>
+    {error&&<div role="alert">{error} {!pending&&!task&&!creating&&<button disabled={busy} onClick={()=>read()}>重新读取清单</button>}</div>}
+    {pending&&!busy&&<div className="ia-warn">上次提交还需核对，原内容已保留。
+      <button onClick={()=>write(null,null,pending)}>核对并重试原请求</button></div>}
+    {askLeave&&<div className="ia-warn">还有未保存的内容，请先保存草稿。
+      <button disabled={locked} onClick={()=>setAskLeave(null)}>继续填写</button>
+      <button disabled={locked} onClick={()=>{const go=askLeave;releaseGuard();setDirty(false);setAskLeave(null);go();}}>暂存在本页并离开</button></div>}
+
+    {app&&(creating?<StartTask {...{app,scope,locked}} businessKey={filter.businessKey} submit={write} onCancel={()=>setCreating(false)}/>:
+      task?<CaseDetail key={task.id+':'+task.version} {...{task,app,scope,requestFile,requestJSON,locked,setDirty,setError}}
+        changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
+      list&&<CaseList {...{app,account,...filter,...list}} loading={locked}
+        change={next=>read('',{...filter,offset:0,...next})} open={id=>read(id)}/>)}
+  </main>;
+}

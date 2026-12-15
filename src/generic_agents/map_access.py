@@ -28,7 +28,7 @@ def _names(db,p):
         for b in draft.data.get('businesses',[]):
             n=b if isinstance(b,str) else b.get('name') if isinstance(b,dict) else None
             if isinstance(n,str) and n.strip():names.add(n)
-    for r in db.scalars(select(InstanceRelease).where(InstanceRelease.workspace_id==p.workspace_id)):
+    for r in db.scalars(select(InstanceRelease).where(InstanceRelease.workspace_id==p.workspace_id,InstanceRelease.status!="trial")):
         for b in r.data.get('snapshot',{}).get('businesses',[]):
             if isinstance(b,dict) and isinstance(b.get('name'),str):names.add(b['name'])
     return sorted(names)

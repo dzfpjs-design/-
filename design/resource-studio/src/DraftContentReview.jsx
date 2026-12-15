@@ -23,7 +23,7 @@ function sourcesCurrent(workspace,flow,canonicalMaterials,readStatus){
 
 // This confirms only the user's draft content.  It never confirms evidence,
 // creates a business instance, or authorizes execution.
-export default function DraftContentReview({account, business, flow, workspace, liveWorkspace,canonicalMaterials,materialStatusRead,
+export default function DraftContentReview({onIndustry,account, business, flow, workspace, liveWorkspace,canonicalMaterials,materialStatusRead,
  canManage, prepareDraft, onAdopt, Btn, request=json}) {
  const [trialScope,setTrialScope]=useState(null);
  const scope=JSON.stringify([account?.user_id||'', account?.username||'', account?.workspace_id||'', account?.role||'', token()]);
@@ -67,6 +67,7 @@ export default function DraftContentReview({account, business, flow, workspace, 
   {!basisCurrent&&materialStatusRead!=='loading'&&<p role="status">关联资料已变化，请刷新资料后重新核对。</p>}
   {trialEnabled&&matches&&canManage&&prepareDraft&&<>
     <Btn primary disabled={busy||!confirmed} onClick={()=>setTrialScope(scope)}>试办流程</Btn>
+    {onIndustry&&confirmed&&account.role==='admin'&&<Btn disabled={busy} onClick={()=>onIndustry(business)}>生成测试应用</Btn>}
     {trialScope===scope&&<ScenarioTrial key={business+':'+saved.confirmedAt} {...{account,flow,business,prepareDraft,request}} sourceValid={stillCurrent} onClose={()=>setTrialScope(null)}/>}
   </>}
   <small>正式生成或启用仍需核对资料依据。</small>

@@ -187,6 +187,12 @@ from .continuous_media_api import router as continuous_router
 app.include_router(continuous_router)
 from .instance_api import router as instance_router
 app.include_router(instance_router)
+from .industry_preview import router as industry_preview_router
+app.include_router(industry_preview_router)
+from .industry_tasks import router as industry_task_router
+from .industry_files import router as industry_photo_router
+app.include_router(industry_task_router)
+app.include_router(industry_photo_router)
 from .public_observations import router as public_observations_router
 app.include_router(public_observations_router)
 from .instance_observation_catalog import router as instance_observation_catalog_router
