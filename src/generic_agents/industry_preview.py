@@ -20,8 +20,8 @@ from .setup_trial import _edges, _scope, _verify_reading
 router = APIRouter(prefix='/api/industry-apps')
 _SCHEMA = 'manual-industry-trial-v1'
 _GENERATED = 'industry.trial.generated'
-_MISSING = '找不到有权查看的试用应用。'
-_INVALID = '试用版本或来源已变化，请重新核对。'
+_MISSING = '找不到有权查看的业务应用。'
+_INVALID = '应用版本或来源已变化，请重新核对。'
 _CONFLICT = '生成请求已使用，请核对原请求。'
 _ROLES = {'多模感知智能体': '观测核对人员', '数据管理智能体': '资料核对人员', '业务智能体': '业务负责人'}
 Key = Annotated[str, StringConstraints(pattern=r'^[a-z][a-z0-9_]{0,39}$')]
@@ -61,7 +61,7 @@ def _member_names(db, p, ids, *, lock):
 def _bind(db, p, businesses, bindings):
     roles = {step['role'] for business in businesses for step in business['steps']}
     _need(set(bindings) == roles and all(0 < len(v) <= 36 and '\x00' not in v for v in bindings.values()),
-          '请为每个试办岗位明确选择一个有效账号。', 422)
+          '请为每个岗位明确选择一个有效账号。', 422)
     names = _member_names(db, p, set(bindings.values()), lock=True)
     return {role: {'user_id': identity, 'username': names[identity]} for role, identity in bindings.items()}
 
@@ -80,7 +80,7 @@ def _manual_steps(steps):
     seen = set()
 
     def visit(node, path):
-        _need(node not in path, '请先消除试办流程中的循环。', 422)
+        _need(node not in path, '请先消除流程中的循环。', 422)
         if node not in seen:
             seen.add(node)
             for child in graph[node]:
@@ -108,6 +108,7 @@ def _source(material):
 
 
 def _snapshot(db, p, body):
+    from .forest_catalog import form_binding
     businesses, references = [], []
     first = None
     # _scope takes a lock on this workspace's draft and verifies the current
@@ -123,7 +124,7 @@ def _snapshot(db, p, body):
         review = flow[FIELD]
         businesses.append({
             'key': key, 'name': name, 'trigger': flow['trigger'], 'output': flow['output'],
-            'steps': _manual_steps(flow['steps']), 'citations': flow.get('citations', []),
+            **form_binding(flow), 'steps': _manual_steps(flow['steps']), 'citations': flow.get('citations', []),
             'review': {'actor_id': review['actor_id'], 'confirmed_at': review['confirmedAt'],
                        'content_hash': digest(review['signature']), 'basis_hash': binding}})
     roles = _bind(db, p, businesses, body.bindings)
@@ -136,7 +137,7 @@ def _snapshot(db, p, body):
 
 def _validate_source(db, p, pin):
     material = scoped(db, SetupMaterial, pin['id'], p, True)
-    _need(not material.archived and _source(material) == pin, '试办引用的资料已变化，请重新核对。')
+    _need(not material.archived and _source(material) == pin, '引用的资料已变化，请重新核对。')
     evidence, _ = evidence_bytes(db, p, material.evidence_id)
     _need(evidence.sha256 == pin['hash'])
 
@@ -173,7 +174,7 @@ def load_app(db, p, identity, *, for_write=False):
         _validate_source(db, p, app['source'])
         names = _member_names(db, p, {r['user_id'] for r in app['roles'].values()}, lock=True)
         _need(all(names[role['user_id']] == role['username'] for role in app['roles'].values()),
-              '试办岗位账号已变化，请重新核对。')
+              '岗位账号已变化，请重新核对。')
     else:
         _member_names(db, p, set(), lock=False)
     return app
@@ -210,7 +211,7 @@ def generate_app(body: GeneratePreview, p: P, db: DB, response: Response):
     require(p, 'admin')
     response.headers['Cache-Control'] = 'no-store'
     _need(body.confirm_manual and len(set(body.keys)) == len(body.keys),
-          '请核对业务并明确确认仅用于人工试办。', 422)
+          '请确认业务范围和岗位分工。', 422)
     request_id = str(body.request_id)
     request_hash = digest(body.model_dump(mode='json'))
     lock_request(db, body.request_id)

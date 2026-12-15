@@ -347,6 +347,8 @@ def suggest_from_material(material):
                 warnings.append(f'“{label}”有同名条目，请核对后再合并。')
                 continue
             seen.add(normalized)
+            from .forest_catalog import specialize
+            item = specialize(name, item)
             keys.append(item['key'])
             candidates.append(item)
         if keys:

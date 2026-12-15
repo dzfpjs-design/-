@@ -7,7 +7,7 @@ function validateTrial(row,flow,business) {
  if(!row||row.business!==business||row.candidate_key!==flow.candidateKey||!Number.isInteger(row.version)||
    !row.id||!Array.isArray(row.history)||!['active','completed'].includes(row.status)||
    (row.status==='active'&&!flow.steps.some(s=>s.id===row.current_step_id)))
-  throw Error('试办记录与当前流程不一致，请重新核对。');
+  throw Error('预览记录与当前流程不一致，请重新核对。');
  return row;
 }
 
@@ -38,7 +38,7 @@ export default function ScenarioTrial({account,flow,business,prepareDraft,reques
      if(seq!==serial.current)return;
      const data=await send(url+'?revision='+revision);
      if(seq===serial.current)update(data.trial===null?null:validateTrial(data.trial,flow,business));
-   }catch(e){if(seq===serial.current)setError(e.message||'暂时无法读取试办记录。');}
+   }catch(e){if(seq===serial.current)setError(e.message||'暂时无法读取预览记录。');}
    finally{if(seq===serial.current)setBusy(false);}
  }
  useEffect(()=>{
@@ -67,7 +67,7 @@ export default function ScenarioTrial({account,flow,business,prepareDraft,reques
      const data=await send(url,{method:'POST',body:JSON.stringify(body)});
      if(seq!==serial.current)return;
      const saved=validateTrial(data.trial,flow,business);
-     if(trial&&saved.id!==trial.id)throw Error('返回的试办记录不匹配。');
+     if(trial&&saved.id!==trial.id)throw Error('返回的预览记录不匹配。');
      update(saved);
      setNotice(action==='save'?'已保存，可稍后继续。':action==='advance'?'该步结果已保存。':'');
    }catch(e){if(seq===serial.current){setError(e.message||'保存结果暂未核实。');if(body)setRetry(body);}}
@@ -75,34 +75,34 @@ export default function ScenarioTrial({account,flow,business,prepareDraft,reques
  }
  return <dialog className="handling-preview scenario-trial" aria-labelledby="trial-heading" ref={dialog}
     onCancel={e=>{e.preventDefault();close();}}>
-   <div className="handling-dialog-head"><div><span>个人试办 · 不派单、不操作设备</span><h2 id="trial-heading">{business}</h2></div>
-     <button type="button" onClick={close} disabled={busy&&loaded}>关闭试办</button></div>
+   <div className="handling-dialog-head"><div><span>流程预览</span><h2 id="trial-heading">{business}</h2></div>
+     <button type="button" onClick={close} disabled={busy&&loaded}>关闭预览</button></div>
    {discard&&<div role="alert">本次输入尚未核实保存。<button type="button" onClick={()=>setDiscard(false)}>继续填写</button>
      <button type="button" onClick={onClose}>放弃未保存输入并关闭</button></div>}
    {!sourceValid&&<p role="alert">资料状态已变化，请先保留填写内容并重新核对原件。</p>}
    {error&&<p role="alert">{error} {!loaded?<button type="button" onClick={load}>重试读取</button>:retry&&
      <button type="button" disabled={!sourceValid||busy} onClick={()=>submit(retry.action,retry)}>核对并重试本次提交</button>}</p>}
-   {!loaded&&busy&&<p role="status">读取试办记录…</p>}
+   {!loaded&&busy&&<p role="status">读取预览记录…</p>}
    {loaded&&<>
     <FlowPath steps={flow.steps} current={step} receipts={trial?.history||[]}/>
     <div className="handling-columns">
      <div className="handling-card">
-       {completed?<><h3>试办完成</h3><p>共记录 {trial.history.length} 个步骤。结果只用于核对流程。</p></>:
+       {completed?<><h3>预览完成</h3><p>共记录 {trial.history.length} 个步骤。</p></>:
        <><StepBrief step={step}/>
-        {!trial?<><p>从第一步开始，由你逐步核对处理结果。记录保存到当前工作区，仅本人可继续。</p>
-          <button type="button" className="trial-primary" disabled={!sourceValid||busy||!!retry} onClick={()=>submit('start')}>开始试办</button></>:
+        {!trial?<>
+          <button type="button" className="trial-primary" disabled={!sourceValid||busy||!!retry} onClick={()=>submit('start')}>开始预览</button></>:
         <>
-         <label htmlFor="trial-answer">{step.agent==='人工确认'?'试办处理意见':'预期处理结果（由你填写）'}</label>
+         <label htmlFor="trial-answer">{step.agent==='人工确认'?'处理意见':'预期处理结果'}</label>
          <textarea maxLength={2000} id="trial-answer" rows="4" value={note} disabled={!sourceValid||busy||!!retry} onChange={e=>{setNote(e.target.value);setNotice('');}}/>
          {step.condition&&<label>{step.condition}
-           <select aria-label="试办分支" value={choice} disabled={!sourceValid||busy||!!retry} onChange={e=>{setChoice(e.target.value);setNotice('');}}>
+           <select aria-label="流程分支" value={choice} disabled={!sourceValid||busy||!!retry} onChange={e=>{setChoice(e.target.value);setNotice('');}}>
              <option value="">选择判断结果</option>
              <option value="yes">满足 → {destinationLabel(flow.steps,step)}</option>
              <option value="no">不满足 → {destinationLabel(flow.steps,step,true)}</option>
            </select>
          </label>}
          <div className="handling-next">
-           <button type="button" disabled={!sourceValid||busy||!!retry||!dirty} onClick={()=>submit('save')}>保存试办草稿</button>
+           <button type="button" disabled={!sourceValid||busy||!!retry||!dirty} onClick={()=>submit('save')}>保存预览草稿</button>
            <button type="button" className="trial-primary" disabled={!sourceValid||busy||!!retry||!note.trim()||!!step.condition&&chosen===null} onClick={()=>submit('advance')}>提交本步结果</button>
          </div>
         </>}
@@ -111,7 +111,7 @@ export default function ScenarioTrial({account,flow,business,prepareDraft,reques
      </div>
      <aside className="handling-card">
        {step&&<><h3>核对依据</h3><StepEvidence step={step}/></>}
-       <h3>试办记录</h3>
+       <h3>预览记录</h3>
        {!trial?.history.length?<p>暂无已完成步骤</p>:trial.history.map((h,i)=><div key={i}><strong>{i+1} · {h.name}</strong><p>{h.note}</p></div>)}
      </aside>
     </div>

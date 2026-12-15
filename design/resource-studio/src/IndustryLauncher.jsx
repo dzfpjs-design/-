@@ -2,6 +2,7 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {draftContentSignature} from './DraftContentReview';
 import {sameSignature} from './content-signature';
 import {destinationLabel} from './HandlingPreview';
+import {memberLabel} from './industry-display.mjs';
 import './industry-launcher.css';
 
 const text = value => typeof value === 'string' ? value.trim() : '';
@@ -80,11 +81,14 @@ function FlowChoice({item, checked, disabled, onChange}) {
     <label><input type="checkbox" checked={checked} disabled={disabled||!!issue} onChange={onChange}/>{name}</label>
     {issue && <span className="industry-warning">{issue}</span>}
     <details>
-      <summary>{flow.steps.length} 个步骤 · {text(flow.output)||'查看办理流程'}</summary>
+      <summary style={{overflow:'hidden',whiteSpace:'nowrap',textOverflow:'ellipsis'}}>
+        {flow.steps.length} 个步骤 · {text(flow.output)||'查看办理流程'}
+      </summary>
+      {flow.output && <p>业务成果　{flow.output}</p>}
       {flow.trigger && <p>启动条件　{flow.trigger}</p>}
       <ol>{flow.steps.map((step,i) => <li key={step.id || i}>
         <strong>{text(step.name)||'待填写步骤'}</strong>
-        <p>{step.agent==='人工确认' ? roleFor(step) : step.agent+' · '+roleFor(step)+'代填'}</p>
+        <p>{step.agent==='人工确认' ? roleFor(step) : roleFor(step)+' · '+step.agent}</p>
         {step.output && <p>产出　{step.output}</p>}
         {step.condition?.trim() ? <p>{step.condition} → {destinationLabel(flow.steps,step)}，否则 → {destinationLabel(flow.steps,step,true)}</p>
           :step.nextId && step.nextId!=='auto' && step.nextId!==flow.steps[i+1]?.id && <p>→ {destinationLabel(flow.steps,step)}</p>}
@@ -111,6 +115,16 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
     const initial = available.find(item => item.name===initialBusiness) || (available.length===1 ? available[0] : null);
     return initial ? [initial.key] : [];
   });
+  const [compact, setCompact] = useState(false);
+  const [showRoles, setShowRoles] = useState(false);
+  useEffect(() => {
+    const size = window.matchMedia?.('(max-width:640px)');
+    if (!size) return;
+    const resize = () => setCompact(size.matches);
+    resize();
+    size.addEventListener('change', resize);
+    return () => size.removeEventListener('change', resize);
+  }, []);
   const [chosen, setChosen] = useState({});
   const [consent, setConsent] = useState('');
   const [busy, setBusy] = useState('');
@@ -119,6 +133,9 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
   const selected = available.filter(item => keys.includes(item.key));
   const roles = [...new Set(selected.flatMap(item => item.flow.steps.map(roleFor)))];
   const options = members.rows.filter(member => ['admin','operator'].includes(member.role));
+  const choices = options.map(member => <option key={member.id} value={member.id}>
+    {memberLabel(member, account, options)}
+  </option>);
   const saved = workspace.instanceRoleBindings || {};
   const bindings = Object.fromEntries(roles.map(role => {
     const id = Object.hasOwn(chosen,role) ? chosen[role] :
@@ -148,6 +165,11 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
     setError('');
     setConsent('');
     change();
+  }
+  function assignAll(event) {
+    const id = event.target.value;
+    if (!options.some(member => member.id===id)) return;
+    edit(() => setChosen(old => ({...old,...Object.fromEntries(roles.map(role => [role,id]))})));
   }
   function stopWaiting() {
     if (!lock.current || busy!=='create') return;
@@ -200,8 +222,8 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
 
   return <dialog className={'industry-launcher'+(admin?'':' industry-list-only')} ref={dialog}
     aria-labelledby="industry-title" onCancel={e=>{e.preventDefault();if(!lock.current)onClose();}}>
-    <div className="industry-top"><h2 id="industry-title">测试应用</h2>
-      <button type="button" className="industry-close" disabled={!!busy} aria-label="关闭测试应用" onClick={onClose}>×</button>
+    <div className="industry-top"><h2 id="industry-title">业务应用</h2>
+      <button type="button" className="industry-close" disabled={!!busy} aria-label="关闭业务应用" onClick={onClose}>×</button>
     </div>
     <div className="industry-body">
       <section className="industry-apps" aria-label="已生成应用">
@@ -210,7 +232,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
         </div>
         {apps.loading && <p role="status">正在读取应用…</p>}
         {apps.error && <p role="alert">{apps.error}</p>}
-        {!apps.loading&&!apps.error&&!rows.length&&<p>{admin?'还没有测试应用。':'当前工作区还没有测试应用，请联系管理员创建。'}</p>}
+        {!apps.loading&&!apps.error&&!rows.length&&<p>{admin?'还没有业务应用。':'当前工作区还没有业务应用，请联系管理员创建。'}</p>}
         {rows.map(app=><button type="button" key={app.id} className="industry-app"
           disabled={!!busy} onClick={()=>submit(app.id)}>
           <strong>{app.name}</strong>
@@ -219,17 +241,25 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
           {app.created_at && <time dateTime={app.created_at}>{creationTime(app.created_at)}</time>}
         </button>)}
       </section>
-      {admin&&<section className="industry-builder" aria-label="生成测试应用">
-        <h3>新建独立应用</h3>
+      {admin&&<section className="industry-builder" aria-label="生成业务应用">
+        <h3>新建业务应用</h3>
         <div className="industry-identify">
-          <label>应用名称<input required value={name} disabled={!!busy} placeholder="填写测试应用名称" onChange={e=>edit(()=>setName(e.target.value))}/></label>
+          <label>应用名称<input required value={name} disabled={!!busy} placeholder="填写应用名称" onChange={e=>edit(()=>setName(e.target.value))}/></label>
           <label>业务领域<input required value={domain} disabled={!!busy} placeholder="填写业务领域" onChange={e=>edit(()=>setDomain(e.target.value))}/></label>
         </div>
         {(text(name).length&&!validLength(name)||text(domain).length&&!validLength(domain)) ?
           <span className="industry-warning">名称和领域分别最多填写 80 个字。</span>:null}
+        {compact && <div className="industry-title" role="group" aria-label="配置内容">
+          {[`已选业务 ${selected.length}`,`岗位分配 ${roles.length}`].map((label,i)=>{
+            const active = showRoles === Boolean(i);
+            return <button key={i} type="button" className="industry-link" aria-pressed={active}
+              style={{flex:1,fontWeight:active?600:400,borderBottom:'2px solid '+(active?'currentColor':'transparent')}}
+              onClick={()=>setShowRoles(Boolean(i))}>{label}</button>;
+          })}
+        </div>}
         <div className="industry-plan">
-          <section aria-label="已核对的业务">
-            <div className="industry-title"><h3>已核对业务 <small>已选 {selected.length} 项</small></h3>
+          <section aria-label="已核对的业务" hidden={compact&&showRoles}>
+            <div className="industry-title"><h3>已核对业务 {!compact&&<small>已选 {selected.length} 项</small>}</h3>
               {available.length>1&&<button type="button" className="industry-link" disabled={!!busy}
                 onClick={()=>edit(()=>setKeys(selected.length===available.length?[]:available.map(item=>item.key)))}>
                 {selected.length===available.length?'取消全选':'全选'}</button>}
@@ -239,8 +269,16 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
             {items.map(item=><FlowChoice key={item.name} item={item} checked={keys.includes(item.key)} disabled={!!busy}
               onChange={()=>edit(()=>setKeys(old=>old.includes(item.key)?old.filter(k=>k!==item.key):[...old,item.key]))}/>)}
           </section>
-          <section aria-label="岗位分配">
-            <div className="industry-title"><h3>岗位分配 <small>{roles.length} 个岗位</small></h3></div>
+          <section aria-label="岗位分配" hidden={compact&&!showRoles}>
+            <div className="industry-title">
+              <h3>{compact?'办理人员':'岗位分配'} {!compact&&<small>{roles.length} 个岗位</small>}</h3>
+              {roles.length>1 && options.length>1 && !members.error && !members.loading &&
+                <select className="industry-link" aria-label="统一分配所选业务的岗位" value="" disabled={!!busy}
+                  onChange={assignAll} style={{maxWidth:'46%'}}>
+                  <option value="" disabled>统一分配</option>
+                  {choices}
+                </select>}
+            </div>
             {!selected.length ? <p>勾选业务后，在这里分配办理人员。</p> :
              members.loading ? <p role="status">正在读取工作区成员…</p> :
              members.error || !options.length ? <div><p role="alert">{members.error||'暂无可分配的工作区成员。'}</p>
@@ -249,7 +287,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
                <select aria-label={role} value={bindings[role]} disabled={!!busy}
                  onChange={e=>edit(()=>setChosen({...chosen,[role]:e.target.value}))}>
                  <option value="">请选择人员</option>
-                 {options.map(m=><option key={m.id} value={m.id}>{m.name}{m.id===account.user_id?'（本人）':''}</option>)}
+                 {choices}
                </select>
              </label>)}
           </section>
@@ -260,11 +298,11 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
     {admin&&<div className="industry-bottom">
       <label><input type="checkbox" checked={consent===signature} disabled={!!busy||alreadyCreated||!valid}
         onChange={e=>setConsent(e.target.checked?signature:'')}/>
-        <span>我已核对分工。仅供测试，智能体步骤由对应岗位代填，不发通知或操作设备。</span></label>
+        <span>已确认岗位分配</span></label>
       {busy==='create'&&<button type="button" className="industry-link" onClick={stopWaiting}>停止等待</button>}
       <button type="button" className="industry-primary" disabled={!!busy||(!alreadyCreated&&(!valid||consent!==signature))}
         onClick={()=>submit(alreadyCreated?created.id:null)}>
-        {busy==='create'?'正在生成…':alreadyCreated?'进入已生成应用':'生成测试应用'}
+        {busy==='create'?'正在生成…':alreadyCreated?'进入已生成应用':'生成业务应用'}
       </button>
     </div>}
   </dialog>;

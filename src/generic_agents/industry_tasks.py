@@ -10,6 +10,7 @@ from sqlalchemy import select, tuple_
 from .contracts import Contract, digest
 from .db import session
 from .industry_preview import load_app
+from .industry_sheets import Answers, create_sheet, record_answers, sheet_view, submitted
 from .industry_coordination import _create_coordination, classify, coordinated_view
 from .industry_task_models import IndustryTask, IndustryTaskRequest
 from .models import now
@@ -25,6 +26,7 @@ _STALE = '任务进度已更新，请重新读取后再处理。'
 
 
 class NewIndustryTask(Contract):
+    parent_id: UUID | None = None
     request_id: UUID
     business_key: str = Field(min_length=1, max_length=40, pattern=_TEXT)
     title: str = Field(min_length=1, max_length=300, pattern=_TEXT)
@@ -35,6 +37,7 @@ class NewIndustryTask(Contract):
 
 
 class IndustryStep(Contract):
+    answers: Answers = Field(default_factory=dict, max_length=16)
     request_id: UUID
     version: int = Field(strict=True, ge=1, le=2147483647)
     step_id: str = Field(min_length=1, max_length=256, pattern=_TEXT)
@@ -76,7 +79,7 @@ def _view(app, p, row):
                 can_handle=can_handle, note=row.note if private else '',
                 condition_met=row.condition_met if private else None,
                 attachment_ids=row.attachment_ids if private else [],
-                history=[{k: v for k, v in step.items() if k != 'user_id'} for step in row.history])
+                due_at=submitted(row).get('due_at'), history=[{k: v for k, v in step.items() if k != 'user_id'} for step in row.history])
 
 
 def _scoped(app, p):
@@ -105,7 +108,7 @@ def _advance(db, p, app, row, body):
     if body.action == 'accept':
         if row.status != 'pending':
             raise HTTPException(409, '当前步骤已签收，请重新读取。')
-        if body.note or body.condition_met is not None or body.attachment_ids or body.findings:
+        if body.note or body.condition_met is not None or body.attachment_ids or body.findings or body.answers:
             raise HTTPException(422, '请先签收，再填写结果或上传附件。')
         row.status, row.accepted_by, row.accepted_at = 'in_progress', p.user_id, now()
         return
@@ -127,6 +130,7 @@ def _advance(db, p, app, row, body):
     if choice is not None and key not in edges:
         raise HTTPException(422, '当前步骤无需选择分支。')
     report = classify(db, p, app, row, body)
+    report.update(record_answers(db, app, row, body))
     if body.action == 'save':
         row.note, row.condition_met, row.attachment_ids = note, choice, files
         return
@@ -181,8 +185,10 @@ def _write(db, p, app_id, body, task_id=None):
         row.version += 1
         action = body.action
     db.flush()
-    if task_id is None and body.coordinated:
-        _create_coordination(db, app, row)
+    if task_id is None:
+        create_sheet(db, p, app, row, body.parent_id)
+        if body.coordinated:
+            _create_coordination(db, app, row)
     db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app_id, task_id=row.id,
                                actor_id=p.user_id, request_id=request_id, request_hash=signature))
     audit(db, p, 'industry.task.' + action, row.id,
@@ -229,7 +235,8 @@ def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
     response.headers['Cache-Control'] = 'no-store'
     app = load_app(db, p, app_id)
     row = _one(db, app, p, task_id)
-    return coordinated_view(db, p, app, row, _view(app, p, row))
+    result = coordinated_view(db, p, app, row, _view(app, p, row))
+    return sheet_view(db, app, p, row, result)
 
 
 @router.post('/{app_id}/tasks/{task_id}')

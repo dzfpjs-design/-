@@ -56,7 +56,7 @@ def _record(db, row):
 def require_flight(db, app, row):
     record = _record(db, row)
     if not record or record.stages.get(row.current_step_id) != 'dispatch':
-        raise HTTPException(409, '请在协同核查的调度步骤操作模拟无人机。')
+        raise HTTPException(409, '请在调度步骤办理无人机任务。')
 
 
 _LABELS = {'camera': '摄像头', 'sensor': '环境传感器', 'satellite': '遥感影像', 'field': '现场'}
@@ -93,9 +93,10 @@ def _summary(row, record, flight):
     information = describe(values) or '尚未提交观测'
     inventory = f'{information}。已提交 {files} 张附件。'
     if flight:
-        inventory += '无人机为模拟任务，未计入观测。'
-    advice = f'演练建议 · {status}。{reason}'
-    suggestion = {'collect': inventory, 'assess': advice + ' 依据为已提交的演练记录，' + information + '。'}.get(stage)
+        # Legacy flight records contain no verified imagery.
+        inventory += '无有效无人机影像，未计入观测。'
+    advice = f'建议 · {status}。{reason}'
+    suggestion = {'collect': inventory, 'assess': advice + ' ' + information + '。'}.get(stage)
     return dict(stage=stage, inventory=inventory, advice=advice if stage in ('assess', 'decide', 'archived') else None,
                 suggestion=suggestion, flight=flight)
 
@@ -130,9 +131,10 @@ def classify(db, p, app, row, body):
     if allowed and not findings:
         raise HTTPException(422, '请选择核查结果，信息不足时请选择无法核实。')
     if stage == 'dispatch':
-        from .industry_flight import flight_summary
+        from .industry_flight import flight_summary, require_aircraft_settled
+        require_aircraft_settled(db, p, app, row)
         flight = flight_summary(db, p, app, row)
         if flight and flight['status'] != 'ended':
-            raise HTTPException(409, '请先完成或取消本次飞行模拟。')
+            raise HTTPException(409, '飞行任务尚未结束，请先核对任务状态。')
     record.draft = {}
     return {'findings': dict(findings)} if findings else {}

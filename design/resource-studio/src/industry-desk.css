@@ -22,7 +22,7 @@
 .ia-filters button{border:1px solid transparent;background:#f3f6fa;color:#475e79}
 .ia-filters button[aria-pressed=true]{background:#e7f0ff;color:#114da8;border-color:#8cb3f0;font-weight:600}
 .ia-desk .ia-list select{width:min(310px,100%)}
-.ia-empty{text-align:center;padding:60px 12px 80px;color:#5b7087}
+.ia-empty{text-align:center;padding:24px 12px 20px;color:#5b7087}
 .ia-empty h3{color:#203753}
 .ia-desk .ia-rows{margin-top:16px;border-top:1px solid #e0e9f2}
 .ia-desk .ia-row{border:0;border-radius:0;border-bottom:1px solid #e0e9f2;display:grid;width:100%;grid-template-columns:1fr 1fr 138px 12px;gap:18px;padding:17px 10px;align-items:center;text-align:left;color:#17304e}
@@ -128,4 +128,24 @@
 .ia-references .ia-reference-preview label{display:flex;align-items:center;flex-wrap:wrap;gap:4px}
 .ia-references .ia-reference-preview input{width:auto;padding:4px;min-height:32px}
 .ia-desk .ia-references [role=alert] button{margin:7px 0 0}
-.ia-desk .ia-title:focus:not(:focus-visible){outline:none}
+.ia-desk .ia-title h1[tabindex="-1"]:focus{outline:none;scroll-margin-block-start:16px}
+.ia-title h1{display:flex;align-items:center;gap:10px}
+.ia-title h1:before{content:"";width:7px;height:23px;background:#118369;border-radius:4px;flex-shrink:0}
+.ia-account{position:relative;color:#294766}
+.ia-account summary{cursor:pointer;padding:7px 3px}
+.ia-account button{position:absolute;z-index:5;right:0;top:100%;white-space:nowrap;box-shadow:0 8px 18px #173b6519}
+.ia-grid>*{min-width:0}
+.ia-flight fieldset{border:0;min-width:0;padding:0;margin:10px 0 0}
+.ia-new .ia-flags{display:flex;flex-wrap:wrap;align-items:center;gap:12px 26px}
+@media(min-width:640px){
+  .ia-new fieldset{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}
+  .ia-new fieldset>:not(.ia-subject){grid-column:1/-1}
+  .ia-new h2{margin-bottom:9px}
+  .ia-new textarea{min-height:62px;height:70px}
+}
+@media(max-height:760px){
+  .ia-desk:not(.ia-detail){padding-top:12px;padding-bottom:12px}
+  .ia-title{margin-bottom:12px}
+  .ia-desk .ia-new{padding:14px 18px}
+  .ia-desk .ia-new fieldset{row-gap:9px}
+}

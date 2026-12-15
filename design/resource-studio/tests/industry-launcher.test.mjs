@@ -90,8 +90,13 @@ test('only current reviews are offered, initial business is selected and only it
   assert.equal(h.all('.industry-binding').length,3);
   assert.equal(h.all('select option').some(opt=>opt.value==='read'),false);
   await h.click(h.get('.industry-choice summary'));
-  assert.match(h.get('details[open]').textContent,/多模感知智能体 · 观测核对人员代填/);
+  assert.match(h.get('details[open]').textContent,/观测核对人员 · 多模感知智能体/);
   assert.match(h.get('details[open]').textContent,/步骤产出0/);
+  assert.match(h.get('details[open]').textContent,/业务成果.*异常核查结论/);
+  assert.equal(h.get('dialog h2').textContent,'业务应用');
+  assert.equal(h.get('.industry-bottom button').textContent,'生成业务应用');
+  assert.match(h.get('.industry-bottom label').textContent,/已确认岗位分配/);
+  assert.doesNotMatch(h.container.textContent,/测试|演练|模拟|代填|试办|联调/);
   await h.click(h.all('.industry-choice input')[1]);
   assert.equal(h.all('.industry-binding').length,4);
   await h.click(h.all('.industry-choice input')[1]);
@@ -173,4 +178,81 @@ test('stopping the wait keeps the form and retry key and ignores the late first 
   assert.deepEqual(h.requests[1],h.requests[0]);
   await act(async()=>late());
   assert.deepEqual(h.entries,['recovered']);
+});
+
+test('on a narrow screen select 15 reviewed businesses, assign all then adjust one, and retain changes on resize',async t=>{
+  const prior=window.matchMedia;
+  let resize;
+  const media={matches:true,addEventListener(event,fn){if(event==='change')resize=fn;},
+    removeEventListener(event,fn){if(event==='change'&&fn===resize)resize=null;}};
+  window.matchMedia=()=>media;
+  t.after(()=>{window.matchMedia=prior;});
+  const w=draft();
+  for(let n=1;n<=13;n++){
+    const name='业务'+n, key='business-'+n;
+    const flow=structuredClone(w.flows['巡查']);
+    delete flow.candidateContentReview;
+    flow.candidateKey=key;
+    flow.candidateBasisHash='basis-'+key;
+    flow.steps[0].role='办理岗'+n;
+    w.businesses.push(name);
+    w.flows[name]=flow;
+    flow.candidateContentReview={business:name,signature:JSON.stringify({
+      business:name,flow:JSON.parse(flowSignature(w,flow)),candidateKey:key,candidateBasisHash:flow.candidateBasisHash
+    })};
+  }
+  const h=await mount(t,{workspace:w});
+  const [business,staff]=h.all('.industry-plan section');
+  const [choose,assign]=h.all('[aria-label="配置内容"] button');
+  assert.equal(business.hidden,false);
+  assert.equal(staff.hidden,true);
+  const selectAll=business.querySelector('button');
+  await h.click(selectAll);
+  assert.equal(h.all('.industry-choice input:checked').length,15);
+  assert.match(choose.textContent,/15/);
+  await h.click(selectAll);
+  assert.equal(h.all('.industry-choice input:checked').length,0);
+  await h.click(selectAll);
+  await h.click(assign);
+  assert.equal(business.hidden,true);
+  assert.equal(staff.hidden,false);
+  assert.equal(h.all('.industry-binding select').length,17);
+  await h.click(h.get('.industry-bottom input'));
+  const bulk=h.get('select[aria-label="统一分配所选业务的岗位"]');
+  await h.field(bulk,'two');
+  assert.equal(h.get('.industry-bottom input').checked,false);
+  assert.ok(h.all('.industry-binding select').every(el=>el.value==='two'));
+  await h.field(h.get('select[aria-label="办理岗13"]'),'one');
+  await h.click(choose);
+  assert.equal(h.all('.industry-choice input:checked').length,15);
+  await act(async()=>{media.matches=false;resize();});
+  assert.equal(business.hidden,false);
+  assert.equal(staff.hidden,false);
+  assert.equal(h.get('select[aria-label="办理岗13"]').value,'one');
+  await h.click(h.get('.industry-bottom input'));
+  await h.click(h.get('.industry-bottom .industry-primary'));
+  assert.equal(h.requests[0].keys.length,15);
+  assert.equal(h.requests[0].bindings['办理岗13'],'one');
+  assert.equal(Object.values(h.requests[0].bindings).filter(v=>v==='two').length,16);
+  assert.deepEqual(h.entries,['new']);
+});
+
+test('technical logins never appear in individual or shared selectors, but assignments submit original account IDs',async t=>{
+  const names=['ga_ui_admin_2026_1201','ga_ui_operator_2026_1202'];
+  const h=await mount(t,{members:()=>members.map((m,i)=>({...m,name:names[i]||m.name}))});
+  const controls=h.all('.industry-plan select');
+  assert.equal(controls.length,4);
+  for(const select of controls){
+    for(const name of names)assert.equal(select.textContent.includes(name),false);
+    const self=select.querySelector('option[value="one"]');
+    const operator=select.querySelector('option[value="two"]');
+    assert.match(self.textContent,/本人/);
+    assert.notEqual(self.textContent,operator.textContent);
+    assert.ok(operator.textContent.trim());
+  }
+  await h.field(h.get('select[aria-label="值班岗"]'),'two');
+  await h.click(h.get('.industry-bottom input'));
+  await h.click(h.get('.industry-bottom .industry-primary'));
+  assert.equal(h.requests[0].bindings['值班岗'],'two');
+  assert.equal(h.requests[0].bindings['观测核对人员'],'one');
 });

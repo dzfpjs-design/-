@@ -66,8 +66,8 @@ export default function DraftContentReview({onIndustry,account, business, flow, 
   {canManage&&<Btn disabled={busy||!current||!basisCurrent} onClick={()=>act(confirmed?'clear':'confirm')}>{busy?'正在保存…':confirmed?'取消确认':'确认草案内容'}</Btn>}
   {!basisCurrent&&materialStatusRead!=='loading'&&<p role="status">关联资料已变化，请刷新资料后重新核对。</p>}
   {trialEnabled&&matches&&canManage&&prepareDraft&&<>
-    <Btn primary disabled={busy||!confirmed} onClick={()=>setTrialScope(scope)}>试办流程</Btn>
-    {onIndustry&&confirmed&&account.role==='admin'&&<Btn disabled={busy} onClick={()=>onIndustry(business)}>生成测试应用</Btn>}
+    <Btn primary disabled={busy||!confirmed} onClick={()=>setTrialScope(scope)}>预览流程</Btn>
+    {onIndustry&&confirmed&&account.role==='admin'&&<Btn disabled={busy} onClick={()=>onIndustry(business)}>生成业务应用</Btn>}
     {trialScope===scope&&<ScenarioTrial key={business+':'+saved.confirmedAt} {...{account,flow,business,prepareDraft,request}} sourceValid={stillCurrent} onClose={()=>setTrialScope(null)}/>}
   </>}
   <small>正式生成或启用仍需核对资料依据。</small>

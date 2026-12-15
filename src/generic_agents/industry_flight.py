@@ -1,11 +1,11 @@
-"""Explicit trial exercises. No SDK, equipment ledger, jobs or flight evidence.
+"""Separated legacy exercises and trusted aircraft service bindings.
 
 Use the existing simulator's static dock profile only. Its mutable SQLite
 ledger cannot participate in the task's PostgreSQL transaction or enforce
 trial roles. Here the task, exercise, receipt and audit commit together.
 """
 from math import ceil
-from typing import Literal
+from typing import Literal, Protocol
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Response
@@ -19,7 +19,7 @@ from .device_simulator_v175 import _profiles
 from .industry_preview import load_app
 from .industry_task_models import IndustryTaskRequest
 from .industry_tasks import DB, P, _current, _one, _stamp
-from .models import Base, Row, Scoped, now
+from .models import Audit, Base, Row, Scoped, now
 from .services import audit
 
 router = APIRouter(prefix='/api/industry-apps')
@@ -138,6 +138,8 @@ def exercise(app_id: str, task_id: str, body: FlightCommand, p: P, db: DB, respo
     if body.version != row.version or body.step_id != step['id'] or flight and flight.step_id != step['id']:
         raise HTTPException(409, '任务进度已更新，请刷新后重试。')
     require_flight(db, app, row)
+    if not flight and (_provider(app, p) is not None or _last_aircraft_intent(db, row)):
+        raise HTTPException(409, '当前任务已绑定设备服务。')
     if (body.action == 'plan') != (body.scenario is not None):
         raise HTTPException(422, '请仅在创建计划时选择演练情形。')
     if body.action == 'plan':
@@ -161,5 +163,207 @@ def exercise(app_id: str, task_id: str, body: FlightCommand, p: P, db: DB, respo
           dict(app_id=app['id'], request_id=request_id, step_id=step['id'], version=row.version,
                simulated=True, scenario=flight.scenario, status=flight.status))
     result = dict(version=row.version, flight=_summary(flight))
+    db.commit()
+    return result
+
+
+# Installed only by trusted server startup code. No web registration, dynamic
+# module loading or fallback to the exercise table. Bind each release explicitly.
+AircraftAction = Literal['plan', 'start', 'return', 'finish']
+
+
+class AircraftCommand(Contract):
+    request_id: UUID
+    version: int = Field(strict=True, ge=1, le=2147483647)
+    step_id: str = Field(min_length=1, max_length=256, pattern=r'^[^\x00]*$')
+    action: AircraftAction
+
+
+class AircraftScope(Contract, frozen=True):
+    workspace_id: str
+    app_id: str
+    release_id: str
+    task_id: str
+    step_id: str
+    user_id: str
+
+
+class AircraftPlan(Contract):
+    distance_m: float = Field(strict=True, ge=0, allow_inf_nan=False)
+    duration_seconds: float = Field(strict=True, gt=0, allow_inf_nan=False)
+    observation_seconds: float = Field(strict=True, ge=0, allow_inf_nan=False)
+
+
+class AircraftReading(Contract):
+    """Provider asserts the source and binding, never a browser-supplied claim."""
+    source: Literal['equipment']
+    scope: AircraftScope
+    device_id: str = Field(min_length=1, max_length=256)
+    last_request_id: UUID | None = None
+    device_name: str = Field(min_length=1, max_length=128)
+    status: str = Field(min_length=1, max_length=64)
+    message: str = Field(min_length=1, max_length=500)
+    plan: AircraftPlan | None
+    actions: list[AircraftAction] = Field(max_length=4)
+    observation: str | None = Field(default=None, max_length=2000)
+
+
+class AircraftProvider(Protocol):
+    """Trusted local repository, never an inline controller or network client.
+
+    read must return a fresh, scoped persisted projection or None if offline.
+    record_intent must atomically check eligibility and persist the request
+    in this transaction. Neither method may commit, start a flight, dispatch
+    jobs or contact devices. A separate authorized service owns execution and
+    authenticates device reports. Return the durable last_request_id in every
+    later snapshot. Only a confirmed terminal state is 'ended'.
+    """
+    key: str
+
+    def read(self, db, scope: AircraftScope) -> AircraftReading | None: ...
+
+    def record_intent(self, db, scope: AircraftScope, action: AircraftAction, request_id: str) -> None: ...
+
+
+_PROVIDERS: dict[tuple[str, str, str], AircraftProvider] = {}
+_AIRCRAFT_ACTIONS = tuple('industry.aircraft.' + key for key in ('plan', 'start', 'return', 'finish'))
+_UNAVAILABLE = '设备服务暂不可用，请稍后刷新任务。'
+
+
+def register_aircraft_provider(workspace_id, app_id, release_id, provider: AircraftProvider):
+    binding = (workspace_id, app_id, release_id)
+    if (not all(isinstance(x, str) and x.strip() for x in (*binding, getattr(provider, 'key', None)))
+            or not callable(getattr(provider, 'read', None))
+            or not callable(getattr(provider, 'record_intent', None)) or binding in _PROVIDERS):
+        raise ValueError('请检查设备服务及其应用版本绑定。')
+    _PROVIDERS[binding] = provider
+
+
+def _provider(app, p):
+    return _PROVIDERS.get((p.workspace_id, app['id'], app['release_id']))
+
+
+def _last_aircraft_intent(db, row):
+    # Pin the device and integration after a restart without treating an audit
+    # event as telemetry. Task IDs are globally unique; scope by release too.
+    return db.scalar(select(Audit).where(
+        Audit.workspace_id == row.workspace_id, Audit.object_id == row.id,
+        Audit.action.in_(_AIRCRAFT_ACTIONS), Audit.data['app_id'].astext == row.app_id,
+        Audit.data['release_id'].astext == row.release_id).order_by(Audit.created_at.desc()).limit(1))
+
+
+def _binding(provider, state):
+    return digest([provider.key, state.device_id])
+
+
+def _read_aircraft(db, provider, scope, previous):
+    if provider is None:
+        return None
+    try:
+        raw = provider.read(db, scope)
+        if raw is None:
+            return None
+        state = AircraftReading.model_validate(raw)
+        if (state.scope != scope or len(set(state.actions)) != len(state.actions)
+                or state.status.casefold() in {'offline', 'stale', 'unknown', 'disconnected', 'unavailable'}
+                or (previous and (previous.data['binding'] != _binding(provider, state)
+                                  or previous.data['request_id'] != str(state.last_request_id)))
+                or (state.plan and state.plan.observation_seconds > state.plan.duration_seconds)
+                or ('start' in state.actions and not state.plan)
+                or (state.status == 'ended' and state.actions)):
+            return None
+        return state
+    except Exception:
+        # Never expose a provider error, cached flight state or credentials.
+        return None
+
+
+def _scope_for(row, p):
+    return AircraftScope(workspace_id=row.workspace_id, app_id=row.app_id, release_id=row.release_id,
+                         task_id=row.id, step_id=row.current_step_id, user_id=p.user_id)
+
+
+def require_aircraft_settled(db, p, app, row):
+    previous = _last_aircraft_intent(db, row)
+    if previous:
+        state = _read_aircraft(db, _provider(app, p), _scope_for(row, p), previous)
+        if not state or state.status != 'ended':
+            raise HTTPException(409, '尚未确认飞行任务结束，请先核实设备状态。')
+
+
+def _authorized_aircraft(db, p, app, row):
+    from .industry_coordination import require_flight
+
+    if row.status != 'in_progress':
+        raise HTTPException(409, '请在调度步骤签收后办理。')
+    if row.accepted_by != p.user_id or _current(app, row)[2]['user_id'] != p.user_id:
+        raise HTTPException(403, '请由当前步骤的签收人操作。')
+    try:
+        require_flight(db, app, row)
+    except HTTPException as error:
+        raise HTTPException(error.status_code, '仅可在协同核查的调度步骤办理。') from None
+    scope = _scope_for(row, p)
+    provider = _provider(app, p)
+    if provider is None or _find(db, p, app, row):
+        return None, scope, None
+    previous = _last_aircraft_intent(db, row)
+    state = _read_aircraft(db, provider, scope, previous)
+    return provider, scope, state
+
+
+def _aircraft_view(state, version):
+    if state is None:
+        return dict(available=False, actions=[])
+    return dict(available=True, version=version,
+                **state.model_dump(mode='json', exclude={'source', 'device_id', 'scope', 'last_request_id'}))
+
+
+@router.get('/{app_id}/tasks/{task_id}/aircraft')
+def aircraft_status(app_id: str, task_id: str, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    app = load_app(db, p, app_id)
+    row = _one(db, app, p, task_id)
+    _, _, state = _authorized_aircraft(db, p, app, row)
+    return _aircraft_view(state, row.version)
+
+
+@router.post('/{app_id}/tasks/{task_id}/aircraft')
+def aircraft_intent(app_id: str, task_id: str, body: AircraftCommand, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    app = load_app(db, p, app_id, for_write=True)
+    row = _one(db, app, p, task_id, lock=True)
+    provider, scope, state = _authorized_aircraft(db, p, app, row)
+    request_id = str(body.request_id)
+    signature = digest({'aircraft_task': row.id, 'body': body.model_dump(mode='json')})
+    receipt = db.scalar(select(IndustryTaskRequest).where(
+        IndustryTaskRequest.workspace_id == p.workspace_id,
+        IndustryTaskRequest.app_id == app['id'], IndustryTaskRequest.request_id == request_id))
+    if receipt:
+        if receipt.actor_id != p.user_id or receipt.task_id != row.id or receipt.request_hash != signature:
+            raise HTTPException(409, '此请求已用于其他操作，请刷新任务。')
+        if not state:
+            raise HTTPException(503, '请求已保存，当前无法读取设备状态，请稍后刷新。')
+        return _aircraft_view(state, row.version)
+    if (body.version, body.step_id) != (row.version, row.current_step_id):
+        raise HTTPException(409, '任务进度已更新，请刷新后重试。')
+    if not state:
+        raise HTTPException(503, _UNAVAILABLE)
+    if body.action not in state.actions:
+        raise HTTPException(409, '设备状态已变化，请刷新后选择可用操作。')
+    try:
+        provider.record_intent(db, scope, body.action, request_id)
+        db.flush()
+    except Exception:
+        raise HTTPException(503, _UNAVAILABLE) from None
+    updated = _read_aircraft(db, provider, scope, None)
+    if not updated or updated.device_id != state.device_id or updated.last_request_id != body.request_id:
+        raise HTTPException(503, _UNAVAILABLE)
+    row.version += 1
+    db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app['id'], task_id=row.id,
+                               actor_id=p.user_id, request_id=request_id, request_hash=signature))
+    audit(db, p, 'industry.aircraft.' + body.action, row.id,
+          dict(app_id=row.app_id, release_id=row.release_id, step_id=row.current_step_id, version=row.version,
+               request_id=request_id, binding=_binding(provider, updated)))
+    result = _aircraft_view(updated, row.version)
     db.commit()
     return result

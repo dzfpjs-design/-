@@ -15,7 +15,10 @@ const displayTime = value => value && Number.isFinite(Date.parse(value)) ?
 
 function Preview({entry,path,requestFile}){
   const [frame,setFrame]=useState(null),[error,setError]=useState(''),[attempt,retry]=useState(0);
-  const [day,setDay]=useState(()=>dayString(new Date(Date.now()-2*86400000))),[expanded,expand]=useState(false);
+  const [recent]=useState(()=>dayString(new Date(Date.now()-2*86400000)));
+  const [day,setDay]=useState(recent),[expanded,expand]=useState(false);
+  const [archive,setArchive]=useState(false),allowArchive=useRef(true);
+  const chooseDay=value=>{allowArchive.current=false;setArchive(false);setDay(value);};
   const satellite=entry.kind==='satellite';
   useEffect(()=>{
     let objectURL;
@@ -33,16 +36,26 @@ function Preview({entry,path,requestFile}){
         objectURL=URL.createObjectURL(file);
         setFrame({url:objectURL,warning:quality(get('X-Reference-Quality')),retrieved:displayTime(get('X-Reference-Retrieved-At')),
           modified:displayTime(get('X-Source-Last-Modified')),actual:get('X-Image-Date-UTC'),requested:get('X-Requested-Date-UTC')});
-      }catch(e){if(!controller.signal.aborted)setError(e.message||'暂时无法读取画面。');}
+      }catch(e){
+        if(controller.signal.aborted)return;
+        // Only recover from an upstream image failure on initial open. Never
+        // change a chosen date or substitute another source on access errors.
+        if(satellite&&allowArchive.current&&e.status===502&&day!==lastQuarter()){
+          allowArchive.current=false;setArchive(true);setDay(lastQuarter());return;
+        }
+        setError(e.message||'暂时无法读取画面。');
+      }
     };
     load();
     return ()=>{controller.abort();if(objectURL)URL.revokeObjectURL(objectURL);};
   },[entry.source_id,entry.version,satellite,path,requestFile,day,attempt]);
   return <div className="ia-reference-preview">
     {satellite&&<label>漳州区域 · 影像日期（UTC）<input type="date" value={day}
-      max={new Date().toISOString().slice(0,10)} min="2000-01-01" onChange={e=>{setFrame(null);setDay(e.target.value);}}/></label>}
+      max={new Date().toISOString().slice(0,10)} min="2000-01-01" onChange={e=>chooseDay(e.target.value)}/></label>}
+    {archive&&<div className="ia-bar"><strong>历史影像 · {day}</strong>
+      <button onClick={()=>chooseDay(recent)}>重试近期影像</button></div>}
     {error?<div role="alert">{error}
-      {satellite&&<><small>可更换日期再试。</small>{day!==lastQuarter()&&<button onClick={()=>setDay(lastQuarter())}>查看上季末影像 · {lastQuarter()}</button>}</>}
+      {satellite&&<><small>可更换日期再试。</small>{day!==lastQuarter()&&<button onClick={()=>chooseDay(lastQuarter())}>查看上季末影像 · {lastQuarter()}</button>}</>}
     </div>:!frame?<p role="status">正在读取画面…</p>:<>
       <button className={'ia-frame'+(expanded?' is-large':'')} onClick={()=>expand(!expanded)}
         aria-label={expanded?'缩小画面':'放大画面'} aria-pressed={expanded}>
@@ -62,6 +75,8 @@ function Sources({app,account,requestJSON,requestFile,onClose}){
   const [rows,setRows]=useState(null),[error,setError]=useState(''),[reload,refresh]=useState(0);
   const [opened,show]=useState([]),[busy,setBusy]=useState(false),[notice,say]=useState('');
   const admin=account.role==='admin';
+  const [manage,setManage]=useState(false);
+  const visible=rows?.filter(row=>manage||row.bound);
   useEffect(()=>{
     const dialog=modal.current;dialog.showModal();return ()=>dialog.close();
   },[]);
@@ -94,13 +109,14 @@ function Sources({app,account,requestJSON,requestFile,onClose}){
     finally{setBusy(false);}
   }
   return <dialog className="ia-references" ref={modal} aria-label="公开画面" onCancel={e=>{e.preventDefault();onClose();}}>
-    <div className="ia-bar"><h2>公开画面</h2><button onClick={onClose}>关闭</button></div>
-    <small>仅供试用，不计入任务证据和研判。</small>
+    <div className="ia-bar"><h2>公开画面</h2><div className="ia-actions">
+      {admin&&<button disabled={busy} onClick={()=>setManage(!manage)}>{manage?'完成':'管理来源'}</button>}
+      <button onClick={onClose}>关闭</button></div></div>
     {notice&&<p role="status">{notice}</p>}
     {error&&<div role="alert">{error}<button onClick={()=>refresh(n=>n+1)}>重新核对</button></div>}
     {!rows&&!error&&<p role="status">正在读取来源…</p>}
-    {rows&&!rows.length&&<p>此应用尚未启用可查看的公开来源。</p>}
-    <div className="ia-reference-grid">{rows?.map(row=>{
+    {visible&&!visible.length&&<p>暂无可查看的画面</p>}
+    <div className="ia-reference-grid">{visible?.map(row=>{
       const open=opened.includes(row.source_id);
       return <article key={row.provider_id} className="ia-card">
         <h3>{row.name}</h3>
@@ -109,7 +125,7 @@ function Sources({app,account,requestJSON,requestFile,onClose}){
           {row.bound&&row.available&&<button className="ia-primary" disabled={busy} onClick={()=>{say('');show(open?
             opened.filter(id=>id!==row.source_id):[...opened,row.source_id]);}}>{open?'收起画面':'查看画面'}</button>}
           {row.bound&&!row.available&&<small>来源已失效</small>}
-          {admin&&<button disabled={busy} onClick={()=>change(row)}>{!row.source_id?'登记并发布只读来源':row.bound?'停用':'在此应用启用'}</button>}
+          {admin&&manage&&<button disabled={busy} onClick={()=>change(row)}>{!row.source_id?'添加来源':row.bound?'停用':'在此应用启用'}</button>}
         </div>
         {open&&row.bound&&row.available&&<Preview entry={row} {...{path,requestFile}}/>}
       </article>;

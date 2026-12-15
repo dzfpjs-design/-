@@ -31,7 +31,7 @@ test('a material refresh keeps the open trial, its unsaved input and selection',
   const render=async status=>act(async()=>root.render(React.createElement(Review,{account:{user_id:'u',workspace_id:'w',role:'admin'},
      business:'核验',workspace,flow,Btn,canonicalMaterials:[material],materialStatusRead:status,canManage:true,request,prepareDraft:async()=>2})));
   await render('ready');
-  await act(async()=>[...document.querySelectorAll('button')].find(b=>b.textContent==='试办流程').click());
+  await act(async()=>[...document.querySelectorAll('button')].find(b=>b.textContent==='预览流程').click());
   const area=document.querySelector('dialog textarea');
   assert.ok(area);
   await act(async()=>{
