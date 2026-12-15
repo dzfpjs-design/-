@@ -241,6 +241,9 @@ def _reading(db, p, grant, obs):
     processing_anchor(db, p, obs)
     verdict, result = _evaluate(grant.data, report['attributes'])
     source = grant.data['source']
+    if source == 'camera' and grant.data['metric'] == 'smoke_probability' and verdict == 'clear':
+        # A detector below its alert threshold is not evidence of absence.
+        verdict, result = 'unknown', result + '，未达告警线'
     return dict(source=source, verdict=verdict, summary=f'{_KINDS[source]}：{result}',
                 metric=grant.data['metric'], entity_id=obs.entity_id, subject=grant.data['subject'],
                 signal_id=obs.id, observation_id=obs.id, observed_at=obs.observed_at.isoformat(),

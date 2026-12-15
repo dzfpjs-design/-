@@ -552,3 +552,46 @@ test('alarm origin uses the business clock and keeps the original review separat
   assert.match(record.textContent,/待复核。.*建议复查位置。/s);
   assert.match(record.textContent,/档案内冲突 0 处/);
 });
+
+test('dispatcher can refresh the supplementary view without losing a draft or sending an aircraft command',async t=>{
+  const row={...accepted,current_step_id:'visit',coordination:{stage:'dispatch',flight:null}};
+  let reads=0,actions=0;
+  const h=await mount(t,(url,method)=>{
+    if(url===path&&method==='GET')return row;
+    if(url===path+'/aircraft'){
+      if(method!=='GET'){actions++;throw Error();}
+      return {available:false,actions:[],version:row.version,supplement:++reads===1?
+        {title:'优先核对摄像头，安排人员到场',choice:'camera',camera:'林班西侧摄像头',
+         reason:'同一地块近 3 分钟有摄像头报告异常。',
+         evidence:[{name:'林班西侧摄像头',at:'2026-12-15T03:08:00Z',text:'摄像头：烟雾分值 0.85'}]}:
+        {title:'优先安排人员现场核查',choice:'field',reason:'暂无其他摄像头佐证。',evidence:[]}};
+    }
+  });
+  const card=()=>h.find('.ia-coordination').textContent;
+  assert.match(card(),/林班西侧摄像头/);
+  assert.match(card(),/0\.85/);
+  assert.match(card(),/11:08/);
+  assert.equal(h.button('确认起飞'),undefined);
+  await h.change('textarea','现场核查正在安排');
+  await h.click('重新核对');
+  assert.match(card(),/优先安排人员/);
+  assert.doesNotMatch(card(),/林班西侧摄像头/);
+  assert.equal(h.find('textarea').value,'现场核查正在安排');
+  assert.equal(actions,0);
+});
+
+test('returning to dispatch drops stale evidence and rejects an older step version',async t=>{
+  const row={...accepted,current_step_id:'visit',coordination:{stage:'dispatch',flight:null}};
+  let reads=0;
+  const h=await mount(t,url=>{
+    if(url===path)return row;
+    if(url===path+'/aircraft')return {available:false,actions:[],version:row.version-(reads++),
+      supplement:{choice:'camera',title:'核对摄像头',reason:'请核实机位',evidence:[]}};
+  });
+  const card=()=>h.find('.ia-coordination').textContent;
+  assert.match(card(),/核对摄像头/);
+  await act(async()=>{window.dispatchEvent(new window.Event('focus'));});
+  assert.match(card(),/无法核对观测和设备/);
+  assert.doesNotMatch(card(),/核对摄像头/);
+  assert.equal(reads,2);
+});

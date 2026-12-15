@@ -282,8 +282,8 @@ def _managed_source_failure_diagnostic(db, p, acquisition, exchange, failure):
 
 def dispatch_acquisition(db, p, acquisition_id):
     acq = scoped(db, Acquisition, acquisition_id, p)
-    if acq.status in {"unknown", "dispatching", "awaiting_observation", "succeeded", "cancelled"}:
-        return  # No replay after uncertain external side effects.
+    if acq.status in {"unknown", "dispatching", "awaiting_observation", "succeeded", "cancelled", "rejected"}:
+        return  # Never replay an uncertain action or a settled request, including after fallback.
     if acq.status != "authorized":
         raise ValueError("补采请求尚未授权")
     from .goal_conflict_observation_service_v259 import lock_requester

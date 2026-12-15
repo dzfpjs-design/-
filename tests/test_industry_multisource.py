@@ -72,7 +72,7 @@ def check_pair(client, score, level, field, expected):
     sign('dispatch','安排现场核查。')
     assert tick()
     record = get()['history'][-1]
-    assert record['findings'] == {'camera': 'alarm' if camera_alarm else 'clear',
+    assert record['findings'] == {'camera': 'alarm' if camera_alarm else 'unknown',
                                   'sensor': 'alarm' if level >= 50 else 'clear'}
     with Session(engine()) as db:
         work = db.scalar(select(IndustryWork).where(IndustryWork.task_id == row['id'],

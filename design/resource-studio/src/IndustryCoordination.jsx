@@ -35,6 +35,19 @@ export function readyToSubmit(coord,draft){
 
 const operations={plan:'规划航线',start:'确认起飞',return:'返航',finish:'结束任务'};
 
+function Supplement({advice}){
+  if(!advice)return null;
+  return <section className="ia-supplement" aria-label="补充核查建议">
+    <strong>{advice.title}</strong><p>{advice.reason}</p>
+    {advice.evidence.map((item,i)=><div key={i}>
+      <span>{item.name&&<b>{item.name}　</b>}{item.text}</span>
+      <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString('zh-CN',{
+        timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false
+      })}</time>
+    </div>)}
+  </section>;
+}
+
 function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
   const [reading,show]=useState(null),[failed,fail]=useState(false),[attempt,retry]=useState(0);
   useEffect(()=>{
@@ -43,17 +56,32 @@ function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
     requestJSON(base+'/aircraft',{cache:'no-store'}).then(data=>{
       if(!active)return;
       if(!data||typeof data.available!=='boolean'||!Array.isArray(data.actions)||
-        (data.available&&data.version!==task.version))throw Error();
+        ((data.available||data.supplement)&&data.version!==task.version))throw Error();
       show(data);
-      if(data.available)hold(data.status!=='ended'&&!!data.plan);
+      if(data.supplement?.choice==='pending')hold(true);
+      else if(data.available)hold(data.status!=='ended'&&!!data.plan);
     }).catch(()=>{if(active)fail(true);});
     return ()=>{active=false;};
   },[base,task.version,attempt,hold]);
-  if(failed)return <div className="ia-flight">无法读取无人机状态　<button disabled={locked} onClick={()=>retry(x=>x+1)}>重试</button></div>;
-  if(!reading)return <small role="status">正在查询可用无人机…</small>;
-  if(!reading.available)return <small>暂无可用无人机</small>;
+  useEffect(()=>{
+    if(!reading?.supplement)return;
+    const refresh=()=>{show(null);retry(x=>x+1);};
+    const timer=setTimeout(refresh,1000*Math.min(30,Math.max(1,reading.refresh_seconds||30)));
+    window.addEventListener('focus',refresh);
+    return ()=>{
+      clearTimeout(timer);
+      window.removeEventListener('focus',refresh);
+    };
+  },[reading]);
+  if(failed)return <div className="ia-flight">无法核对观测和设备　<button disabled={locked} onClick={()=>retry(x=>x+1)}>重试</button></div>;
+  if(!reading)return <small role="status">正在核对观测和设备…</small>;
+  if(!reading.available)return reading.supplement?<div>
+    <Supplement advice={reading.supplement}/>
+    <button type="button" disabled={locked} onClick={()=>retry(x=>x+1)}>重新核对</button>
+  </div>:<small>暂无可用无人机</small>;
   const {device_name,message,plan,actions,observation}=reading;
   return <div className="ia-flight">
+    <Supplement advice={reading.supplement}/>
     <b>{device_name}</b>
     <p>{message}</p>
     {plan&&<small>距现场 {plan.distance_m} 米 · 观察 {plan.observation_seconds} 秒 · 预计往返 {plan.duration_seconds} 秒</small>}
@@ -77,7 +105,7 @@ export function Coordination({task,locked,dirty,run,patch,draft,base,requestJSON
     else patch({note:draft.note+'\n'+c.suggestion});
   };
   return <aside className="ia-card ia-coordination">
-    <div className="ia-bar"><h3>{scheduling?'人员与无人机协同':c.advice?'综合研判':'多源核查'}</h3></div>
+    <div className="ia-bar"><h3>{scheduling?'核查安排':c.advice?'综合研判':'多源核查'}</h3></div>
     {!scheduling&&<p>{c.inventory}</p>}
     {c.advice&&<p className="ia-route">{c.advice}</p>}
     {actor&&c.suggestion&&!draft.note.includes(c.suggestion)&&<button disabled={locked||draft.note.length+c.suggestion.length+1>5000}

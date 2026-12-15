@@ -326,7 +326,14 @@ def aircraft_status(app_id: str, task_id: str, p: P, db: DB, response: Response)
     app = load_app(db, p, app_id)
     row = _one(db, app, p, task_id)
     _, _, state = _authorized_aircraft(db, p, app, row)
-    return _aircraft_view(state, row.version)
+    result = _aircraft_view(state, row.version)
+    from .industry_supplement import dispatch_advice
+    suggestion = dispatch_advice(db, p, app, row, state,
+                                 outstanding=state is None and _last_aircraft_intent(db, row) is not None)
+    if suggestion:
+        result['version'] = row.version
+        result['supplement'], result['refresh_seconds'] = suggestion
+    return result
 
 
 @router.post('/{app_id}/tasks/{task_id}/aircraft')

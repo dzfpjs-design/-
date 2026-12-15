@@ -11,11 +11,17 @@ from tests.test_native_goals import setup,define,drain
 from tests.test_instance_workspace import complete
 
 def clock(monkeypatch,value):
-    from types import SimpleNamespace
-    from sqlalchemy import literal
+    from sqlalchemy import func, literal
     from generic_agents import native_goal_time,native_goals,data_requirements,worker
     for module in (native_goal_time,native_goals,data_requirements):monkeypatch.setattr(module,'now',lambda:value)
-    monkeypatch.setattr(worker,'func',SimpleNamespace(clock_timestamp=lambda:literal(value)))
+    class TimedFunctions:
+        def clock_timestamp(self):
+            return literal(value)
+
+        def __getattr__(self, name):
+            return getattr(func, name)
+
+    monkeypatch.setattr(worker, 'func', TimedFunctions())
 
 def scheduled(task):
     with Session(engine()) as db:return copy.deepcopy(db.get(Task,task['id']).data['native_goal_timer'])

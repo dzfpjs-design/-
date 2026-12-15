@@ -75,6 +75,10 @@ def _advice(values):
         return '待复核', '各路反馈不一致。请核对时间、位置和覆盖范围，安排再次核查。'
     if field not in ('alarm', 'clear'):
         return '待复核', '缺少明确的现场结论。请联系现场人员补充反馈。'
+    if values.get('camera') == 'unknown' and views:
+        if field == 'alarm':
+            return '待复核', '现场与其他观测已报告异常，请立即跟进处置，并补充摄像头画面。'
+        return '待复核', '摄像头未能核实，请补充同一地点、时段的画面。'
     if not views:
         return '待复核', '仅有现场结论，缺少可交叉核对的观测。请补充同一地点、时段的观测。'
     if field == 'alarm':
