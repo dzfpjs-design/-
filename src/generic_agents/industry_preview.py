@@ -155,7 +155,10 @@ def _app(instance, release, p):
           and digest(frozen) == release.configuration_hash == instance.data.get('basis_hash'))
     _need(p.role == 'admin' or any(r['user_id'] == p.user_id for r in frozen['roles'].values()),
           _MISSING, 404)
-    return {'id': instance.id, 'release_id': release.id, 'created_at': instance.created_at.astimezone(timezone.utc).isoformat(),
+    from .industry_coordination import profile
+    modes = {b['key']: plan for b in frozen['businesses'] if (plan := profile(b['steps']))}
+    return {'coordination': modes,
+            'id': instance.id, 'release_id': release.id, 'created_at': instance.created_at.astimezone(timezone.utc).isoformat(),
             **{k: frozen[k] for k in ('name', 'domain', 'roles', 'businesses', 'source')}}
 
 

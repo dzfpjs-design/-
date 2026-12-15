@@ -124,6 +124,11 @@ def _function_rows(section):
 
 
 def _suggest_actor(phrase):
+    # Named human decisions take precedence over the kinds of data reviewed.
+    # Merely extracting or listing the name of a responsible person does not.
+    if re.search(r'(?:负责人|主管人员|审批人|复核人)(?:应当|应|须|负责|进行|最终|再次|人工|予以){0,3}(?:对[^，。；]{1,18})?'
+                 r'(?:复核|核定|审核|批准|确认|审批|决定|签发|审定|把关)', phrase):
+        return _ROLE, '业务负责人'
     if re.search(r'告警|人工响应|通知值班', phrase):
         return _ROLE, '值班人员'
     if re.search(r'人员复核|现场核查|现场复核|现场调查|实地核查|安排人员', phrase):

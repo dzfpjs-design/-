@@ -44,7 +44,7 @@ export class DraftSync {
   journal(value,generation=this.generation) {const wire=this.configurationWire===null?null:configurationWire(value,this.configurationWire);return stageOwnedDraft(this.storage,this.tabStorage,this.key,{revision:this.revision,pending:true,configuration:value,draft_owner:this.owner,draft_generation:generation,...(wire!==null?{configuration_wire:wire}:{})});}
   stage(value) {
     const generation=this.generation+1,row=this.journal(value,generation);this.generation=generation;this.next={value,generation,configurationWire:row.configuration_wire??null};
-    this.onStatus({state:'saving',text:'本页人稿已保存，正在提交服务器…'});
+    this.onStatus({state:'saving',text:'正在保存草稿…'});
   }
   save(value) {this.stage(value);this.flush();
   }

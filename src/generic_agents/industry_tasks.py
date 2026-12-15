@@ -10,6 +10,7 @@ from sqlalchemy import select, tuple_
 from .contracts import Contract, digest
 from .db import session
 from .industry_preview import load_app
+from .industry_coordination import _create_coordination, classify, coordinated_view
 from .industry_task_models import IndustryTask, IndustryTaskRequest
 from .models import now
 from .security import Principal, authenticated
@@ -30,6 +31,7 @@ class NewIndustryTask(Contract):
     subject: str = Field(min_length=1, max_length=300, pattern=_TEXT)
     description: str = Field(default='', max_length=5000, pattern=_TEXT)
     urgent: bool = Field(default=False, strict=True)
+    coordinated: bool = Field(default=False, strict=True)
 
 
 class IndustryStep(Contract):
@@ -39,6 +41,7 @@ class IndustryStep(Contract):
     action: Literal['accept', 'save', 'advance']
     note: str = Field(default='', max_length=5000, pattern=_TEXT)
     condition_met: bool | None = Field(default=None, strict=True)
+    findings: dict[Literal['camera', 'sensor', 'satellite', 'field'], Literal['alarm', 'clear', 'unknown']] = Field(default_factory=dict)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=4)
 
 
@@ -102,7 +105,7 @@ def _advance(db, p, app, row, body):
     if body.action == 'accept':
         if row.status != 'pending':
             raise HTTPException(409, '当前步骤已签收，请重新读取。')
-        if body.note or body.condition_met is not None or body.attachment_ids:
+        if body.note or body.condition_met is not None or body.attachment_ids or body.findings:
             raise HTTPException(422, '请先签收，再填写结果或上传附件。')
         row.status, row.accepted_by, row.accepted_at = 'in_progress', p.user_id, now()
         return
@@ -123,6 +126,7 @@ def _advance(db, p, app, row, body):
     key = (step['id'], choice)
     if choice is not None and key not in edges:
         raise HTTPException(422, '当前步骤无需选择分支。')
+    report = classify(db, p, app, row, body)
     if body.action == 'save':
         row.note, row.condition_met, row.attachment_ids = note, choice, files
         return
@@ -137,7 +141,7 @@ def _advance(db, p, app, row, body):
     row.history = [*row.history, dict(step_id=step['id'], role=step['role'], user_id=row.accepted_by,
                                       username=actor['username'], accepted_at=_stamp(row.accepted_at),
                                       completed_at=_stamp(finished), note=note, condition_met=choice,
-                                      attachment_ids=files)]
+                                      attachment_ids=files, **report)]
     row.current_step_id = destination
     row.accepted_by = row.accepted_at = None
     row.note, row.condition_met, row.attachment_ids = '', None, []
@@ -177,6 +181,8 @@ def _write(db, p, app_id, body, task_id=None):
         row.version += 1
         action = body.action
     db.flush()
+    if task_id is None and body.coordinated:
+        _create_coordination(db, app, row)
     db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app_id, task_id=row.id,
                                actor_id=p.user_id, request_id=request_id, request_hash=signature))
     audit(db, p, 'industry.task.' + action, row.id,
@@ -222,7 +228,8 @@ def create(app_id: str, body: NewIndustryTask, p: P, db: DB, response: Response)
 def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
     response.headers['Cache-Control'] = 'no-store'
     app = load_app(db, p, app_id)
-    return _view(app, p, _one(db, app, p, task_id))
+    row = _one(db, app, p, task_id)
+    return coordinated_view(db, p, app, row, _view(app, p, row))
 
 
 @router.post('/{app_id}/tasks/{task_id}')

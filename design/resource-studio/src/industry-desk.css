@@ -101,3 +101,31 @@
  .ia-detail .ia-work .ia-actions{position:sticky;bottom:0;padding:5px 0;background:white;z-index:1}
  .ia-detail .ia-work{max-height:calc(100dvh - 267px);overflow:auto;scrollbar-width:thin}
 }
+
+.ia-desk .ia-option{color:#204a7b}
+.ia-desk .ia-option input{flex:none}
+.ia-desk .ia-coordination{margin-bottom:12px;border-top:3px solid #367ac9}
+.ia-coordination p,.ia-coordination details,.ia-references p{margin:8px 0;line-height:1.58}
+.ia-coordination .ia-flight fieldset{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.ia-flight>small{margin-top:4px}
+.ia-finding-editor>div{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0}
+.ia-finding-editor>div label{flex:1 1 124px}
+.ia-desk .ia-finding-editor button{min-height:28px;padding:2px 5px;border:0;text-decoration:underline;font-size:14px}
+.ia-desk .ia-findings{margin-top:6px;color:#135998}
+.ia-desk .ia-references{width:min(990px,96vw);padding:16px;max-height:95dvh;overflow:auto;color:#19324d;border:0;border-radius:14px}
+.ia-references::backdrop{background:#182c46a8}
+.ia-reference-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:14px;margin-top:14px}
+.ia-references .ia-actions{justify-content:flex-start;margin:11px 0}
+.ia-references .ia-frame{display:block;padding:0;border:none;margin:10px auto;cursor:zoom-in}
+.ia-references .ia-frame img{display:block;max-width:100%;max-height:29dvh;object-fit:contain}
+.ia-reference-grid:has(.is-large){grid-template-columns:1fr}
+.ia-references .ia-frame.is-large{width:100%;cursor:zoom-out}
+.ia-references .ia-frame.is-large img{width:100%;max-height:64dvh}
+.ia-references .ia-reference-preview>button:last-child{margin-top:8px}
+
+.ia-desk .ia-reference-grid .ia-card{padding:13px}
+.ia-desk .ia-references .ia-quality{color:#a65012;font-weight:600}
+.ia-references .ia-reference-preview label{display:flex;align-items:center;flex-wrap:wrap;gap:4px}
+.ia-references .ia-reference-preview input{width:auto;padding:4px;min-height:32px}
+.ia-desk .ia-references [role=alert] button{margin:7px 0 0}
+.ia-desk .ia-title:focus:not(:focus-visible){outline:none}

@@ -21,12 +21,12 @@ def _ok(reply):
     return reply.json()
 
 
-def _fixture(client, *, confirm=True, changed=False, branch=False):
+def _fixture(client, *, confirm=True, changed=False, branch=False, opening=None):
     first = p('收到异常时，组织人员核查。')
     if changed:
         first = '<w:p><w:r><w:t>收到异常时，组织人员核查。</w:t></w:r><w:r><w:noBreakHyphen/></w:r></w:p>'
-    content = doc(p('2.1 应用场景') + p('①异常复核') + first +
-                  p('分析核查材料。') + p('安排人员复核。') + '<w:p><w:txbxContent/></w:p>')
+    evidence = p(opening) if opening else first + p('分析核查材料。') + p('安排人员复核。')
+    content = doc(p('2.1 应用场景') + p('①异常复核') + evidence + '<w:p><w:txbxContent/></w:p>')
     uploaded = _ok(client.post('/api/setup/materials', files={'file': ('测试.docx', content)}))
     assert process_once(uploaded['job_id'])
     m = _ok(client.get('/api/setup/materials/' + uploaded['id']))

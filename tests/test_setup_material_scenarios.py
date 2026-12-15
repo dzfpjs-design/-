@@ -198,3 +198,24 @@ def test_grouped_docx_review_survives_reload_without_reviewing_missing_input(cli
     changed = updated.json()['configuration']
     assert 'candidateContentReview' not in changed['flows']['现场核验']
     assert changed['scenarioGroups'] == summary['groups']
+
+
+def test_named_reviewer_keeps_one_human_decision_even_with_imagery(client):
+    _, pin = upload(client, [
+        '2 软件架构', '影像比对、地块台账和核查工作台组成应用。',
+        '3 业务场景', '3.1 地块用途变化核查', '①用途变化图斑复核',
+        '接收图斑变化线索，核对地块编号和登记用途。',
+        '比对前后两期遥感影像，标记疑似变化范围。',
+        '安排人员现场核查，记录实际用途和现场情况。',
+        '负责人复核现场意见，确认是否需要补充调查。'])
+    reply = client.post(URL, json=pin)
+    assert reply.status_code == 200
+    steps = reply.json()['bundle']['candidates'][0]['steps']
+    assert len(steps) == 4
+    assert steps[1]['agent'] == '多模感知智能体'
+    assert steps[2]['role'] == '现场核查人员'
+    assert steps[-1]['agent'] == '人工确认' and steps[-1]['role'] == '业务负责人'
+    assert steps[-1]['name'] == '确认是否需要补充调查'
+    from generic_agents.material_scenarios import _suggest_actor
+    assert _suggest_actor('由负责人对卫星影像结果进行复核。') == ('人工确认', '业务负责人')
+    assert _suggest_actor('查询台账中的负责人姓名。')[0] == '数据管理智能体'

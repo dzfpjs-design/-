@@ -225,3 +225,64 @@ test('explicit temporary leave passes the parent guard and restores the same uns
   assert.equal(await h.canLeave(),false);
   assert.ok(h.calls.every(c=>c.method==='GET'));
 });
+
+test('observation findings stay in the saved draft and are distinct from public reference frames',async t=>{
+  let row={...accepted,current_step_id:'visit',coordination:{stage:'observe',inventory:'演练'},findings:{}};
+  const h=await mount(t,(url,method,data)=>{
+    if(url!==path)return;
+    if(method==='POST'){
+      const body=JSON.parse(data);
+      assert.equal(body.action,'save');
+      row={...row,note:body.note,findings:body.findings,version:row.version+1};
+    }
+    return row;
+  });
+  await h.change('textarea','记录观测时间和位置');
+  assert.ok(h.button('提交并归档').disabled);
+  await h.change('[aria-label="摄像头结果"]','alarm');
+  await h.change('[aria-label="环境传感器结果"]','clear');
+  await h.click('保存草稿');
+  await h.remount();
+  assert.deepEqual(row.findings,{camera:'alarm',sensor:'clear'});
+  assert.equal(h.find('[aria-label="环境传感器结果"]').value,'clear');
+  assert.equal(h.find('[aria-label="遥感影像结果"]').value,'');
+  assert.ok(!h.button('提交并归档').disabled);
+  assert.equal(h.photos.length,0);
+  assert.ok(h.button('公开画面'));
+});
+
+test('uncertain flight receipt reuses the original request and cannot skip recovery',async t=>{
+  let row={...accepted,current_step_id:'visit',coordination:{stage:'dispatch',flight:null}};
+  const messages=[];
+  const h=await mount(t,(url,method,data)=>{
+    if(url===path&&method==='GET')return row;
+    if(url===path+'/flight'&&method==='POST'){
+      messages.push(data);
+      const flight={simulated:true,status:'planned',scenario:'lost_link',plan:{},history:[],message:'模拟计划'};
+      row={...row,version:3,coordination:{...row.coordination,flight}};
+      if(messages.length===1)throw Error('未收到回执');
+      return {version:row.version,flight};
+    }
+  });
+  await h.change('[aria-label="飞行模拟情形"]','lost_link');
+  await h.click('生成模拟计划');
+  await h.remount();
+  await h.click('核对并重试原请求');
+  assert.equal(messages.length,2);
+  assert.equal(messages[0],messages[1]);
+  assert.equal(JSON.parse(messages[0]).scenario,'lost_link');
+  assert.ok(h.button('确认模拟起飞'));
+  await h.change('textarea','尚未恢复');
+  assert.ok(h.button('提交并归档').disabled);
+  assert.ok(h.button('确认模拟起飞').matches(':disabled'));
+});
+
+test('adding an assessment never overwrites a user note or submits it',async t=>{
+  const row={...accepted,current_step_id:'visit',note:'原始判断',coordination:{
+    stage:'assess',inventory:'不能相互印证',advice:'待复核',suggestion:'请补充观测'}};
+  const h=await mount(t,(url,method)=>url===path&&method==='GET'?row:undefined);
+  await h.click('追加至草稿');
+  assert.equal(h.find('textarea').value,'原始判断\n请补充观测');
+  assert.equal(h.button('追加至草稿'),undefined);
+  assert.ok(!h.calls.some(r=>r.method==='POST'));
+});
