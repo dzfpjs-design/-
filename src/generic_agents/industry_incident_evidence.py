@@ -1,0 +1,178 @@
+"""Case-scoped, re-authorized measurements and the evidence accepted at decision time."""
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import array
+
+from .contracts import digest
+from .industry_automation import IndustryAlarm, IndustryWork
+from .industry_incidents import is_smoke, reports_for
+from .industry_observation import _KINDS, incident_readings
+from .industry_reasoning import _summary
+from .industry_task_models import IndustryTask
+from .models import Audit, Event
+from .observation_integrity import CHECK_ERRORS
+from .services import audit
+from .workspace_observation_intake import SCHEMA, validate_daily
+
+
+_DECISION = 'industry.incident.evidence'
+
+
+def _pin(item):
+    return digest({k: item[k] for k in ('observation_id', 'input_hash', 'invocation_id',
+                  'grant_id', 'binding', 'verdict', 'summary')})
+
+
+def reasoning_records(db, row):
+    # A previously signed reading is history, not a standing permission.
+    # Preserve the human supplement but re-read all device votes through
+    # current grants before another agent uses them in a recommendation.
+    records = []
+    for entry in row.history:
+        if entry.get('method') == 'observations' and entry.get('findings'):
+            supplied = db.scalar(select(IndustryWork.supplied).where(
+                IndustryWork.workspace_id == row.workspace_id, IndustryWork.app_id == row.app_id,
+                IndustryWork.task_id == row.id, IndustryWork.release_id == row.release_id,
+                IndustryWork.step_id == entry['step_id']))
+            entry = {**entry, 'findings': (supplied or {}).get('findings', {})}
+        records.append(entry)
+    return records
+
+
+def _renewed_alerts(db, app, row):
+    # A separate alarm after an all-clear still needs attention. Warn
+    # the supervisor; do not make the second incident's evidence our own.
+    if not any(r.get('findings', {}).get('field') == 'clear' for r in row.history):
+        return []
+    return list(db.scalars(select(IndustryAlarm.signal_id).join(
+        IndustryTask, IndustryTask.id == IndustryAlarm.task_id).where(
+        IndustryAlarm.workspace_id == row.workspace_id, IndustryTask.workspace_id == row.workspace_id,
+        IndustryTask.app_id == row.app_id, IndustryTask.business_key == row.business_key,
+        IndustryTask.subject == row.subject, IndustryTask.created_at > row.created_at,
+        IndustryAlarm.release_id == IndustryTask.release_id,
+        IndustryTask.release_id.in_([row.release_id, app.get('active_release_id') or row.release_id]))
+        .order_by(IndustryAlarm.signal_id)))
+
+
+def evidence_basis(db, app, row, readings, *, renewed=None):
+    """A daily receipt changes delivery status, not the identity or weight of a vote."""
+    pins = {item['observation_id']: _pin(item) for item in readings}
+    if renewed is None:
+        renewed = _renewed_alerts(db, app, row)
+    basis = digest({'task': row.id, 'release': row.release_id, 'measurements': pins,
+                    'reports': reports_for(db, row), 'renewed': renewed})
+    return dict(token=basis, pins=pins, renewed=renewed)
+
+
+def _receipt(db, row):
+    if row.status == 'completed':
+        return db.scalar(select(Audit.data).where(
+            Audit.workspace_id == row.workspace_id, Audit.object_id == row.id,
+            Audit.action == _DECISION))
+    work = db.scalar(select(IndustryWork).where(
+        IndustryWork.workspace_id == row.workspace_id, IndustryWork.task_id == row.id,
+        IndustryWork.app_id == row.app_id, IndustryWork.release_id == row.release_id,
+        IndustryWork.agent == '业务智能体', IndustryWork.state == 'complete').order_by(
+            IndustryWork.finished_at.desc()).limit(1))
+    return work.receipt.get('incident') if work else None
+
+
+def _daily_status(db, p, readings):
+    """Match the exact observation receipt and validate the immutable daily revision."""
+    if not readings:
+        return set(), set()
+    lookup = {v['observation_id']: v for v in readings}
+    receipts = {event.data['observation_id']: event.id for event in db.scalars(select(Event).where(
+        Event.workspace_id == p.workspace_id, Event.status == 'received', Event.kind == 'observation.data',
+        Event.idempotency_key == 'data:' + Event.data['observation_id'].as_string(),
+        Event.data['observation_id'].as_string().in_(lookup.keys())))}
+    reported = set()
+    if receipts:
+        sources = {v['source_id'] for v in readings}
+        query = select(Event).where(
+            Event.workspace_id == p.workspace_id, Event.kind == 'perception.daily',
+            Event.status == 'received', Event.data['schema'].as_string() == SCHEMA,
+            Event.data['source_id'].as_string().in_(sources),
+            Event.data['processed_ids'].op('?|')(array(list(receipts)))).order_by(Event.created_at.desc())
+        for revision in db.scalars(query):
+            try:
+                if not (receipts.keys() - reported).intersection(revision.data.get('processed_ids') or []):
+                    continue
+                daily = validate_daily(db, revision)
+            except CHECK_ERRORS:
+                continue
+            for entry in daily['records']:
+                key = entry['observation_id']
+                if (key in receipts and entry['data_received'] and receipts[key] == entry['ack_event_id']
+                        and entry['input_hash'] == lookup[key]['input_hash']
+                        and daily['source_id'] == lookup[key]['source_id']):
+                    reported.add(key)
+            if reported == receipts.keys():
+                break
+    return receipts.keys(), reported
+
+
+def _check(db, p, app, row):
+    previous = _receipt(db, row)
+    closed = row.status == 'completed'
+    pins = (previous or {}).get('pins', {})
+    # Never backfill an archive with newer observations of the same place.
+    views = incident_readings(db, p, app, row, recorded=list(pins) if closed else None)
+    if closed:
+        views = [v for v in views if pins.get(v['observation_id']) == _pin(v)]
+    current = evidence_basis(db, app, row, views, renewed=(previous or {}).get('renewed', []) if closed else None)
+    changed = bool(previous and previous['token'] != current['token'])
+    return current, views, changed
+
+
+def _conflict(db, row, readings, basis):
+    _, stats = _summary({'observations': readings, 'records': reasoning_records(db, row)})
+    return stats['conflict'] or bool(basis['renewed'])
+
+
+def verify_decision(db, p, app, row, body):
+    if (not is_smoke(app, row.business_key) or body.action != 'advance' or
+            app['coordination'][row.business_key].get(row.current_step_id) != 'decide'):
+        return
+    current, readings, changed = _check(db, p, app, row)
+    conflict = _conflict(db, row, readings, current)
+    # Never substitute a new digest on retry, even for a legacy client.
+    if body.evidence_token != current['token']:
+        if changed or body.evidence_token:
+            raise HTTPException(409, '观测或上报内容已变化，请刷新核对后再提交处置决定。')
+        if conflict:
+            raise HTTPException(409, '核查结果有分歧，请核对观测和现场反馈后再提交。')
+    audit(db, p, _DECISION, row.id, {**current, 'changed': changed, 'conflict': conflict})
+
+
+def attach_evidence(db, p, app, row, result):
+    if not is_smoke(app, row.business_key):
+        return result
+    basis, readings, changed = _check(db, p, app, row)
+    receipt, daily = _daily_status(db, p, readings)
+    alarm_ids = set(db.scalars(select(IndustryAlarm.signal_id).where(
+        IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == row.release_id,
+        IndustryAlarm.task_id == row.id)))
+    items = []
+    for value in readings:
+        key = value['observation_id']
+        items.append(dict(source=_KINDS[value['source']], summary=value['summary'].split('：', 1)[-1],
+                          observed_at=value['observed_at'], verdict=value['verdict'],
+                          mode='人工启动' if value['startup_mode'] == 'manual' else '自动采集',
+                          received=key in receipt, daily=key in daily, triggered=key in alarm_ids))
+    conflict = _conflict(db, row, readings, basis)
+    messages = []
+    if basis['renewed']:
+        messages.append('同一地点再次报警，已另行接警，请一并核对。')
+    if changed:
+        if row.status == 'completed':
+            messages.append('部分原观测目前无法核对。')
+        else:
+            messages.append('综合研判后依据发生变化，请核对最新资料。')
+            if result.get('coordination'):
+                result['coordination']['advice'] = '建议 · 待复核。' + messages[-1]
+    if conflict:
+        messages.append('观测或现场反馈不一致，请比对时间、位置和覆盖范围。')
+    result['incident_evidence'] = dict(items=items, total=len(items), conflict=conflict, changed=changed,
+                                       token=basis['token'], message=''.join(messages))
+    return result

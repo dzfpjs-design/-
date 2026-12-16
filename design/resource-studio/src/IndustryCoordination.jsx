@@ -58,8 +58,8 @@ function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
       if(!data||typeof data.available!=='boolean'||!Array.isArray(data.actions)||
         ((data.available||data.supplement)&&data.version!==task.version))throw Error();
       show(data);
-      if(data.supplement?.choice==='pending')hold(true);
-      else if(data.available)hold(data.status!=='ended'&&!!data.plan);
+      hold(!!(data.can_continue_field||data.supplement?.choice==='pending'||
+        data.available&&data.status!=='ended'&&data.plan));
     }).catch(()=>{if(active)fail(true);});
     return ()=>{active=false;};
   },[base,task.version,attempt,hold]);
@@ -78,7 +78,7 @@ function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
   if(!reading.available)return reading.supplement?<div>
     <Supplement advice={reading.supplement}/>
     <button type="button" disabled={locked} onClick={()=>retry(x=>x+1)}>重新核对</button>
-  </div>:<small>暂无可用无人机</small>;
+  </div>:<small>{reading.can_continue_field?'飞行回执待核对':'暂无可用无人机'}</small>;
   const {device_name,message,plan,actions,observation}=reading;
   return <div className="ia-flight">
     <Supplement advice={reading.supplement}/>
@@ -93,6 +93,38 @@ function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
       <button type="button" onClick={()=>retry(x=>x+1)}>更新状态</button>
     </fieldset>
   </div>;
+}
+
+export function AircraftReview({receipt,base,requestJSON,locked,deny,reload}){
+  const [checking,setChecking]=useState(false),[error,setError]=useState('');
+  const controller=React.useRef(null);
+  useEffect(()=>()=>controller.current?.abort(),[]);
+  if(!receipt)return null;
+  async function verify(){
+    if(controller.current)return;
+    const c=new AbortController();
+    controller.current=c;
+    setChecking(true);setError('');
+    try{
+      const result=await requestJSON(base+'/aircraft/reconcile',{method:'POST',body:'{}',signal:c.signal});
+      if(c.signal.aborted)return;
+      if(result?.pending!==false)throw Error();
+      reload();
+    }catch(e){
+      if(c.signal.aborted)return;
+      if([401,403].includes(e.status))return deny();
+      setError(typeof e.detail==='string'?e.detail:'暂时无法核对设备回执，请重试。');
+    }finally{
+      controller.current=null;
+      if(!c.signal.aborted)setChecking(false);
+    }
+  }
+  return <section className={receipt.pending?'ia-warn':'ia-receipt-ok'} aria-label="设备回执">
+    {receipt.message}
+    {receipt.pending&&receipt.can_reconcile&&<button type="button" disabled={locked||checking}
+      onClick={verify}>{checking?'正在核对…':'核对设备回执'}</button>}
+    {error&&receipt.pending&&<small role="alert">{error}</small>}
+  </section>;
 }
 
 export function Coordination({task,locked,dirty,run,patch,draft,base,requestJSON,hold}){

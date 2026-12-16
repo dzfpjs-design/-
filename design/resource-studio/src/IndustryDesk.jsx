@@ -1,7 +1,8 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {safePerson, roleName} from './industry-display.mjs';
 import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
-import {Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
+import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
+import {IncidentBell, AckStatus, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
 import References from './IndustryReferences';
 import AgentManagement from './IndustryMonitoring';
 import './industry-desk.css';
@@ -108,12 +109,13 @@ function StartTask({app,scope,businessKey,onCancel,submit,locked,parent}){
   });
   const [error,setError]=useState('');
   const selected=app.businesses.find(b=>b.key===values.business_key);
+  const smoke=!!(selected?.sheet?.code==='smoke'&&app.coordination?.[selected.key]&&app.execution==='agents');
   const patch=changes=>{
     const next={...values,...changes};setValues(next);
     try{persist(key,next);setError('');}catch{setError('本页暂存失败，请勿刷新。');}
   };
   const canSend=!!(selected&&values.subject.trim()&&values.title.trim());
-  return <form className="ia-card ia-new" onSubmit={e=>{e.preventDefault();if(canSend)submit({...values,...(app.release_id?{release_id:app.release_id}:{})},key);}}>
+  return <form className="ia-card ia-new" onSubmit={e=>{e.preventDefault();if(canSend)submit({...values,...(smoke?{urgent:true,coordinated:true}:{}),...(app.release_id?{release_id:app.release_id}:{})},key);}}>
     <h2>{parent?'发起关联任务':'发起任务'}</h2>
     {parent&&<p className="ia-route">来源 · {parent.title}</p>}
     <fieldset disabled={locked}>
@@ -126,11 +128,12 @@ function StartTask({app,scope,businessKey,onCancel,submit,locked,parent}){
       <label className="ia-subject">任务名称<input value={values.title} maxLength={300} onChange={e=>patch({title:e.target.value})} required/></label>
       <label className="ia-subject">涉及对象或地点<input value={values.subject} maxLength={300} onChange={e=>patch({subject:e.target.value})} required/></label>
       <label>情况说明<textarea placeholder={app.execution==='agents'?'可按每行一项填写，如“发现地点：北坡”':undefined} value={values.description} maxLength={5000} rows={3} onChange={e=>patch({description:e.target.value})}/></label>
+      {smoke?<div className="ia-report-type"><em>紧急</em>同一地点近期的烟雾上报将优先补入已有事件。</div>:
       <div className="ia-flags"><label className="ia-inline"><input type="checkbox" checked={values.urgent} onChange={e=>patch({urgent:e.target.checked})}/>紧急，优先处理</label>
       {app.coordination?.[selected?.key]&&<label className="ia-inline ia-option">
         <input type="checkbox" checked={!!values.coordinated} onChange={e=>patch({coordinated:e.target.checked})}/>
         协同核查
-      </label>}</div>
+      </label>}</div>}
       {selected&&<div className="ia-route">交给 {owner(app,selected.steps[0])} {agentStep(app,selected.steps[0])?'办理':'签收'}</div>}
       {error&&<p role="alert">{error}</p>}
       <div className="ia-actions"><button type="button" onClick={onCancel}>{parent?'返回原任务':'返回清单'}</button>
@@ -163,7 +166,7 @@ function CaseList({app,account,items,more,offset,bucket,businessKey,loading,chan
           <span><b className={t.can_handle?'ia-mine':''}>{correctionOf(t)?statusOf(t):t.automation?
             (t.can_handle&&t.automation.state==='needs_input'?'待我补充':statusOf(t)):
             t.can_handle?(t.status==='pending'?'待我签收':'由我办理'):status[t.status]}</b>
-            <small>{stamp(t.created_at)}</small><Due task={t}/></span><span aria-hidden="true">›</span>
+            {t.alert?.waiting?<AckStatus alert={t.alert}/>:<small>{stamp(t.created_at)}</small>}<Due task={t}/></span><span aria-hidden="true">›</span>
         </button>;
       })}
     </div>}
@@ -213,14 +216,22 @@ function Timeline({task,biz,base,requestFile}){
   </div>;
 }
 
-function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,uploading,back,open,create,changed,setDirty,setError}){
+function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,uploading,back,open,create,changed,setDirty,setError,deny,recheck}){
   const biz=getBusiness(app,task),step=getStep(app,task);
   const initial=emptyDraft(task);
+  const incident=useIncident({task,base,requestJSON,locked,deny,recheck});
+  const [continuing,setContinue]=useState(false);
+  const parallel=app.execution==='agents'&&task.coordination?.stage==='dispatch'&&!task.automation;
+  const field=parallel&&biz.steps.find(s=>app.coordination?.[biz.key]?.[s.id]==='field');
   const key=[scope,task.id,task.current_step_id,task.version].join(':');
   const [draft,setDraft]=useState(()=>task.can_handle&&task.status==='in_progress'?readLocal(key)||initial:initial);
   const dirty=JSON.stringify(initial)!==JSON.stringify(draft);
   useEffect(()=>{setDirty(dirty);},[dirty,setDirty]);
-  const act=(action,body=draft)=>send({step_id:step.id,version:task.version,action,...(action==='accept'?{}:body)},key);
+  const act=(action,body=draft)=>send({step_id:step.id,version:task.version,action,
+    ...(action==='accept'?{}:body),
+    ...(action==='advance'&&continuing?{continue_field:true}:{}),
+    ...(action==='advance'&&incident.token?{evidence_token:incident.token}:{})
+  },key);
   const patch=changes=>{
     const next={...draft,...changes};setDraft(next);changed();
     try{persist(key,next);}catch{setError('无法暂存编辑，请点击“保存草稿”后再离开。');}
@@ -251,6 +262,8 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
   const operation=task.automation;
   const supplement=operation?.state==='needs_input';
   const correction=correctionOf(task);
+  const urgentAccept=incident.alert?.waiting&&waiting&&task.can_handle&&!operation&&!correction;
+  const acceptButton=<button disabled={locked} className="ia-primary" onClick={()=>act('accept')}>{supplement?'签收并补充资料':correction?'签收补证任务':'签收任务'}</button>;
   const previous=(step?.independent_review||correction)&&task.history.slice().reverse().find(item=>
     !item.returned_to&&(correction?item.step_id===step.id:!item.agent||item.agent==='人工确认'));
   const sendBack=step?.independent_review&&task.can_handle&&task.status==='in_progress'&&task.return_to;
@@ -265,18 +278,20 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
     <div className="ia-case">
       <div className="ia-bar">
         <div><h2>{task.urgent&&!finished&&<em>紧急</em>}{task.title}</h2>
-          <small>{biz.name} · {task.subject} · {statusOf(task)}{app.has_history?' · 第 '+task.release_number+' 版':''}</small><Due task={task}/></div>
+          <small>{biz.name} · {task.subject} · {statusOf(task)}{app.has_history?' · 第 '+task.release_number+' 版':''}</small><Due task={task}/><AckStatus alert={incident.alert}/></div>
         <button disabled={locked} onClick={back}>返回任务清单</button>
       </div>
       <FlowPath steps={biz.steps} current={step} receipts={task.history}/>
     </div>
     <div className="ia-grid">
       <section className="ia-card ia-work">
+        <AircraftReview receipt={incident.aircraft} {...{base,requestJSON,locked,deny}} reload={incident.reload}/>
         {finished?<><div className="ia-done">已归档</div><h3>最终办理结果</h3>
           <p>{task.history.at(-1)?.note}</p><small>{stamp(task.history.at(-1)?.completed_at)} · 已完成 {completedStepIds(task.history).size} 个步骤</small></>:<>
           <small>当前步骤 · {owner(app,step)}</small>
-          <h3>{step.name}</h3>
+          {urgentAccept?<div className="ia-bar"><h3>{step.name}</h3>{acceptButton}</div>:<h3>{step.name}</h3>}
           {step.purpose&&step.purpose!==step.name&&<p>{step.purpose}</p>}
+          <IncidentEvidence {...{incident,locked}}/>
           {operation&&<AgentProgress operation={operation} locked={locked} retry={()=>act('retry',{})}/>}
           {correction&&<div className="ia-return-note" aria-label="退回原因">
             <b>{correction.role} · 退回补证</b><p>{correction.note}</p>
@@ -292,7 +307,7 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
           </div>}
           {operation&&!supplement?null:!task.can_handle?<div className="ia-route">{supplement?'资料补充':waiting?'等待签收':'正在办理'} · {owner(app,step,supplement)}
             {task.accepted_at&&<small>{stamp(task.accepted_at)} 已签收</small>}</div>:
-          waiting?<>{!supplement&&<p>需提交　{step.output}</p>}<button disabled={locked} className="ia-primary" onClick={()=>act('accept')}>{supplement?'签收并补充资料':correction?'签收补证任务':'签收任务'}</button></>:
+          waiting?<>{!supplement&&<p>需提交　{step.output}</p>}{!urgentAccept&&acceptButton}</>:
           <fieldset disabled={locked}>
             {returning&&sendBack?<div className="ia-confirm-return" role="group" aria-label="退回补证" onKeyDown={e=>{if(e.key==='Escape'&&!locked)setReturning(false);}}>
               <h3>退回给{sendBack.role}补证</h3>
@@ -322,22 +337,30 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
               onChange={e=>patch({condition_met:e.target.value===''?null:e.target.value==='true'})}>
               <option value="">请选择</option><option value="true">满足</option><option value="false">不满足</option>
             </select></label>}
-            {!supplement&&!unanswered&&(wrongBranch?<div role="alert">补证后应交回{correction.role}审核，请核对分支条件。</div>:
+            {parallel&&<label className="ia-inline ia-option">
+              <input type="checkbox" checked={continuing} onChange={e=>setContinue(e.target.checked)}/>
+              先派人员核查{field?' · '+owner(app,field):''}
+            </label>}
+            {parallel&&aircraftPending&&!continuing&&<small>设备任务待核对，可先派人员核查。</small>}
+            {!supplement&&!unanswered&&!continuing&&(wrongBranch?<div role="alert">补证后应交回{correction.role}审核，请核对分支条件。</div>:
               <div className="ia-route">{dest?'下一步 · '+dest.name+'　交给 '+owner(app,dest):'提交后归档'}</div>)}
             <div className="ia-actions">
               <small>{dirty?'草稿未保存':task.note||task.attachment_ids.length||Object.keys(task.answers||{}).length?'草稿已保存':''}</small>
               <button disabled={!dirty||locked} onClick={()=>act('save')}>保存草稿</button>
               {sendBack&&<button disabled={locked} className="ia-return-button" onClick={()=>setReturning(true)}>退回补证</button>}
-              <button disabled={locked||!!wrongBranch||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||aircraftPending||!readyToSubmit(task.coordination,draft)} className="ia-primary"
-                onClick={()=>act('advance')}>{supplement?'提交补充资料':correction?'交回审核':dest||unanswered?'提交并交接':'提交并归档'}</button>
+              <button disabled={locked||!!wrongBranch||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||(aircraftPending&&!continuing)||incident.block||!readyToSubmit(task.coordination,draft)} className="ia-primary"
+                onClick={()=>act('advance')}>{continuing?'确认派人核查':supplement?'提交补充资料':correction?'交回审核':dest||unanswered?'提交并交接':'提交并归档'}</button>
             </div>
             </>}
           </fieldset>}
         </>}
       </section>
-      <div><Coordination {...{task,locked,dirty,patch,draft,base,requestJSON,hold}}
+      <div>
+        {finished&&<IncidentEvidence {...{incident,locked}}/>}
+        <Coordination task={{...task,coordination:incident.coordination}} {...{locked,dirty,patch,draft,base,requestJSON,hold}}
         run={action=>send({version:task.version,step_id:step.id,action},key,null,true)}/>
         <Related {...{app,biz,task,locked,open,create}}/>
+        <IncidentTrail alert={incident.alert}/>
         <Timeline {...{task,biz,base,requestFile}}/>
         {!!quotes.length&&<details className="ia-card ia-sources"><summary>查看流程依据</summary>
           <small>{app.source?.name}</small>{quotes.map(q=><p key={q}>{q}</p>)}</details>}
@@ -355,13 +378,19 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
   const [error,setError]=useState(''),[notice,message]=useState('');
   const [pending,setPending]=useState(()=>readLocal(pendingKey));
   const [askLeave,setAskLeave]=useState(null);
+  const [recheck,refreshEvidence]=useState(0);
+  const deny=useCallback(()=>{
+    ++seq.current;
+    setBusy(false);setApp(null);setTask(null);setList(null);setError('当前账号无法读取业务，请重新登录或核对权限。');
+  },[]);
   useEffect(()=>{
     const title=document.title;
     document.title=app?.name||'业务工作台';
     return ()=>{document.title=title;};
   },[app?.name]);
   const seq=useRef(0),mounted=useRef(true),writing=useRef(false),heading=useRef(null);
-  const locked=busy||upload||!!pending;
+  const locked=busy||upload||!!pending&&(!pending.aircraft||!!app);
+  const [flightRead,renewFlight]=useState(0);
   const releaseGuard=useSafeLeave(onRegisterGuard,dirty||locked,
     ()=>setError('请先保存草稿或核对正在处理的请求，再离开此页。'));
   function url(id=''){
@@ -439,7 +468,44 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
     if(dirty){setAskLeave(()=>next);focus();return;}
     next();
   }
+  async function checkAircraft(saved){
+    if(writing.current||busy)return;
+    const turn=++seq.current;
+    const current=()=>mounted.current&&turn===seq.current;
+    writing.current=true;
+    setBusy(true);setError('');message('');
+    try{
+      const {taskId,body}=saved;
+      if(!uuid.test(taskId)||!uuid.test(body?.request_id)||
+          saved.clearKey!==[scope,taskId,body.step_id,body.version].join(':'))throw Error();
+      if(!app){
+        const item=await requestJSON(path,{cache:'no-store'});
+        if(!current())return;
+        if(item?.id!==appId||!item.businesses?.length)throw Error();
+        setApp(item);
+      }
+      const target=path+'/tasks/'+taskId;
+      const result=await requestJSON(target+'/aircraft/check-request',{method:'POST',body:JSON.stringify(body)});
+      if(!current())return;
+      if(typeof result?.recorded!=='boolean'||!Number.isInteger(result.version)||result.version<1)throw Error();
+      const row=await requestJSON(target,{cache:'no-store'});
+      if(!current())return;
+      const floor=Math.max(body.version,result.version,task?.id===taskId?task.version:1);
+      if(row?.id!==taskId||!Number.isInteger(row.version)||row.version<floor)throw Error();
+      persist(pendingKey,null);
+      setPending(null);renewFlight(n=>n+1);showTask(row);
+      message(result.recorded?'设备请求已登记，请按回执办理。':'设备请求未登记，已终止。可继续派人核查。');
+    }catch(e){
+      if(!current())return;
+      if([401,403,404].includes(e.status)){deny();return;}
+      setError('暂时无法核对设备请求，请重试。');
+    }finally{
+      writing.current=false;
+      if(current())setBusy(false);
+    }
+  }
   async function write(body,clearKey,retry,aircraft=false){
+    if(retry?.aircraft)return checkAircraft(retry);
     if(writing.current||(!retry&&pending))return;
     writing.current=true;
     const saved=retry||{...(aircraft?{aircraft:true}:{}),taskId:body.action?task.id:null,body:{...body,request_id:crypto.randomUUID()},clearKey};
@@ -462,7 +528,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       if(!mounted.current)return;
       if(confirmed.id!==result.id||confirmed.version<result.version)throw Error('还未读到刚保存的结果，请重新核对。');
       persist(saved.clearKey,null);persist(pendingKey,null);setPending(null);showTask(confirmed);
-      message(confirmed.status==='completed'?'已归档':confirmed.version>result.version?'已读取最新进度':
+      message(result.report_added?'上报内容已补入当前事件。':confirmed.status==='completed'?'已归档':confirmed.version>result.version?'已读取最新进度':
         saved.aircraft||saved.flight?'已提交，请查看飞行任务进度':saved.body.action==='save'?'草稿已保存':saved.body.action==='accept'?'已签收':
         saved.body.action==='return'&&correctionOf(confirmed)?'已退回给 '+owner(confirmed.task_app||app,getStep(confirmed.task_app||app,confirmed))+' 补证。':
         confirmed.automation?'已提交':'已交给 '+owner(confirmed.task_app||app,getStep(confirmed.task_app||app,confirmed))+'，等待签收。');
@@ -472,6 +538,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
         setPending(null);try{persist(pendingKey,null);}catch{}
       }
       if(e.status===401||e.status===403){setApp(null);setList(null);setTask(null);}
+      if(e.status===409&&saved.body.evidence_token)refreshEvidence(n=>n+1);
       if(!saved.taskId&&!accepted&&e.status===409&&saved.body.release_id){
         const fresh=await requestJSON(path,{cache:'no-store'}).catch(()=>null);
         if(mounted.current&&fresh?.id===appId&&fresh.release_id!==saved.body.release_id){
@@ -489,6 +556,9 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <h1 ref={heading} tabIndex={-1}>{app?.name||'业务工作台'}{!task&&app?.has_history&&<small> · 第 {app.release_number} 版</small>}</h1>
     {(busy||upload||notice)&&<p className="ia-notice" role="status">{upload?'正在保存照片…':busy?'正在处理…':notice}</p>}
       <div className="ia-actions">
+        {app?.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke'&&app.coordination?.[b.key])&&
+          <IncidentBell key={scope} {...{path,requestJSON,locked,deny}} quiet={!!(task||creating)} currentId={task?.id}
+            version={task?.version} open={id=>leave(()=>read(id))}/>}
         {app&&!creating&&<References {...{app,account,requestJSON,requestFile,locked}}/>}
         {!creating&&<button disabled={locked} onClick={()=>leave(()=>read(task?.id))}>刷新</button>}
         <button disabled={locked} onClick={()=>leave(onApps)}>切换应用</button>
@@ -500,14 +570,14 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       </div>
     </div>
     {error&&<div role="alert">{error} {!pending&&!task&&!creating&&<button disabled={busy} onClick={()=>read()}>重新读取清单</button>}</div>}
-    {pending&&!busy&&<div className="ia-warn">上次提交还需核对，原内容已保留。
-      <button onClick={()=>write(null,null,pending)}>核对并重试原请求</button></div>}
+    {pending&&!busy&&<div className="ia-warn">{pending.aircraft?'设备请求状态待确认。':'上次提交还需核对，原内容已保留。'}
+      <button onClick={()=>write(null,null,pending)}>{pending.aircraft?'核对设备请求':'核对并重试原请求'}</button></div>}
     {askLeave&&<div className="ia-warn">还有未保存的内容，请先保存草稿。
       <button disabled={locked} onClick={()=>setAskLeave(null)}>继续填写</button>
       <button disabled={locked} onClick={()=>{const go=askLeave;releaseGuard();setDirty(false);setAskLeave(null);go();}}>暂存在本页并离开</button></div>}
 
     {app&&(creating?<StartTask {...{app,scope,locked}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>setCreating(false)}/>:
-      task?<CaseDetail key={task.id+':'+task.version} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError}}
+      task?<CaseDetail key={task.id+':'+task.version+':'+flightRead} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError,deny,recheck}}
         create={start} open={id=>leave(()=>read(id))} changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
       list&&<Directory {...{app,locked,start}} businessKey={filter.businessKey} select={businessKey=>read('',{...filter,offset:0,businessKey})}>
         <CaseList {...{app,account,...filter,...list}} loading={locked}

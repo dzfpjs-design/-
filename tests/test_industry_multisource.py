@@ -84,7 +84,8 @@ def check_pair(client, score, level, field, expected):
     assert row['coordination']['stage'] == 'decide'
     assert row['history'][-2]['method'] == 'data_agent'
     assert row['history'][-1]['assessment']['status'] == expected
-    sign('decide','已记录判断，按意见继续核查。')
+    evidence = get()['incident_evidence']
+    sign('decide','已记录判断，按意见继续核查。', evidence_token=evidence['token'])
     engine().dispose()
     archived = get()
     assert archived['status'] == 'completed' and len(archived['history']) == 7

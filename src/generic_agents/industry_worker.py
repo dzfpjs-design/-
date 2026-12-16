@@ -9,10 +9,11 @@ from sqlalchemy.orm import Session
 
 from .db import engine
 from .industry_automation import IndustryAlarm, IndustryAutomation, IndustryWork, enqueue
+from .industry_incidents import ACK_WINDOW, correlate, escalate
 from .industry_coordination import _create_coordination
 from .industry_execution import InputNeeded, ModelPending, execute, _observed
 from .industry_observation import IndustryObservationGrant, list_smoke_signals, read_observations
-from .industry_preview import _ACTIVE, _app, _member_names, _validate_source
+from .industry_preview import _ACTIVE, _app, _member_names, _validate_source, load_app
 from .industry_sheets import create_sheet
 from .industry_task_models import IndustryTask
 from .industry_tasks import _one
@@ -59,8 +60,6 @@ def _alarms(db, p, app):
             IndustryTask.app_id == app['id'], IndustryTask.release_id == IndustryAlarm.release_id,
             IndustryAlarm.signal_id.in_([s['signal_id'] for s in pending]))))
     created = 0
-    before_observation = [step for step,stage in app['coordination'][business['key']].items()
-                          if stage in ('intake','dispatch','observe')]
     for sign in pending:
         key = sign['signal_id']
         if key in old:
@@ -68,13 +67,11 @@ def _alarms(db, p, app):
         subject = sign['subject']
         # Multiple authorized devices can observe the same incident. Preserve
         # every signal but do not open parallel, competing dispatches.
-        row = db.scalar(select(IndustryTask).join(IndustryAlarm, IndustryAlarm.task_id==IndustryTask.id)
-            .where(IndustryTask.workspace_id==p.workspace_id,IndustryTask.app_id==app['id'],
-                   IndustryTask.release_id==app['release_id'],IndustryTask.business_key==business['key'],
-                   IndustryTask.subject==subject,IndustryTask.current_step_id.in_(before_observation),
-                   IndustryTask.created_at>=now()-timedelta(minutes=15))
-            .order_by(IndustryTask.created_at.desc()).limit(1))
-        new = row is None
+        match = correlate(db, p, app, business['key'], subject, observed_at=sign['observed_at'])
+        new = match is None
+        if match:
+            row, _ = match
+            row.urgent = True
         if new:
             row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
                 business_key=business['key'],created_by=p.user_id, title=('疑似烟雾 · '+subject)[:300],subject=subject,
@@ -85,7 +82,7 @@ def _alarms(db, p, app):
             create_sheet(db,p,app,row,None)
             _create_coordination(db,app,row)
             enqueue(db,app,row)
-        db.add(IndustryAlarm(workspace_id=p.workspace_id,release_id=app['release_id'],signal_id=key,task_id=row.id))
+        db.add(IndustryAlarm(workspace_id=p.workspace_id,release_id=row.release_id,signal_id=key,task_id=row.id))
         audit(db,p,'industry.alert.created' if new else 'industry.alert.linked',row.id,dict(app_id=app['id'],signal_id=key))
         old.add(key)
         created += 1
@@ -153,7 +150,11 @@ def process_app(workspace_id, app_id):
             IndustryObservationGrant.workspace_id==workspace_id,
             IndustryObservationGrant.release_id==opt.release_id,
             IndustryObservationGrant.bound.is_(True)).limit(1))
-        if not monitor and not db.scalar(q):
+        check_due = db.scalar(select(IndustryTask.id).where(
+            IndustryTask.workspace_id == workspace_id, IndustryTask.app_id == app_id,
+            IndustryTask.urgent.is_(True), IndustryTask.status == 'pending',
+            IndustryTask.created_at <= now() - ACK_WINDOW).limit(1))
+        if not monitor and not check_due and not db.scalar(q):
             if not opt.checked_at or now()-opt.checked_at > timedelta(minutes=1):
                 opt.checked_at = now()
             return False
@@ -163,11 +164,21 @@ def process_app(workspace_id, app_id):
         except HTTPException:
             opt.issue='应用授权或资料已变化，请管理员核对。'
             opt.checked_at=now()
+            # An unavailable assignee must not silence a pending handoff.
+            # Require an active administrator and a readable, pinned release.
+            # No agent, source or device may run on this path.
+            if check_due:
+                try:
+                    _member_names(db, p, set(), lock=False, worker=True)
+                    readable = load_app(db, p, app_id, release_id=opt.release_id)
+                except HTTPException:
+                    return False
+                return escalate(db, p, readable)
             return False
         opt.issue,opt.checked_at = None,now()
-        created = False
+        created = escalate(db, p, app) if check_due else False
         if monitor:
-            created = _alarms(db,p,app)
+            created = _alarms(db,p,app) or created
             _waiting(db,p,app)
             waiting = select(IndustryWork.release_id).where(
                 IndustryWork.workspace_id == workspace_id, IndustryWork.app_id == app_id,

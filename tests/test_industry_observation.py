@@ -186,7 +186,9 @@ def test_processed_smoke_routes_once_and_agent_carries_the_original_receipt(clie
     assert row['history'][-2]['method']=='data_agent',row.get('automation')
     assert row['coordination']['stage']=='decide' and '待复核' in row['history'][-1]['note']
     row = _post(client,path,row,'accept')
-    row = _post(client,path,row,'advance',note='负责人决定进一步排查传感器。')
+    evidence = _ok(client.get(path))['incident_evidence']
+    assert evidence['conflict']
+    row = _post(client,path,row,'advance',note='负责人决定进一步排查传感器。',evidence_token=evidence['token'])
     assert row['status']=='completed'
 
 
@@ -259,5 +261,7 @@ def test_later_alarm_cannot_hide_under_a_clear_decision(client):
     assert '待复核' in row['coordination']['advice'] and '未见异常' not in row['coordination']['advice']
     assert len(_ok(client.get(queue))['items'])==2
     row = _post(client,path,row,'accept')
-    _post(client,path,row,'advance',note='保留最新告警继续复查')
+    evidence = _ok(client.get(path))['incident_evidence']
+    assert evidence['conflict']
+    _post(client,path,row,'advance',note='保留最新告警继续复查',evidence_token=evidence['token'])
     assert '待复核' in _ok(client.get(path))['coordination']['advice']

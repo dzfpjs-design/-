@@ -20,7 +20,7 @@ from .industry_preview import load_task_app
 from .industry_task_models import IndustryTask, IndustryTaskRequest
 from .industry_tasks import DB, P, _current, _one, _stamp
 from .models import Audit, Base, Row, Scoped, now
-from .services import audit
+from .services import audit, require
 
 router = APIRouter(prefix='/api/industry-apps')
 
@@ -242,8 +242,8 @@ def register_aircraft_provider(workspace_id, app_id, release_id, provider: Aircr
 
 
 def ensure_can_publish(db, p, app):
-    # The dispatch step cannot be signed until the provider has confirmed
-    # settlement. Do not switch its live binding before that signature.
+    # A live binding cannot change while dispatch owns an action, or while an
+    # independent field investigation waits for a matched terminal receipt.
     pending = select(IndustryTask.id).join(Audit, Audit.object_id == IndustryTask.id).where(
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
         IndustryTask.release_id == app['release_id'], IndustryTask.status == 'in_progress',
@@ -253,6 +253,12 @@ def ensure_can_publish(db, p, app):
         Audit.data['step_id'].astext == IndustryTask.current_step_id).limit(1)
     if db.scalar(pending):
         raise HTTPException(409, '仍有飞行调度未办结，请先确认飞行结束并提交调度结果。')
+    detached = select(IndustryTask).where(
+        IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
+        IndustryTask.release_id == app['release_id'], IndustryTask.status != 'completed',
+        IndustryTask.history.contains([{'aircraft_pending': True}]))
+    for row in db.scalars(detached):
+        require_receipt(db, p, app, row)
 
 
 def _provider(app, p):
@@ -262,13 +268,25 @@ def _provider(app, p):
     return _PROVIDERS.get((p.workspace_id, app['id'], app['release_id']))
 
 
+def _intents(row):
+    return select(Audit).where(
+        Audit.workspace_id == row.workspace_id, Audit.object_id == row.id,
+        Audit.action.in_(_AIRCRAFT_ACTIONS), Audit.data['app_id'].astext == row.app_id,
+        Audit.data['release_id'].astext == row.release_id)
+
+
 def _last_aircraft_intent(db, row):
     # Pin the device and integration after a restart without treating an audit
     # event as telemetry. Task IDs are globally unique; scope by release too.
-    return db.scalar(select(Audit).where(
-        Audit.workspace_id == row.workspace_id, Audit.object_id == row.id,
-        Audit.action.in_(_AIRCRAFT_ACTIONS), Audit.data['app_id'].astext == row.app_id,
-        Audit.data['release_id'].astext == row.release_id).order_by(Audit.created_at.desc()).limit(1))
+    return db.scalar(_intents(row).order_by(
+        Audit.data['version'].as_integer().desc(), Audit.created_at.desc()).limit(1))
+
+
+def _remaining_actions(db, row, state, *, issued=None):
+    # A gateway may echo a prior action while the last intent remains
+    # outstanding. A fresh web nonce cannot authorize replaying it.
+    sent = set(db.scalars(_intents(row).with_only_columns(Audit.action)))
+    return [a for a in state.actions if a != issued and 'industry.aircraft.' + a not in sent]
 
 
 def _binding(provider, state):
@@ -279,7 +297,8 @@ def _read_aircraft(db, provider, scope, previous):
     if provider is None:
         return None
     try:
-        raw = provider.read(db, scope)
+        with db.begin_nested():
+            raw = provider.read(db, scope)
         if raw is None:
             return None
         state = AircraftReading.model_validate(raw)
@@ -302,12 +321,96 @@ def _scope_for(row, p):
                          task_id=row.id, step_id=row.current_step_id, user_id=p.user_id)
 
 
-def require_aircraft_settled(db, p, app, row):
+def dispatch_receipt(db, p, app, row, *, continue_field):
+    if continue_field and app.get('execution') != 'agents':
+        raise HTTPException(409, '当前应用不支持并行核查。')
+    result = {'continue_field': True} if continue_field else {}
     previous = _last_aircraft_intent(db, row)
     if previous:
         state = _read_aircraft(db, _provider(app, p), _scope_for(row, p), previous)
         if not state or state.status != 'ended':
-            raise HTTPException(409, '尚未确认飞行任务结束，请先核实设备状态。')
+            if not continue_field:
+                raise HTTPException(409, '尚未确认飞行任务结束，请核实设备状态或先派人员核查。')
+            # This flag belongs to the signed dispatch history, not to
+            # subsequent worker output. Settlement is a separate audit fact.
+            result['aircraft_pending'] = True
+    return result
+
+
+class _UnmatchedReceipt(HTTPException):
+    def __init__(self):
+        super().__init__(409, '调度记录与设备请求不一致，请管理员核对。')
+
+
+def _open_receipt(db, row, entry):
+    last = _last_aircraft_intent(db, row)
+    if (not last or last.data.get('step_id') != entry['step_id'] or last.actor_id != entry['user_id']
+            or not last.data.get('binding') or not last.data.get('request_id')):
+        # A lost or inconsistent audit must block closure, not the entire
+        # inbox or an ongoing field visit.
+        raise _UnmatchedReceipt()
+    check = db.scalar(select(Audit.id).where(
+        Audit.workspace_id == row.workspace_id, Audit.object_id == row.id,
+        Audit.action == 'industry.aircraft.reconciled', Audit.data['app_id'].astext == row.app_id,
+        Audit.data['release_id'].astext == row.release_id, Audit.data['step_id'].astext == entry['step_id'],
+        Audit.data['request_id'].astext == last.data['request_id'],
+        Audit.data['binding'].astext == last.data['binding']))
+    return None if check else last
+
+
+def aircraft_review(db, p, app, row):
+    entry = next((s for s in row.history if s.get('aircraft_pending')), None)
+    if not entry:
+        return None
+    if (row.workspace_id, row.app_id, row.release_id) != (p.workspace_id, app['id'], app['release_id']):
+        raise HTTPException(404, '当前应用没有这项任务。')
+    try:
+        pending = _open_receipt(db, row, entry) is not None
+    except _UnmatchedReceipt as error:
+        return dict(pending=True, can_reconcile=False, message=error.detail)
+    return dict(pending=pending, can_reconcile=pending and p.role == 'admin',
+                message=('飞行回执待核对，现场核查可继续。归档前请管理员核对设备回执。'
+                         if pending else '设备回执已核对，飞行任务已结束。'))
+
+
+def require_receipt(db, p, app, row):
+    review = aircraft_review(db, p, app, row)
+    if review and review['pending']:
+        raise HTTPException(409, '飞行任务尚未核对，请管理员先核对设备回执。')
+
+
+class ReconcileReceipt(Contract):
+    """The browser cannot supply a device, request number or reported state."""
+
+
+@router.post('/{app_id}/tasks/{task_id}/aircraft/reconcile')
+def reconcile_aircraft(app_id: str, task_id: str, body: ReconcileReceipt, p: P, db: DB, response: Response):
+    require(p, 'admin')
+    response.headers['Cache-Control'] = 'no-store'
+    app = load_task_app(db, p, app_id, task_id, for_write=True)
+    row = _one(db, app, p, task_id, lock=True)
+    entry = next((s for s in row.history if s.get('aircraft_pending')), None)
+    if not entry:
+        raise HTTPException(409, '没有需要核对的设备回执。')
+    previous = _open_receipt(db, row, entry)
+    if not previous:
+        return aircraft_review(db, p, app, row)
+    # The provider scopes its records to the original dispatch signer, never
+    # the current reviewer, field assignee or the admin performing the check.
+    scope = AircraftScope(workspace_id=row.workspace_id, app_id=row.app_id, release_id=row.release_id,
+                          task_id=row.id, step_id=entry['step_id'], user_id=entry['user_id'])
+    state = _read_aircraft(db, _provider(app, p), scope, previous)
+    if not state:
+        raise HTTPException(503, '尚未收到匹配的设备回执，请核实设备服务后重试。')
+    if state.status != 'ended':
+        raise HTTPException(409, '尚未确认飞行结束，请在设备服务核实后重新核对。')
+    audit(db, p, 'industry.aircraft.reconciled', row.id, dict(
+        app_id=row.app_id, release_id=row.release_id, step_id=entry['step_id'],
+        request_id=previous.data['request_id'], binding=previous.data['binding'], status='ended'))
+    db.flush()
+    result = aircraft_review(db, p, app, row)
+    db.commit()
+    return result
 
 
 def _authorized_aircraft(db, p, app, row):
@@ -327,6 +430,8 @@ def _authorized_aircraft(db, p, app, row):
         return None, scope, None
     previous = _last_aircraft_intent(db, row)
     state = _read_aircraft(db, provider, scope, previous)
+    if previous and state and state.actions:
+        state = state.model_copy(update={'actions': _remaining_actions(db, row, state)})
     return provider, scope, state
 
 
@@ -344,13 +449,59 @@ def aircraft_status(app_id: str, task_id: str, p: P, db: DB, response: Response)
     row = _one(db, app, p, task_id)
     _, _, state = _authorized_aircraft(db, p, app, row)
     result = _aircraft_view(state, row.version)
+    previous = _last_aircraft_intent(db, row)
+    if app.get('execution') == 'agents' and previous and (not state or state.status != 'ended'):
+        result.update(version=row.version, can_continue_field=True)
     from .industry_supplement import dispatch_advice
     suggestion = dispatch_advice(db, p, app, row, state,
-                                 outstanding=state is None and _last_aircraft_intent(db, row) is not None)
+                                 outstanding=state is None and previous is not None)
     if suggestion:
         result['version'] = row.version
         result['supplement'], result['refresh_seconds'] = suggestion
     return result
+
+
+def _intent_signature(row, body):
+    return digest({'aircraft_task': row.id, 'body': body.model_dump(mode='json')})
+
+
+@router.post('/{app_id}/tasks/{task_id}/aircraft/check-request')
+def check_aircraft_request(app_id: str, task_id: str, body: AircraftCommand, p: P, db: DB, response: Response):
+    """Resolve an ambiguous HTTP response without ever calling a device provider.
+
+    Both paths take the instance lock. If the check wins the race, reserve the
+    missing request id with a distinct hash so a delayed POST cannot issue it.
+    This is a registration receipt only, never proof of a completed flight.
+    """
+    response.headers['Cache-Control'] = 'no-store'
+    app = load_task_app(db, p, app_id, task_id, for_write=True)
+    row = _one(db, app, p, task_id, lock=True)
+    key = str(body.request_id)
+    signature = _intent_signature(row, body)
+    closed = digest({'unregistered_aircraft_request': signature})
+    receipt = db.scalar(select(IndustryTaskRequest).where(
+        IndustryTaskRequest.workspace_id == p.workspace_id, IndustryTaskRequest.app_id == app_id,
+        IndustryTaskRequest.request_id == key))
+    if receipt:
+        if (receipt.actor_id != p.user_id or receipt.task_id != task_id or
+                receipt.request_hash not in (signature, closed)):
+            raise HTTPException(409, '请求与登记记录不一致，请核对原任务。')
+        return dict(recorded=receipt.request_hash == signature, version=row.version)
+    if (app.get('coordination', {}).get(row.business_key, {}).get(body.step_id) != 'dispatch'
+            or body.version > row.version):
+        raise HTTPException(409, '请核对原调度步骤。')
+    active = (row.status == 'in_progress' and body.step_id == row.current_step_id
+              and row.accepted_by == p.user_id and _current(app, row)[2]['user_id'] == p.user_id)
+    if not active and not any(item['step_id'] == body.step_id and item.get('user_id') == p.user_id
+                              for item in row.history):
+        raise HTTPException(403, '请由原调度签收人核对。')
+    db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app_id, task_id=row.id,
+                               actor_id=p.user_id, request_id=key, request_hash=closed))
+    audit(db, p, 'industry.aircraft.unregistered', row.id, dict(
+        app_id=app_id, release_id=row.release_id, step_id=body.step_id, request_id=key, action=body.action))
+    version = row.version
+    db.commit()
+    return dict(recorded=False, version=version)
 
 
 @router.post('/{app_id}/tasks/{task_id}/aircraft')
@@ -360,7 +511,7 @@ def aircraft_intent(app_id: str, task_id: str, body: AircraftCommand, p: P, db: 
     row = _one(db, app, p, task_id, lock=True)
     provider, scope, state = _authorized_aircraft(db, p, app, row)
     request_id = str(body.request_id)
-    signature = digest({'aircraft_task': row.id, 'body': body.model_dump(mode='json')})
+    signature = _intent_signature(row, body)
     receipt = db.scalar(select(IndustryTaskRequest).where(
         IndustryTaskRequest.workspace_id == p.workspace_id,
         IndustryTaskRequest.app_id == app['id'], IndustryTaskRequest.request_id == request_id))
@@ -391,5 +542,6 @@ def aircraft_intent(app_id: str, task_id: str, body: AircraftCommand, p: P, db: 
           dict(app_id=row.app_id, release_id=row.release_id, step_id=row.current_step_id, version=row.version,
                request_id=request_id, binding=_binding(provider, updated)))
     result = _aircraft_view(updated, row.version)
+    result['actions'] = _remaining_actions(db, row, updated, issued=body.action)
     db.commit()
     return result

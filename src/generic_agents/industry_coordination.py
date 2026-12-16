@@ -139,11 +139,15 @@ def classify(db, p, app, row, body):
         return {}
     if allowed and not findings:
         raise HTTPException(422, '请选择核查结果，信息不足时请选择无法核实。')
+    report = {}
     if stage == 'dispatch':
-        from .industry_flight import flight_summary, require_aircraft_settled
-        require_aircraft_settled(db, p, app, row)
+        from .industry_flight import dispatch_receipt, flight_summary
+        report = dispatch_receipt(db, p, app, row, continue_field=body.continue_field)
         flight = flight_summary(db, p, app, row)
         if flight and flight['status'] != 'ended':
             raise HTTPException(409, '飞行任务尚未结束，请先核对任务状态。')
+    if stage == 'decide':
+        from .industry_flight import require_receipt
+        require_receipt(db, p, app, row)
     record.draft = {}
-    return {'findings': dict(findings)} if findings else {}
+    return {'findings': dict(findings)} if findings else report

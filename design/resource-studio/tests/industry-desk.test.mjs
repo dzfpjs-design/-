@@ -251,11 +251,15 @@ test('observation findings stay in the saved draft and are distinct from public 
   assert.ok(h.button('公开画面'));
 });
 
-test('uncertain flight receipt reuses the original request and cannot skip recovery',async t=>{
+test('uncertain flight receipt checks original request without resending after reload',async t=>{
   let row={...accepted,current_step_id:'visit',coordination:{stage:'dispatch',flight:null}};
   const messages=[];
   const h=await mount(t,(url,method,data)=>{
     if(url===path&&method==='GET')return row;
+    if(url===path+'/aircraft/check-request'&&method==='POST'){
+      assert.equal(data,messages[0]);
+      return {recorded:true,version:row.version};
+    }
     if(url===path+'/aircraft'){
       const state={available:true,version:row.version,device_name:'林区一号',message:'状态正常',
         actions:messages.length?['start']:['plan'],plan:messages.length?{distance_m:128,duration_seconds:122,observation_seconds:30}:null};
@@ -268,9 +272,10 @@ test('uncertain flight receipt reuses the original request and cannot skip recov
   });
   await h.click('规划航线');
   await h.remount();
-  await h.click('核对并重试原请求');
-  assert.equal(messages.length,2);
-  assert.equal(messages[0],messages[1]);
+  assert.ok(!h.button('核对并重试原请求'));
+  await h.click('核对设备请求');
+  assert.equal(messages.length,1);
+  assert.match(h.container.textContent,/设备请求已登记/);
   assert.deepEqual(Object.keys(JSON.parse(messages[0])).sort(),['action','request_id','step_id','version']);
   assert.ok(h.button('确认起飞'));
   await h.change('textarea','尚未恢复');
@@ -740,4 +745,226 @@ test('reopened work shows prior evidence, routes correction to the reviewer and 
   assert.equal(h.find('.handling-path').textContent.match(/✓/g).length,2);
   assert.match(h.find('.ia-work').textContent,/已完成 2 个步骤/);
   assert.match(h.find('.ia-history').textContent,/同意归档.*已补充水尺照片.*退回补证.*需实地复查/);
+});
+
+const emergencyApp={...app,execution:'agents',release_id:'release',coordination:{survey:{start:'dispatch',visit:'decide'}},
+  businesses:[{...app.businesses[0],sheet:{code:'smoke',fields:[[],[]],topic:'火情核查',group:'防火与灾害'},
+    steps:app.businesses[0].steps.map((s,i)=>({...s,name:i?'复核归档':'派发核查',agent:'人工确认',condition:''}))}]};
+const due={role:'值班员',stage:'dispatch',waiting:true,escalated:false,deadline_at:'2025-01-01T00:02:00Z',
+  reports:[],timeline:[{role:'值班员',at,label:'签收超时'}]};
+const fire={...task,title:'一号林班疑似烟雾',current_step_name:'派发核查',alert:due,coordination:{stage:'dispatch'}};
+const emptyAlerts={items:[],total:0};
+const alertsPath=base+'/alerts';
+const observation={source:'摄像头',verdict:'alarm',summary:'烟雾分值 0.93',observed_at:at,daily:true,received:true,triggered:true,mode:'人工启动'};
+const evidence={items:[observation],total:1,token:'a'.repeat(64),conflict:true,changed:false,message:'观测结果不一致。'};
+const decision={...accepted,current_step_id:'visit',incident_evidence:evidence,
+  alert:{...due,waiting:false,stage:'decide',acknowledged_at:at},coordination:{stage:'decide',advice:'待核对'}};
+
+test('floating incident tray distinguishes overdue from escalated and opens the chosen event',async t=>{
+  const second={...fire,id:crypto.randomUUID(),title:'二号林班疑似烟雾',alert:{...due,escalated:true,escalated_to:'工作区管理员'}};
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return {items:[second,fire],total:2};
+    if(url.startsWith(base+'/tasks?'))return {items:[second,fire],more:false};
+    if(url===path)return {...fire,incident_evidence:evidence};
+  },{application:emergencyApp,direct:false});
+  assert.match(h.find('.ia-inbox').textContent,/已升级至工作区管理员/);
+  assert.match(h.find('.ia-inbox').textContent,/签收超时/);
+  await h.click(h.find('[aria-label="收起紧急告警"]'));
+  assert.equal(h.find('.ia-inbox'),null);
+  await h.click(h.find('.ia-alert-toggle'));
+  await h.click(h.container.querySelectorAll('.ia-alert-item')[1]);
+  assert.match(h.find('.ia-case').textContent,/一号林班疑似烟雾/);
+  assert.match(h.find('.ia-incident-trail').textContent,/签收超时/);
+  assert.equal(h.find('.ia-inbox'),null);
+  assert.ok(h.button('签收任务').compareDocumentPosition(h.find('.ia-incident-evidence')) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+  assert.ok(h.calls.every(c=>c.method==='GET'));
+});
+
+test('manual smoke report is urgent, linked to the returned incident and shown on reopening',async t=>{
+  const reports=[{title:'林缘白烟',note:'自西向东移动',at}];
+  const h=await mount(t,(url,method,data)=>{
+    if(url===alertsPath)return emptyAlerts;
+    if(url.startsWith(base+'/tasks?'))return {items:[],more:false};
+    if(url===base+'/tasks'&&method==='POST'){
+      const body=JSON.parse(data);
+      assert.equal(body.urgent,true);
+      assert.equal(body.coordinated,true);
+      assert.equal(body.description,reports[0].note);
+      return {...fire,report_added:true};
+    }
+    if(url===path)return {...fire,alert:{...due,reports}};
+  },{application:emergencyApp,direct:false});
+  await h.click('发起任务');
+  await h.change('.ia-new input[maxlength="300"]',reports[0].title);
+  await h.change(h.container.querySelectorAll('.ia-new input[maxlength="300"]')[1],fire.subject);
+  await h.change('.ia-new textarea',reports[0].note);
+  await h.click('发起并查看');
+  assert.match(h.find('.ia-notice').textContent,/已补入当前事件/);
+  await h.remount();
+  assert.match(h.find('.ia-incident-evidence').textContent,/自西向东移动/);
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
+});
+
+test('unconfirmed aircraft receipt allows explicit field dispatch without another device request',async t=>{
+  let row={...fire,status:'in_progress',version:2,accepted_at:at,alert:{...due,waiting:false}};
+  const h=await mount(t,(url,method,data)=>{
+    if(url===alertsPath)return emptyAlerts;
+    if(url===path+'/aircraft'&&method==='GET')return {version:2,can_continue_field:true,available:false,actions:[]};
+    if(url!==path)return;
+    if(method==='POST'){
+      const submission=JSON.parse(data);
+      assert.equal(submission.continue_field,true);
+      assert.equal(submission.note,'西侧步道核查');
+      assert.equal(submission.action,'advance');
+      row={...decision,version:3};
+    }
+    return row;
+  },{application:emergencyApp});
+  await h.change('textarea','西侧步道核查');
+  assert.ok(h.button('提交并交接').disabled);
+  await h.click(h.find('.ia-work .ia-option input'));
+  await h.click('确认派人核查');
+  assert.deepEqual(h.calls.filter(r=>r.method==='POST').map(r=>r.url),[path]);
+  assert.equal(h.find('.ia-work h3').textContent,'复核归档');
+});
+
+test('decision rechecks stale evidence without replacing a draft or replaying a stale submission',async t=>{
+  let row=decision;
+  const posts=[];
+  const h=await mount(t,(url,method,data)=>{
+    if(url===alertsPath)return emptyAlerts;
+    if(url!==path)return;
+    if(method==='POST'){
+      const submission=JSON.parse(data);
+      posts.push(submission);
+      if(posts.length===1){
+        row={...decision,incident_evidence:{...evidence,token:'b'.repeat(64),changed:true,
+          items:[{...observation,summary:'烟雾分值 0.96'}]},coordination:{stage:'decide',advice:'观测已变化'}};
+        throw Object.assign(Error('请刷新核对'),{status:409});
+      }
+      row={...row,status:'completed',current_step_id:null,version:3,coordination:{stage:'archived'},history:[receipt]};
+    }
+    return row;
+  },{application:emergencyApp});
+  assert.match(h.find('.ia-incident-evidence').textContent,/摄像头.*烟雾分值 0.93.*人工启动.*已纳入每日汇总/);
+  assert.doesNotMatch(h.container.textContent,/a{64}/);
+  await h.change('textarea','核对现场后处置');
+  assert.ok(h.button('提交并归档').disabled);
+  await h.click(h.find('.ia-incident-evidence input'));
+  await h.click('提交并归档');
+  assert.equal(posts[0].evidence_token,evidence.token);
+  assert.ok(h.button('提交并归档').disabled);
+  await h.click('刷新材料');
+  assert.match(h.find('.ia-incident-evidence').textContent,/0\.96/);
+  assert.match(h.find('.ia-coordination').textContent,/观测已变化/);
+  assert.equal(h.find('textarea').value,posts[0].note);
+  assert.ok(h.button('提交并归档').disabled);
+  assert.equal(posts.length,1);
+  await h.click(h.find('.ia-incident-evidence input'));
+  await h.click('提交并归档');
+  assert.equal(posts[1].evidence_token,'b'.repeat(64));
+  assert.notEqual(posts[0].request_id,posts[1].request_id);
+  assert.ok(h.find('.ia-done'));
+});
+
+test('receipt check is read back before unlocking archive; failure, retry and note recovery remain independent',async t=>{
+  let checks=0;
+  let row={...decision,aircraft_review:{pending:true,can_reconcile:true,message:'设备回执待核对'}};
+  const h=await mount(t,(url,method,data)=>{
+    if(url===alertsPath)return emptyAlerts;
+    if(url===path&&method==='GET')return row;
+    if(url===path+'/aircraft/reconcile'&&method==='POST'){
+      assert.equal(data,'{}');
+      if(++checks===1)throw Object.assign(Error('失败'),{status:409,detail:'仍未取得回执'});
+      row={...row,aircraft_review:{pending:false,can_reconcile:false,message:'设备回执已核对'}};
+      return row.aircraft_review;
+    }
+  },{application:emergencyApp,role:'admin'});
+  await h.change('textarea','原处置决定');
+  await h.click(h.find('.ia-incident-evidence input'));
+  assert.ok(h.button('提交并归档').disabled);
+  await h.click('核对设备回执');
+  assert.match(h.find('.ia-work').textContent,/仍未取得回执/);
+  await h.click('核对设备回执');
+  assert.match(h.find('.ia-work').textContent,/设备回执已核对/);
+  assert.equal(h.find('textarea').value,'原处置决定');
+  await h.click(h.find('.ia-incident-evidence input'));
+  assert.ok(!h.button('提交并归档').disabled);
+  assert.equal(checks,2);
+  assert.ok(h.calls.every(r=>r.method==='GET'||r.url===path+'/aircraft/reconcile'));
+});
+
+test('background observation change asks for review before replacing evidence, preserving the draft',async t=>{
+  const original=window.setTimeout,clear=window.clearTimeout;
+  const callbacks=new Map();
+  let next=1000;
+  window.setTimeout=(f,delay,...args)=>{
+    if(delay!==10000)return original(f,delay,...args);
+    callbacks.set(++next,f);
+    return next;
+  };
+  window.clearTimeout=id=>{if(!callbacks.delete(id))clear(id);};
+  t.after(()=>{window.setTimeout=original;window.clearTimeout=clear;});
+  let row=decision;
+  const h=await mount(t,url=>url===alertsPath?emptyAlerts:url===path?row:undefined,{application:emergencyApp});
+  await h.change('textarea','原处置意见');
+  await h.click(h.find('.ia-incident-evidence input'));
+  assert.equal(h.button('提交并归档').disabled,false);
+  row={...row,incident_evidence:{...evidence,changed:true,token:'c'.repeat(64),
+    items:[{...observation,summary:'烟雾分值 0.97'}]}};
+  await act(async()=>{await Promise.all(Array.from(callbacks.values(),f=>f()));});
+  assert.match(h.find('.ia-incident-evidence').textContent,/观测已更新.*0\.93/);
+  assert.ok(h.button('提交并归档').disabled);
+  await h.click('刷新材料');
+  assert.match(h.find('.ia-incident-evidence').textContent,/0\.97/);
+  assert.equal(h.find('textarea').value,'原处置意见');
+  assert.ok(!h.find('.ia-incident-evidence input').checked&&h.button('提交并归档').disabled);
+  assert.ok(h.calls.every(c=>c.method==='GET'));
+});
+
+test('failed aircraft request can be checked after transport failure and stale read, then field team dispatched',async t=>{
+  let row={...fire,status:'in_progress',version:2,accepted_at:at,alert:{...due,waiting:false}};
+  let checks=0,command=null;
+  const h=await mount(t,(url,method,data)=>{
+    if(url===alertsPath)return emptyAlerts;
+    if(url===path+'/aircraft'){
+      if(method==='GET')return checks?{available:false,actions:[],version:2}:
+        {available:true,actions:['plan'],device_name:'一号机',version:2};
+      command=data;
+      throw Object.assign(Error('未收到回执'),{status:503});
+    }
+    if(url===path+'/aircraft/check-request'&&method==='POST'){
+      assert.equal(data,command);
+      if(++checks===1)throw Error();
+      if(checks===2)throw Object.assign(Error('已撤权'),{status:403});
+      return {recorded:false,version:2};
+    }
+    if(url!==path)return;
+    if(method==='POST'){
+      const submission=JSON.parse(data);
+      assert.equal(submission.continue_field,true);
+      assert.equal(submission.note,'林缘复查');
+      row={...decision,version:3};
+    }
+    return checks===3?{...row,version:1}:row;
+  },{application:emergencyApp});
+  await h.click('规划航线');
+  const key='ia:scope:first:a:request';
+  assert.ok(sessionStorage.getItem(key));
+  const draftKey=JSON.parse(sessionStorage.getItem(key)).clearKey;
+  sessionStorage.setItem(draftKey,JSON.stringify({note:'林缘复查',condition_met:null,attachment_ids:[],findings:{}}));
+  for(let n=1;n<=3;n++){
+    await h.click('核对设备请求');
+    assert.ok(sessionStorage.getItem(key));
+    assert.ok(h.button('核对设备请求'));
+    if(n===2)assert.equal(h.find('.ia-case'),null);
+  }
+  await h.click('核对设备请求');
+  assert.equal(sessionStorage.getItem(key),null);
+  assert.match(h.container.textContent,/设备请求未登记，已终止/);
+  assert.equal(h.find('textarea').value,'林缘复查');
+  await h.click(h.find('.ia-work .ia-option input'));
+  await h.click('确认派人核查');
+  assert.equal(h.find('.ia-work h3').textContent,'复核归档');
+  assert.equal(h.calls.filter(c=>c.url===path+'/aircraft'&&c.method==='POST').length,1);
 });

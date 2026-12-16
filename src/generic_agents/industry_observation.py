@@ -4,7 +4,7 @@ An observation represents a reported measurement, not a confirmed emergency.
 Only a named smoke measurement can initiate smoke verification. Public imagery
 has a separate grants table and is never read through this path.
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Literal
 from uuid import UUID
@@ -246,12 +246,44 @@ def _reading(db, p, grant, obs):
         verdict, result = 'unknown', result + '，未达告警线'
     return dict(source=source, verdict=verdict, summary=f'{_KINDS[source]}：{result}',
                 metric=grant.data['metric'], entity_id=obs.entity_id, subject=grant.data['subject'],
-                signal_id=obs.id, observation_id=obs.id, observed_at=obs.observed_at.isoformat(),
+                signal_id=obs.id, observation_id=obs.id,
+                observed_at=obs.observed_at.astimezone(timezone.utc).isoformat(),
+                startup_mode=original['startup_mode'], input_hash=obs.data['input_hash'],
+                binding=digest(grant.data),
                 source_id=obs.source_id, invocation_id=report['invocation_id'],
                 grant_id=grant.id, grant_version=grant.version)
 
 
-def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False):
+def _incident_filter(db, row):
+    """Never borrow an alert from a different case, including a previous version."""
+    from .industry_automation import IndustryAlarm
+    from .industry_incidents import MERGE_WINDOW
+    from .industry_task_models import IndustryTask
+    same = (IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
+            IndustryTask.subject == row.subject, IndustryTask.business_key == row.business_key)
+    previous = db.scalar(select(func.max(func.least(
+        IndustryTask.completed_at, IndustryTask.created_at + MERGE_WINDOW))).where(
+        *same, IndustryTask.created_at < row.created_at))
+    start = row.created_at - MERGE_WINDOW
+    if previous:
+        start = max(start, min(previous, row.created_at))
+    linked = select(IndustryAlarm.task_id).join(
+        IndustryTask, IndustryTask.id == IndustryAlarm.task_id).where(
+        IndustryAlarm.workspace_id == row.workspace_id, IndustryTask.workspace_id == row.workspace_id,
+        IndustryTask.app_id == row.app_id, IndustryAlarm.signal_id == Observation.id)
+    # Supplementary readings may precede the report. Stop at the next
+    # independent case or the end of the correlation window, whichever is first.
+    following = db.scalar(select(func.min(IndustryTask.created_at)).where(
+        *same, IndustryTask.created_at > row.created_at))
+    end = row.created_at + MERGE_WINDOW
+    if following:
+        end = min(end, following)
+    return (linked.where(IndustryAlarm.task_id == row.id).exists() |
+            (~linked.exists() & (Observation.observed_at >= start) & (Observation.observed_at < end)))
+
+
+def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False,
+          incident=None, recorded=None):
     if app.get('execution') != 'agents':
         return []
     current = load_app(db, p, app['id'])
@@ -280,6 +312,7 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     grants = _grants(p, current).filter_by(bound=True)
     if subject is not None:
         grants = grants.where(IndustryObservationGrant.data['subject'].as_string() == subject)
+    case_filter = _incident_filter(db, incident) if incident is not None and recorded is None else None
     answers = []
     for grant in db.scalars(grants.execution_options(populate_existing=True)):
         if smoke and grant.data['metric'] == 'anomaly':
@@ -293,20 +326,37 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
             Observation.workspace_id == p.workspace_id, Observation.entity_id == grant.entity_id,
             Observation.source_id == grant.source_id, Observation.status == 'processed',
             Observation.data['extractor_id'].as_string() == grant.extractor_id,
-            Observation.observed_at >= start,
             Observation.observed_at <= until).order_by(Observation.observed_at.desc(), Observation.id.desc())
+        if incident is not None:
+            # A re-enabled grant can resume its original alert, never import
+            # unrelated data from the interval without authorization. The
+            # live source, object, extractor, age and receipt checks still apply.
+            own_alert = select(IndustryAlarm.id).where(
+                IndustryAlarm.workspace_id == p.workspace_id,
+                IndustryAlarm.release_id == incident.release_id,
+                IndustryAlarm.task_id == incident.id,
+                IndustryAlarm.signal_id == Observation.id).exists()
+            records = records.where((Observation.created_at >= grant.enabled_at) | own_alert)
+        if recorded is not None:
+            # Archived decisions use the exact records signed at decision time.
+            # Current permissions and all receipt checks still apply.
+            records = records.where(Observation.id.in_(recorded))
+        else:
+            records = records.where(Observation.observed_at >= start)
+        if case_filter is not None:
+            records = records.where(case_filter)
         if alarms_only:
             # An authorization never retroactively creates notifications.
             # Cheap database filters only prune work; receipt validation and
             # strict metric typing are still required before any notification.
-            recorded = select(IndustryAlarm.id).where(
+            claimed = select(IndustryAlarm.id).where(
                 IndustryAlarm.workspace_id == p.workspace_id,
                 IndustryAlarm.task_id.in_(select(IndustryTask.id).where(
                     IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'])),
                 IndustryAlarm.signal_id == Observation.id).exists()
             metric = grant.data['metric']
             reading = Observation.data['extracted']['attributes'][metric]
-            records = records.where(Observation.created_at >= grant.enabled_at, ~recorded)
+            records = records.where(Observation.created_at >= grant.enabled_at, ~claimed)
             if metric == 'smoke_detected':
                 records = records.where(reading.astext == 'true')
             else:
@@ -319,17 +369,38 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 continue
             if item and (not alarms_only or item['verdict'] == 'alarm'):
                 answers.append(item)
-                if not alarms_only:
+                if not alarms_only and incident is None:
                     # Per source and object, use the latest valid receipt only.
                     break
     return sorted(answers, key=lambda item: (item['observed_at'], item['signal_id']), reverse=True)
 
 
+def latest_readings(views):
+    """The observation inbox and live coverage checks take one result per feed."""
+    latest = {}
+    for reading in views:
+        latest.setdefault(reading['grant_id'], reading)
+    return list(latest.values())
+
+
 def read_observations(db, p, app, row, *, since=None):
+    from .industry_incidents import is_smoke
+    from .industry_task_models import IndustryTask
     if ((row.workspace_id, row.app_id, row.release_id) != (p.workspace_id, app['id'], app['release_id'])
             or not row.subject):
         return []
+    if isinstance(row, IndustryTask) and is_smoke(app, row.business_key):
+        return latest_readings(_read(db, p, app, subject=row.subject, business_key=row.business_key,
+                                     since=since, incident=row))
     return _read(db, p, app, subject=row.subject, business_key=row.business_key, since=since)
+
+
+def incident_readings(db, p, app, row, *, recorded=None):
+    if ((row.workspace_id, row.app_id, row.release_id) != (p.workspace_id, app['id'], app['release_id'])
+            or not row.subject or recorded == []):
+        return []
+    return _read(db, p, app, subject=row.subject, business_key=row.business_key, incident=row,
+                 recorded=recorded)
 
 
 def list_smoke_signals(db, p, app):

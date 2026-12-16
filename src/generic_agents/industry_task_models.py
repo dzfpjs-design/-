@@ -1,4 +1,4 @@
-"""Manual test applications have their own tasks, drafts and command receipts."""
+"""Application tasks, drafts, command receipts and incident handoffs."""
 from datetime import datetime
 
 from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
@@ -52,3 +52,11 @@ class IndustryTaskRequest(Row, Scoped, Base):
     actor_id: Mapped[str] = mapped_column(ForeignKey('users.id'))
     request_id: Mapped[str] = mapped_column(String(36))
     request_hash: Mapped[str] = mapped_column(String(64))
+
+
+class IndustryIncident(Row, Scoped, Base):
+    """People's reports and handoff notices, separate from signed workflow history."""
+    __tablename__ = 'industry_incidents'
+    task_id: Mapped[str] = mapped_column(ForeignKey('industry_tasks.id'), unique=True)
+    reports: Mapped[list] = mapped_column(JSONB, default=list)
+    escalations: Mapped[dict] = mapped_column(JSONB, default=dict)

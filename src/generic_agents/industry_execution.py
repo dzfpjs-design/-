@@ -101,7 +101,9 @@ def _form_report(db, app, row, business, step, work):
 
 
 def execute(db, p, app, row, work):
-    from .industry_observation import read_observations
+    from .industry_incident_evidence import evidence_basis, reasoning_records
+    from .industry_incidents import is_smoke, reports_for
+    from .industry_observation import incident_readings, latest_readings, read_observations
     steps, step, _ = _current(app, row)
     if (not is_agent(app, step) or step['id']!=work.step_id or work.agent!=step['agent']
             or row.status!='pending' or row.accepted_by or work.state!='queued'):
@@ -117,15 +119,19 @@ def execute(db, p, app, row, work):
         raise HTTPException(409,'流程存在重复步骤。')
     business = _business(app, row.business_key)
     report, suggestion = _form_report(db, app, row, business, step, work)
-    views = read_observations(db,p,app,row)
+    smoke = is_smoke(app, row.business_key)
+    views = incident_readings(db, p, app, row) if smoke else read_observations(db, p, app, row)
     coord = _record(db,row)
     stage = coord.stages.get(step['id']) if coord else None
     if stage == 'observe':
-        findings, conflicts = _observed(views, supplied.get('findings', {}))
-        if not findings:
+        # The observation step reports current conditions per feed. Keep
+        # earlier measurements for the contradiction check and original trail.
+        findings, conflicts = _observed(latest_readings(views), supplied.get('findings', {}))
+        continue_field = bool(row.history and row.history[-1].get('continue_field'))
+        if not findings and not continue_field:
             raise InputNeeded(['摄像头、传感器或遥感影像'], '暂无匹配的观测，请补充核查结果', watch=True)
         report['findings'] = findings
-        suggestion = describe(findings)+'。'
+        suggestion = describe(findings)+'。' if findings else '观测资料不足，已交现场人员继续核查。'
         if conflicts:
             suggestion += '同一来源的结论不一致，请现场核实。'
     elif stage in ('collect','assess'):
@@ -133,6 +139,12 @@ def execute(db, p, app, row, work):
     elif step['agent']=='多模感知智能体' and not (views or report or supplied.get('note')):
         raise InputNeeded(['观测结果'], '暂无匹配的观测，请补充核查结果')
     records = list(row.history)
+    if smoke:
+        records = reasoning_records(db, row)
+        records.extend(reports_for(db, row))
+        if stage == 'assess':
+            # Recompute the recommendation from current admissible evidence.
+            suggestion = ''
     if supplied:
         records.append(supplied)
     if not suggestion and not records and not views and not row.description:
@@ -155,6 +167,11 @@ def execute(db, p, app, row, work):
         raise InputNeeded(result['missing'])
     if not result.get('note','').strip():
         raise InputNeeded([step['output']])
+    basis = evidence_basis(db, app, row, views) if smoke and stage == 'assess' else None
+    if basis and basis['renewed']:
+        warning = '同一地点再次报警，已另行接警，请一并核对。'
+        result['assessment'] = {'status': '待复核', 'reason': warning}
+        result['note'] = '待复核。' + warning
     completed = now()
     if stage == 'assess' and result.get('assessment'):
         report['assessment'] = {**result['assessment'], 'at': _stamp(completed),
@@ -162,6 +179,8 @@ def execute(db, p, app, row, work):
     receipt = {k:result[k] for k in ('method','model_status','call_id','evidence_counts') if k in result}
     receipt.update(observations=[v['observation_id'] for v in views], basis=digest(context),
                    version=row.version, revision=app['automation_revision'])
+    if basis:
+        receipt['incident'] = basis
     if prior:
         receipt['experience_id'] = prior[0]['id']
     item = dict(step_id=step['id'], role=step['agent'], agent=step['agent'], method=result['method'],

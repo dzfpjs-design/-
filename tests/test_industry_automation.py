@@ -97,7 +97,9 @@ def test_supplement_review_resume_and_case_memory(client):
         if i:
             assert '东坡复查' in row['history'][-1]['note']
         row = _post(client,path,row,'accept')
-        row = _post(client,path,row,'advance',note='东坡复查')
+        evidence = read()['incident_evidence']
+        assert evidence['conflict']
+        row = _post(client,path,row,'advance',note='东坡复查',evidence_token=evidence['token'])
         assert row['status']=='completed' and len(row['history'])==7
     counts = _ok(client.get(admin))
     assert (counts['learned'],counts['processed'],counts['waiting'],counts['failed'])==(1,6,0,0)

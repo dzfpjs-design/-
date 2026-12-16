@@ -9,11 +9,13 @@ from sqlalchemy import select, tuple_
 
 from .contracts import Contract, digest
 from .db import session
+from .industry_incidents import (alert_view, correlate, is_smoke, linked_report, pending_alerts,
+                                 record_report)
 from .industry_preview import load_app, load_task_app
 from .industry_automation import IndustryWork, describe_work, enqueue, gate, is_agent
 from .industry_sheets import _query, Answers, create_sheet, record_answers, sheet_view, submitted
 from .industry_coordination import _create_coordination, _record, classify, coordinated_view
-from .industry_task_models import IndustryTask, IndustryTaskRequest
+from .industry_task_models import IndustryIncident, IndustryTask, IndustryTaskRequest
 from .models import now
 from .security import Principal, authenticated
 from .services import audit
@@ -39,6 +41,8 @@ class NewIndustryTask(Contract):
 
 
 class IndustryStep(Contract):
+    continue_field: bool = Field(default=False, strict=True)
+    evidence_token: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     answers: Answers = Field(default_factory=dict, max_length=16)
     request_id: UUID
     version: int = Field(strict=True, ge=1, le=2147483647)
@@ -102,7 +106,7 @@ def _return_target(app, row, step):
     return previous
 
 
-def _view(db, app, p, row):
+def _view(db, app, p, row, *, notices=None):
     step, actor = _current(app, row)[1:] if row.status != 'completed' else (None, None)
     can_handle = actor is not None and actor['user_id'] == p.user_id
     private = can_handle and row.accepted_by == p.user_id
@@ -117,6 +121,11 @@ def _view(db, app, p, row):
                 condition_met=row.condition_met if private else None,
                 attachment_ids=row.attachment_ids if private else [],
                 due_at=submitted(row).get('due_at'), history=[{k: v for k, v in step.items() if k != 'user_id'} for step in row.history])
+    from .industry_flight import aircraft_review
+    if review := aircraft_review(db, p, app, row):
+        result['aircraft_review'] = review
+    if alert := alert_view(db, app, row, step, notices=notices):
+        result['alert'] = alert
     if private and (target := _return_target(app, row, step)):
         result['return_to'] = {'name': target['name'], 'role': target['role']}
     return describe_work(db, app, p, row, result)
@@ -144,6 +153,11 @@ def _advance(db, p, app, row, body):
         raise HTTPException(403, '请由当前步骤的负责人办理。')
     if row.version != body.version or step['id'] != body.step_id:
         raise HTTPException(409, _STALE)
+    stage = app.get('coordination', {}).get(row.business_key, {}).get(step['id'])
+    if body.continue_field and (body.action != 'advance' or stage != 'dispatch'):
+        raise HTTPException(422, '请在安排核查时选择人员先行。')
+    if body.evidence_token and (body.action != 'advance' or stage != 'decide'):
+        raise HTTPException(422, '请在处置决定时核对证据。')
     work = gate(db, app, p, row, body, step, actor)
     if body.action == 'retry':
         return
@@ -192,6 +206,9 @@ def _advance(db, p, app, row, body):
         row.accepted_by = row.accepted_at = None
         row.note = ''
         return
+    if body.action == 'advance' and stage == 'decide':
+        from .industry_incident_evidence import verify_decision
+        verify_decision(db, p, app, row, body)
     # Omitting a draft field keeps it. Explicit empty values clear it.
     supplied = body.model_fields_set
     note = body.note if 'note' in supplied else row.note
@@ -263,7 +280,11 @@ def _write(db, p, app_id, body, task_id=None):
             raise HTTPException(409, '此请求已用于其他操作，请重新读取任务。')
         # Return current actor-scoped state, never replay an old private draft.
         original = app if task_id is not None else load_task_app(db, p, app_id, receipt.task_id)
-        return _view(db, original, p, _one(db, original, p, receipt.task_id))
+        saved = _one(db, original, p, receipt.task_id)
+        result = _view(db, original, p, saved)
+        if task_id is None and is_smoke(original, saved.business_key) and linked_report(db, saved, request_id):
+            result['report_added'] = True
+        return result
     if task_id is None:
         if (body.release_id is not None or app.get('has_history')) and str(body.release_id) != app['release_id']:
             raise HTTPException(409, '应用已更新，请重新核对业务后再创建任务。')
@@ -271,29 +292,39 @@ def _write(db, p, app_id, body, task_id=None):
             raise HTTPException(422, '请填写任务名称和办理对象。')
         steps = _business(app, body.business_key)['steps']
         _edges(steps)
-        row = IndustryTask(workspace_id=p.workspace_id, app_id=app_id, release_id=app['release_id'],
-                           business_key=body.business_key, created_by=p.user_id, title=body.title.strip(),
-                           subject=body.subject.strip(), description=body.description, urgent=body.urgent,
-                           current_step_id=steps[0]['id'])
-        db.add(row)
-        action = 'create'
+        match = None if body.parent_id else correlate(db, p, app, body.business_key, body.subject)
+        if match:
+            row, app = match
+            action = 'report_linked'
+        else:
+            row = IndustryTask(workspace_id=p.workspace_id, app_id=app_id, release_id=app['release_id'],
+                               business_key=body.business_key, created_by=p.user_id, title=body.title.strip(),
+                               subject=body.subject.strip(), description=body.description, urgent=body.urgent,
+                               current_step_id=steps[0]['id'])
+            db.add(row)
+            db.flush()
+            create_sheet(db, p, app, row, body.parent_id)
+            if body.coordinated or (app.get('execution')=='agents' and body.business_key in app['coordination']):
+                _create_coordination(db, app, row)
+            action = 'create'
+        if is_smoke(app, body.business_key):
+            record_report(db, p, row, body, linked=bool(match))
     else:
         row = _one(db, app, p, task_id, lock=True)
         _advance(db, p, app, row, body)
         row.version += 1
         action = body.action
     db.flush()
-    if task_id is None:
-        create_sheet(db, p, app, row, body.parent_id)
-        if body.coordinated or (app.get('execution')=='agents' and body.business_key in app['coordination']):
-            _create_coordination(db, app, row)
-    enqueue(db, app, row)
+    if action != 'report_linked':
+        enqueue(db, app, row)
     db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app_id, task_id=row.id,
                                actor_id=p.user_id, request_id=request_id, request_hash=signature))
     audit(db, p, 'industry.task.' + action, row.id,
           {'app_id': app_id, 'release_id': row.release_id, 'request_id': request_id,
            'version': row.version, 'status': row.status})
     result = _view(db, app, p, row)
+    if action == 'report_linked':
+        result['report_added'] = True
     db.commit()
     return result
 
@@ -338,9 +369,21 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
                 IndustryWork.state.not_in(['failed','needs_input'])).exists())
     rows = db.scalars(query.order_by(
         closed, (IndustryTask.urgent & ~closed).desc(),
+        (IndustryTask.urgent & (IndustryTask.status == 'pending')).desc(),
         IndustryTask.completed_at.desc().nulls_last(), IndustryTask.created_at, IndustryTask.id
     ).offset(offset).limit(limit + 1)).all()
-    return {'items': [_view(db, versions[row.release_id], p, row) for row in rows[:limit]], 'has_more': len(rows) > limit}
+    smoke_ids = [r.id for r in rows[:limit] if is_smoke(versions[r.release_id], r.business_key)]
+    notices = {item.task_id: item for item in db.scalars(select(IndustryIncident).where(
+        IndustryIncident.workspace_id == p.workspace_id, IndustryIncident.task_id.in_(smoke_ids)
+    ))} if smoke_ids else {}
+    return {'items': [_view(db, versions[r.release_id], p, r, notices=notices) for r in rows[:limit]],
+            'has_more': len(rows) > limit}
+
+
+@router.get('/{app_id}/alerts')
+def alerts(app_id: str, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    return pending_alerts(db, p, load_app(db, p, app_id), _responsible)
 
 
 @router.post('/{app_id}/tasks')
@@ -357,7 +400,9 @@ def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
     result = coordinated_view(db, p, app, row, _view(db, app, p, row))
     if app.get('has_history'):
         result['task_app'] = app
-    return sheet_view(db, app, p, row, result)
+    from .industry_incident_evidence import attach_evidence
+    result = sheet_view(db, app, p, row, result)
+    return attach_evidence(db, p, app, row, result)
 
 
 @router.post('/{app_id}/tasks/{task_id}')
