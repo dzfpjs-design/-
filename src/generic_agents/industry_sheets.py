@@ -12,9 +12,9 @@ from sqlalchemy import ForeignKey, Index, String, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .contracts import Contract
+from .contracts import Contract, digest
 from .forest_catalog import registry
-from .industry_preview import load_app
+from .industry_preview import load_app, load_task_app
 from .industry_task_models import IndustryTask
 from .models import Base, Row, Scoped
 from .setup_api import DB, P
@@ -60,8 +60,9 @@ def create_sheet(db, p, app, row, parent_id):
         return
     if parent_id:
         from .industry_tasks import _one
-        parent = _one(db, app, p, str(parent_id), lock=True)
-        source = _form(app, parent)
+        pinned = load_task_app(db, p, app['id'], str(parent_id))
+        parent = _one(db, pinned, p, str(parent_id), lock=True)
+        source = _form(pinned, parent)
         if (not source or not form or parent.id == row.id or form['code'] not in source['follow_up']
                 or not parent.history):
             raise HTTPException(422, '请从已有办理记录的关联业务发起。')
@@ -85,7 +86,6 @@ def _card(app, row):
 def sheet_view(db, app, p, row, result):
     if not _form(app, row):
         return result
-    from .industry_tasks import _scoped
     sheet = db.scalar(_query(row))
     if sheet is None:
         raise HTTPException(409, '未找到已保存的业务表单，请重新读取任务。')
@@ -100,14 +100,31 @@ def sheet_view(db, app, p, row, result):
             else:
                 if row.note == text:
                     result['draft_advice'] = text
+    # A referral can start under a different release than its parent. Check
+    # access at both ends and label each card using its own workflow.
+    versions = {app['release_id']: app}
+
+    def visible_card(task):
+        if task.release_id not in versions:
+            try:
+                versions[task.release_id] = load_app(db, p, app['id'], release_id=task.release_id)
+            except HTTPException as error:
+                if error.status_code != 404:
+                    raise
+                versions[task.release_id] = None
+        pinned = versions[task.release_id]
+        return _card(pinned, task) if pinned else None
+
+    cases = select(IndustryTask).where(IndustryTask.workspace_id == p.workspace_id,
+                                       IndustryTask.app_id == app['id'])
     if sheet.parent_id:
-        parent = db.scalar(_scoped(app, p).where(IndustryTask.id == sheet.parent_id))
-        if parent:
-            result['parent'] = _card(app, parent)
-    related = _scoped(app, p).join(IndustrySheet, IndustrySheet.task_id == IndustryTask.id).where(
+        parent = db.scalar(cases.where(IndustryTask.id == sheet.parent_id))
+        if parent and (card := visible_card(parent)):
+            result['parent'] = card
+    related = cases.join(IndustrySheet, IndustrySheet.task_id == IndustryTask.id).where(
         IndustrySheet.parent_id == row.id, IndustrySheet.workspace_id == p.workspace_id,
         IndustrySheet.app_id == app['id']).order_by(IndustryTask.created_at)
-    result['children'] = [_card(app, child) for child in db.scalars(related)]
+    result['children'] = [card for child in db.scalars(related) if (card := visible_card(child))]
     return result
 
 
@@ -157,23 +174,39 @@ def _validate(fields, answers, *, final):
 _PRODUCTION = {'planting', 'harvest', 'fruit'}
 
 
+def _booking_code(db, app, task, cache):
+    # Occupancy and maintenance blocks belong to the same physical equipment
+    # across releases. Expose only a conflict, never another version's details.
+    from .models import InstanceRelease
+    if task.release_id not in cache:
+        source = app
+        if task.release_id != app['release_id']:
+            release = db.get(InstanceRelease, task.release_id)
+            source = release.data.get('snapshot') if release else None
+            if (not source or release.workspace_id != task.workspace_id or release.instance_id != app['id']
+                    or source.get('workspace_id') != task.workspace_id or digest(source) != release.configuration_hash):
+                raise HTTPException(409, '未能核对机具安排，请先检查关联业务。')
+        cache[task.release_id] = {b['key']: b.get('sheet', {}).get('code') for b in source['businesses']}
+    return cache[task.release_id].get(task.business_key)
+
+
 def _machine_records(db, row, app, number):
-    codes = {biz['key']: biz['sheet']['code'] for biz in app['businesses']
-             if biz.get('sheet', {}).get('code') in _PRODUCTION | {'equipment'}}
+    codes = {}
     # Old forms did not index IDs on unissued machines. Include their signed
-    # inspections too, without considering any user's draft or another release.
+    # inspections too, without considering any user's draft.
     legacy = IndustrySheet.equipment_id.is_(None) & (
         IndustryTask.history[0]['answers']['equipment_id'].astext.is_not(None))
     records = db.execute(select(IndustryTask, IndustrySheet).join(
         IndustrySheet, IndustrySheet.task_id == IndustryTask.id).where(
         IndustrySheet.workspace_id == row.workspace_id, IndustrySheet.app_id == row.app_id,
         IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
-        IndustryTask.release_id == row.release_id, IndustryTask.business_key.in_(codes),
         (IndustrySheet.equipment_id == number) | legacy))
     for task, booking in records:
         values = submitted(task)
         if unicodedata.normalize('NFKC', values.get('equipment_id', '')).strip().casefold() == number:
-            yield task, booking, codes[task.business_key], values
+            code = _booking_code(db, app, task, codes)
+            if code in _PRODUCTION | {'equipment'}:
+                yield task, booking, code, values
 
 
 def _unresolved(records):
@@ -202,10 +235,10 @@ def _shared_slot(db, app, row, owner, records, data, start, end):
         return None
     parent = db.scalar(select(IndustryTask).where(
         IndustryTask.id == owner.parent_id, IndustryTask.workspace_id == row.workspace_id,
-        IndustryTask.app_id == row.app_id, IndustryTask.release_id == row.release_id))
+        IndustryTask.app_id == row.app_id))
     if parent is None:
         raise HTTPException(409, '关联作业已变化，请重新读取任务。')
-    if (_form(app, parent) or {}).get('code') not in _PRODUCTION:
+    if _booking_code(db, app, parent, {}) not in _PRODUCTION:
         return None
     # Never let the child claim a slot before the production supervisor signs
     # it. Check both the normalized booking and the original submitted answers.
@@ -221,6 +254,7 @@ def _check_occupancy(records, row, shared, start, end):
     for task, other, previous_code, previous in records:
         if task.id == row.id or not other.start_at or not other.end_at:
             continue
+        title = task.title if task.release_id == row.release_id else '其他版本的作业'
         if shared:
             # One direct issue can fulfil the exact approved production slot.
             # A sibling, unrelated task or a second issue is still independent.
@@ -228,14 +262,14 @@ def _check_occupancy(records, row, shared, start, end):
                 continue
             if (other.parent_id == shared and previous_code == 'equipment'
                     and previous.get('movement') == '领用' and (other.start_at, other.end_at) == (start, end)):
-                raise HTTPException(422, f'该关联作业已有领用记录“{task.title}”，请勿重复领用。')
+                raise HTTPException(422, f'该关联作业已有领用记录“{title}”，请勿重复领用。')
         if task.status == 'completed':
             continue
         # A submitted return releases the unused tail of an independent slot.
         # Keep the original plan and signed actual time unchanged for review.
         free_at = previous.get('returned_at') or other.end_at
         if other.start_at < end and free_at > start:
-            raise HTTPException(422, f'该时段机具已安排给“{task.title}”。请改期或选择其他机具。')
+            raise HTTPException(422, f'该时段机具已安排给“{title}”。请改期或选择其他机具。')
 
 
 def _book(db, row, data, sheet, *, app, code, index):
@@ -323,7 +357,7 @@ def record_answers(db, app, row, body):
 def suggest(app_id: str, task_id: str, body: Suggestion, p: P, db: DB, response: Response):
     from .industry_tasks import _current, _one
     response.headers['Cache-Control'] = 'no-store'
-    app = load_app(db, p, app_id)
+    app = load_task_app(db, p, app_id, task_id)
     row = _one(db, app, p, task_id)
     if row.status != 'in_progress' or p.user_id != row.accepted_by or _current(app, row)[2]['user_id'] != p.user_id:
         raise HTTPException(403, '仅当前签收人可核对本步资料。')

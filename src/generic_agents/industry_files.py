@@ -7,7 +7,7 @@ from fastapi import APIRouter, File, HTTPException, Response, UploadFile
 from sqlalchemy import func, select
 
 from .evidence import inspect_content
-from .industry_preview import load_app
+from .industry_preview import load_task_app
 from .industry_photo_models import IndustryPhoto
 from .services import audit, scoped
 from .setup_api import DB, P
@@ -18,7 +18,7 @@ MAX_BYTES = 5 * 1024 * 1024
 
 def _task(db, p, app_id, task_id, *, write):
     from .industry_task_models import IndustryTask
-    app = load_app(db, p, app_id, for_write=write)
+    app = load_task_app(db, p, app_id, task_id, for_write=write)
     row = scoped(db, IndustryTask, task_id, p, write)
     if row.app_id != app_id or row.release_id != app['release_id']:
         raise HTTPException(404, '未找到这项任务。')

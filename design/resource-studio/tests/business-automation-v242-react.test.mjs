@@ -11,6 +11,7 @@ import {JSDOM,ResourceLoader,VirtualConsole} from 'jsdom';
 import {webcrypto} from 'node:crypto';
 import {automationFixture,id,sha,seedRetiredPending} from './business-automation-v242-fixture.mjs';
 import {automationPrefix} from '../src/business-automation-v242.mjs';
+import {flowSignature} from '../src/setup-schema.js';
 import {queryWorkspaceData} from './source-query-v2-fixture.mjs';
 const project=resolve(fileURLToPath(new URL('..',import.meta.url))),require=createRequire(join(project,'package.json')),reactPath=require.resolve('react'),reactURL=pathToFileURL(reactPath).href;
 let compiled;
@@ -19,7 +20,17 @@ async function harness(run,{surface='panel'}={}){assert.equal(process.env.NODE_E
  vc.on('jsdomError',e=>errors.push(e));class NoNetwork extends ResourceLoader{fetch(url){unexpected.push(url);throw Error('external network forbidden');}}
  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'https://automation-react.invalid/?view=review&instance='+f.scope.instance_id,resources:new NoNetwork(),virtualConsole:vc}),globals={window:dom.window,document:dom.window.document,navigator:dom.window.navigator,HTMLElement:dom.window.HTMLElement,Event:dom.window.Event,StorageEvent:dom.window.StorageEvent,PopStateEvent:dom.window.PopStateEvent,location:dom.window.location,history:dom.window.history,localStorage:f.storage,sessionStorage:f.session,crypto:webcrypto,addEventListener:dom.window.addEventListener.bind(dom.window),removeEventListener:dom.window.removeEventListener.bind(dom.window),IS_REACT_ACT_ENVIRONMENT:true},prior=new Map([...Object.keys(globals),'fetch'].map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));for(const[k,v]of Object.entries(globals))Object.defineProperty(globalThis,k,{value:v,writable:true,configurable:true});Object.defineProperty(dom.window.navigator,'locks',{value:f.locks,configurable:true});dom.window.HTMLElement.prototype.scrollIntoView=()=>{};
  const response=(v,status=200)=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json'}});
- Object.defineProperty(globalThis,'fetch',{value:async(url,request={})=>{assert.ok(typeof url==='string'&&url.startsWith('/api/'));const u=new URL('https://automation-react.invalid'+url),p=u.pathname,method=request.method||'GET';try{if(p==='/api/me'||p.startsWith('/api'+f.path)){if(method==='POST'&&!p.endsWith('/preview')){const r=new Request('https://automation-react.invalid'+url,request),bytes=new Uint8Array(await r.arrayBuffer()),raw=new TextDecoder().decode(bytes),key=[...f.storage.rows.keys()].find(k=>k.endsWith(':pending')),original=JSON.parse(f.storage.getItem(key));assert.equal(request.credentials,'same-origin');assert.equal(raw,original.raw);assert.equal(sha(bytes),original.sha256);wire.push({path:p,raw});}return response(await f.api(url.slice(4),request));}assert.equal(method,'GET','automation UI never writes configuration or ordinary Tasks');if(p==='/api/instances/members')return response([]);if(p==='/api/instances')return response([f.instance]);if(p==='/api/instances/'+f.scope.instance_id+'/releases')return response([f.release]);if(p==='/api/setup/draft')return response(record);if(p==='/api/setup/materials')return response([]);if(p==='/api/setup/report-drafts/active')return response({report_draft_active:false,own:[]});if(p==='/api/workspace/tasks/'+f.task.id)return response(f.state.taskMismatch?{...d.task,instance_id:id(999)}:d.task);if(p==='/api/instances/'+f.scope.instance_id+'/objects')return response(d.objects);if(p==='/api/workspace/instances/'+f.scope.instance_id+'/tasks')return response([d.task]);if(['/api/workspace/instances/'+f.scope.instance_id+'/observations','/api/workspace/instances/'+f.scope.instance_id+'/daily'].includes(p))return response([]);if(p==='/api/workspace/instances/'+f.scope.instance_id+'/graph-task-inputs')return response(d.inputs);if(p==='/api/workspace/instances/'+f.scope.instance_id+'/businesses/'+f.scope.business_id+'/goal-tool-options')return response(d.goals);if(['/api/instances/'+f.scope.instance_id+'/relations','/api/instances/'+f.scope.instance_id+'/relations/catalog','/api/instances/'+f.scope.instance_id+'/relations/draft','/api/workspace/instances/'+f.scope.instance_id+'/signal-inbox'].includes(p))return response({detail:'本合成契约未配置此附属能力，明确不可用'},503);unexpected.push(p);throw Error('undeclared fixture route '+p);}catch(e){if(e.name==='AssertionError')errors.push(e);if(e.syntheticNetwork)throw e;return response({detail:e.message},e.status||503);}},writable:true,configurable:true});
+ Object.defineProperty(globalThis,'fetch',{value:async(url,request={})=>{assert.ok(typeof url==='string'&&url.startsWith('/api/'));const u=new URL('https://automation-react.invalid'+url),p=u.pathname,method=request.method||'GET';try{if(p==='/api/me'||p.startsWith('/api'+f.path)){if(method==='POST'&&!p.endsWith('/preview')){const r=new Request('https://automation-react.invalid'+url,request),bytes=new Uint8Array(await r.arrayBuffer()),raw=new TextDecoder().decode(bytes),key=[...f.storage.rows.keys()].find(k=>k.endsWith(':pending')),original=JSON.parse(f.storage.getItem(key));assert.equal(request.credentials,'same-origin');assert.equal(raw,original.raw);assert.equal(sha(bytes),original.sha256);wire.push({path:p,raw});}return response(await f.api(url.slice(4),request));}assert.equal(method,'GET','automation UI never writes configuration or ordinary Tasks');
+ if(p==='/api/industry-apps')return response(f.state.apps||[]);
+ if(f.state.apps?.length){
+  const app=f.state.apps[0],path='/api/industry-apps/'+app.id;
+  if(p===path)return response(f.state.next||app);
+  if(p===path+'/tasks')return response({items:[],has_more:false});
+ }
+ if(p==='/api/workspace/instances/'+f.scope.instance_id+'/open-tasks'){
+  return response({instance_id:f.scope.instance_id,release_id:f.releaseId,business_id:u.searchParams.get('business_id'),offset:0,items:[],has_more:false});
+ }
+ if(p==='/api/instances/members')return response([]);if(p==='/api/instances')return response([f.instance]);if(p==='/api/instances/'+f.scope.instance_id+'/releases')return response([f.release]);if(p==='/api/setup/draft')return response(record);if(p==='/api/setup/materials')return response([]);if(p==='/api/setup/report-drafts/active')return response({report_draft_active:false,own:[]});if(p==='/api/workspace/tasks/'+f.task.id)return response(f.state.taskMismatch?{...d.task,instance_id:id(999)}:d.task);if(p==='/api/instances/'+f.scope.instance_id+'/objects')return response(d.objects);if(p==='/api/workspace/instances/'+f.scope.instance_id+'/tasks')return response([d.task]);if(['/api/workspace/instances/'+f.scope.instance_id+'/observations','/api/workspace/instances/'+f.scope.instance_id+'/daily'].includes(p))return response([]);if(p==='/api/workspace/instances/'+f.scope.instance_id+'/graph-task-inputs')return response(d.inputs);if(p==='/api/workspace/instances/'+f.scope.instance_id+'/businesses/'+f.scope.business_id+'/goal-tool-options')return response(d.goals);if(['/api/instances/'+f.scope.instance_id+'/relations','/api/instances/'+f.scope.instance_id+'/relations/catalog','/api/instances/'+f.scope.instance_id+'/relations/draft','/api/workspace/instances/'+f.scope.instance_id+'/signal-inbox'].includes(p))return response({detail:'本合成契约未配置此附属能力，明确不可用'},503);unexpected.push(p);throw Error('undeclared fixture route '+p);}catch(e){if(e.name==='AssertionError')errors.push(e);if(e.syntheticNetwork)throw e;return response({detail:e.message},e.status||503);}},writable:true,configurable:true});
  const oldError=console.error;console.error=(...args)=>{if(args.some(x=>String(x).includes('overlapping act')))errors.push(Error('overlapping React.act'));else oldError(...args);};const {createRoot}=await import('react-dom/client'); // actual development DOM before compiling the components
  const container=document.getElementById('root'),probe={setup:0,cleanup:0};let root,modules,guard,props;function Probe(){useEffect(()=>{probe.setup++;return()=>{probe.cleanup++;};},[]);return null;}
  const until=async predicate=>{for(let i=0;i<250;i++){assert.deepEqual(errors,[]);if(predicate())return;await act(async()=>{await new Promise(resolve=>setTimeout(resolve,2));});}assert.ok(predicate(),'expected actual automation UI appeared');},button=label=>[...container.querySelectorAll('button')].find(x=>x.textContent.trim()===label),click=async label=>{await until(()=>button(label)&&!button(label).disabled);await act(async()=>button(label).click());},change=async(label,value)=>{const input=container.querySelector('[aria-label="'+label+'"]');assert.ok(input,label);await act(async()=>{const proto=input.tagName==='TEXTAREA'?dom.window.HTMLTextAreaElement.prototype:input.tagName==='SELECT'?dom.window.HTMLSelectElement.prototype:dom.window.HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(input,value);input.dispatchEvent(new dom.window.Event(input.tagName==='SELECT'?'change':'input',{bubbles:true}));});},check=async(label,value=true)=>{const input=container.querySelector('[aria-label="'+label+'"]');assert.ok(input,label);await act(async()=>{if(input.checked!==value)input.click();});};
@@ -41,3 +52,78 @@ test('V242 actual RuntimeSetup Task entry uses normal workspace routing with exa
 test('V242 actual RuntimeSetup rejects a mismatched Task metadata scope without navigating or writing',{concurrency:false,timeout:30000},async()=>harness(async h=>{h.f.state.rows=[h.f.row()];h.f.state.rows[0].occurrences=[h.f.occurrence()];h.f.state.taskMismatch=true;await h.mount();await h.until(()=>h.container.querySelector('[aria-label="选择业务实例"]'));await h.change('选择业务实例',h.f.scope.instance_id);await h.click('查看并核对实际自动入口');await h.until(()=>h.button('打开本次实际业务任务'));await h.click('打开本次实际业务任务');await h.until(()=>h.text().includes('原任务不属于此实例'));assert.equal(new URLSearchParams(h.dom.window.location.search).get('view'),'review');assert.equal(h.wire.length,0);assert.ok(h.container.querySelector('[aria-label="已保存自动处理实际状态"]'));} ,{surface:'setup'}));
 test('V242 actual RuntimeSetup retains a removed-business pending entry and opens its original recovery without a new authorization',{concurrency:false,timeout:30000},async()=>harness(async h=>{const old=await seedRetiredPending(h.f);await h.mount();await h.until(()=>h.container.querySelector('[aria-label="选择业务实例"]'));await h.change('选择业务实例',h.f.scope.instance_id);await h.until(()=>h.container.querySelector('[aria-label="先前业务自动处理记录恢复"]'));await h.click('4 自动化范围');assert.equal(new URLSearchParams(h.dom.window.location.search).get('view'),'review');await h.click('恢复这份先前业务记录');await h.until(()=>h.container.querySelector('[aria-label="已保存自动处理实际状态"]'));assert.match(h.text(),/先前资料业务/);assert.match(h.text(),/只查看保存记录、保留人稿和恢复原申请/);assert.equal(h.button('预览持续自动处理范围').disabled,true);assert.equal(h.container.querySelector('[aria-label="自动处理原申请待核对"]'),null);assert.equal(h.wire.length,0);assert.equal(h.f.storage.getItem(automationPrefix(old.scope)+'pending'),null);assert.equal(JSON.parse(h.f.storage.getItem(automationPrefix(old.scope)+'original:'+old.p.request_id)).raw,old.p.raw);} ,{surface:'setup'}));
 test('V242 actual RuntimeSetup malformed own recovery index blocks leaving without exposing the stored private text',{concurrency:false,timeout:30000},async()=>harness(async h=>{const old=await seedRetiredPending(h.f),key=automationPrefix(old.scope)+'pending';h.f.storage.setItem(key,'broken JSON with 敏感人工说明');await h.mount();await h.until(()=>h.container.querySelector('[aria-label="选择业务实例"]'));await h.change('选择业务实例',h.f.scope.instance_id);await h.until(()=>h.text().includes('本机先前自动处理记录尚不能完整核对'));assert.ok(!h.text().includes('敏感人工说明'));await h.click('4 自动化范围');assert.equal(new URLSearchParams(h.dom.window.location.search).get('view'),'review');assert.equal(h.wire.length,0);assert.equal(h.f.storage.getItem(key),'broken JSON with 敏感人工说明');} ,{surface:'setup'}));
+
+function reviewedDraft(f){
+ const name=f.workspace.businesses[0],flow=f.workspace.flows[name];
+ Object.assign(flow,{candidateKey:'inspect',candidateBasisHash:'basis',
+  steps:[{id:'inspect',name:'核对地块',agent:'人工确认',role:'值班员',output:'核对意见'}]});
+ flow.candidateContentReview={business:name,signature:JSON.stringify({business:name,
+  flow:JSON.parse(flowSignature(f.workspace,flow)),candidateKey:flow.candidateKey,candidateBasisHash:flow.candidateBasisHash})};
+ return {id:id(910),name:'地块管护',domain:'林业',release_number:2,release_id:id(911),business_count:1,
+  roles:{},businesses:[{name,key:'inspect',steps:flow.steps}]};
+}
+
+test('已核对业务发布与顶栏共用同一入口，原实例仍可办理', {concurrency:false,timeout:30000},async()=>harness(async h=>{
+ reviewedDraft(h.f);
+ await h.mount();await h.until(()=>h.button('发布业务应用'));
+ assert.equal(h.button('检查当前配置'),undefined);
+ const selector=h.container.querySelector('[aria-label="选择业务实例"]');
+ assert.ok(selector.options[0].textContent.includes('已有'));
+ await h.click('发布业务应用');
+ await h.until(()=>h.container.querySelector('dialog[aria-labelledby="industry-title"]'));
+ assert.ok(h.text().includes('已核对业务'));
+ await act(async()=>h.container.querySelector('[aria-label="关闭业务应用"]').click());
+ await h.change('选择业务实例',h.f.scope.instance_id);
+ await h.until(()=>h.button('进入业务工作区'));
+ assert.equal(h.wire.length,0);
+},{surface:'setup'}));
+
+test('已发布应用核对新版本再进入，返回不会把行业应用当成通用实例读取', {concurrency:false,timeout:30000},async()=>harness(async h=>{
+ const app=reviewedDraft(h.f);
+ h.f.state.apps=[app];
+ await h.mount();await h.until(()=>h.button('进入应用'));
+ assert.ok(h.text().includes('地块管护')&&h.text().includes('第 2 版'));
+ h.f.state.next={...app,release_number:3,release_id:id(912)};
+ await h.click('进入应用');
+ assert.ok(h.text().includes('应用已更新'));
+ h.f.state.apps=[h.f.state.next];
+ await h.click('刷新列表');
+ await h.until(()=>h.text().includes('第 3 版'));
+ await h.click('进入应用');
+ await h.until(()=>h.button('返回配置'));
+ const params=new URLSearchParams(h.dom.window.location.search);
+ assert.equal(params.get('view'),'industry');assert.equal(params.get('instance'),app.id);
+ await h.click('返回配置');
+ await h.until(()=>h.button('进入应用'));
+ assert.equal(new URLSearchParams(h.dom.window.location.search).get('view'),'review');
+ assert.equal(h.wire.length,0);
+},{surface:'setup'}));
+
+test('待核对的材料流程不能绕过核对另建实例', {concurrency:false,timeout:30000},async()=>harness(async h=>{
+ reviewedDraft(h.f);
+ h.f.workspace.flows[h.f.workspace.businesses[0]].steps[0].name='修改后需要重新核对';
+ await h.mount();
+ await h.until(()=>h.text().includes('请先核对业务流程。'));
+ assert.equal(h.button('检查当前配置'),undefined);
+ assert.equal(h.button('发布业务应用'),undefined);
+ assert.equal(h.wire.length,0);
+},{surface:'setup'}));
+
+test('应用列表读取后会话变更，不得带原工作区进入办理', {concurrency:false,timeout:30000},async()=>harness(async h=>{
+ h.f.state.apps=[reviewedDraft(h.f)];
+ await h.mount();await h.until(()=>h.button('进入应用'));
+ h.f.session.setItem('ga-setup-csrf-workspace',id(919));
+ await h.click('进入应用');
+ assert.ok(h.text().includes('页面会话已变化'));
+ assert.equal(new URLSearchParams(h.dom.window.location.search).get('view'),'review');
+ assert.equal(h.wire.length,0);
+},{surface:'setup'}));
+
+test('原人工应用清单没有版本号时仍可直接办理', {concurrency:false,timeout:30000},async()=>harness(async h=>{
+ const {release_id,release_number,...manual}=reviewedDraft(h.f);
+ h.f.state.apps=[manual];
+ h.f.state.next={...manual,release_id};
+ await h.mount();await h.click('进入应用');await h.until(()=>h.button('返回配置'));
+ assert.equal(new URLSearchParams(h.dom.window.location.search).get('instance'),manual.id);
+ assert.equal(h.wire.length,0);
+},{surface:'setup'}));

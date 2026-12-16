@@ -55,3 +55,22 @@ for(const failure of ['conflict','offline'])test('bulk candidate draft survives 
  assert.equal(pending.configuration.flows['已有业务'].trigger,'原触发');assert.equal(pending.configuration.flows['新业务'].confirmedSignature,null);
  assert.equal(original.flows['新业务'],undefined);assert.equal(states.at(-1).state,'error');
 });
+
+test('a second queued edit cannot reintroduce a confirmation invalidated by the preceding save',async()=>{
+ const calls=[],store=storage();
+ const flow={candidateKey:'plot',candidateContentReview:{business:'核查',signature:'confirmed'}};
+ const sync=new DraftSync(store,'review',5,()=>{},{locks});
+ global.fetch=async(url,opts)=>{
+   const req=JSON.parse(opts.body);
+   calls.push(structuredClone(req));
+   delete req.configuration.flows['核查'].candidateContentReview;
+   return response({revision:req.revision+1,configuration:req.configuration});
+ };
+ sync.save({flows:{核查:{...flow,output:'第一次'}}});
+ sync.save({flows:{核查:{...flow,output:'第二次'}}});
+ await sync.wait();
+ assert.equal(calls.length,2);
+ assert.equal(calls[1].configuration.flows["核查"].candidateContentReview,undefined);
+ assert.equal(calls[1].configuration.flows['核查'].output,'第二次');
+ assert.equal(sync.revision,7);
+});

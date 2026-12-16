@@ -201,6 +201,8 @@ from .industry_sheets import router as industry_sheet_router
 app.include_router(industry_sheet_router)
 from .industry_automation import router as industry_automation_router
 app.include_router(industry_automation_router)
+from .industry_versions import router as industry_versions_router
+app.include_router(industry_versions_router)
 from .industry_observation import router as industry_observation_router
 app.include_router(industry_observation_router)
 from .public_observations import router as public_observations_router

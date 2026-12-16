@@ -7,7 +7,8 @@ import PlanningToolConfig from './PlanningToolConfig';
 import WorkflowAbilityConfig from './WorkflowAbilityConfig';
 import React,{useState,useEffect,useRef,useCallback} from 'react';
 import ReportBusinessCandidates from './ReportBusinessCandidates';
-import DraftContentReview from './DraftContentReview';
+import DraftContentReview, {draftContentSignature} from './DraftContentReview';
+import {sameSignature} from './content-signature';
 import BusinessListDialog from './BusinessListDialog';
 import {businessNames} from './business-schema.js';
 import {emptyFlow,flowFor,scenarioSections,flowProblems,flowConfirmed,flowSignature,fullSemanticSignatureContext,saveFlow,reorderStep,appendFlowStep,removeStep,setupSuggestion,setMaterialArchived,materialConfirmationIssue} from './setup-schema.js';
@@ -136,12 +137,20 @@ export default function SetupStudio({runtime=false,onIndustry,onApplyScenarios,o
   }
  }
  useEffect(()=>{if(focusNewNode.current)focusStep();},[business,selected,node]);
+ function reviewLabel(name,item,done){
+  if(item.fullSemanticSource)return '报告业务设计';
+  if(runtime&&item.candidateKey){
+   const saved=item.candidateContentReview;
+   return saved?.business===name&&sameSignature(saved.signature,draftContentSignature(draft,item,name))?'草案已确认':'草案待确认';
+  }
+  return done?'流程已确认':'流程待确认';
+ }
  function businessOption(name){
   const current=flowFor(draft,name),done=flowConfirmed(draft,current,canonicalMaterials,materialStatusRead);
   return <button type="button" key={name} aria-pressed={business===name}
     className={'category '+(business===name?'active':'')} onClick={()=>selectBusiness(name)}>
     <span>{name}<small className={done?'flow-checked':''}>
-      {current.fullSemanticSource?'报告业务设计':done?'流程已确认':'流程待确认'}
+      {reviewLabel(name,current,done)}
     </small></span>
     <span className="flow-chevron" aria-hidden="true">›</span>
   </button>;
@@ -199,7 +208,7 @@ export default function SetupStudio({runtime=false,onIndustry,onApplyScenarios,o
      {business?<div key={business}>
        <div className="section-title">
          <h2>{business}</h2>
-         <span className={'badge'+(confirmed?' success':'')}>{flow.fullSemanticSource?'报告业务设计':confirmed?'流程已确认':flow.candidateContentReview?'已核对文字草案':'待核对与确认'}</span>
+         <span className={'badge'+(confirmed?' success':'')}>{reviewLabel(business,flow,confirmed)}</span>
        </div>
        {flow.fullSemanticSource&&<div className="info"><p>报告设计在此只读。请核对原文、数据结构和执行流程；是否可生成并启用，以“检查与生成”中的服务器检查结果为准。修改报告设计需生成新版本。</p>{runtime&&prepareSemanticMutation&&readCurrentSemanticConfiguration&&<Btn onClick={openFullReview}>核对当前业务的来源与执行流程</Btn>}</div>}
        <div className="flow-scope">
@@ -248,7 +257,13 @@ export default function SetupStudio({runtime=false,onIndustry,onApplyScenarios,o
        </div>
        <Field label="步骤名称"><input readOnly={flowLocked} value={node.name||''} onChange={e=>updateNode({name:e.target.value})}/></Field>
        <Field label="步骤目的"><textarea rows={2} readOnly={flowLocked} value={node.purpose||''} onChange={e=>updateNode({purpose:e.target.value})}/></Field>
-       <Field label="负责角色"><select disabled={flowLocked} value={node.agent||''} onChange={e=>updateNode({agent:e.target.value,...(e.target.value!=='人工确认'?{planning_tools:[]}: {})})}>{['业务智能体','多模感知智能体','数据管理智能体','人工确认'].map(x=><option key={x}>{x}</option>)}</select></Field>{node.agent==='人工确认'&&<Field label="人工确认角色"><input readOnly={flowLocked} value={node.role||''} onChange={e=>updateNode({role:e.target.value})} placeholder="填写实际负责角色"/></Field>}
+       <Field label="负责角色"><select disabled={flowLocked} value={node.agent||''} onChange={e=>updateNode({agent:e.target.value,...(e.target.value!=='人工确认'?{planning_tools:[],photoRequired:false,independentReview:false}: {})})}>{['业务智能体','多模感知智能体','数据管理智能体','人工确认'].map(x=><option key={x}>{x}</option>)}</select></Field>{node.agent==='人工确认'&&<Field label="人工确认角色"><input readOnly={flowLocked} value={node.role||''} onChange={e=>updateNode({role:e.target.value})} placeholder="填写实际负责角色"/></Field>}
+       {runtime&&flow.candidateKey&&node.agent==='人工确认'&&<div className="setup-step-checks">
+         <label><input type="checkbox" disabled={flowLocked} checked={!!node.photoRequired}
+           onChange={e=>updateNode({photoRequired:e.target.checked})}/> 提交时必须上传现场照片</label>
+         <label><input type="checkbox" disabled={flowLocked} checked={!!node.independentReview}
+           onChange={e=>updateNode({independentReview:e.target.checked})}/> 审核人须与上一步办理人不同</label>
+       </div>}
        <Field label="步骤输出"><input readOnly={flowLocked} value={node.output||''} onChange={e=>updateNode({output:e.target.value})}/></Field>
        {flow.fullSemanticSource?<p>出处见上方完整设计和原报告。</p>:<>
          <details className="flow-proof">

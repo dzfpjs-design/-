@@ -66,7 +66,7 @@ def authorize(db, p, instance, release):
 def settings_for(db, app, workspace):
     opt = db.scalar(select(IndustryAutomation).where(
         IndustryAutomation.app_id == app['id'], IndustryAutomation.workspace_id == workspace,
-        IndustryAutomation.release_id == app['release_id']))
+        IndustryAutomation.release_id == (app.get('active_release_id') or app['release_id'])))
     if not opt:
         raise HTTPException(409, '该应用没有启用智能体办理。')
     return opt
@@ -138,13 +138,15 @@ class Change(Contract):
 def summary(db, app, p, opt):
     from .industry_reasoning import reasoning_models
     q = select(IndustryWork.state, func.count()).where(IndustryWork.workspace_id == p.workspace_id,
-        IndustryWork.release_id == app['release_id']).group_by(IndustryWork.state)
+        IndustryWork.app_id == app['id']).group_by(IndustryWork.state)
     counts = dict(db.execute(q).all())
     learned = db.scalar(select(func.count()).select_from(IndustryWork).where(
-        IndustryWork.workspace_id == p.workspace_id, IndustryWork.release_id == app['release_id'],
+        IndustryWork.workspace_id == p.workspace_id, IndustryWork.app_id == app['id'],
         IndustryWork.receipt.has_key('experience_id')))
     alerts = db.scalar(select(func.count(IndustryAlarm.task_id.distinct())).select_from(IndustryAlarm).where(
-        IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == app['release_id']))
+        IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.task_id.in_(
+            select(IndustryTask.id).where(IndustryTask.workspace_id == p.workspace_id,
+                                           IndustryTask.app_id == app['id']))))
     return dict(enabled=opt.enabled, revision=opt.revision, processed=counts.get('complete',0),
                 waiting=counts.get('needs_input',0), failed=counts.get('failed',0), learned=learned,
                 automatic_alerts=alerts, queued=counts.get('queued',0), issue=opt.issue,

@@ -595,3 +595,20 @@ test('returning to dispatch drops stale evidence and rejects an older step versi
   assert.doesNotMatch(card(),/核对摄像头/);
   assert.equal(reads,2);
 });
+
+test('a historical review keeps the signed step and displays its evidence beside the decision',async t=>{
+  const pinned=structuredClone(app),current=structuredClone(app);
+  Object.assign(pinned,{has_history:true,release_number:1});
+  Object.assign(current,{has_history:true,release_number:2});
+  Object.assign(pinned.businesses[0].steps[1],{
+    name:'独立复核',agent:'人工确认',independent_review:true,photo_required:true});
+  current.businesses[0].steps.pop();
+  const row={...accepted,task_app:pinned,release_number:1,current_step_id:'visit',history:[receipt]};
+  const h=await mount(t,url=>url===path?row:null,{actor:'second',application:current});
+  assert.match(h.container.textContent,/第 1 版/);
+  assert.match(h.find('.ia-review-basis').textContent,/需实地复查/);
+  assert.match(h.find('.ia-work').textContent,/独立复核/);
+  assert.match(h.find('.ia-work').textContent,/必填/);
+  await h.change('textarea','还需补充照片');
+  assert.ok(h.button('提交并归档').disabled);
+});

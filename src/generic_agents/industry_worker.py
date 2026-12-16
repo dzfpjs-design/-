@@ -28,8 +28,9 @@ class _Authority:
     role: str = 'admin'
 
 
-def _authorized(db, p, instance, opt):
-    release = db.scalar(select(InstanceRelease).where(InstanceRelease.id==opt.release_id,
+def _authorized(db, p, instance, opt, *, release_id=None):
+    release = db.scalar(select(InstanceRelease).where(InstanceRelease.id == (release_id or opt.release_id),
+                        InstanceRelease.instance_id == instance.id,
                         InstanceRelease.workspace_id==p.workspace_id).with_for_update(read=True))
     if not release:
         raise HTTPException(409)
@@ -50,8 +51,13 @@ def _alarms(db, p, app):
     pending = list_smoke_signals(db,p,app)
     if not pending:
         return False
-    old = set(db.scalars(select(IndustryAlarm.signal_id).where(IndustryAlarm.workspace_id==p.workspace_id,
-        IndustryAlarm.release_id==app['release_id'], IndustryAlarm.signal_id.in_([s['signal_id'] for s in pending]))))
+    # A new version may watch the same signal. Acknowledged signals belong
+    # to this application, including cases still running on earlier releases.
+    old = set(db.scalars(select(IndustryAlarm.signal_id).join(
+        IndustryTask, IndustryTask.id == IndustryAlarm.task_id).where(
+            IndustryAlarm.workspace_id == p.workspace_id, IndustryTask.workspace_id == p.workspace_id,
+            IndustryTask.app_id == app['id'], IndustryTask.release_id == IndustryAlarm.release_id,
+            IndustryAlarm.signal_id.in_([s['signal_id'] for s in pending]))))
     created = 0
     before_observation = [step for step,stage in app['coordination'][business['key']].items()
                           if stage in ('intake','dispatch','observe')]
@@ -138,8 +144,10 @@ def process_app(workspace_id, app_id):
         if not opt:
             return False
         q = select(IndustryWork).join(IndustryTask,IndustryTask.id==IndustryWork.task_id).where(
-            IndustryWork.workspace_id==workspace_id,IndustryWork.release_id==opt.release_id,
-            IndustryWork.app_id==app_id,IndustryWork.state=='queued').order_by(
+            IndustryWork.workspace_id==workspace_id, IndustryWork.app_id==app_id,
+            IndustryTask.workspace_id==workspace_id, IndustryTask.app_id==app_id,
+            IndustryTask.release_id==IndustryWork.release_id, IndustryTask.status=='pending',
+            IndustryTask.current_step_id==IndustryWork.step_id, IndustryWork.state=='queued').order_by(
             IndustryTask.urgent.desc(),IndustryWork.created_at,IndustryWork.id).limit(1)
         monitor = db.scalar(select(IndustryObservationGrant.id).where(
             IndustryObservationGrant.workspace_id==workspace_id,
@@ -161,8 +169,32 @@ def process_app(workspace_id, app_id):
         if monitor:
             created = _alarms(db,p,app)
             _waiting(db,p,app)
+            waiting = select(IndustryWork.release_id).where(
+                IndustryWork.workspace_id == workspace_id, IndustryWork.app_id == app_id,
+                IndustryWork.state == 'needs_input', IndustryWork.agent == '多模感知智能体',
+                IndustryWork.release_id != opt.release_id).distinct()
+            for release_id in db.scalars(waiting):
+                try:
+                    pinned = _authorized(db, p, instance, opt, release_id=release_id)
+                except HTTPException:
+                    opt.issue = '旧版任务的授权或资料已变化，请管理员核对。'
+                    continue
+                _waiting(db, p, pinned)
         work = db.scalar(q.with_for_update())
         if work is not None:
+            if work.release_id != opt.release_id:
+                try:
+                    app = _authorized(db, p, instance, opt, release_id=work.release_id)
+                except HTTPException:
+                    # A blocked historical item must not starve the live queue.
+                    row = db.get(IndustryTask, work.task_id)
+                    row.version += 1
+                    work.state = 'failed'
+                    work.waiting = {'message': '旧版任务的授权或资料已变化，请核对后重试。'}
+                    opt.issue = work.waiting['message']
+                    audit(db, p, 'industry.agent.failed', row.id, dict(
+                        agent=work.agent, step_id=work.step_id, reason=opt.issue))
+                    return True
             _handle(db,p,app,work)
         return work is not None or created
 

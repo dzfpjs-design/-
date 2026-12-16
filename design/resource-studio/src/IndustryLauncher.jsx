@@ -3,29 +3,22 @@ import {draftContentSignature} from './DraftContentReview';
 import {sameSignature} from './content-signature';
 import {destinationLabel} from './HandlingPreview';
 import {memberLabel} from './industry-display.mjs';
+import {creationTime, ReleaseChanges, VersionHistory, stepRequirements} from './IndustryVersions';
 import './industry-launcher.css';
 
 const text = value => typeof value === 'string' ? value.trim() : '';
 const validLength = value => text(value) && Array.from(text(value)).length <= 80;
 
 function message(error, fallback) {
-  const value = error?.message;
+  const value = typeof error?.detail==='string' ? error.detail : error?.message;
   return typeof value === 'string' && value.length <= 160 && /[\u4e00-\u9fff]/.test(value)
     && !/[{}<>]/.test(value) ? value : fallback;
-}
-
-function creationTime(value) {
-  const stamp = Date.parse(value);
-  if (!Number.isFinite(stamp)) return '';
-  return new Date(stamp).toLocaleString('zh-CN', {
-    timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'
-  });
 }
 
 const human = step=>step.agent==='人工确认';
 const roleFor = step=>text(step.role);
 
-function reviewedFlows(workspace, initialBusiness) {
+export function reviewedFlows(workspace, initialBusiness) {
   const active = Array.isArray(workspace.businesses)
     ? new Set(workspace.businesses.map(b => typeof b === 'string' ? b : b?.name)) : null;
   const items = [];
@@ -83,6 +76,7 @@ function FlowChoice({item, checked, disabled, onChange}) {
       <ol>{flow.steps.map((step,i) => <li key={step.id || i}>
         <strong>{text(step.name)||'待填写步骤'}</strong>
         <p>{human(step) ? roleFor(step) : step.agent}</p>
+        {stepRequirements(step).length>0&&<strong className="industry-step-rule">{stepRequirements(step).join(' · ')}</strong>}
         {step.output && <p>产出　{step.output}</p>}
         {step.condition?.trim() ? <p>{step.condition} → {destinationLabel(flow.steps,step)}，否则 → {destinationLabel(flow.steps,step,true)}</p>
           :step.nextId && step.nextId!=='auto' && step.nextId!==flow.steps[i+1]?.id && <p>→ {destinationLabel(flow.steps,step)}</p>}
@@ -102,7 +96,16 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
   const apps = useDirectory(request,'/industry-apps',true);
   const members = useDirectory(request,'/instances/members',admin && available.some(item=>item.flow.steps.some(human)));
   const [fresh, setFresh] = useState([]);
-  const rows = [...fresh, ...apps.rows.filter(app => !fresh.some(newApp => newApp.id===app.id))];
+  const recent = fresh.filter(row=>!apps.rows.some(app=>app.id===row.id&&app.release_number>=row.release_number));
+  const rows = [...recent, ...apps.rows.filter(app => !recent.some(newApp => newApp.id===app.id))];
+  const [target, setTarget] = useState(null);
+  const [history, setHistory] = useState(null);
+  const bodyRef = useRef(null);
+  useEffect(()=>{
+    bodyRef.current.scrollTop=0;
+  },[target,history]);
+  const draftCache = useRef(new Map());
+  const stale = target && rows.some(app=>app.id===target.id&&app.release_number>target.release_number);
   const [name, setName] = useState(() => text(workspace.instanceProfile?.name));
   const [domain, setDomain] = useState(() => text(workspace.instanceProfile?.domain));
   const [keys, setKeys] = useState(() => {
@@ -124,7 +127,12 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [created, setCreated] = useState(null);
+  // Moving the initially opened business to the top is a display-only choice.
   const selected = available.filter(item => keys.includes(item.key));
+  if (target) {
+    const order = new Map(target.businesses.map((b,index)=>[b.key,index]));
+    selected.sort((a,b)=>(order.get(a.key)??order.size)-(order.get(b.key)??order.size));
+  }
   const steps=selected.flatMap(item=>item.flow.steps);
   const agents=[...new Set(steps.filter(step=>!human(step)).map(step=>step.agent))];
   const roles=[...new Set(steps.filter(human).map(roleFor))];
@@ -135,13 +143,14 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
   const saved = workspace.instanceRoleBindings || {};
   const bindings = Object.fromEntries(roles.map(role => {
     const id = Object.hasOwn(chosen,role) ? chosen[role] :
-      Object.hasOwn(saved,role) && saved[role] ? saved[role] : account.user_id;
+      target ? '' : Object.hasOwn(saved,role) && saved[role] ? saved[role] : account.user_id;
     return [role,options.some(m => m.id===id) ? id : ''];
   }));
-  const draft = {revision,execution:'agents',name:text(name),domain:text(domain),keys:selected.map(item => item.key),bindings};
+  const draft = {revision,execution:'agents',name:text(name),domain:text(domain),keys:selected.map(item => item.key),bindings,
+    ...(target ? {target_id:target.id,base_release_id:target.release_id} : {})};
   const signature = JSON.stringify(draft);
   const alreadyCreated = created?.signature===signature;
-  const valid = admin && Number.isSafeInteger(revision) && revision>0 && validLength(name) && validLength(domain)
+  const valid = admin && !stale && Number.isSafeInteger(revision) && revision>0 && validLength(name) && validLength(domain)
     && selected.length>0 && selected.length<=20
     && (!roles.length || (!members.error && !members.loading && roles.every(role => !!bindings[role])));
 
@@ -167,40 +176,99 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
     if (!options.some(member => member.id===id)) return;
     edit(() => setChosen(old => ({...old,...Object.fromEntries(roles.map(role => [role,id]))})));
   }
+  function switchPlan(app) {
+    // Keep separate copies for different targets. A stale selection must never
+    // be applied to an application with the same name or a newer version.
+    draftCache.current.set(target?.release_id,{name,domain,keys,chosen});
+    const cached=draftCache.current.get(app?.release_id);
+    const plan=cached||{
+      name:app.name,domain:app.domain,
+      keys:app.businesses.filter(b=>available.some(item=>item.key===b.key)).map(b=>b.key),
+      chosen:Object.fromEntries(Object.entries(app.roles).map(([role,user])=>[role,user.user_id]))
+    };
+    setName(plan.name);
+    setDomain(plan.domain);
+    setKeys(plan.keys);
+    setChosen(plan.chosen);
+    setTarget(app);
+    setHistory(null);
+    setError('');
+    setShowRoles(false);
+    setConsent('');
+  }
+  async function inspect(app, versions=false) {
+    if (lock.current) return;
+    const controller = new AbortController();
+    lock.current = controller;
+    setBusy(versions?'history':'update');
+    setError('');
+    try {
+      const value=await request.current('/industry-apps/'+encodeURIComponent(app.id)+(versions?'/versions':''),
+        {signal:controller.signal});
+      if (controller.signal.aborted) return;
+      if (versions) {
+        if(!Array.isArray(value)||value.filter(v=>v.active).length!==1||
+          value.some(v=>!v.release_id||!Number.isInteger(v.release_number)||!Array.isArray(v.businesses))) {
+          throw Error('版本记录不完整，请刷新重试。');
+        }
+        setHistory({id:app.id,rows:[...value].sort((a,b)=>b.release_number-a.release_number)});
+      } else {
+        if (value?.id!==app.id||value.execution!=='agents'||!text(value.release_id)||
+            !Number.isInteger(value.release_number)||!Array.isArray(value.businesses)||!value.roles) {
+          throw Error('暂时无法核对当前版本，请刷新应用列表。');
+        }
+        switchPlan(value);
+      }
+    } catch (e) {
+      if (!controller.signal.aborted) setError(message(e,'暂时无法读取应用，请重试。'));
+    } finally {
+      if (!controller.signal.aborted) { lock.current=null;setBusy(''); }
+    }
+  }
   function stopWaiting() {
-    if (!lock.current || busy!=='create') return;
+    if (!lock.current) return;
     lock.current.abort();
     lock.current = null;
     setBusy('');
-    setError('已停止等待。服务器可能已经保存，请查看应用列表或用原选择重试。');
-    apps.refresh();
+    if (busy==='create'||busy==='restore') {
+      setError('已停止等待。服务器可能已经保存，请查看应用列表或用原选择重试。');
+      apps.refresh();
+    }
   }
-  async function submit(existingId) {
+  async function submit(existingId,restore=null) {
     if (lock.current) return;
-    if (!existingId && (!valid || consent!==signature || alreadyCreated)) return;
+    if (!existingId && !restore && (!valid || consent!==signature || alreadyCreated)) return;
     const controller = new AbortController();
     lock.current = controller;
     setError('');
-    setBusy(existingId||'create');
+    setBusy(existingId||(restore?'restore':'create'));
     let id = existingId;
     try {
       if (!id) {
-        // Unknown network outcome: keep the same intent and nonce until the
-        // server confirms it. A changed selection is a distinct request.
-        if (!attempts.current.has(signature)) attempts.current.set(signature, crypto.randomUUID());
-        const result = await request.current('/industry-apps', {
+        // Unknown outcome: retry with the original target, base version and nonce.
+        const path=restore?'/industry-apps/'+encodeURIComponent(history.id)+'/restore':'/industry-apps';
+        const body=restore?{base_release_id:restore.current.release_id,source_release_id:restore.source.release_id}
+          :{...draft,confirm_manual:true};
+        const intent=JSON.stringify([path,body]);
+        if (!attempts.current.has(intent)) attempts.current.set(intent,crypto.randomUUID());
+        const result = await request.current(path, {
           method:'POST', signal:controller.signal,
-          body:JSON.stringify({...draft,request_id:attempts.current.get(signature),confirm_manual:true})
+          body:JSON.stringify({...body,request_id:attempts.current.get(intent)})
         });
         if (controller.signal.aborted) return;
-        if (!text(result?.id) || result.name!==draft.name || result.domain!==draft.domain) {
-          throw Error('创建结果暂时无法核对，请刷新应用列表。');
+        const expected=restore?restore.source:draft;
+        const identity=restore?history.id:target?.id;
+        if (!text(result?.id) || result.name!==expected.name || result.domain!==expected.domain ||
+            (identity&&(result.id!==identity||!text(result.release_id)||!Number.isInteger(result.release_number)))) {
+          throw Error('保存结果暂时无法核对，请刷新应用列表。');
         }
         id = result.id;
         setBusy(id);
-        setCreated({id,signature});
-        setFresh(old => [{...result,business_count:selected.length},...old.filter(row => row.id!==id)]);
-        if (latest.current.revision!==revision) {
+        setHistory(null);
+        if (!restore) setCreated({id,signature});
+        setFresh(old => [{...result,business_count:result.businesses?.length??selected.length},
+          ...old.filter(row => row.id!==id)]);
+        if (!restore&&latest.current.revision!==revision) {
           setError('原版本已生成，当前草案已变化。请从应用列表打开已生成的版本。');
           return;
         }
@@ -210,7 +278,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
     } catch (e) {
       if (controller.signal.aborted) return;
       if (!id) apps.refresh();
-      setError(message(e,id?'暂时无法进入，应用仍在列表中。':'尚未确认创建结果。请查看应用列表或重试。'));
+      setError(message(e,id?'暂时无法进入，应用仍在列表中。':'尚未确认保存结果。请查看应用列表或重试。'));
     } finally {
       if (!controller.signal.aborted) {lock.current=null;setBusy('');}
     }
@@ -221,7 +289,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
     <div className="industry-top"><h2 id="industry-title">业务应用</h2>
       <button type="button" className="industry-close" disabled={!!busy} aria-label="关闭业务应用" onClick={onClose}>×</button>
     </div>
-    <div className="industry-body">
+    <div ref={bodyRef} className={'industry-body'+(history||target?' is-editing':'')}>
       <section className="industry-apps" aria-label="已生成应用">
         <div className="industry-title"><h3>已生成应用</h3>
           <button type="button" className="industry-link" onClick={apps.refresh} disabled={apps.loading||!!busy}>刷新列表</button>
@@ -229,22 +297,40 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
         {apps.loading && <p role="status">正在读取应用…</p>}
         {apps.error && <p role="alert">{apps.error}</p>}
         {!apps.loading&&!apps.error&&!rows.length&&<p>{admin?'还没有业务应用。':'当前工作区还没有业务应用，请联系管理员创建。'}</p>}
-        {rows.map(app=><button type="button" key={app.id} className="industry-app"
-          disabled={!!busy} onClick={()=>submit(app.id)}>
-          <strong>{app.name}</strong>
-          <span>{app.domain} · {app.business_count} 项业务{app.execution==='agents'?' · 智能体协作':''}</span>
-          <b>{busy===app.id?'进入中…':'进入 →'}</b>
-          {app.created_at && <time dateTime={app.created_at}>{creationTime(app.created_at)}</time>}
-        </button>)}
+        {rows.map(app=><div key={app.id} className={'industry-entry'+((history?.id||target?.id)===app.id?' is-selected':'')}>
+          <button type="button" className="industry-app" disabled={!!busy} onClick={()=>submit(app.id)}>
+            <strong>{app.name}</strong>
+            <span>{app.domain} · {app.business_count} 项业务{app.release_number?' · 第 '+app.release_number+' 版':''}</span>
+            <b>{busy===app.id?'进入中…':'进入 →'}</b>
+            {app.created_at && <time dateTime={app.created_at}>{creationTime(app.created_at)}</time>}
+          </button>
+          {admin&&app.execution==='agents'&&app.release_id&&<div className="industry-entry-links">
+            <button type="button" className="industry-link" disabled={!!busy} onClick={()=>inspect(app)}>更新应用</button>
+            <button type="button" className="industry-link" disabled={!!busy} onClick={()=>inspect(app,true)}>版本记录</button>
+          </div>}
+        </div>)}
       </section>
-      {admin&&<section className="industry-builder" aria-label="生成业务应用">
-        <h3>新建业务应用</h3>
+      {admin&&history&&<VersionHistory key={history.id} history={history} busy={busy}
+        onClose={()=>{setHistory(null);setError('');}} onRefresh={()=>inspect(history,true)}
+        onRestore={(current,source)=>submit(null,{current,source})} onStop={stopWaiting}/>}
+      {admin&&!history&&<section className="industry-builder" aria-label={target?'更新业务应用':'生成业务应用'}>
+        {target?<div className="industry-title">
+          <h3>更新 {target.name} · 第 {target.release_number} 版</h3>
+          <div className="industry-edit-nav">
+            <button type="button" className="industry-link" disabled={!!busy} onClick={()=>inspect(target,true)}>版本记录</button>
+            <button type="button" className="industry-link" disabled={!!busy} onClick={()=>switchPlan(null)}>返回列表</button>
+          </div>
+        </div>:<h3>新建业务应用</h3>}
+        {stale&&!alreadyCreated&&<div role="alert">已有更新版本，请重新核对。
+          <button type="button" className="industry-link" disabled={!!busy} onClick={()=>inspect(target)}>读取最新版本</button>
+        </div>}
         <div className="industry-identify">
           <label>应用名称<input required value={name} disabled={!!busy} placeholder="填写应用名称" onChange={e=>edit(()=>setName(e.target.value))}/></label>
           <label>业务领域<input required value={domain} disabled={!!busy} placeholder="填写业务领域" onChange={e=>edit(()=>setDomain(e.target.value))}/></label>
         </div>
         {(text(name).length&&!validLength(name)||text(domain).length&&!validLength(domain)) ?
           <span className="industry-warning">名称和领域分别最多填写 80 个字。</span>:null}
+        {target&&<ReleaseChanges target={target} selected={selected} draft={draft}/>}
         {compact && <div className="industry-title" role="group" aria-label="配置内容">
           {[`已选业务 ${selected.length}`,`岗位分配 ${roles.length}`].map((label,i)=>{
             const active = showRoles === Boolean(i);
@@ -294,15 +380,18 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
         </div>
       </section>}
     </div>
+    {(busy==='history'||busy==='update')&&<div className="industry-loading" role="status">正在读取版本…
+      <button type="button" className="industry-link" onClick={stopWaiting}>停止等待</button>
+    </div>}
     {error&&<p role="alert" className="industry-error">{error}</p>}
-    {admin&&<div className="industry-bottom">
+    {admin&&!history&&<div className="industry-bottom">
       <label><input type="checkbox" checked={consent===signature} disabled={!!busy||alreadyCreated||!valid}
         onChange={e=>setConsent(e.target.checked?signature:'')}/>
-        <span>{roles.length?'已确认岗位分配':'已确认办理方式'}</span></label>
+        <span>{target?'已核对业务和岗位变更':roles.length?'已确认岗位分配':'已确认办理方式'}</span></label>
       {busy==='create'&&<button type="button" className="industry-link" onClick={stopWaiting}>停止等待</button>}
       <button type="button" className="industry-primary" disabled={!!busy||(!alreadyCreated&&(!valid||consent!==signature))}
         onClick={()=>submit(alreadyCreated?created.id:null)}>
-        {busy==='create'?'正在生成…':alreadyCreated?'进入已生成应用':'生成业务应用'}
+        {busy==='create'?'正在发布…':alreadyCreated?'进入已生成应用':target?'发布新版本':'生成业务应用'}
       </button>
     </div>}
   </dialog>;

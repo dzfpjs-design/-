@@ -16,8 +16,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
 from .device_simulator_v175 import _profiles
-from .industry_preview import load_app
-from .industry_task_models import IndustryTaskRequest
+from .industry_preview import load_task_app
+from .industry_task_models import IndustryTask, IndustryTaskRequest
 from .industry_tasks import DB, P, _current, _one, _stamp
 from .models import Audit, Base, Row, Scoped, now
 from .services import audit
@@ -117,7 +117,7 @@ def exercise(app_id: str, task_id: str, body: FlightCommand, p: P, db: DB, respo
     from .industry_coordination import require_flight
 
     response.headers['Cache-Control'] = 'no-store'
-    app = load_app(db, p, app_id, for_write=True)
+    app = load_task_app(db, p, app_id, task_id, for_write=True)
     if app.get('execution') == 'agents':
         raise HTTPException(409, '请使用当前应用的设备服务。')
     row = _one(db, app, p, task_id, lock=True)
@@ -241,7 +241,24 @@ def register_aircraft_provider(workspace_id, app_id, release_id, provider: Aircr
     _PROVIDERS[binding] = provider
 
 
+def ensure_can_publish(db, p, app):
+    # The dispatch step cannot be signed until the provider has confirmed
+    # settlement. Do not switch its live binding before that signature.
+    pending = select(IndustryTask.id).join(Audit, Audit.object_id == IndustryTask.id).where(
+        IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
+        IndustryTask.release_id == app['release_id'], IndustryTask.status == 'in_progress',
+        Audit.workspace_id == p.workspace_id, Audit.action.in_(_AIRCRAFT_ACTIONS),
+        Audit.data['app_id'].astext == IndustryTask.app_id,
+        Audit.data['release_id'].astext == IndustryTask.release_id,
+        Audit.data['step_id'].astext == IndustryTask.current_step_id).limit(1)
+    if db.scalar(pending):
+        raise HTTPException(409, '仍有飞行调度未办结，请先确认飞行结束并提交调度结果。')
+
+
 def _provider(app, p):
+    # Never issue new commands using a superseded device binding.
+    if app.get('active_release_id') and app['active_release_id'] != app['release_id']:
+        return None
     return _PROVIDERS.get((p.workspace_id, app['id'], app['release_id']))
 
 
@@ -323,7 +340,7 @@ def _aircraft_view(state, version):
 @router.get('/{app_id}/tasks/{task_id}/aircraft')
 def aircraft_status(app_id: str, task_id: str, p: P, db: DB, response: Response):
     response.headers['Cache-Control'] = 'no-store'
-    app = load_app(db, p, app_id)
+    app = load_task_app(db, p, app_id, task_id)
     row = _one(db, app, p, task_id)
     _, _, state = _authorized_aircraft(db, p, app, row)
     result = _aircraft_view(state, row.version)
@@ -339,7 +356,7 @@ def aircraft_status(app_id: str, task_id: str, p: P, db: DB, response: Response)
 @router.post('/{app_id}/tasks/{task_id}/aircraft')
 def aircraft_intent(app_id: str, task_id: str, body: AircraftCommand, p: P, db: DB, response: Response):
     response.headers['Cache-Control'] = 'no-store'
-    app = load_app(db, p, app_id, for_write=True)
+    app = load_task_app(db, p, app_id, task_id, for_write=True)
     row = _one(db, app, p, task_id, lock=True)
     provider, scope, state = _authorized_aircraft(db, p, app, row)
     request_id = str(body.request_id)

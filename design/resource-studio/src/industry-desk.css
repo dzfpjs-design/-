@@ -169,3 +169,10 @@
 .ia-supplement strong{color:#164b7a;font-size:15px}
 .ia-supplement div{display:flex;gap:10px;align-items:baseline;justify-content:space-between;border-top:1px solid #d8e4ed;padding-top:7px;margin-top:7px}
 .ia-supplement time{color:#475e79;white-space:nowrap;font-size:13px;font-variant-numeric:tabular-nums}
+
+.ia-review-basis{display:flex;align-items:flex-start;flex-wrap:wrap;gap:10px;margin:10px 0 14px;padding:12px;background:#f2f7fb;border-radius:9px}
+.ia-review-basis>div:first-child{min-width:0;flex:1 1 200px;overflow-wrap:anywhere}
+.ia-review-basis small{display:block;margin:4px 0}
+.ia-review-basis p:last-child{margin-bottom:0}
+.ia-review-basis .ia-photos{margin:0}
+.ia-review-basis .ia-photo button.ia-thumb{width:78px;height:58px}

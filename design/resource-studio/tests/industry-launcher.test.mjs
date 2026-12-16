@@ -61,8 +61,9 @@ async function mount(t,options={}){
     async requestJSON(path,init={}){
       calls.push(path);
       if(path==='/instances/members')return options.members ? options.members() : members;
+      if(options.versionAPI&&path.startsWith('/industry-apps/'))return options.versionAPI(path,init);
       assert.equal(path,'/industry-apps');
-      if(!init.body)return apps;
+      if(!init.body)return options.apps ? options.apps() : apps;
       assert.equal(init.method,'POST');
       const request=JSON.parse(init.body);
       requests.push(request);
@@ -271,4 +272,126 @@ test('an entirely automatic workflow needs no human assignee or member lookup',a
   await h.click(h.get('.industry-primary'));
   assert.deepEqual(h.requests[0].bindings,{});
   assert.equal(h.requests[0].execution,'agents');
+});
+
+function published(overrides={}) {
+  return {id:'existing',name:'林区管理',domain:'林业',execution:'agents',
+    release_id:'second',release_number:2,roles:{值班岗:{user_id:'two'}},
+    businesses:[{...draft().flows['巡查'],key:'inspect',name:'巡查'}],business_count:1,...overrides};
+}
+function historyRows() {
+  return [published({pending_count:2,active:true}),published({active:false,pending_count:1,
+    release_id:'first',release_number:1,businesses:[{key:'verify',name:'异常核查'}]})];
+}
+
+test('update targets only the chosen app, keeps old assignments and retries the same signed choices',async t=>{
+  const old=published();
+  old.businesses[0].steps[0].output='原步骤的产出';
+  old.businesses.push({name:'已停用业务',key:'retired'});
+  const h=await mount(t,{apps:()=>[old,published({id:'same-name'})],versionAPI:path=>{
+    assert.equal(path,'/industry-apps/existing');
+    return old;
+  },post:(body,n)=>{
+    if(n===1)throw Object.assign(Error('Network error'),{detail:'请先撤销观测授权。'});
+    return published({release_id:'third',release_number:3});
+  }});
+  await h.field(h.get('.industry-identify input'),'待完成的新应用');
+  await h.click(h.get('.industry-entry-links button'));
+  assert.equal(h.get('.industry-identify input').value,'林区管理');
+  assert.equal(h.get('.industry-binding select').value,'two');
+  assert.deepEqual(h.all('.industry-choice input').map(el=>el.checked),[false,true]);
+  assert.match(h.get('.industry-changes').textContent,/流程调整.*巡查/);
+  assert.match(h.get('.industry-changes').textContent,/移除业务.*已停用业务/);
+  await h.click(h.get('.industry-choice input'));
+  assert.match(h.get('.industry-changes').textContent,/新增业务.*异常核查/);
+  await h.click(h.get('.industry-builder .industry-edit-nav button:last-child'));
+  assert.equal(h.get('.industry-identify input').value,'待完成的新应用');
+  await h.click(h.get('.industry-entry-links button'));
+  assert.equal(h.get('.industry-primary').disabled,true);
+  await h.click(h.get('.industry-bottom input'));
+  await h.click(h.get('.industry-primary'));
+  assert.match(h.get('[role=alert]').textContent,/请先撤销观测授权/);
+  assert.equal(h.entries.length,0);
+  const {request_id,...body}=h.requests[0];
+  assert.deepEqual(body,{target_id:'existing',base_release_id:'second',keys:['inspect','verify'],
+    revision:12,name:'林区管理',domain:'林业',bindings:{值班岗:'two'},execution:'agents',confirm_manual:true});
+  assert.match(request_id,/^[0-9a-f-]{36}$/);
+  await h.click(h.get('.industry-primary'));
+  assert.deepEqual(h.requests[0],h.requests[1]);
+  assert.deepEqual(h.entries,['existing']);
+});
+
+test('restore requires a historical choice, shows impact, and retries with the same request after uncertainty',async t=>{
+  const old=published(),posts=[];
+  const h=await mount(t,{apps:()=>[old],versionAPI:(path,init)=>{
+    if(path==='/industry-apps/existing/versions')return historyRows();
+    assert.equal(path,'/industry-apps/existing/restore');
+    assert.equal(init.method,'POST');
+    posts.push(JSON.parse(init.body));
+    if(posts.length===1)throw Error('暂时无法连接');
+    return published({release_id:'third',release_number:3});
+  }});
+  await h.click(h.get('.industry-entry-links button:last-child'));
+  assert.match(h.get('.industry-versions').textContent,/第 2 版 · 当前使用/);
+  assert.match(h.get('.industry-versions').textContent,/2 项在办/);
+  assert.equal(h.get('.industry-version-list .is-current button'),null);
+  await h.click(h.get('.industry-version-list button'));
+  assert.equal(posts.length,0);
+  assert.match(h.get('.industry-restore').textContent,/已有任务.*授权不会恢复/);
+  assert.match(h.get('.industry-restore').textContent,/移除业务.*巡查/);
+  await h.click(h.get('.industry-restore button'));
+  assert.equal(h.get('.industry-restore'),null);
+  assert.equal(posts.length,0);
+  await h.click(h.get('.industry-version-list button'));
+  await h.click(h.get('.industry-restore .industry-primary'));
+  assert.match(h.get('[role=alert]').textContent,/暂时无法连接/);
+  await h.click(h.get('.industry-restore .industry-primary'));
+  assert.deepEqual(posts[0],posts[1]);
+  assert.equal(posts[0].base_release_id,'second');
+  assert.equal(posts[0].source_release_id,'first');
+  assert.match(posts[0].request_id,/^[0-9a-f-]{36}$/);
+  assert.deepEqual(h.entries,['existing']);
+  assert.equal(h.get('.industry-versions'),null);
+});
+
+test('released business remains inaccessible for version changes to operators',async t=>{
+  const h=await mount(t,{apps:()=>[published()],role:'operator'});
+  assert.equal(h.get('.industry-entry-links'),null);
+  await h.click(h.get('.industry-app'));
+  assert.deepEqual(h.entries,['existing']);
+  assert.deepEqual(h.calls,['/industry-apps']);
+});
+
+test('stale version prevents publish and a removed account is never replaced with self',async t=>{
+  let old=published();
+  const h=await mount(t,{apps:()=>[old],versionAPI:()=>old});
+  await h.click(h.get('.industry-entry-links button'));
+  await h.click(h.get('.industry-bottom input'));
+  old=published({release_id:'third',release_number:3,roles:{值班岗:{user_id:'departed'}}});
+  await h.click(h.get('.industry-apps .industry-title button'));
+  assert.equal(h.get('.industry-primary').disabled,true);
+  await h.click(h.get('.industry-builder [role=alert] button'));
+  assert.match(h.get('.industry-builder h3').textContent,/第 3 版/);
+  assert.equal(h.get('.industry-binding select').value,'');
+  assert.equal(h.get('.industry-primary').disabled,true);
+  assert.equal(h.requests.length,0);
+});
+
+test('step photo and independent review policies are visible and compared with the published rules',async t=>{
+  const old=published();
+  const workspace=draft(),flow=workspace.flows['巡查'];
+  flow.steps[0].photoRequired=true;
+  flow.steps[0].independentReview=true;
+  flow.candidateContentReview.signature=JSON.stringify({
+    business:'巡查',flow:JSON.parse(flowSignature(workspace,flow)),candidateKey:'inspect',candidateBasisHash:flow.candidateBasisHash
+  });
+  const h=await mount(t,{workspace,apps:()=>[old],versionAPI:()=>old});
+  await h.click(h.get('.industry-entry-links button'));
+  await h.click(h.all('.industry-choice summary')[1]);
+  assert.match(h.get('.industry-choice details[open]').textContent,/须上传照片 · 独立审核/);
+  assert.match(h.get('.industry-changes').textContent,/巡查 · 处理0.*无额外要求 → 须上传照片、独立审核/);
+  old.businesses[0].steps[0].photo_required=true;
+  old.businesses[0].steps[0].independent_review=true;
+  await h.click(h.get('.industry-entry-links button'));
+  assert.doesNotMatch(h.get('.industry-changes').textContent,/流程调整/);
 });

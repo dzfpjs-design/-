@@ -109,7 +109,7 @@ function StartTask({app,scope,businessKey,onCancel,submit,locked,parent}){
     try{persist(key,next);setError('');}catch{setError('本页暂存失败，请勿刷新。');}
   };
   const canSend=!!(selected&&values.subject.trim()&&values.title.trim());
-  return <form className="ia-card ia-new" onSubmit={e=>{e.preventDefault();if(canSend)submit(values,key);}}>
+  return <form className="ia-card ia-new" onSubmit={e=>{e.preventDefault();if(canSend)submit({...values,...(app.release_id?{release_id:app.release_id}:{})},key);}}>
     <h2>{parent?'发起关联任务':'发起任务'}</h2>
     {parent&&<p className="ia-route">来源 · {parent.title}</p>}
     <fieldset disabled={locked}>
@@ -150,11 +150,12 @@ function CaseList({app,account,items,more,offset,bucket,businessKey,loading,chan
       <h3>{bucket==='mine'?'暂无需要你办理的任务':bucket==='completed'?'暂无已归档任务':'暂无任务'}</h3>
     </div>:<div className="ia-rows">
       {items.map(t=>{
-        const step=getStep(app,t),biz=getBusiness(app,t);
+        const previous=t.release_id&&t.release_id!==app.release_id;
+        const step=previous?null:getStep(app,t),biz=previous?null:getBusiness(app,t);
         return <button key={t.id} className="ia-row" onClick={()=>open(t.id)}>
           <span><strong>{t.urgent&&t.status!=='completed'&&<em>紧急</em>}{t.title}</strong>
-            <small>{t.subject} · {biz?.name}</small></span>
-          <span><b>{step?.name||'流程结束'}</b><small>{step?owner(app,step):'已办理 '+t.history.length+' 步'}</small></span>
+            <small>{t.subject} · {t.business_name||biz?.name}{previous?' · 第 '+t.release_number+' 版':''}</small></span>
+          <span><b>{t.current_step_name||step?.name||'流程结束'}</b><small>{step?owner(app,step):t.current_step_id?safePerson(t.owner_name):'已办理 '+t.history.length+' 步'}</small></span>
           <span><b className={t.can_handle?'ia-mine':''}>{t.automation?
             (t.can_handle&&t.automation.state==='needs_input'?'待我补充':statusOf(t)):
             t.can_handle?(t.status==='pending'?'待我签收':'由我办理'):status[t.status]}</b>
@@ -242,6 +243,7 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
   const form=biz.sheet?.fields[biz.steps.indexOf(step)];
   const operation=task.automation;
   const supplement=operation?.state==='needs_input';
+  const previous=step?.independent_review&&task.history.slice().reverse().find(item=>!item.agent||item.agent==='人工确认');
   const needsNote=!supplement||(!form?.length&&!step?.condition&&!['observe','field'].includes(task.coordination?.stage));
   const unanswered=!!step?.condition&&draft.condition_met==null;
   const quotes=Array.from(new Set([...(step?.citations||[]),...(biz.citations||[])].map(q=>q.quote).filter(Boolean)));
@@ -249,7 +251,7 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
     <div className="ia-case">
       <div className="ia-bar">
         <div><h2>{task.urgent&&!finished&&<em>紧急</em>}{task.title}</h2>
-          <small>{biz.name} · {task.subject} · {statusOf(task)}</small><Due task={task}/></div>
+          <small>{biz.name} · {task.subject} · {statusOf(task)}{app.has_history?' · 第 '+task.release_number+' 版':''}</small><Due task={task}/></div>
         <button disabled={locked} onClick={back}>返回任务清单</button>
       </div>
       <FlowPath steps={biz.steps} current={step} receipts={task.history}/>
@@ -262,6 +264,15 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
           <h3>{step.name}</h3>
           {step.purpose&&step.purpose!==step.name&&<p>{step.purpose}</p>}
           {operation&&<AgentProgress operation={operation} locked={locked} retry={()=>act('retry',{})}/>}
+          {previous&&<div className="ia-review-basis" aria-label="待审核材料">
+            <div><b>{biz.steps.find(s=>s.id===previous.step_id)?.name||'上次办理'}</b>
+              <small>{safePerson(previous.username)||previous.role} · {stamp(previous.completed_at)}</small>
+              <ReviewNote record={previous}/>
+              <RecordFields biz={biz} item={previous}/>
+              <Findings values={previous.findings}/>
+            </div>
+            <Photos ids={previous.attachment_ids} {...{base,requestFile}}/>
+          </div>}
           {operation&&!supplement?null:!task.can_handle?<div className="ia-route">{supplement?'资料补充':waiting?'等待签收':'正在办理'} · {owner(app,step,supplement)}
             {task.accepted_at&&<small>{stamp(task.accepted_at)} 已签收</small>}</div>:
           waiting?<>{!supplement&&<p>需提交　{step.output}</p>}<button disabled={locked} className="ia-primary" onClick={()=>act('accept')}>{supplement?'签收并补充资料':'签收任务'}</button></>:
@@ -273,7 +284,7 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
                 value={draft.note} onChange={e=>patch({note:e.target.value})} placeholder={supplement?'填写相关资料或补充说明':'填写核查结果和判断依据'}/></label>
             <div className="ia-file-row"><Photos ids={draft.attachment_ids} {...{base,requestFile,locked}}
               onRemove={id=>patch({attachment_ids:draft.attachment_ids.filter(x=>x!==id)})}/>
-            <label className="ia-upload">添加照片 · {draft.attachment_ids.length}/4
+            <label className="ia-upload">添加照片{step.photo_required?'（必填）':''} · {draft.attachment_ids.length}/4
               <input type="file" accept="image/jpeg,image/png" aria-label="添加现场照片"
                 disabled={locked||draft.attachment_ids.length>=4} onChange={e=>{const file=e.target.files[0];e.target.value='';upload(file);}}/></label></div>
             {step.condition&&<label>{step.condition}<select aria-label="判断分支条件" value={draft.condition_met==null?'':String(draft.condition_met)}
@@ -284,7 +295,7 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
             <div className="ia-actions">
               <small>{dirty?'草稿未保存':task.note||task.attachment_ids.length||Object.keys(task.answers||{}).length?'草稿已保存':''}</small>
               <button disabled={!dirty||locked} onClick={()=>act('save')}>保存草稿</button>
-              <button disabled={locked||(needsNote&&!draft.note.trim())||unanswered||aircraftPending||!readyToSubmit(task.coordination,draft)} className="ia-primary"
+              <button disabled={locked||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||aircraftPending||!readyToSubmit(task.coordination,draft)} className="ia-primary"
                 onClick={()=>act('advance')}>{supplement?'提交补充资料':dest||unanswered?'提交并交接':'提交并归档'}</button>
             </div>
           </fieldset>}
@@ -333,7 +344,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
     const current=()=>mounted.current&&turn===seq.current;
     setBusy(true);setError('');message('');
     try{
-      if(boot||!app){
+      if(boot||!app||app.release_id){
         const item=await requestJSON(path,{cache:'no-store'});
         if(!current())return;
         if(item.id!==appId||!Array.isArray(item.businesses)||!item.businesses.length)throw Error('应用尚未就绪，请重新进入。');
@@ -419,13 +430,19 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       persist(saved.clearKey,null);persist(pendingKey,null);setPending(null);showTask(confirmed);
       message(confirmed.status==='completed'?'已归档':confirmed.version>result.version?'已读取最新进度':
         saved.aircraft||saved.flight?'已提交，请查看飞行任务进度':saved.body.action==='save'?'草稿已保存':saved.body.action==='accept'?'已签收':
-        confirmed.automation?'已提交':'已交给 '+owner(app,getStep(app,confirmed))+'，等待签收。');
+        confirmed.automation?'已提交':'已交给 '+owner(confirmed.task_app||app,getStep(confirmed.task_app||app,confirmed))+'，等待签收。');
     }catch(e){
       if(!mounted.current)return;
       if(!sent||(!accepted&&[400,403,404,409,413,422].includes(e.status))){
         setPending(null);try{persist(pendingKey,null);}catch{}
       }
       if(e.status===401||e.status===403){setApp(null);setList(null);setTask(null);}
+      if(!saved.taskId&&!accepted&&e.status===409&&saved.body.release_id){
+        const fresh=await requestJSON(path,{cache:'no-store'}).catch(()=>null);
+        if(mounted.current&&fresh?.id===appId&&fresh.release_id!==saved.body.release_id){
+          setApp(fresh);setError('应用已更新到第 '+fresh.release_number+' 版，请核对业务和填写内容后再提交。');return;
+        }
+      }
       setError(accepted?'已收到提交回执，暂时无法核对最新记录。':e.message||'暂时未能保存，请重试。');
     }finally{writing.current=false;if(mounted.current)setBusy(false);}
   }
@@ -434,7 +451,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
   }
   return <main className={task?'ia-desk ia-detail':'ia-desk'}>
     <div className="ia-bar ia-title">
-      <h1 ref={heading} tabIndex={-1}>{app?.name||'业务工作台'}</h1>
+      <h1 ref={heading} tabIndex={-1}>{app?.name||'业务工作台'}{!task&&app?.has_history&&<small> · 第 {app.release_number} 版</small>}</h1>
     {(busy||upload||notice)&&<p className="ia-notice" role="status">{upload?'正在保存照片…':busy?'正在处理…':notice}</p>}
       <div className="ia-actions">
         {app&&!creating&&<References {...{app,account,requestJSON,requestFile,locked}}/>}
@@ -455,7 +472,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <button disabled={locked} onClick={()=>{const go=askLeave;releaseGuard();setDirty(false);setAskLeave(null);go();}}>暂存在本页并离开</button></div>}
 
     {app&&(creating?<StartTask {...{app,scope,locked}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>setCreating(false)}/>:
-      task?<CaseDetail key={task.id+':'+task.version} {...{task,app,scope,requestFile,requestJSON,locked,setDirty,setError}}
+      task?<CaseDetail key={task.id+':'+task.version} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError}}
         create={start} open={id=>leave(()=>read(id))} changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
       list&&<Directory {...{app,locked,start}} businessKey={filter.businessKey} select={businessKey=>read('',{...filter,offset:0,businessKey})}>
         <CaseList {...{app,account,...filter,...list}} loading={locked}

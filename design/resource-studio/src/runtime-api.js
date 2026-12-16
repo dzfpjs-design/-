@@ -39,8 +39,24 @@ export async function remoteURL(id) {
 }
 
 // Serial CAS writes; every unsent value is journaled before network activity.
+// A save may invalidate a prior confirmation. Later keystrokes and a recovered
+// outbox still carry that old marker. Never send it back or fabricate a new one.
+export function discardInvalidatedReviews(value, saved) {
+  if(!saved?.flows || !value?.flows)return value;
+  let next=value;
+  for(const [name, flow] of Object.entries(value.flows)){
+    if(!flow?.candidateContentReview)continue;
+    const before=Object.hasOwn(saved.flows,name)?saved.flows[name]:
+      Object.values(saved.flows).find(item=>flow.candidateKey&&item.candidateKey===flow.candidateKey);
+    if(before?.candidateContentReview)continue;
+    if(next===value)next={...value,flows:{...value.flows}};
+    const {candidateContentReview,...clean}=flow;
+    next.flows[name]=clean;
+  }
+  return next;
+}
 export class DraftSync {
-  constructor(storage,key,revision,onStatus,options={}) { Object.assign(this,{storage,key,revision,onStatus});this.tabStorage=options.tabStorage||globalThis.sessionStorage;this.locks=options.locks||globalThis.navigator?.locks;this.owner=crypto.randomUUID();this.generation=0;this.next=null;this.busy=false;this.error=null;this.configurationWire=null;this.configurationMetadataError=null;try{this.configurationWire=Object.hasOwn(options,'configurationWire')?options.configurationWire:readDraftRecord(storage,key)?.configuration_wire??null;}catch(error){this.configurationMetadataError=error;} }
+  constructor(storage,key,revision,onStatus,options={}) { Object.assign(this,{storage,key,revision,onStatus,onSaved:options.onSaved,saved:options.saved});this.tabStorage=options.tabStorage||globalThis.sessionStorage;this.locks=options.locks||globalThis.navigator?.locks;this.owner=crypto.randomUUID();this.generation=0;this.next=null;this.busy=false;this.error=null;this.configurationWire=null;this.configurationMetadataError=null;try{this.configurationWire=Object.hasOwn(options,'configurationWire')?options.configurationWire:readDraftRecord(storage,key)?.configuration_wire??null;}catch(error){this.configurationMetadataError=error;} }
   journal(value,generation=this.generation) {const wire=this.configurationWire===null?null:configurationWire(value,this.configurationWire);return stageOwnedDraft(this.storage,this.tabStorage,this.key,{revision:this.revision,pending:true,configuration:value,draft_owner:this.owner,draft_generation:generation,...(wire!==null?{configuration_wire:wire}:{})});}
   stage(value) {
     const generation=this.generation+1,row=this.journal(value,generation);this.generation=generation;this.next={value,generation,configurationWire:row.configuration_wire??null};
@@ -57,9 +73,18 @@ export class DraftSync {
           if(this.configurationMetadataError)throw this.configurationMetadataError;
           await withDraftCacheLock(this.key,()=>{const current=readDraftRecord(this.storage,draftOutboxKey(this.key,this.owner));if(!current||current.draft_generation<sent.generation||!current.pending||current.recovery_choice)throw Error('本页人稿尚未保存或已被明确处理，未向服务器提交。');claimSharedDraft(this.storage,this.key,current);},this.locks);
           if(this.suspended)throw Error('会话已变化，原人稿保留。');
-          const typed=typeof sent.configurationWire==='string',options={method:'PUT',body:typed?'{\"revision\":'+this.revision+',\"configuration\":'+sent.configurationWire+'}':JSON.stringify({revision:this.revision,configuration:sent.value})};
+          const outgoing=discardInvalidatedReviews(sent.value,this.saved);
+          const typed=typeof sent.configurationWire==='string';
+          const body=typed?'{"revision":'+this.revision+',"configuration":'+
+            (outgoing===sent.value?sent.configurationWire:configurationWire(outgoing,sent.configurationWire))+'}':
+            JSON.stringify({revision:this.revision,configuration:outgoing});
+          const options={method:'PUT',body};
           const r=typed?await readRuntimeDraft(options):await json('/setup/draft',options);
           this.revision=r.revision;if(typed)this.configurationWire=savedConfigurationWire(r);
+          if(r.configuration){
+            this.saved=r.configuration;
+            if(!this.suspended)this.onSaved?.(this);
+          }
           await withDraftCacheLock(this.key,()=>acknowledgeOwnedDraft(this.storage,this.tabStorage,this.key,this.owner,sent.generation,r.revision,typed?r:null),this.locks);
         } catch(e) {
           this.next=this.next||sent;

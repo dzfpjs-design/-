@@ -9,7 +9,7 @@ from sqlalchemy import select, tuple_
 
 from .contracts import Contract, digest
 from .db import session
-from .industry_preview import load_app
+from .industry_preview import load_app, load_task_app
 from .industry_automation import IndustryWork, describe_work, enqueue, gate, is_agent
 from .industry_sheets import _query, Answers, create_sheet, record_answers, sheet_view, submitted
 from .industry_coordination import _create_coordination, _record, classify, coordinated_view
@@ -27,6 +27,7 @@ _STALE = '任务进度已更新，请重新读取后再处理。'
 
 
 class NewIndustryTask(Contract):
+    release_id: UUID | None = None
     parent_id: UUID | None = None
     request_id: UUID
     business_key: str = Field(min_length=1, max_length=40, pattern=_TEXT)
@@ -78,9 +79,14 @@ def _stamp(value):
 
 
 def _view(db, app, p, row):
-    can_handle = row.status != 'completed' and _current(app, row)[2]['user_id'] == p.user_id
+    step, actor = _current(app, row)[1:] if row.status != 'completed' else (None, None)
+    can_handle = actor is not None and actor['user_id'] == p.user_id
     private = can_handle and row.accepted_by == p.user_id
     result = dict(id=row.id, version=row.version, business_key=row.business_key, title=row.title,
+                release_id=row.release_id, release_number=app.get('release_number', 1),
+                business_name=_business(app, row.business_key)['name'],
+                current_step_name=step['name'] if step else '已归档',
+                owner_name=actor.get('username', step['agent']) if actor else '',
                 subject=row.subject, description=row.description, urgent=row.urgent, status=row.status,
                 current_step_id=row.current_step_id, accepted_at=_stamp(row.accepted_at), created_at=_stamp(row.created_at),
                 can_handle=can_handle, note=row.note if private else '',
@@ -116,6 +122,11 @@ def _advance(db, p, app, row, body):
     if body.action == 'retry':
         return
 
+    if step.get('independent_review'):
+        last_signer = next((entry.get('user_id') for entry in reversed(row.history)
+                            if entry.get('agent', '人工确认') == '人工确认'), None)
+        if not last_signer or last_signer == p.user_id:
+            raise HTTPException(403, '请由另一位审核人办理。')
     if body.action == 'accept':
         if row.status != 'pending':
             raise HTTPException(409, '当前步骤已签收，请重新读取。')
@@ -141,6 +152,8 @@ def _advance(db, p, app, row, body):
     note = body.note if 'note' in supplied else row.note
     choice = body.condition_met if 'condition_met' in supplied else row.condition_met
     files = [str(v) for v in body.attachment_ids] if 'attachment_ids' in supplied else row.attachment_ids
+    if step.get('photo_required') and body.action != 'save' and not files:
+        raise HTTPException(422, '请先上传现场照片。')
     if len(set(files)) != len(files):
         raise HTTPException(422, '请勿重复添加同一附件。')
     if files:
@@ -189,7 +202,8 @@ def _advance(db, p, app, row, body):
 def _write(db, p, app_id, body, task_id=None):
     # load_app locks the instance before validating the frozen version, original
     # material and members. Every command in this app takes that lock first.
-    app = load_app(db, p, app_id, for_write=True)
+    app = (load_task_app(db, p, app_id, task_id, for_write=True) if task_id is not None
+           else load_app(db, p, app_id, for_write=True))
     request_id = str(body.request_id)
     signature = digest({'task_id': task_id, 'body': body.model_dump(mode='json', exclude_unset=True)})
     receipt = db.scalar(select(IndustryTaskRequest).where(
@@ -199,8 +213,11 @@ def _write(db, p, app_id, body, task_id=None):
         if receipt.actor_id != p.user_id or receipt.request_hash != signature:
             raise HTTPException(409, '此请求已用于其他操作，请重新读取任务。')
         # Return current actor-scoped state, never replay an old private draft.
-        return _view(db, app, p, _one(db, app, p, receipt.task_id))
+        original = app if task_id is not None else load_task_app(db, p, app_id, receipt.task_id)
+        return _view(db, original, p, _one(db, original, p, receipt.task_id))
     if task_id is None:
+        if (body.release_id is not None or app.get('has_history')) and str(body.release_id) != app['release_id']:
+            raise HTTPException(409, '应用已更新，请重新核对业务后再创建任务。')
         if not body.title.strip() or not body.subject.strip():
             raise HTTPException(422, '请填写任务名称和办理对象。')
         steps = _business(app, body.business_key)['steps']
@@ -225,7 +242,8 @@ def _write(db, p, app_id, body, task_id=None):
     db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app_id, task_id=row.id,
                                actor_id=p.user_id, request_id=request_id, request_hash=signature))
     audit(db, p, 'industry.task.' + action, row.id,
-          {'app_id': app_id, 'request_id': request_id, 'version': row.version, 'status': row.status})
+          {'app_id': app_id, 'release_id': row.release_id, 'request_id': request_id,
+           'version': row.version, 'status': row.status})
     result = _view(db, app, p, row)
     db.commit()
     return result
@@ -239,17 +257,32 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
           limit: Annotated[int, Query(ge=1, le=50)] = 20):
     response.headers['Cache-Control'] = 'no-store'
     app = load_app(db, p, app_id)
-    query = _scoped(app, p)
+    query = select(IndustryTask).where(IndustryTask.workspace_id == p.workspace_id,
+                                       IndustryTask.app_id == app_id)
     closed = IndustryTask.status == 'completed'
     if business_key is not None:
         query = query.where(IndustryTask.business_key == business_key)
     if bucket != 'all':
         query = query.where(closed if bucket == 'completed' else ~closed)
+    # Filter authorization *before* pagination. A workflow may reuse the
+    # same key and step id across releases with different assignments.
+    versions = {app['release_id']: app}
+    if app.get('has_history'):
+        ids = query.with_only_columns(IndustryTask.release_id).distinct()
+        for release_id in db.scalars(ids):
+            if release_id not in versions:
+                try:
+                    versions[release_id] = load_app(db, p, app_id, release_id=release_id)
+                except HTTPException as error:
+                    if error.status_code != 404:
+                        raise
+    query = query.where(IndustryTask.release_id.in_(versions.keys()))
     if bucket == 'mine':
-        # Step identifiers may be reused by different business flows.
-        assigned = [(b['key'], s['id']) for b in app['businesses'] for s in b['steps']
-                    if _responsible(app,s)['user_id'] == p.user_id]
-        query = query.where(tuple_(IndustryTask.business_key, IndustryTask.current_step_id).in_(assigned))
+        assigned = [(rid, b['key'], s['id']) for rid, pinned in versions.items()
+                    for b in pinned['businesses'] for s in b['steps']
+                    if _responsible(pinned, s)['user_id'] == p.user_id]
+        query = query.where(tuple_(IndustryTask.release_id, IndustryTask.business_key,
+                                   IndustryTask.current_step_id).in_(assigned))
         if app.get('execution') == 'agents':
             query = query.where(~select(IndustryWork.id).where(
                 IndustryWork.task_id == IndustryTask.id, IndustryWork.step_id == IndustryTask.current_step_id,
@@ -258,7 +291,7 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
         closed, (IndustryTask.urgent & ~closed).desc(),
         IndustryTask.completed_at.desc().nulls_last(), IndustryTask.created_at, IndustryTask.id
     ).offset(offset).limit(limit + 1)).all()
-    return {'items': [_view(db, app, p, row) for row in rows[:limit]], 'has_more': len(rows) > limit}
+    return {'items': [_view(db, versions[row.release_id], p, row) for row in rows[:limit]], 'has_more': len(rows) > limit}
 
 
 @router.post('/{app_id}/tasks')
@@ -270,9 +303,11 @@ def create(app_id: str, body: NewIndustryTask, p: P, db: DB, response: Response)
 @router.get('/{app_id}/tasks/{task_id}')
 def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
     response.headers['Cache-Control'] = 'no-store'
-    app = load_app(db, p, app_id)
+    app = load_task_app(db, p, app_id, task_id)
     row = _one(db, app, p, task_id)
     result = coordinated_view(db, p, app, row, _view(db, app, p, row))
+    if app.get('has_history'):
+        result['task_app'] = app
     return sheet_view(db, app, p, row, result)
 
 

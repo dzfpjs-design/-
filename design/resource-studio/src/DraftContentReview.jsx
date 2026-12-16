@@ -67,10 +67,10 @@ export default function DraftContentReview({onIndustry,account, business, flow, 
   {!basisCurrent&&materialStatusRead!=='loading'&&<p role="status">关联资料已变化，请刷新资料后重新核对。</p>}
   {trialEnabled&&matches&&canManage&&prepareDraft&&<>
     <Btn primary disabled={busy||!confirmed} onClick={()=>setTrialScope(scope)}>预览流程</Btn>
-    {onIndustry&&confirmed&&account.role==='admin'&&<Btn disabled={busy} onClick={()=>onIndustry(business)}>生成业务应用</Btn>}
+    {onIndustry&&confirmed&&account.role==='admin'&&<Btn disabled={busy} onClick={()=>onIndustry(business)}>发布与版本</Btn>}
     {trialScope===scope&&<ScenarioTrial key={business+':'+saved.confirmedAt} {...{account,flow,business,prepareDraft,request}} sourceValid={stillCurrent} onClose={()=>setTrialScope(null)}/>}
   </>}
-  <small>正式生成或启用仍需核对资料依据。</small>
+  {!onIndustry&&<small>正式生成或启用仍需核对资料依据。</small>}
   {error&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
  </div>;
 }

@@ -10,9 +10,8 @@ from uuid import UUID
 
 from .contracts import Contract, digest
 from .evidence import evidence_bytes
-from .instance_generation import lock_request
-from .models import Audit, DomainInstance, InstanceRelease, Membership, SetupMaterial, User, uid
-from .services import audit, require, scoped
+from .models import DomainInstance, InstanceRelease, Membership, SetupMaterial, User
+from .services import require, scoped
 from .setup_api import DB, P
 from .setup_content_review import FIELD, _lock_actor
 from .setup_trial import _edges, _scope, _verify_reading
@@ -39,6 +38,8 @@ class GeneratePreview(Contract):
     bindings: dict[Annotated[str, StringConstraints(min_length=1, max_length=100)], str] = Field(max_length=320)
     confirm_manual: StrictBool
     execution: Literal['manual', 'agents'] = 'manual'
+    target_id: UUID | None = None
+    base_release_id: UUID | None = None
 
 
 def _need(condition, detail=_INVALID, status=409):
@@ -107,7 +108,14 @@ def _compile_steps(steps, execution):
         agent = step['agent']
         role = step['role'].strip() if agent == '人工确认' else _ROLES[agent]
         _need(role and role not in {'__proto__', 'constructor', 'prototype'}, '请先核对岗位名称。', 422)
-        rows.append({'id': step['id'], 'name': step['name'], 'agent': agent, 'role': role,
+        checks = {}
+        for field, key in [('photoRequired', 'photo_required'), ('independentReview', 'independent_review')]:
+            value = step.get(field, False)
+            _need(type(value) is bool and (not value or agent == '人工确认'),
+                  '请在人工办理步骤中设置照片和审核要求。', 422)
+            if value:
+                checks[key] = True
+        rows.append({**checks, 'id': step['id'], 'name': step['name'], 'agent': agent, 'role': role,
                      'purpose': step.get('purpose', ''), 'output': step['output'],
                      'condition': step.get('condition', '').strip(), 'nextId': step.get('nextId') or 'auto',
                      'elseId': step.get('elseId') or 'end', 'citations': step.get('citations', [])})
@@ -123,6 +131,35 @@ def _source(material):
             'evidence_id': material.evidence_id, 'version': material.version,
             'engine': material.data.get('engine'), 'status': material.status,
             'blocks_hash': digest(material.data.get('blocks', []))}
+
+
+def _check_reviewers(business, roles):
+    # The graph has already been validated as acyclic. Follow *all* incoming
+    # branches past any automated steps to the nearest human signers.
+    steps = business['steps']
+    by_id = {s['id']: s for s in steps}
+    parents = defaultdict(set)
+    for (start, _), end in _edges(steps).items():
+        if end:
+            parents[end].add(start)
+    for review in steps:
+        if not review.get('independent_review'):
+            continue
+        reviewer = roles[review['role']]['user_id']
+        message = f"“{review['name']}”需由另一人审核，请先安排前一步办理人并分配不同账号。"
+        pending, seen = [review['id']], set()
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            _need(parents[key], message, 422)
+            for source in parents[key]:
+                prev = by_id[source]
+                if prev['agent'] == '人工确认':
+                    _need(roles[prev['role']]['user_id'] != reviewer, message, 422)
+                else:
+                    pending.append(source)
 
 
 def _snapshot(db, p, body):
@@ -146,6 +183,8 @@ def _snapshot(db, p, body):
             'review': {'actor_id': review['actor_id'], 'confirmed_at': review['confirmedAt'],
                        'content_hash': digest(review['signature']), 'basis_hash': binding}})
     roles = _bind(db, p, businesses, body.bindings)
+    for business in businesses:
+        _check_reviewers(business, roles)
     # A single read of the accepted-revisions view for the entire selection.
     _verify_reading({'steps': references}, material, raw)
     return {'schema': _AGENT_SCHEMA if body.execution == 'agents' else _SCHEMA, 'workspace_id': p.workspace_id, 'actor_id': p.user_id,
@@ -164,34 +203,43 @@ def _app(instance, release, p):
     active = instance.status == _ACTIVE
     schema = _AGENT_SCHEMA if active else _SCHEMA
     namespace = 'industry_' if active else 'trial_'
+    head = instance.data.get('release_id')
+    historical = release.id != head
+    history = instance.data.get('history', {})
+    pin = history.get(release.id) if historical else instance.data
     _need(instance.status in ('trial', _ACTIVE)
-          and instance.active_release_id == (release.id if active else None)
+          and instance.active_release_id == (head if active else None)
+          and (not historical or active) and isinstance(pin, dict)
           and instance.namespace == namespace + instance.id.replace('-', '')
           and instance.workspace_id == release.workspace_id == p.workspace_id
           and release.status == instance.status and release.instance_id == instance.id
-          and release.package_id is None and release.release_number == instance.data.get('number', 1)
-          and release.id == instance.data.get('release_id')
+          and release.package_id is None and release.release_number == pin.get('number', 1)
           and instance.data.get('scope') == schema, _MISSING, 404)
     frozen = release.data.get('snapshot')
     _need(isinstance(frozen, dict) and frozen.get('schema') == schema
           and frozen.get('workspace_id') == p.workspace_id and frozen.get('actor_id') == release.actor_id
-          and digest(frozen) == release.configuration_hash == instance.data.get('basis_hash'))
-    _need(p.role == 'admin' or any(r['user_id'] == p.user_id for r in frozen['roles'].values()),
+          and digest(frozen) == release.configuration_hash == pin.get('basis_hash'))
+    _need(p.role == 'admin' or (p.user_id in instance.data['members'] and
+          any(r['user_id'] == p.user_id for r in frozen['roles'].values())),
           _MISSING, 404)
     from .industry_coordination import profile
     modes = {b['key']: plan for b in frozen['businesses'] if (plan := profile(b['steps']))}
     return {'coordination': modes,
-            **({'execution': 'agents', 'supervisor_id': release.actor_id} if active else {}),
+            **({'execution': 'agents', 'supervisor_id': release.actor_id,
+                'active_release_id': head, 'release_number': release.release_number,
+                'has_history': bool(history)} if active else {}),
             'id': instance.id, 'release_id': release.id, 'created_at': instance.created_at.astimezone(timezone.utc).isoformat(),
             **{k: frozen[k] for k in ('name', 'domain', 'roles', 'businesses', 'source')}}
 
 
-def load_app(db, p, identity, *, for_write=False):
+def load_app(db, p, identity, *, for_write=False, release_id=None):
     """Historical reads depend on membership. Advancing also checks all pins."""
     require(p, 'admin', 'operator')
     instance = scoped(db, DomainInstance, identity, p, for_write)
     _need(instance.status in ('trial', _ACTIVE) and instance.data.get('release_id'), _MISSING, 404)
-    release = scoped(db, InstanceRelease, instance.data['release_id'], p, for_write)
+    if release_id and release_id != instance.data['release_id']:
+        _need(release_id in instance.data.get('history', {}), _MISSING, 404)
+    release = scoped(db, InstanceRelease, release_id or instance.data['release_id'], p, for_write)
     app = _app(instance, release, p)
     if for_write:
         _validate_source(db, p, app['source'])
@@ -203,6 +251,19 @@ def load_app(db, p, identity, *, for_write=False):
     return app
 
 
+def load_task_app(db, p, app_id, task_id, *, for_write=False):
+    from .industry_task_models import IndustryTask
+
+    require(p, 'admin', 'operator')
+    if for_write:
+        scoped(db, DomainInstance, app_id, p, True)
+    pinned = db.scalar(select(IndustryTask.release_id).where(
+        IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app_id,
+        IndustryTask.id == task_id))
+    _need(pinned, '当前应用没有这项任务。', 404)
+    return load_app(db, p, app_id, for_write=for_write, release_id=pinned)
+
+
 @router.get('')
 def list_apps(p: P, db: DB, response: Response):
     require(p, 'admin', 'operator')
@@ -211,14 +272,16 @@ def list_apps(p: P, db: DB, response: Response):
     query = (select(DomainInstance, InstanceRelease)
              .join(InstanceRelease, InstanceRelease.instance_id == DomainInstance.id)
              .where(DomainInstance.workspace_id == p.workspace_id, DomainInstance.status.in_(['trial', _ACTIVE]),
-                    InstanceRelease.workspace_id == p.workspace_id, InstanceRelease.status == DomainInstance.status)
+                    InstanceRelease.workspace_id == p.workspace_id, InstanceRelease.status == DomainInstance.status,
+                    InstanceRelease.id == DomainInstance.data['release_id'].as_string())
              .order_by(DomainInstance.created_at.desc(), DomainInstance.id.desc()))
     if p.role != 'admin':
         query = query.where(DomainInstance.data['members'].contains([p.user_id]))
     result = []
     for instance, release in db.execute(query):
         app = _app(instance, release, p)
-        result.append({**({'execution':'agents'} if app.get('execution') else {}), 'id': app['id'], 'name': app['name'], 'domain': app['domain'],
+        result.append({**({'execution': 'agents', 'release_id': release.id,
+                            'release_number': release.release_number} if app.get('execution') else {}), 'id': app['id'], 'name': app['name'], 'domain': app['domain'],
                        'created_at': app['created_at'], 'business_count': len(app['businesses'])})
     return result
 
@@ -235,48 +298,5 @@ def generate_app(body: GeneratePreview, p: P, db: DB, response: Response):
     response.headers['Cache-Control'] = 'no-store'
     _need(body.confirm_manual and len(set(body.keys)) == len(body.keys),
           '请确认业务范围和岗位分工。', 422)
-    request_id = str(body.request_id)
-    request_hash = digest(body.model_dump(mode='json', exclude_defaults=True))
-    lock_request(db, body.request_id)
-    receipt = db.scalar(select(Audit).where(Audit.action == _GENERATED,
-                                            Audit.data['request_id'].as_string() == request_id))
-    if receipt:
-        _need(receipt.workspace_id == p.workspace_id and receipt.actor_id == p.user_id
-              and receipt.data.get('request_hash') == request_hash, _CONFLICT)
-        app = load_app(db, p, receipt.object_id)
-        _need(receipt.data['release_id'] == app['release_id'], _CONFLICT)
-        return app
-    frozen = _snapshot(db, p, body)
-    signature = digest(frozen)
-    active = body.execution == 'agents'
-    status = _ACTIVE if active else 'trial'
-    release = db.scalar(select(InstanceRelease).join(DomainInstance, DomainInstance.id == InstanceRelease.instance_id).where(
-        DomainInstance.status == status, InstanceRelease.workspace_id == p.workspace_id, InstanceRelease.actor_id == p.user_id,
-        InstanceRelease.status == status, InstanceRelease.configuration_hash == signature))
-    if release:
-        app = load_app(db, p, release.instance_id)
-    else:
-        identity = uid()
-        instance = DomainInstance(id=identity, workspace_id=p.workspace_id,
-                                  namespace=('industry_' if active else 'trial_') + identity.replace('-', ''), status=status,
-                                  data={'scope': frozen['schema'], 'name': body.name, 'domain': body.domain,
-                                        'basis_hash': signature, 'release_id': uid(),
-                                        'members': sorted(set(body.bindings.values()))})
-        db.add(instance)
-        db.flush()
-        release = InstanceRelease(id=instance.data['release_id'], workspace_id=p.workspace_id,
-                                  instance_id=identity, actor_id=p.user_id, status=status,
-                                  package_id=None, release_number=1, configuration_hash=signature,
-                                  data={'snapshot': frozen, 'configuration_revision': body.revision,
-                                        'available_business_ids': []})
-        db.add(release)
-        db.flush()
-        if active:
-            from .industry_automation import authorize
-            instance.active_release_id = release.id
-            authorize(db, p, instance, release)
-        app = _app(instance, release, p)
-    audit(db, p, _GENERATED, app['id'], {'request_id': request_id, 'request_hash': request_hash,
-                                        'release_id': app['release_id'], 'basis_hash': signature})
-    db.commit()
-    return app
+    from .industry_versions import publish
+    return publish(db, p, body)

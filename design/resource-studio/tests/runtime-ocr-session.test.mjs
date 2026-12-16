@@ -19,7 +19,7 @@ function fixture({blockLeave=true,logout403=false,delayWait=false,delayApi=null,
  const closeGuard=options=>{state.intent=options;return !blockLeave;};
  const unregister=()=>{for(const [name,ref] of Object.entries(refs))if(/ocr/i.test(name)&&/capture|working/i.test(name)&&!Array.isArray(ref.current))ref.current=null;refs.ocrCloseGuard.current=null;};
  const wait=deferred();
- const deps={...refs,account:A,ocrMaterial:'material-A',documentCopyMaterial:null,setupSessionIdentity,sameSetupSession,
+ const deps={...refs,industryReturn:{current:4},setIndustryLauncher(){},account:A,ocrMaterial:'material-A',documentCopyMaterial:null,setupSessionIdentity,sameSetupSession,
   bootEpoch:refs.bootEpoch||{current:0},bootMounted:refs.bootMounted||{current:true},accountRef:refs.accountRef||{current:A},
   ocrCloseGuard:refs.ocrCloseGuard||{current:closeGuard},ocrMemoryDrafts:refs.ocrMemoryDrafts||{current:[]},
   key:{current:'scope-A'},guard:{current:()=>true},sync:{current:{suspend(){state.events.push('suspend');},wait:()=>delayWait?wait.promise:Promise.resolve()}},

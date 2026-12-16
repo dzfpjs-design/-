@@ -80,3 +80,31 @@ test('session pointer refusal still exposes independently durable human text on 
  assert.throws(()=>sync.save({note:'pointer failure human draft'}),/session quota/);assert.equal(calls,0);
  const restored=readDraftRecovery(store,'ga-setup:human:w',blockedTab);assert.equal(restored.local.pending,true);assert.equal(restored.local.configuration.note,'pointer failure human draft');assert.equal(restored.candidates.length,1);
 });
+
+test('a newer edit from this tab supersedes only its own stale shared copy during recovery',async()=>{
+ const store=storage(),tab=storage(),locks=lockManager();
+ const draft=new DraftSync(store,'draft',7,()=>{},{locks,tabStorage:tab});
+ draft.stage({note:'第一笔'});
+ store.setItem('draft',store.getItem(draftOutboxKey('draft',draft.owner)));
+ draft.stage({note:'第二笔'});
+ const {candidates,local}=readDraftRecovery(store,'draft',tab);
+ assert.equal(candidates.length,1);
+ assert.equal(local.configuration.note,'第二笔');
+ let prepared=0;
+ await resolveDraftRecovery(store,tab,'draft',local,saved,true,locks,()=>prepared++);
+ assert.equal(prepared,1);
+ assert.equal(readDraftRecovery(store,'draft',tab).local,null);
+});
+test('a conflicting tab cannot create a second outbox by trying recovery',async()=>{
+ const store=storage(),tab=storage(),locks=lockManager();
+ const first=new DraftSync(store,'draft',7,()=>{},{locks,tabStorage:storage()});
+ first.stage({note:'A'});
+ store.setItem('draft',store.getItem(draftOutboxKey('draft',first.owner)));
+ const second=new DraftSync(store,'draft',7,()=>{},{locks,tabStorage:tab});
+ second.stage({note:'B'});
+ const {local}=readDraftRecovery(store,'draft',tab);
+ let prepared=0;
+ await assert.rejects(resolveDraftRecovery(store,tab,'draft',local,saved,true,locks,()=>prepared++),{status:409});
+ assert.equal(prepared,0);
+ assert.equal(readDraftRecovery(store,'draft',tab).candidates.length,2);
+});

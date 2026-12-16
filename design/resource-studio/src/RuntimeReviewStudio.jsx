@@ -56,7 +56,71 @@ function SensorSourceSummary({snapshot,historical=false}){
   </>}
  </div>;
 }
-export default function RuntimeReviewStudio({initialInstanceId,workspace,onCommit,onSave,onEdit,onWorkspace,onRegisterGuard,Btn,Field,account}){
+// The industry directory shares its workspace-bound requester with the launcher.
+// Legacy instances have different permissions and cannot be treated as applications.
+function usePublishedApps(request,dialogOpen) {
+ const [result,setResult]=useState(null);
+ const [retry,refresh]=useState(0);
+ useEffect(()=>{
+  if(!request||dialogOpen)return;
+  const controller=new AbortController();
+  const {signal}=controller;
+  setResult(null);
+  (async()=>{
+   try{
+    const rows=await request('/industry-apps',{signal});
+    if(!Array.isArray(rows)||rows.some(row=>!row?.name||!/^[a-f0-9-]{36}$/.test(row.id)))throw Error();
+    if(!signal.aborted)setResult({request,rows});
+   }catch{
+    if(!signal.aborted)setResult({request,rows:[],error:'暂时无法读取业务应用。'});
+   }
+  })();
+  return ()=>controller.abort();
+ },[request,dialogOpen,retry]);
+ const data=result?.request===request?result:null;
+ return {rows:data?.rows||[],error:data?.error,loading:!!request&&!data,refresh:()=>refresh(n=>n+1)};
+}
+
+function PublishedApps({apps,industry,reviewed,admin,disabled,Btn,onEdit}){
+ const pending=useRef(null);
+ const [entering,setEntering]=useState('');
+ const [message,setMessage]=useState('');
+ useEffect(()=>()=>pending.current?.abort(),[industry.request,industry.dialogOpen]);
+ async function enter(app){
+  if(pending.current)return;
+  const controller=new AbortController();
+  pending.current=controller;
+  setMessage('');setEntering(app.id);
+  try{await industry.onEnter(app,controller.signal);}
+  catch(e){if(!controller.signal.aborted)setMessage(e.message||'暂时无法进入，请重试。');}
+  finally{pending.current=null;if(!controller.signal.aborted)setEntering('');}
+ }
+ const locked=disabled||!!entering;
+ const available=reviewed.filter(item=>!item.issue);
+ return <section aria-label="业务应用">
+  <div className="page-heading">
+   <div><h1>业务应用</h1>{admin&&reviewed.length>0&&<p>已核对 {available.length} 项业务
+    {!!(reviewed.length-available.length)&&' · '+(reviewed.length-available.length)+' 项待补充'}</p>}</div>
+   <div className="row">
+    <Btn disabled={locked||apps.loading} onClick={()=>{setMessage('');apps.refresh();}}>刷新列表</Btn>
+    {admin&&(apps.rows.length>0||available.length>0)&&<Btn primary disabled={locked||apps.loading||!!apps.error}
+      onClick={()=>industry.onManage()}>{apps.rows.length?'发布与版本':'发布业务应用'}</Btn>}
+    {admin&&!apps.rows.length&&!available.length&&!apps.loading&&!apps.error&&
+     <Btn primary disabled={locked} onClick={()=>onEdit(1)}>核对业务流程</Btn>}
+   </div>
+  </div>
+  {apps.loading?<p role="status">正在读取业务应用…</p>:apps.error?<p className="error" role="alert">{apps.error}</p>:
+   !apps.rows.length&&<p>{!admin?'暂无可进入的业务应用。':available.length?'还没有已发布的应用。':'请先核对业务流程。'}</p>}
+  {message&&<p role="alert" className="error">{message}</p>}
+  {apps.rows.map(app=><article className="setup-launch" key={app.id}>
+   <div><strong>{app.name}</strong><p>{app.domain} · {app.business_count} 项业务
+    {app.release_number?' · 第 '+app.release_number+' 版':''}</p></div>
+   <Btn primary={!admin} disabled={locked} onClick={()=>enter(app)}>{entering===app.id?'进入中…':'进入应用'}</Btn>
+  </article>)}
+ </section>;
+}
+
+export default function RuntimeReviewStudio({industry,initialInstanceId,workspace,onCommit,onSave,onEdit,onWorkspace,onRegisterGuard,Btn,Field,account}){
  let objects=[],objectIssue='';try{objects=configuredObjects(workspace);}catch(e){objectIssue=e.message;}
  const bindings=workspace.instanceRoleBindings||{},origins=workspace.instanceObjectOrigins||{},scope=generationScope(account),scopeKey=generationScopeKey(scope);
  const roles=[...new Set(businessNames(workspace).flatMap(b=>flowFor(workspace,b).steps.filter(s=>s.agent==='人工确认').map(s=>s.role)).filter(Boolean))];
@@ -102,23 +166,34 @@ export default function RuntimeReviewStudio({initialInstanceId,workspace,onCommi
   await identityFor(original,true);assertCurrent(original);if(localStorage.getItem(generationKeyFor(journal))!==journal.raw)throw Error('另一页面已更新原请求，请重新读取。');const value=await json('/instances',{method:'POST',body:journal.value.exact_body});assertCurrent(original);const accepted=await verifyGenerationReceipt(journal,value);if(!accepted)throw Error('服务器尚未确认原请求，原编号与内容保留。');await adoptGeneration(journal,accepted,original,showResult);
  }
  function generationKeyFor(journal){return 'ga-instance-generation:'+generationScopeKey(journal.value.scope)+':'+journal.value.body.request_id;}
- async function generate(){if(generating.current)return;generating.current=true;try{await act(async()=>{requireAutomationSafe();if(busy||!consent||!preview||currentRole!=='admin'||journalError)throw Error('请先核对当前配置与生成权限。');const original={...current.current};const pending=refreshJournals().filter(row=>row.value.status!=='saved');if(pending.length&&!allowAnother)throw Error('请先恢复原请求，或明确保留原请求后发起另一次生成。');await identityFor(original,true);assertCurrent(original,true);const revision=await onSave();assertCurrent(original,true);if(revision!==preview.checked_revision)throw Error('服务器配置版本已变化，请重新检查后生成。');const body=generationBody({revision,objects,role_bindings:bindings,instance_id:selected||null,confirmed_configuration_hash:preview.configuration_hash});const journal=await stageGeneration(localStorage,scope,body,{name:instance?.name||workspace.instanceProfile?.name||'',preview:{revision,configuration_hash:preview.configuration_hash}},()=>assertCurrent(original,true));refreshJournals();setAllowAnother(false);
+ async function generate(){if(generating.current)return;generating.current=true;try{await act(async()=>{requireAutomationSafe();if(industryFirst&&!selected)throw Error('请在业务应用中发布。');if(busy||!consent||!preview||currentRole!=='admin'||journalError)throw Error('请先核对当前配置与生成权限。');const original={...current.current};const pending=refreshJournals().filter(row=>row.value.status!=='saved');if(pending.length&&!allowAnother)throw Error('请先恢复原请求，或明确保留原请求后发起另一次生成。');await identityFor(original,true);assertCurrent(original,true);const revision=await onSave();assertCurrent(original,true);if(revision!==preview.checked_revision)throw Error('服务器配置版本已变化，请重新检查后生成。');const body=generationBody({revision,objects,role_bindings:bindings,instance_id:selected||null,confirmed_configuration_hash:preview.configuration_hash});const journal=await stageGeneration(localStorage,scope,body,{name:instance?.name||workspace.instanceProfile?.name||'',preview:{revision,configuration_hash:preview.configuration_hash}},()=>assertCurrent(original,true));refreshJournals();setAllowAnother(false);
   try{await recoverGeneration(journal,true);}catch(e){try{const unchanged=readGeneration(localStorage,scope,body.request_id);if(unchanged?.value.status==='pending'&&await recoverGeneration(unchanged,false))return;}catch{}throw e;}
  });}finally{generating.current=false;}}
  async function editSensorSources(){await editStep(2);if(new URLSearchParams(location.search).get('view')==='resources'){const url=new URL(location.href);url.searchParams.set('category','sensor');history.replaceState(null,'',url);window.dispatchEvent(new PopStateEvent('popstate'));}}
  const latest=releases[0],instance=instances.find(x=>x.id===selected),activeRelease=releases.find(x=>x.id===instance?.active_release_id);
  const recoveryIndex=instance?.active_release_id?automationLocalScopes(localStorage,account,instance.id,instance.active_release_id):{scopes:[],error:''},activeAutomationIds=new Set(activeRelease?.snapshot.businesses.filter(b=>instance.enabled_business_ids?.includes(b.id)).map(b=>b.id)||[]),oldAutomationScopes=recoveryIndex.scopes.filter(x=>!activeAutomationIds.has(x.business_id)),recoverySignature=JSON.stringify([selected,automationRecoveryReads,recoveryIndex.error,oldAutomationScopes]);
  useEffect(()=>{const entries=[];if(recoveryIndex.error){const key=scopeKey+':'+selected+':automation-recovery-error',guard=()=>false;automationGuards.current.set(key,guard);entries.push([key,guard]);}for(const row of oldAutomationScopes){const key=scopeKey+':'+selected+':recovery:'+row.business_id;if(row.unresolved&&!automationGuards.current.has(key)){const guard=()=>false;automationGuards.current.set(key,guard);entries.push([key,guard]);}}return()=>{for(const[key,guard]of entries)if(automationGuards.current.get(key)===guard)automationGuards.current.delete(key);};},[scopeKey,recoverySignature]);
+ const published=industry&&account.role!=='viewer'&&currentRole!=='viewer'&&sessionScope===scopeKey;
+ const apps=usePublishedApps(published?industry.request:null,industry?.dialogOpen);
+ const reviewed=published?industry.reviewed:[];
+ const hasCandidates=businessNames(workspace).some(name=>workspace.flows?.[name]?.candidateKey);
+ const industryFirst=published&&(hasCandidates||reviewed.length>0||apps.rows.length>0||apps.loading||!!apps.error);
  const ownJournals=journals.filter(row=>generationScopeKey(row.value.scope)===scopeKey),pendingJournals=ownJournals.filter(row=>row.value.status!=='saved');
  async function activate(){await act(async()=>{requireAutomationSafe();const result=await json('/instances/'+selected+'/activate',{method:'POST',body:JSON.stringify({version:instance.version,release_id:latest.id,business_ids:enabled,confirm_workflow_scope:true})});setInstances(rows=>rows.map(x=>x.id===result.id?result:x));setNotice('所选业务流程已启用，可发起正常任务；持续自动触发仍须在下方按业务预览并明确授权。');});}
- if(sessionScope!==scopeKey)return <main className="runtime-review"><h1>检查并生成业务实例</h1><p>{error||'正在核对当前登录账号和工作区…'}</p><Btn disabled={busy} onClick={()=>act(async()=>{await identityFor({...current.current});setSessionScope(scopeKey);refreshJournals();await load();})}>重新核对登录状态</Btn></main>;
- return <main className="runtime-review"><div className="page-heading"><div><h1>检查并生成业务实例</h1><p>核对业务对象、负责人和真实执行范围；数据管理方案由系统自动形成。</p></div><Btn onClick={()=>editStep(1)}>返回核对业务流程</Btn></div>
+ if(sessionScope!==scopeKey)return <main className="runtime-review"><h1>检查与生成</h1><p>{error||'正在核对当前登录账号和工作区…'}</p><Btn disabled={busy} onClick={()=>act(async()=>{await identityFor({...current.current});setSessionScope(scopeKey);refreshJournals();await load();})}>重新核对登录状态</Btn></main>;
+ const legacyOpen=!industryFirst||!!selected||!!pendingJournals.length||!!journalError||!!error;
+ return <main className="runtime-review">
+ {industryFirst?<PublishedApps key={scopeKey} {...{apps,industry,reviewed,Btn}} onEdit={editStep} admin={account.role==='admin'&&currentRole==='admin'} disabled={busy}/>:
+  <div className="page-heading"><h1>检查与生成</h1><Btn onClick={()=>editStep(1)}>返回核对业务流程</Btn></div>}
+ {(!industryFirst||instances.length>0||selected||ownJournals.length>0||journalError||error||notice)&&
+ <details className="setup-fold" open={legacyOpen}><summary>通用实例（{instances.length}）{pendingJournals.length?' · 有待恢复的请求':''}</summary>
  {error&&<p className="error" role="alert">{error}<Btn disabled={busy} onClick={()=>act(load)}>重新读取记录</Btn></p>}{notice&&<p role="status">{notice}</p>}
- <section className="setup-launch">
+ {(!industryFirst||instance)&&<section className="setup-launch">
   <div><strong>{instance?.name||workspace.instanceProfile?.name||'新建业务实例'}</strong>
    <p>{instance?.active_release_id?'当前版本 · '+(instance.enabled_business_ids||[]).length+' 项已启用业务':'配置草案 · '+businessNames(workspace).length+' 项业务'}{instance?.status==='paused'?' · 已暂停接收新任务':''}</p></div>
   {instance?.active_release_id&&<Btn primary disabled={busy} onClick={()=>openBusinessWorkspace()}>进入业务工作区</Btn>}
- </section>
+ </section>}
+ {(!industryFirst||!!instance)&&<>
  <details className="setup-fold" open={!!objectIssue}><summary>业务对象及字段（{objects.length}）{objectIssue?' · 需处理':''}</summary>
  <section className="local-model-card"><h2>业务对象及字段</h2><p>对象类型来自资料理解的候选，可按实际业务修改。字段是业务内容，系统自动安排校验和保存；你无需配置数据库。</p>
  {objectIssue&&<p className="error" role="alert">{objectIssue}</p>}
@@ -139,7 +214,10 @@ export default function RuntimeReviewStudio({initialInstanceId,workspace,onCommi
  <details className="setup-fold" open={roles.some(role=>!bindings[role])}><summary>关联实际负责人 · {roles.filter(role=>bindings[role]).length} / {roles.length} 个岗位</summary>
  <section className="local-model-card"><h2>关联实际负责人</h2><p>将流程中的角色关联到当前工作区有执行权限的账号；此操作不会授予账号新的系统权限。</p>{!roles.length?<p>当前流程没有人工核对角色。</p>:roles.map(role=><Field label={role} key={role}><select aria-label={'负责人 '+role} disabled={busy||!canEdit} value={bindings[role]||''} onChange={e=>onCommit({...workspace,instanceRoleBindings:{...bindings,[role]:e.target.value}})}><option value="">请选择已有账号</option>{members.map(m=><option value={m.id} key={m.id}>{m.name} · {m.role==='admin'?'管理员':'执行人员'}</option>)}</select></Field>)}</section>
  </details>
- <section className="local-model-card"><h2>核对可用范围</h2><p>检查哪些业务可以运行，哪些还需要补充人员或资源。</p><Btn primary disabled={busy} onClick={check}>检查当前配置</Btn><Field label="此次生成目标"><select aria-label="选择业务实例" disabled={busy} value={selected} onChange={e=>act(()=>choose(e.target.value))}><option value="">创建独立实例（不复用已有实例）</option>{instances.map(i=><option value={i.id} key={i.id}>{instanceLabel(i)}</option>)}</select></Field>
+ </>}
+ <section className="local-model-card">
+ <Field label="选择通用实例"><select aria-label="选择业务实例" disabled={busy} value={selected} onChange={e=>act(()=>choose(e.target.value))}><option value="">{industryFirst?'选择已有实例':'创建独立实例（不复用已有实例）'}</option>{instances.map(i=><option value={i.id} key={i.id}>{instanceLabel(i)}</option>)}</select></Field>
+ {(!industryFirst||!!instance)&&<Btn primary disabled={busy} onClick={check}>检查当前配置</Btn>}
  {journalError&&<p className="error" role="alert">{journalError} 请保留浏览器记录，暂不能发起生成。</p>}
  {ownJournals.length>0&&<div className="media-form" aria-label="生成请求恢复"><h3>生成记录与恢复</h3><p>原请求固定当时的配置版本和实例选择。修改草稿或切换实例不会更改原请求；你的业务输入继续由原草稿保存。</p>
   {pendingJournals.concat(ownJournals.filter(row=>row.value.status==='saved').slice(0,3)).map(row=><article key={row.value.body.request_id}>
@@ -152,12 +230,14 @@ export default function RuntimeReviewStudio({initialInstanceId,workspace,onCommi
   </article>)}
   {pendingJournals.length>0&&<label><input type="checkbox" aria-label="保留原请求并允许另一次生成" disabled={busy} checked={allowAnother} onChange={e=>setAllowAnother(e.target.checked)}/>保留上述原请求，按当前检查结果另外发起一次生成；若原请求已保存，新建会得到另一个独立实例</label>}
  </div>}
- {preview&&<ObjectVersionSummary snapshot={preview}/>}
- {preview&&<>{preview.general_issues.map((x,i)=><p className="error" key={i}>{x}</p>)}{preview.businesses.map(b=><article className="media-form" key={b.id}><h3>{b.name} · {b.available?'可启用确认流程':'需补齐执行条件'}</h3>{b.issues.map((x,i)=><p key={i}>{x}</p>)}<CandidateObservationScopeSummary scope={b.candidate_observation_scope}/>{!b.available&&<Btn onClick={()=>editStep(1)}>核对该业务流程</Btn>}</article>)}<h3>此次固定的关系类型</h3><RelationTypeSummary types={preview.relation_definitions} origins={preview.relation_origins||{}} Citation={CitationView}/><SensorSourceSummary snapshot={preview}/><PublicObservationSummary snapshot={preview}/><Btn disabled={busy} onClick={editSensorSources}>返回资源页修改来源</Btn><details open={!Object.hasOwn(preview,'data_requirements')}><summary>保存与治理规则</summary>{preview.data_plan.map(x=><p key={x.name}><strong>{x.name}：</strong>{x.details}</p>)}</details><DataRequirementsSummary snapshot={preview}/><p>专业小模型默认本地；Qwen、DeepSeek通用语言模型使用公有云。此处生成版本不发送原件或媒体。</p><label><input type="checkbox" aria-label="确认当前业务配置生成版本" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我已核对当前对象、关系类型、流程、负责人、来源和缺口，保存为实例版本</label><p role="note">{selected?'本次将为“'+(instance?.name||'所选实例')+'”生成版本，保留该实例已有对象与任务。':'本次将创建独立实例。即使配置相同，也会有独立的实例与业务数据空间；不复制原实例的对象、任务、记忆或设备授权。'}</p><div className="actions"><Btn primary disabled={busy||!consent||account.role!=='admin'||currentRole!=='admin'||!!journalError||pendingJournals.length>0&&!allowAnother} onClick={generate}>保存生成版本</Btn></div></>}
+ {preview&&(!industryFirst||!!instance)&&<ObjectVersionSummary snapshot={preview}/>}
+ {preview&&(!industryFirst||!!instance)&&<>{preview.general_issues.map((x,i)=><p className="error" key={i}>{x}</p>)}{preview.businesses.map(b=><article className="media-form" key={b.id}><h3>{b.name} · {b.available?'可启用确认流程':'需补齐执行条件'}</h3>{b.issues.map((x,i)=><p key={i}>{x}</p>)}<CandidateObservationScopeSummary scope={b.candidate_observation_scope}/>{!b.available&&<Btn onClick={()=>editStep(1)}>核对该业务流程</Btn>}</article>)}<h3>此次固定的关系类型</h3><RelationTypeSummary types={preview.relation_definitions} origins={preview.relation_origins||{}} Citation={CitationView}/><SensorSourceSummary snapshot={preview}/><PublicObservationSummary snapshot={preview}/><Btn disabled={busy} onClick={editSensorSources}>返回资源页修改来源</Btn><details open={!Object.hasOwn(preview,'data_requirements')}><summary>保存与治理规则</summary>{preview.data_plan.map(x=><p key={x.name}><strong>{x.name}：</strong>{x.details}</p>)}</details><DataRequirementsSummary snapshot={preview}/><p>专业小模型默认本地；Qwen、DeepSeek通用语言模型使用公有云。此处生成版本不发送原件或媒体。</p><label><input type="checkbox" aria-label="确认当前业务配置生成版本" checked={consent} onChange={e=>setConsent(e.target.checked)}/>我已核对当前对象、关系类型、流程、负责人、来源和缺口，保存为实例版本</label><p role="note">{selected?'本次将为“'+(instance?.name||'所选实例')+'”生成版本，保留该实例已有对象与任务。':'本次将创建独立实例。即使配置相同，也会有独立的实例与业务数据空间；不复制原实例的对象、任务、记忆或设备授权。'}</p><div className="actions"><Btn primary disabled={busy||!consent||account.role!=='admin'||currentRole!=='admin'||!!journalError||pendingJournals.length>0&&!allowAnother} onClick={generate}>保存生成版本</Btn></div></>}
  </section>
- <section className="local-model-card"><h2>已保存实例与版本</h2><p>{instance?'当前实例：'+instanceLabel(instance):'请在此次生成目标中选择实例，以查看已保存版本。'}</p>{latest&&<><h3>第 {latest.release_number} 版 · {latest.status==='prepared'?'已生成':'配置草稿'}</h3>{activeRelease&&<div aria-label="当前启用版本来源"><h3>当前启用第 {activeRelease.release_number} 版</h3><PublicObservationSummary snapshot={activeRelease.snapshot} historical/></div>}<p>已有任务继续固定原版本。此处更换版本不会覆盖原任务或迁移旧对象。</p>{latest.snapshot.businesses.map(b=><label className="media-channel-choice" key={b.id}><input type="checkbox" aria-label={'\u542f\u7528\u4e1a\u52a1 '+b.name} checked={enabled.includes(b.id)} disabled={!b.available} onChange={e=>setEnabled(e.target.checked?[...enabled,b.id]:enabled.filter(x=>x!==b.id))}/><span>{b.name} · {b.available?'可启用确认流程':'执行条件未齐全'}</span></label>)}<div className="actions"><Btn primary disabled={busy||!enabled.length||latest.status!=='prepared'||account.role!=='admin'} onClick={activate}>启用所选业务流程</Btn>{instance?.status==='partially_active'&&<Btn disabled={busy||account.role!=='admin'} onClick={()=>act(async()=>{requireAutomationSafe();await json('/instances/'+instance.id+'/pause',{method:'POST',body:JSON.stringify({version:instance.version})});await load();})}>暂停接收新任务</Btn>}</div><details><summary>查看全部生成版本（{releases.length}）</summary>{releases.map(r=><details key={r.id}><summary>第 {r.release_number} 版 · {new Date(r.created_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})} · {r.status==='prepared'?'已生成':'草稿'} · {r.snapshot.businesses.length} 项业务</summary><RelationTypeSummary types={r.snapshot.relation_definitions} origins={r.snapshot.relation_origins||{}} Citation={CitationView}/><SensorSourceSummary snapshot={r.snapshot} historical/><PublicObservationSummary snapshot={r.snapshot} historical/><DataRequirementsSummary snapshot={r.snapshot} historical/></details>)}</details></>}
- </section>
+ {(!industryFirst||!!instance)&&<section className="local-model-card"><h2>已保存实例与版本</h2><p>{instance?'当前实例：'+instanceLabel(instance):'请在此次生成目标中选择实例，以查看已保存版本。'}</p>{latest&&<><h3>第 {latest.release_number} 版 · {latest.status==='prepared'?'已生成':'配置草稿'}</h3>{activeRelease&&<div aria-label="当前启用版本来源"><h3>当前启用第 {activeRelease.release_number} 版</h3><PublicObservationSummary snapshot={activeRelease.snapshot} historical/></div>}<p>已有任务继续固定原版本。此处更换版本不会覆盖原任务或迁移旧对象。</p>{latest.snapshot.businesses.map(b=><label className="media-channel-choice" key={b.id}><input type="checkbox" aria-label={'\u542f\u7528\u4e1a\u52a1 '+b.name} checked={enabled.includes(b.id)} disabled={!b.available} onChange={e=>setEnabled(e.target.checked?[...enabled,b.id]:enabled.filter(x=>x!==b.id))}/><span>{b.name} · {b.available?'可启用确认流程':'执行条件未齐全'}</span></label>)}<div className="actions"><Btn primary disabled={busy||!enabled.length||latest.status!=='prepared'||account.role!=='admin'} onClick={activate}>启用所选业务流程</Btn>{instance?.status==='partially_active'&&<Btn disabled={busy||account.role!=='admin'} onClick={()=>act(async()=>{requireAutomationSafe();await json('/instances/'+instance.id+'/pause',{method:'POST',body:JSON.stringify({version:instance.version})});await load();})}>暂停接收新任务</Btn>}</div><details><summary>查看全部生成版本（{releases.length}）</summary>{releases.map(r=><details key={r.id}><summary>第 {r.release_number} 版 · {new Date(r.created_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})} · {r.status==='prepared'?'已生成':'草稿'} · {r.snapshot.businesses.length} 项业务</summary><RelationTypeSummary types={r.snapshot.relation_definitions} origins={r.snapshot.relation_origins||{}} Citation={CitationView}/><SensorSourceSummary snapshot={r.snapshot} historical/><PublicObservationSummary snapshot={r.snapshot} historical/><DataRequirementsSummary snapshot={r.snapshot} historical/></details>)}</details></>}
+ </section>}
  {instance?.active_release_id&&<section className="local-model-card" aria-label="已启用业务的持续自动入口"><h2>已启用业务的实际自动处理</h2><p>业务流程可发起任务，与持续自动触发分别授权。这里固定读取当前实际启用版本；新生成但尚未启用的版本不替换旧入口。暂停未来触发也不取消已建立任务。</p>{instance.status!=='partially_active'&&<p role="note">此实例当前已暂停或尚不能接收新任务，旧授权与原申请仍可查看和核对；不据此新增自动启动。</p>}{activeRelease?activeRelease.snapshot.businesses.filter(b=>instance.enabled_business_ids?.includes(b.id)).map(b=>{const key=scopeKey+':'+instance.id+':'+activeRelease.id+':'+b.id;return <article className="media-form" key={key}><h3>{b.name}</h3><AutomationRuntimeEntry account={{...account,role:currentRole}} instanceId={instance.id} releaseId={activeRelease.id} businessId={b.id} businessLabel={b.name} Btn={Btn} Field={Field} currentAvailable={()=>current.current.scopeKey===scopeKey&&current.current.selected===instance.id&&!automationState.current.busy&&!generating.current&&instance.status==='partially_active'&&automationSafe(key)} onRegisterGuard={(fn,previous)=>registerAutomation(key,fn,previous)} onOpenTask={(taskId,check)=>openBusinessWorkspace(taskId,check)} onIdentityInvalid={hideAutomationIdentity}/></article>;}):<p role="alert">当前实际启用版本摘要尚未读回，不能拿最新生成版本代替。请重新读取实例记录后核对。</p>}</section>}
  {instance?.active_release_id&&(recoveryIndex.error||oldAutomationScopes.length>0)&&<section className="local-model-card" aria-label="先前业务自动处理记录恢复"><h2>先前业务的原申请与准备稿</h2><p>当前启用清单变化不会删除原申请、旧授权或人稿。这里按本账号原范围恢复，不赋予新业务或来源权限。</p>{recoveryIndex.error&&<p role="alert">{recoveryIndex.error} 本机索引未核对成功，暂不能按空记录离开。</p>}<Btn onClick={()=>setAutomationRecoveryReads(x=>x+1)}>重新核对本机自动处理恢复索引</Btn>{oldAutomationScopes.map((row,i)=>{const key=scopeKey+':'+instance.id+':recovery:'+row.business_id;return <article className="media-form" key={key}><p>先前业务记录 {i+1}{row.unresolved?' · 原启停申请尚未结清，需按原编号核对':' · 本机准备稿已保留，可明确打开核对'}</p><Btn onClick={()=>openOldAutomation(key)}>恢复这份先前业务记录</Btn>{automationRecoveryOpen===key&&<><AutomationRuntimePanel readOnlyRecovery account={{...account,role:currentRole}} instanceId={instance.id} releaseId={row.release_id} businessId={row.business_id} businessLabel="先前业务的原范围" onLocalStateChange={()=>setAutomationRecoveryReads(x=>x+1)} Btn={Btn} Field={Field} currentAvailable={()=>false} onRegisterGuard={(fn,previous)=>registerAutomation(key,fn,previous)} onOpenTask={(taskId,check)=>openBusinessWorkspace(taskId,check)} onIdentityInvalid={hideAutomationIdentity}/><Btn onClick={()=>{try{const guard=automationGuards.current.get(key);if(guard&&guard()!==true)throw Error('原申请或准备稿尚待可靠保留，先前业务恢复仍保持打开。');setAutomationRecoveryOpen(null);}catch(e){setError(e.message);}}}>收起先前业务记录，保留人稿</Btn></>}</article>;})}</section>}
- <footer className="runtime-actions"><Btn onClick={()=>editStep(3)}>返回自动化范围</Btn></footer></main>;
+ </details>}
+ <footer className="runtime-actions"><Btn onClick={()=>editStep(3)}>返回自动化范围</Btn>
+ {industryFirst&&reviewed.length>0&&<Btn onClick={()=>editStep(1)}>核对业务流程</Btn>}</footer></main>;
 }

@@ -42,7 +42,8 @@ test('foreign durable confirmation cannot permit unload while unverified modal, 
 });
 test('actual commit quota failure remains a leave risk until another input is successfully staged',async()=>{
  const reviewLock={current:{pending:null,error:''}},unloadDraftError={current:false},live={current:{}},sync={current:{save(){throw Error('quota');}}};let error='';
- const commit=new Function('recovery','reviewLock','accountRef','sync','unloadDraftError','withoutSecrets','live','setW','setError',source.match(/function commit\(next\)\{[^\n]+\}/)[0]+';return commit;')(null,reviewLock,{current:account},sync,unloadDraftError,withoutSecrets,live,()=>{},value=>error=value);
+ const {discardInvalidatedReviews}=await import('../src/runtime-api.js');
+ const commit=new Function('discardInvalidatedReviews','recovery','reviewLock','accountRef','sync','unloadDraftError','withoutSecrets','live','setW','setError',source.match(/function commit\(next\)\{[^\n]+\}/)[0]+';return commit;')(discardInvalidatedReviews,null,reviewLock,{current:account},sync,unloadDraftError,withoutSecrets,live,()=>{},value=>error=value);
  assert.equal(commit({instanceProfile:{goal:'未落盘人稿'}}),false);assert.equal(error,'quota');assert.equal(unloadDraftError.current,true);assert.equal((await actualListener({stageFailed:unloadDraftError.current})).event.prevented,true);
  sync.current.save=()=>{};assert.equal(commit({instanceProfile:{goal:'已重新保存人稿'}}),true);assert.equal(unloadDraftError.current,false);
 });

@@ -255,9 +255,19 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     if app.get('execution') != 'agents':
         return []
     current = load_app(db, p, app['id'])
-    if current.get('execution') != 'agents' or current['release_id'] != app['release_id']:
+    if current.get('execution') != 'agents' or current['release_id'] != (app.get('active_release_id') or app['release_id']):
         return []
+    if app['release_id'] != current['release_id']:
+        # Only the live version may raise new alerts. A historic task must
+        # belong to the same verified lineage before it can consult a feed.
+        if alarms_only:
+            return []
+        try:
+            app = load_app(db, p, app['id'], release_id=app['release_id'])
+        except HTTPException:
+            return []
     from .industry_automation import IndustryAlarm, settings_for
+    from .industry_task_models import IndustryTask
     if not settings_for(db, current, p.workspace_id).enabled:
         return []
     if isinstance(since, str):
@@ -265,7 +275,7 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     if since is not None and (not isinstance(since, datetime) or since.tzinfo is None):
         raise ValueError('请提供含时区的观测起始时间。')
     smoke = alarms_only or any(b['key'] == business_key and b.get('sheet', {}).get('code') == 'smoke'
-                               for b in current['businesses'])
+                               for b in app['businesses'])
     until = now()
     grants = _grants(p, current).filter_by(bound=True)
     if subject is not None:
@@ -290,7 +300,9 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
             # Cheap database filters only prune work; receipt validation and
             # strict metric typing are still required before any notification.
             recorded = select(IndustryAlarm.id).where(
-                IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == app['release_id'],
+                IndustryAlarm.workspace_id == p.workspace_id,
+                IndustryAlarm.task_id.in_(select(IndustryTask.id).where(
+                    IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'])),
                 IndustryAlarm.signal_id == Observation.id).exists()
             metric = grant.data['metric']
             reading = Observation.data['extracted']['attributes'][metric]

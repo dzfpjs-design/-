@@ -17,7 +17,13 @@ export function readDraftRecovery(storage,key,tabStorage){
  const add=row=>{if(row?.pending&&!candidates.some(item=>sameDraftGeneration(item,row)))candidates.push(row);};
  add(own);add(shared);
  if(typeof storage.key==='function')for(let i=0;i<storage.length;i++){const name=storage.key(i);if(name?.startsWith(key+':outbox:')&&uuid.test(name.slice((key+':outbox:').length)))add(readDraftRecord(storage,name));}
- const local=own?.pending?own:shared?.pending?shared:candidates[0]||null;
+ // A rapid follow-up edit may have advanced the per-tab outbox while
+ // the shared copy still refers to an earlier save from that same tab.
+ const newer=row=>row?.draft_owner&&candidates.find(other=>
+   other.draft_owner===row.draft_owner&&other.draft_generation>row.draft_generation);
+ for(let i=candidates.length-1;i>=0;i--)if(newer(candidates[i]))candidates.splice(i,1);
+ const preferred=own?.pending?own:shared?.pending?shared:null;
+ const local=newer(preferred)||preferred||candidates[0]||null;
  return {local,source:own?.pending?'own':local?'shared':null,own,shared,candidates};
 }
 
@@ -25,4 +31,23 @@ export function stageOwnedDraft(storage,tabStorage,key,row){checkStoredWire(row)
 export function claimSharedDraft(storage,key,row){const current=readDraftRecord(storage,key);if(current?.pending&&current.draft_owner!==row.draft_owner){const error=Error('另一页面还有未提交的修改；两份人稿均保留。请在原页面处理后继续。');error.status=409;error.code='DRAFT_CACHE_CONFLICT';throw error;}if(current?.draft_owner===row.draft_owner&&current.draft_generation>row.draft_generation)throw Error('共享草稿代际已变化，原输入保留。');storage.setItem(key,draftJSON(row));return row;}
 export function acknowledgeOwnedDraft(storage,tabStorage,key,owner,sentGeneration,savedRevision,saved=null){const outbox=draftOutboxKey(key,owner),current=readDraftRecord(storage,outbox);if(!current||current.draft_owner!==owner||current.draft_generation<sentGeneration)throw Error('服务器已保存，但本页恢复记录无法核对；请保留输入并重新核对。');if(current.recovery_choice)throw Error('此稿已经被明确处理，已阻止旧页面继续提交；原稿备份保留。');const row={...current,revision:savedRevision,pending:current.draft_generation!==sentGeneration,...(saved&&current.draft_generation===sentGeneration?{configuration:saved.configuration,...(savedConfigurationWire(saved)!==null?{configuration_wire:savedConfigurationWire(saved)}:{})}:{})};stageOwnedDraft(storage,tabStorage,key,row);const shared=readDraftRecord(storage,key);if(shared?.draft_owner===owner&&shared.draft_generation<=row.draft_generation)storage.setItem(key,draftJSON(row));else if(!shared?.pending&&(!shared||shared.revision<=savedRevision))storage.setItem(key,draftJSON(row));return row;}
 export async function adoptSavedDraft(storage,key,saved,locks=globalThis.navigator?.locks){if(!Number.isSafeInteger(saved?.revision)||!object(saved.configuration))throw Error('服务器配置无法核对，原稿保留。');return withDraftCacheLock(key,()=>{const existing=readDraftRecord(storage,key);if(existing?.pending)return {preservedPending:true,owner:existing.draft_owner||null};if(existing&&existing.revision>saved.revision)throw Error('本机已经读取较新的服务器配置，未用旧回执覆盖。');const raw=draftJSON(serverCacheRow(saved));storage.setItem(key,raw);if(storage.getItem(key)!==raw)throw Error('服务器配置已保存，但本页缓存未可靠读回，原回执保留。');return {preservedPending:false};},locks);}
-export async function resolveDraftRecovery(storage,tabStorage,key,original,saved,useLocal,locks=globalThis.navigator?.locks){return withDraftCacheLock(key,()=>{const location=original.draft_owner?draftOutboxKey(key,original.draft_owner):key,current=readDraftRecord(storage,location);if(!sameDraftGeneration(current,original))throw Error('待恢复稿件已被另一页面更新，请重新读取核对；原输入保留。');const shared=readDraftRecord(storage,key),ownsShared=sameDraftGeneration(shared,original);if(useLocal&&shared?.pending&&!ownsShared){const error=Error('另一页面还有未提交稿，当前稿与另一页均保留；请先处理原页面。');error.status=409;throw error;}storage.setItem(key+':recovery-backup:'+crypto.randomUUID(),draftJSON(original));if(location!==key)storage.setItem(location+':resolved:'+original.draft_generation,'{"original":'+draftJSON(original)+',"choice":'+JSON.stringify(useLocal?'restore':'server')+'}');if(ownsShared||!shared?.pending)storage.setItem(key,draftJSON(serverCacheRow(saved)));return {preservedForeign:!!shared?.pending&&!ownsShared};},locks);}
+export async function resolveDraftRecovery(storage,tabStorage,key,original,saved,useLocal,locks=globalThis.navigator?.locks,prepare){
+ return withDraftCacheLock(key,()=>{
+  const location=original.draft_owner?draftOutboxKey(key,original.draft_owner):key;
+  const current=readDraftRecord(storage,location);
+  if(!sameDraftGeneration(current,original))throw Error('待恢复稿件已被另一页面更新，请重新读取核对；原输入保留。');
+  const shared=readDraftRecord(storage,key);
+  const ownsShared=sameDraftGeneration(shared,original)||!!(original.draft_owner&&
+    shared?.draft_owner===original.draft_owner&&shared.draft_generation<original.draft_generation);
+  if(useLocal&&shared?.pending&&!ownsShared){
+   const error=Error('另一页面还有未提交稿，当前稿与另一页均保留；请先处理原页面。');
+   error.status=409;throw error;
+  }
+  storage.setItem(key+':recovery-backup:'+crypto.randomUUID(),draftJSON(original));
+  if(useLocal)prepare?.();
+  if(location!==key)storage.setItem(location+':resolved:'+original.draft_generation,
+    '{"original":'+draftJSON(original)+',"choice":'+JSON.stringify(useLocal?'restore':'server')+'}');
+  if(ownsShared||!shared?.pending)storage.setItem(key,draftJSON(serverCacheRow(saved)));
+  return {preservedForeign:!!shared?.pending&&!ownsShared};
+ },locks);
+}
