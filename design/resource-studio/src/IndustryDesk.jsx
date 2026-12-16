@@ -1,6 +1,6 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {safePerson, roleName} from './industry-display.mjs';
-import {FlowPath, targetFor} from './HandlingPreview';
+import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
 import References from './IndustryReferences';
 import AgentManagement from './IndustryMonitoring';
@@ -23,7 +23,11 @@ function owner(app,step,support=false){
 }
 const progressError='暂时无法更新办理进度，请刷新。';
 const automaticStatus={queued:'等待办理',running:'自动办理中',needs_input:'待补资料',failed:'办理未完成',paused:'已暂停',complete:'已办理'};
-const statusOf=t=>automaticStatus[t.automation?.state]||status[t.status];
+function correctionOf(task){
+  const last=task.history?.at(-1);
+  return last?.returned_to&&last.returned_to===task.current_step_id?last:null;
+}
+const statusOf=t=>correctionOf(t)?(t.status==='pending'?'待签收补证':'补证中'):automaticStatus[t.automation?.state]||status[t.status];
 function AgentProgress({operation,locked,retry}){
   const {state,message,missing,can_retry}=operation;
   const blocked=['failed','needs_input'].includes(state);
@@ -155,8 +159,8 @@ function CaseList({app,account,items,more,offset,bucket,businessKey,loading,chan
         return <button key={t.id} className="ia-row" onClick={()=>open(t.id)}>
           <span><strong>{t.urgent&&t.status!=='completed'&&<em>紧急</em>}{t.title}</strong>
             <small>{t.subject} · {t.business_name||biz?.name}{previous?' · 第 '+t.release_number+' 版':''}</small></span>
-          <span><b>{t.current_step_name||step?.name||'流程结束'}</b><small>{step?owner(app,step):t.current_step_id?safePerson(t.owner_name):'已办理 '+t.history.length+' 步'}</small></span>
-          <span><b className={t.can_handle?'ia-mine':''}>{t.automation?
+          <span><b>{t.current_step_name||step?.name||'流程结束'}</b><small>{step?owner(app,step):t.current_step_id?safePerson(t.owner_name):'已办理 '+completedStepIds(t.history).size+' 步'}</small></span>
+          <span><b className={t.can_handle?'ia-mine':''}>{correctionOf(t)?statusOf(t):t.automation?
             (t.can_handle&&t.automation.state==='needs_input'?'待我补充':statusOf(t)):
             t.can_handle?(t.status==='pending'?'待我签收':'由我办理'):status[t.status]}</b>
             <small>{stamp(t.created_at)}</small><Due task={t}/></span><span aria-hidden="true">›</span>
@@ -193,11 +197,13 @@ function ReviewNote({record}){
 function Timeline({task,biz,base,requestFile}){
   return <div className="ia-card ia-history">
     <h3>办理记录</h3>
-    {[...task.history].reverse().map(r=>{
+    {[...task.history].reverse().map((r,i)=>{
       const s=biz.steps.find(s=>s.id===r.step_id);
-      return <article key={r.step_id}>
-        <b>{s?.name}</b><small>{r.agent&&r.agent!=='人工确认'?r.agent:
-          [r.role,safePerson(r.display_name||r.username),r.accepted_at&&stamp(r.accepted_at)+' 签收'].filter(Boolean).join(' · ')} · {stamp(r.completed_at)} 完成</small>
+      const to=r.returned_to&&biz.steps.find(step=>step.id===r.returned_to);
+      return <article key={task.history.length-1-i}>
+        <b>{s?.name}</b>{r.returned_to&&<strong className="ia-returned">退回补证{to?' · '+to.name:''}</strong>}
+        <small>{r.agent&&r.agent!=='人工确认'?r.agent:
+          [r.role,safePerson(r.display_name||r.username),r.accepted_at&&stamp(r.accepted_at)+' 签收'].filter(Boolean).join(' · ')} · {stamp(r.completed_at)} {r.returned_to?'退回':'完成'}</small>
         <Findings values={r.findings}/><ReviewNote record={r}/><RecordFields biz={biz} item={r}/>
         {s?.condition&&r.condition_met!=null&&<p>{s.condition} · {r.condition_met?'满足':'不满足'}</p>}
         <Photos ids={r.attachment_ids} {...{base,requestFile}}/>
@@ -238,12 +244,20 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
     }catch(e){setError(e.message);}finally{uploading(false);}
   }
   const [aircraftPending,hold]=useState(false);
+  const [returning,setReturning]=useState(false);
   const finished=task.status==='completed',waiting=task.status==='pending';
   const dest=step?targetFor(biz.steps,step,draft.condition_met===false):null;
   const form=biz.sheet?.fields[biz.steps.indexOf(step)];
   const operation=task.automation;
   const supplement=operation?.state==='needs_input';
-  const previous=step?.independent_review&&task.history.slice().reverse().find(item=>!item.agent||item.agent==='人工确认');
+  const correction=correctionOf(task);
+  const previous=(step?.independent_review||correction)&&task.history.slice().reverse().find(item=>
+    !item.returned_to&&(correction?item.step_id===step.id:!item.agent||item.agent==='人工确认'));
+  const sendBack=step?.independent_review&&task.can_handle&&task.status==='in_progress'&&task.return_to;
+  const wrongBranch=correction&&dest?.id!==correction.step_id;
+  const returnBlock=draft.attachment_ids.length?'退回前请先移除审核照片并保存草稿。':
+    draft.condition_met!=null?'退回前请将分支条件改回“请选择”，再保存草稿。':
+    task.attachment_ids?.length||task.condition_met!=null?'请先保存草稿，再退回补证。':'';
   const needsNote=!supplement||(!form?.length&&!step?.condition&&!['observe','field'].includes(task.coordination?.stage));
   const unanswered=!!step?.condition&&draft.condition_met==null;
   const quotes=Array.from(new Set([...(step?.citations||[]),...(biz.citations||[])].map(q=>q.quote).filter(Boolean)));
@@ -259,13 +273,16 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
     <div className="ia-grid">
       <section className="ia-card ia-work">
         {finished?<><div className="ia-done">已归档</div><h3>最终办理结果</h3>
-          <p>{task.history.at(-1)?.note}</p><small>{stamp(task.history.at(-1)?.completed_at)} · 已完成 {task.history.length} 个步骤</small></>:<>
+          <p>{task.history.at(-1)?.note}</p><small>{stamp(task.history.at(-1)?.completed_at)} · 已完成 {completedStepIds(task.history).size} 个步骤</small></>:<>
           <small>当前步骤 · {owner(app,step)}</small>
           <h3>{step.name}</h3>
           {step.purpose&&step.purpose!==step.name&&<p>{step.purpose}</p>}
           {operation&&<AgentProgress operation={operation} locked={locked} retry={()=>act('retry',{})}/>}
-          {previous&&<div className="ia-review-basis" aria-label="待审核材料">
-            <div><b>{biz.steps.find(s=>s.id===previous.step_id)?.name||'上次办理'}</b>
+          {correction&&<div className="ia-return-note" aria-label="退回原因">
+            <b>{correction.role} · 退回补证</b><p>{correction.note}</p>
+          </div>}
+          {previous&&<div className="ia-review-basis" aria-label={correction?'上次提交的材料':'待审核材料'}>
+            <div><b>{correction?'上次提交的材料':biz.steps.find(s=>s.id===previous.step_id)?.name||'上次办理'}</b>
               <small>{safePerson(previous.username)||previous.role} · {stamp(previous.completed_at)}</small>
               <ReviewNote record={previous}/>
               <RecordFields biz={biz} item={previous}/>
@@ -275,11 +292,25 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
           </div>}
           {operation&&!supplement?null:!task.can_handle?<div className="ia-route">{supplement?'资料补充':waiting?'等待签收':'正在办理'} · {owner(app,step,supplement)}
             {task.accepted_at&&<small>{stamp(task.accepted_at)} 已签收</small>}</div>:
-          waiting?<>{!supplement&&<p>需提交　{step.output}</p>}<button disabled={locked} className="ia-primary" onClick={()=>act('accept')}>{supplement?'签收并补充资料':'签收任务'}</button></>:
+          waiting?<>{!supplement&&<p>需提交　{step.output}</p>}<button disabled={locked} className="ia-primary" onClick={()=>act('accept')}>{supplement?'签收并补充资料':correction?'签收补证任务':'签收任务'}</button></>:
           <fieldset disabled={locked}>
+            {returning&&sendBack?<div className="ia-confirm-return" role="group" aria-label="退回补证" onKeyDown={e=>{if(e.key==='Escape'&&!locked)setReturning(false);}}>
+              <h3>退回给{sendBack.role}补证</h3>
+              <p>{sendBack.name}</p>
+              <label>退回原因（必填）
+                <textarea autoFocus rows={3} required maxLength={5000} value={draft.note} aria-label="退回原因"
+                  placeholder="请写明需要补充的材料和原因" onChange={e=>patch({note:e.target.value})}/>
+              </label>
+              {returnBlock&&<p role="alert">{returnBlock}</p>}
+              <div className="ia-actions">
+                <button disabled={locked} onClick={()=>setReturning(false)}>取消</button>
+                <button disabled={locked||!!returnBlock||!draft.note.trim()} className="ia-primary"
+                  onClick={()=>{setReturning(false);act('return',{note:draft.note});}}>确认退回</button>
+              </div>
+            </div>:<>
             <Entry {...{biz,task,step,base,requestJSON,draft,patch,locked}}/>
             <FindingEditor coord={task.coordination} {...{draft,patch}}/>
-            <label>{supplement?'补充说明'+(needsNote?'':'（选填）'):step.output||'处理结果'}
+            <label>{supplement?'补充说明'+(needsNote?'':'（选填）'):correction?'补证说明':step.output||'处理结果'}
               <textarea rows={form?.length||supplement?2:4} maxLength={5000} aria-label={supplement?'补充说明':'本步处理结果'}
                 value={draft.note} onChange={e=>patch({note:e.target.value})} placeholder={supplement?'填写相关资料或补充说明':'填写核查结果和判断依据'}/></label>
             <div className="ia-file-row"><Photos ids={draft.attachment_ids} {...{base,requestFile,locked}}
@@ -291,13 +322,16 @@ function CaseDetail({app,task,scope,base,requestFile,requestJSON,locked,send,upl
               onChange={e=>patch({condition_met:e.target.value===''?null:e.target.value==='true'})}>
               <option value="">请选择</option><option value="true">满足</option><option value="false">不满足</option>
             </select></label>}
-            {!supplement&&!unanswered&&<div className="ia-route">{dest?'下一步 · '+dest.name+'　交给 '+owner(app,dest):'提交后归档'}</div>}
+            {!supplement&&!unanswered&&(wrongBranch?<div role="alert">补证后应交回{correction.role}审核，请核对分支条件。</div>:
+              <div className="ia-route">{dest?'下一步 · '+dest.name+'　交给 '+owner(app,dest):'提交后归档'}</div>)}
             <div className="ia-actions">
               <small>{dirty?'草稿未保存':task.note||task.attachment_ids.length||Object.keys(task.answers||{}).length?'草稿已保存':''}</small>
               <button disabled={!dirty||locked} onClick={()=>act('save')}>保存草稿</button>
-              <button disabled={locked||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||aircraftPending||!readyToSubmit(task.coordination,draft)} className="ia-primary"
-                onClick={()=>act('advance')}>{supplement?'提交补充资料':dest||unanswered?'提交并交接':'提交并归档'}</button>
+              {sendBack&&<button disabled={locked} className="ia-return-button" onClick={()=>setReturning(true)}>退回补证</button>}
+              <button disabled={locked||!!wrongBranch||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||aircraftPending||!readyToSubmit(task.coordination,draft)} className="ia-primary"
+                onClick={()=>act('advance')}>{supplement?'提交补充资料':correction?'交回审核':dest||unanswered?'提交并交接':'提交并归档'}</button>
             </div>
+            </>}
           </fieldset>}
         </>}
       </section>
@@ -430,6 +464,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       persist(saved.clearKey,null);persist(pendingKey,null);setPending(null);showTask(confirmed);
       message(confirmed.status==='completed'?'已归档':confirmed.version>result.version?'已读取最新进度':
         saved.aircraft||saved.flight?'已提交，请查看飞行任务进度':saved.body.action==='save'?'草稿已保存':saved.body.action==='accept'?'已签收':
+        saved.body.action==='return'&&correctionOf(confirmed)?'已退回给 '+owner(confirmed.task_app||app,getStep(confirmed.task_app||app,confirmed))+' 补证。':
         confirmed.automation?'已提交':'已交给 '+owner(confirmed.task_app||app,getStep(confirmed.task_app||app,confirmed))+'，等待签收。');
     }catch(e){
       if(!mounted.current)return;

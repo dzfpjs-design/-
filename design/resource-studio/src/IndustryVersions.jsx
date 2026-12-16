@@ -1,4 +1,5 @@
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
+import {destinationLabel} from './HandlingPreview';
 import {stableStringify} from './content-signature';
 
 export function creationTime(value) {
@@ -31,6 +32,12 @@ function scopeChanges(before,after) {
           removed.length&&'移除业务　'+removed.map(b=>b.name).join('、')].filter(Boolean);
 }
 
+function route(steps,step) {
+  const next=destinationLabel(steps,step);
+  const condition=step.condition?.trim();
+  return condition?'若'+condition+'，转到'+next+'，否则转到'+destinationLabel(steps,step,true):'转到'+next;
+}
+
 export function ReleaseChanges({target,selected,draft}) {
   const changes=scopeChanges(target.businesses,selected);
   const requirements=[];
@@ -41,6 +48,10 @@ export function ReleaseChanges({target,selected,draft}) {
       const before=previous.steps.find(s=>s.id===step.id);
       const from=before?stepRequirements(before,true).join('、'):'';
       const to=stepRequirements(step).join('、');
+      if (before && (before.condition || step.condition || before.nextId!==step.nextId) &&
+          route(previous.steps,before)!==route(flow.steps,step)) {
+        requirements.push(name+' · '+step.name+'　'+route(previous.steps,before)+' → '+route(flow.steps,step));
+      }
       if(from!==to)requirements.push(name+' · '+step.name+'　'+(from||'无额外要求')+' → '+(to||'无额外要求'));
     }
     return flowContent(previous,true)!==flowContent({...flow,name},false);
@@ -62,6 +73,10 @@ export function VersionHistory({history,busy,onRestore,onClose,onRefresh,onStop}
   const [choice,choose]=useState(null);
   const current=history.rows.find(version=>version.active);
   const holding=busy==='restore';
+  const confirmBox=useRef(null);
+  useEffect(()=>{
+    if (choice) confirmBox.current?.scrollIntoView?.({block:'nearest'});
+  },[choice]);
   return <section className="industry-versions" aria-label="版本记录">
     <div className="industry-title">
       <h3>{current.name} · 版本记录</h3>
@@ -81,12 +96,23 @@ export function VersionHistory({history,busy,onRestore,onClose,onRefresh,onStop}
         <p>{row.name} · {row.domain}　{creationTime(row.created_at)}</p>
         <p>{row.businesses.length} 项业务 · {row.pending_count} 项在办
           {row.restored_from?' · 恢复自第 '+row.restored_from+' 版':''}</p>
+        {row.reason&&<p className="industry-version-note">{row.reason}</p>}
+        {row.context&&<details>
+          <summary>发布时关联 {row.context.observations} 项观测、{row.context.references} 份参考资料</summary>
+          <p>自动办理{row.context.automation?'已启用':'已暂停'} · {row.context.model?'已关联研判模型':'未关联研判模型'}</p>
+          <p>历史参考限本版同一业务、同一对象近 {row.context.prior_days} 天的人工终审意见。</p>
+        </details>}
         <details><summary>查看业务</summary>
           <ul>{row.businesses.map(item=><li key={item.key}>{item.name}</li>)}</ul>
         </details>
-        {choice===row&&<div className="industry-restore">
+        {choice!==row&&row.changes?.length>0&&<details>
+          <summary>与当前版对比 · {row.changes.length} 处变化</summary>
+          <ul>{row.changes.map((item,i)=><li key={i}>{item}</li>)}</ul>
+        </details>}
+        {choice===row&&<div className="industry-restore" ref={confirmBox}>
           <strong>确认恢复第 {row.release_number} 版的配置？</strong>
-          {scopeChanges(current.businesses,row.businesses).map(item=><p key={item}>{item}</p>)}
+          {(row.changes??scopeChanges(current.businesses,row.businesses)).map((item,i)=>
+            <p className="industry-rule-change" key={i}>{item}</p>)}
           <p>恢复后将生成新版本。已有任务仍按原流程办理，已撤销的授权不会恢复。</p>
           <div>
             <button type="button" className="industry-link" disabled={!!busy} onClick={()=>choose(null)}>取消</button>

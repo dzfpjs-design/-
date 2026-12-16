@@ -43,7 +43,7 @@ class IndustryStep(Contract):
     request_id: UUID
     version: int = Field(strict=True, ge=1, le=2147483647)
     step_id: str = Field(min_length=1, max_length=256, pattern=_TEXT)
-    action: Literal['accept', 'save', 'advance', 'retry']
+    action: Literal['accept', 'save', 'advance', 'retry', 'return']
     note: str = Field(default='', max_length=5000, pattern=_TEXT)
     condition_met: bool | None = Field(default=None, strict=True)
     findings: dict[Literal['camera', 'sensor', 'satellite', 'field'], Literal['alarm', 'clear', 'unknown']] = Field(default_factory=dict)
@@ -78,6 +78,30 @@ def _stamp(value):
     return value.astimezone(timezone.utc).isoformat() if value else None
 
 
+def _return_target(app, row, step):
+    """An independent reviewer can reopen only the actual adjoining signed step.
+
+    A human correction must never replay a queued job, dispatch, or booking.
+    Its only forward destination is the reviewer who requested it.
+    """
+    if (app.get('execution') != 'agents' or not step.get('independent_review')
+            or row.status != 'in_progress' or not row.history):
+        return None
+    business = _business(app, row.business_key)
+    if business.get('sheet') or row.business_key in app['coordination']:
+        return None
+    signed = row.history[-1]
+    if (signed.get('agent') or signed.get('returned_to') or not signed.get('user_id')
+            or signed['user_id'] == row.accepted_by):
+        return None
+    previous = next((s for s in business['steps'] if s['id'] == signed['step_id']), None)
+    if (not previous or is_agent(app, previous) or previous.get('independent_review')
+            or _responsible(app, previous)['user_id'] != signed['user_id']
+            or _edges(business['steps']).get((previous['id'], signed.get('condition_met'))) != step['id']):
+        return None
+    return previous
+
+
 def _view(db, app, p, row):
     step, actor = _current(app, row)[1:] if row.status != 'completed' else (None, None)
     can_handle = actor is not None and actor['user_id'] == p.user_id
@@ -93,6 +117,8 @@ def _view(db, app, p, row):
                 condition_met=row.condition_met if private else None,
                 attachment_ids=row.attachment_ids if private else [],
                 due_at=submitted(row).get('due_at'), history=[{k: v for k, v in step.items() if k != 'user_id'} for step in row.history])
+    if private and (target := _return_target(app, row, step)):
+        result['return_to'] = {'name': target['name'], 'role': target['role']}
     return describe_work(db, app, p, row, result)
 
 
@@ -147,6 +173,25 @@ def _advance(db, p, app, row, body):
 
     if row.status != 'in_progress' or row.accepted_by != p.user_id:
         raise HTTPException(409, '请先签收当前步骤。')
+    if body.action == 'return':
+        target = _return_target(app, row, step)
+        if not target:
+            raise HTTPException(409, '当前步骤不能退回，请核对办理记录。')
+        if not body.note.strip():
+            raise HTTPException(422, '请填写需要补充的资料和原因。')
+        if row.attachment_ids or body.attachment_ids:
+            raise HTTPException(422, '请先处理审核草稿中的照片，保存后再退回。')
+        if (body.condition_met is not None or row.condition_met is not None
+                or body.findings or body.answers):
+            raise HTTPException(422, '请先清空审核结果并保存，再退回补证。')
+        row.history = [*row.history, dict(step_id=step['id'], role=step['role'],
+            user_id=row.accepted_by, username=actor['username'], accepted_at=_stamp(row.accepted_at),
+            completed_at=_stamp(now()), returned_to=target['id'], note=body.note,
+            condition_met=None, attachment_ids=[])]
+        row.current_step_id, row.status = target['id'], 'pending'
+        row.accepted_by = row.accepted_at = None
+        row.note = ''
+        return
     # Omitting a draft field keeps it. Explicit empty values clear it.
     supplied = body.model_fields_set
     note = body.note if 'note' in supplied else row.note
@@ -173,7 +218,11 @@ def _advance(db, p, app, row, body):
     if key not in edges:
         raise HTTPException(422, '请判断当前步骤的条件是否满足。')
     destination = edges[key]
-    if destination and any(item['step_id'] == destination for item in row.history):
+    last = row.history[-1] if row.history else {}
+    if last.get('returned_to') == step['id']:
+        if destination != last['step_id']:
+            raise HTTPException(422, '补证后须交回原审核人，请核对分支。')
+    elif destination and any(item['step_id'] == destination for item in row.history):
         raise HTTPException(409, '无法重复进入已提交的步骤，请核对流程。')
     if work:
         # Supplementary facts are a signed input, never an agent's decision.

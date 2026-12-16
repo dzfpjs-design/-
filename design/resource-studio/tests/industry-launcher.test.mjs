@@ -12,7 +12,7 @@ const project=fileURLToPath(new URL('..',import.meta.url));
 let dir, Launcher, dom, createRoot;
 before(async()=>{
   dir=await mkdtemp(join(project,'.test-industry-'));
-  dom=new JSDOM('<main></main>');
+  dom=new JSDOM('<main></main>',{url:'https://studio.example/'});
   Object.assign(globalThis,{window:dom.window,document:dom.window.document,IS_REACT_ACT_ENVIRONMENT:true});
   ({createRoot}=await import('react-dom/client'));
   const built=await build({root:project,configFile:false,logLevel:'error',build:{
@@ -51,6 +51,7 @@ function draft(){
   return workspace;
 }
 async function mount(t,options={}){
+  if(!options.resume)window.localStorage.clear();
   const container=document.createElement('div');document.body.append(container);
   const root=createRoot(container), calls=[], entries=[], requests=[];
   t.after(async()=>{await act(async()=>root.unmount());container.remove();});
@@ -394,4 +395,53 @@ test('step photo and independent review policies are visible and compared with t
   old.businesses[0].steps[0].independent_review=true;
   await h.click(h.get('.industry-entry-links button'));
   assert.doesNotMatch(h.get('.industry-changes').textContent,/流程调整/);
+});
+
+test('lost response survives reopening, lookup is read-only and retry retains the original request',async t=>{
+  const first=await mount(t,{post(){throw Error('通信中断');}});
+  await first.click(first.get('.industry-bottom input'));
+  await first.click(first.get('.industry-primary'));
+  const sent=first.requests[0];
+  assert.equal(window.localStorage.length,1);
+  assert.doesNotMatch(JSON.stringify(window.localStorage),/异常核查|巡查试办|值班岗/);
+  const lookups=[];
+  const second=await mount(t,{resume:true,versionAPI(path,init){
+    lookups.push(path);
+    assert.equal(init.body,undefined);
+    return {saved:false};
+  }});
+  assert.deepEqual(lookups,['/industry-apps/receipts/'+sent.request_id]);
+  assert.match(second.get('.industry-receipt').textContent,/按原选择重试/);
+  assert.equal(second.requests.length,0);
+  await second.click(second.get('.industry-bottom input'));
+  await second.click(second.get('.industry-primary'));
+  assert.deepEqual(second.requests,[sent]);
+  assert.equal(window.localStorage.length,0);
+});
+
+test('recover a confirmed publication without republishing or silently entering an old version',async t=>{
+  const first=await mount(t,{post(){throw Error('超时');}});
+  await first.click(first.get('.industry-bottom input'));
+  await first.click(first.get('.industry-primary'));
+  const recovered=await mount(t,{resume:true,versionAPI:()=>({saved:true,id:'confirmed',name:'巡查',release_number:3,current:false})});
+  assert.match(recovered.get('.industry-receipt').textContent,/第 3 版已保存，已有更新版本/);
+  await recovered.click(recovered.get('.industry-receipt button'));
+  assert.deepEqual(recovered.entries,['confirmed']);
+  assert.equal(recovered.requests.length,0);
+  await recovered.click(recovered.all('.industry-receipt button')[1]);
+  assert.equal(recovered.get('.industry-receipt'),null);
+  assert.equal(window.localStorage.length,0);
+});
+
+test('rollback shows changed requirements beside confirmation even when both workflows have the same name',async t=>{
+  const rows=historyRows();
+  rows[1].businesses=rows[0].businesses;
+  rows[1].changes=['巡查 · 现场核查　要求　无额外要求 → 须上传照片','巡查 · 复核归档　要求　独立审核 → 无额外要求'];
+  rows[1].context={observations:1,references:2,model:false,automation:false,prior_days:365};
+  const h=await mount(t,{apps:()=>[published()],versionAPI:()=>rows});
+  await h.click(h.get('.industry-entry-links button:last-child'));
+  assert.match(h.get('.industry-versions').textContent,/1 项观测、2 份参考资料/);
+  await h.click(h.get('.industry-version-list button'));
+  for(const change of rows[1].changes)assert.ok(h.get('.industry-restore').textContent.includes(change));
+  assert.equal(h.requests.length,0);
 });

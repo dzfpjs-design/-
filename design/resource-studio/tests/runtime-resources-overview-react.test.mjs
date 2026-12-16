@@ -6,9 +6,9 @@ import {createServer} from 'vite';
 
 test('overview routing keeps category save and unsaved-device guard',async()=>{
  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost/setup/?view=resources'});
- const keys=['window','document','location','history','navigator','IS_REACT_ACT_ENVIRONMENT','__overviewTestJSON','__externalGuardBlocked','__ftpsGuardBlocked'];
+ const keys=['window','document','location','history','navigator','localStorage','sessionStorage','IS_REACT_ACT_ENVIRONMENT','__overviewTestJSON','__externalGuardBlocked','__ftpsGuardBlocked'];
  const original=new Map(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
- for(const key of ['window','document','location','history','navigator'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true,writable:true});
+ for(const key of ['window','document','location','history','navigator','localStorage','sessionStorage'])Object.defineProperty(globalThis,key,{value:dom.window[key],configurable:true,writable:true});
  globalThis.IS_REACT_ACT_ENVIRONMENT=true;
  globalThis.__externalGuardBlocked=true;
  globalThis.__ftpsGuardBlocked=true;
@@ -34,6 +34,7 @@ test('overview routing keeps category save and unsaved-device guard',async()=>{
   await act(async()=>{[...document.querySelectorAll('nav button')].find(x=>x.textContent==='网关与能力总览').click();await Promise.resolve();});
   saves=0;
   const video=[...document.querySelectorAll('article')].find(x=>x.textContent.includes('摄像头与音视频'));
+  assert.ok(video,document.querySelector('.runtime-resources > [role=alert]')?.textContent||'expected camera gateway card');
   await act(async()=>{video.querySelector('.resource-overview-action').click();await Promise.resolve();});
   assert.equal(new URL(location.href).searchParams.get('category'),'video');assert.equal(saves,1);assert.ok(document.querySelector('[data-fixture="LocalModelsStudio"]'));
   await act(async()=>{[...document.querySelectorAll('nav button')].find(x=>x.textContent==='网关与能力总览').click();await Promise.resolve();});

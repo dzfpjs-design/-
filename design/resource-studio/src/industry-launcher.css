@@ -163,3 +163,13 @@ dialog.industry-list-only {width:min(550px,calc(100vw - 28px));height:min(550px,
 @media(max-width:920px),(max-height:565px) {
   .industry-body.is-editing>.industry-apps {display:none}
 }
+.industry-receipt {background:#edf6ff;border-radius:8px;padding:10px;margin:8px 0}
+.industry-receipt p {margin:0 0 6px}
+.industry-receipt button+button {margin-left:14px}
+.industry-version-note {color:var(--industry-note);font-size:13px}
+.industry-version-list ul {padding-left:20px;margin:6px 0}
+.industry-version-list li+li {margin-top:6px}
+.industry-restore>p {line-height:1.65}
+.industry-version-list li,.industry-restore .industry-rule-change {white-space:pre-line}
+.industry-restore .industry-rule-change {color:#32445a;margin:9px 0}
+.industry-rule-change::first-line {font-weight:600;color:#172f4c}

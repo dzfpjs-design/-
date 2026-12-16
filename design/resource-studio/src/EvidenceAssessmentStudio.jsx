@@ -5,6 +5,7 @@ import {usablePerceptionObjects,assertPerceptionObjects,assertPerceptionRequestR
 import {perceptionObjectChecks} from './perception-object-fields';
 import EvidenceQuestionStudio from './EvidenceQuestionStudio';
 import SupplementStudio from './SupplementStudio';
+import {hasSupplementRecoveryLocalKeys} from './supplement-approval-v245-protocol.mjs';
 import SavedImageryReassessmentV163 from './SavedImageryReassessmentV163';
 import SavedVideoEvidence from './SavedVideoEvidence';
 import {modalities,savedAssessmentCount,displayReportedValue,blankAssessment,readyAssessment,retryAssessment,manualBusinesses,taskAssessmentRequest} from './evidence-assessment-form.mjs';
@@ -14,21 +15,44 @@ export default function EvidenceAssessmentStudio({account,instanceId,objects,rel
  const key='ga-evidence-assessment:'+account.workspace_id+':'+account.username+':'+instanceId;
  const [form,setForm]=useState(blankAssessment),[action,setAction]=useState(null),[handoff,setHandoff]=useState(null),[rows,setRows]=useState([]),[selected,setSelected]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[business,setBusiness]=useState(''),[fresh,setFresh]=useState(null);
  const [questionBusy,setQuestionBusy]=useState(false),[supplementBusy,setSupplementBusy]=useState(false);
- const supplementGuard=useRef(()=>false),guardCallback=useRef(onRegisterGuard);guardCallback.current=onRegisterGuard;
+ const supplementGuard=useRef(null),guardCallback=useRef(onRegisterGuard);guardCallback.current=onRegisterGuard;
  function registerSupplementGuard(fn,previous){if(fn||!previous||supplementGuard.current===previous)supplementGuard.current=fn;}
- useEffect(()=>{const guard=()=>supplementGuard.current?supplementGuard.current():false;guardCallback.current?.(guard);return()=>guardCallback.current?.(null,guard);},[]);
  const usableObjects=usablePerceptionObjects(objects,releaseID);
  const alive=useRef(0);const row=rows.find(r=>r.id===selected),manual=manualBusinesses(release,enabledBusinesses);
+ // Direct links must establish scope before mounting instance-wide readers.
+ // A pre-existing approval in progress keeps its guard until it settles.
+ const frame=row?.request?.daily_task_frame_v233||row?.request?.supplement_frame_v236;
+ const scoped=!!frame||!!initialAssessment?.id&&!row;
+ const [recoverOther,setRecoverOther]=useState(false);
+ const allowSupplements=!scoped||supplementBusy||recoverOther;
+ function needsRecovery(){
+  try{return hasSupplementRecoveryLocalKeys(localStorage,account,instanceId);}
+  catch{return true;}
+ }
+ useEffect(()=>{
+  const guard=()=>supplementGuard.current?supplementGuard.current():!allowSupplements&&!needsRecovery();
+  guardCallback.current?.(guard);
+  return()=>guardCallback.current?.(null,guard);
+ },[account.user_id,account.workspace_id,account.username,instanceId,allowSupplements]);
  function persist(next,request=action,transfer=handoff){const encoded=JSON.stringify({form:next,action:request,handoff:transfer});localStorage.setItem(key,encoded);if(localStorage.getItem(key)!==encoded)throw Error('核查草稿未完整保存，原请求保留');}
  function edit(patch){try{const next={...form,...patch};persist(next);setForm(next);setError('');}catch{setError('无法保存核查草稿，请处理浏览器存储后再修改或提交。');}}
- async function load(epoch=alive.current){const value=await json('/evidence-assessments?instance_id='+encodeURIComponent(instanceId));if(epoch===alive.current)setRows(value);return value;}
- useEffect(()=>{const epoch=++alive.current;setRows([]);setSelected('');setFresh(null);setError('');setNotice('');setBusy(false);try{const saved=JSON.parse(localStorage.getItem(key)||'null');setForm(saved?.form||blankAssessment());setAction(saved?.action||null);setHandoff(saved?.handoff||null);}catch{setForm(blankAssessment());setError('核查草稿无法读取；服务器已有请求仍可查看。');}load(epoch).catch(e=>{if(epoch===alive.current)setError(e.message)});return()=>{alive.current++;};},[key]);
- useEffect(()=>{if(!initialAssessment?.id)return;let live=true;json('/evidence-assessments/'+initialAssessment.id).then(value=>{if(!live)return;if(value.request.instance_id!==instanceId)throw Error('核查不属于当前实例');setRows(old=>[value,...old.filter(r=>r.id!==value.id)]);setSelected(value.id);setFresh(null);}).catch(e=>{if(live)setError(e.message)});return()=>{live=false;};},[initialAssessment?.id,initialAssessment?.stamp,instanceId]);
+ async function load(epoch=alive.current,opening=false){
+  const value=await json('/evidence-assessments?instance_id='+encodeURIComponent(instanceId));
+  if(epoch===alive.current)setRows(previous=>{
+   // The first page only contains the 50 latest assessments. Its response
+   // can arrive after the direct request for an older saved assessment.
+   const direct=opening&&previous.find(item=>item.id===initialAssessment?.id);
+   return direct&&!value.some(item=>item.id===direct.id)?[direct,...value]:value;
+  });
+  return value;
+ }
+ useEffect(()=>{const epoch=++alive.current;setRows([]);setSelected('');setFresh(null);setError('');setNotice('');setBusy(false);try{const saved=JSON.parse(localStorage.getItem(key)||'null');setForm(saved?.form||blankAssessment());setAction(saved?.action||null);setHandoff(saved?.handoff||null);}catch{setForm(blankAssessment());setError('核查草稿无法读取；服务器已有请求仍可查看。');}load(epoch,true).catch(e=>{if(epoch===alive.current)setError(e.message)});return()=>{alive.current++;};},[key]);
+ useEffect(()=>{if(!initialAssessment?.id)return;let live=true;json('/evidence-assessments/'+initialAssessment.id).then(value=>{if(!live)return;if(value.id!==initialAssessment.id||value.request.instance_id!==instanceId)throw Error('核查不属于当前实例');setRecoverOther(false);setRows(old=>[value,...old.filter(r=>r.id!==value.id)]);setSelected(value.id);setFresh(null);}).catch(e=>{if(live)setError(e.message)});return()=>{live=false;};},[initialAssessment?.id,initialAssessment?.stamp,instanceId]);
  useEffect(()=>{if(!rows.some(r=>['queued','running'].includes(r.status)))return;const epoch=alive.current,id=setInterval(()=>load(epoch).catch(e=>{if(epoch===alive.current)setError(e.message)}),2000);return()=>clearInterval(id);},[rows.some(r=>['queued','running'].includes(r.status)),key]);
  async function submit(retry=false,parent=null){const epoch=alive.current;setBusy(true);setError('');setFresh(null);try{let payload=retry?action:{instance_id:instanceId,...form,release_id:releaseID,request_id:crypto.randomUUID(),parent_id:parent?.id||null};if(parent)payload={...payload,...Object.fromEntries(['entity_ids','purpose','goal','required_modalities','lookback_hours'].map(k=>[k,parent.request[k]]))};assertPerceptionObjects(objects,payload?.entity_ids,releaseID);assertPerceptionRequestRelease(payload?.release_id,releaseID);if(!retry&&!parent&&!readyAssessment(form,usableObjects))throw Error('请选择当前对象、资料类型并填写核查用途。');if(!retryAssessment(payload,instanceId))throw Error('原请求不属于本实例，请保留恢复记录并核对。');persist(form,payload);setAction(payload);const saved=await json('/evidence-assessments',{method:'POST',body:JSON.stringify(payload)});if(epoch!==alive.current)return;persist(form,null);setAction(null);setSelected(saved.id);setRows(old=>[saved,...old.filter(r=>r.id!==saved.id)]);setNotice('条件已经保存到服务器；后台核对完成后会保留结果与缺口。');try{await load(epoch)}catch(e){setError('核查请求已保存，暂时无法读取列表：'+e.message)}}catch(e){if(epoch===alive.current)setError(e.message+' 原请求恢复记录保留，请用“核对并重试原请求”。');}finally{if(epoch===alive.current)setBusy(false)}}
  async function transfer(retry=false){const epoch=alive.current;setBusy(true);setError('');try{const payload=retry?handoff:taskAssessmentRequest(row,release,business,crypto.randomUUID());assertPerceptionObjects(objects,payload?.entity_ids,releaseID);if(!payload||payload.release_id!==release.id)throw Error('交接请求版本已改变，请保留原请求并核对。');persist(form,action,payload);setHandoff(payload);const saved=await json('/workspace/instances/'+instanceId+'/tasks',{method:'POST',body:JSON.stringify(payload)});if(epoch!==alive.current)return;persist(form,action,null);setHandoff(null);setNotice('资料缺口与不可变依据已送达“'+saved.business_name+'”；负责人可在业务任务中继续处理。');setRows(old=>old.map(r=>r.id===payload.assessment_id?{...r,sent_tasks:[...(r.sent_tasks||[]),{task_id:saved.id,business_name:saved.business_name,task_title:saved.title}]}:r));try{await load(epoch)}catch(e){setError('业务交接已经保存，暂时无法读取最新核查列表：'+e.message)}}catch(e){if(epoch===alive.current)setError(e.message+' 交接请求保留，可核对并重试。');}finally{if(epoch===alive.current)setBusy(false)}}
  async function act(fn){const epoch=alive.current;setBusy(true);setError('');try{await fn(epoch)}catch(e){if(epoch===alive.current)setError(e.message)}finally{if(epoch===alive.current)setBusy(false)}}
- async function inspect(saved){setSelected(saved.id);setFresh(null);await act(async epoch=>{const value=await json('/evidence-assessments/'+saved.id+'/freshness');if(epoch===alive.current)setFresh(value)});}
+ async function inspect(saved){setRecoverOther(false);setSelected(saved.id);setFresh(null);await act(async epoch=>{const value=await json('/evidence-assessments/'+saved.id+'/freshness');if(epoch===alive.current)setFresh(value)});}
  async function download(){await act(async()=>{const value=await json('/evidence-assessments/'+row.id+'/export'),url=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='对象资料核查.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)})}
  return <section className="local-model-card"><h3>资料是否足够判断</h3><p>选择对象后，可以用文字描述资料问题，也可以直接设置本地核查条件。数据管理智能体核对保存来源、处理与人工核查；当前只支持下面列出的资料核查目录。</p><p>上传或接收日期不等于拍摄时间；关联任务或设备不等于已覆盖整个对象。没有处理记录不能证明没有异常，机器候选也不直接更新对象状态。</p>
  {error&&<p role="alert">{error}</p>}{notice&&<p role="status">{notice}</p>}
@@ -52,7 +76,8 @@ export default function EvidenceAssessmentStudio({account,instanceId,objects,rel
  <div className="actions"><Btn disabled={busy} onClick={download}>导出核查与依据</Btn></div><h4>交给业务负责人核查缺口</h4><p>把这份历史核查和对象范围送入已启用的人工核查流程；负责人继续处理，不直接启动设备或自动模型。</p>{manual.length?<><select aria-label="资料缺口交接业务" disabled={busy||!!handoff||account.role==='viewer'} value={business} onChange={e=>setBusiness(e.target.value)}><option value="">选择人工核查业务</option>{manual.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select><Btn disabled={busy||!business||!!handoff||account.role==='viewer'||row.request.release_id!==release.id} onClick={()=>transfer()}>保存缺口并交给业务核查</Btn></>:<p>当前没有已启用的纯人工核查流程；请在实例配置中确认相应业务，不能以自动处理代替缺口核查。</p>}</>}
  {handoff&&<Btn disabled={busy||account.role==='viewer'} onClick={()=>transfer(true)}>核对并重试原业务交接</Btn>}
  {(row.request.daily_task_frame_v233||row.request.supplement_frame_v236)?<p>这份核查固定于原任务的单张画面；通用重新核查与跨来源补充不会保留该范围，请回原任务办理。<Btn disabled={busy} onClick={()=>onViewTask((row.request.daily_task_frame_v233||row.request.supplement_frame_v236).task_id)}>回原任务查看单张画面核查</Btn></p>:<div className="actions">{!['queued','running'].includes(row.status)&&<Btn disabled={busy||!!action||account.role==='viewer'} onClick={()=>submit(false,row)}>重新核查，保留原结果</Btn>}{['queued','running'].includes(row.status)&&<Btn disabled={busy||account.role==='viewer'} onClick={()=>act(async()=>{await json('/evidence-assessments/'+row.id+'/cancel',{method:'POST',body:JSON.stringify({version:row.version})});await load()})}>停止本次核查</Btn>}</div>}</article>}
- <SupplementStudio {...{account,instanceId,Btn,Field}} assessment={row?.status==='completed'&&!(row.request.daily_task_frame_v233||row.request.supplement_frame_v236)?row:null} onRegisterGuard={registerSupplementGuard} onBusy={setSupplementBusy} onAssessment={async id=>{await load();setSelected(id);setFresh(null);setNotice('已打开保存的核查，可对照处理记录、原缺口与剩余限制。');}}/>
- {!(row?.request?.daily_task_frame_v233||row?.request?.supplement_frame_v236)&&<SavedImageryReassessmentV163 {...{account,instanceId,releaseID,currentAvailable,Btn}} assessment={row||null} onOpenTask={onViewTask} onOpenAssessment={async(id,checkEntry)=>{checkEntry?.();await load();checkEntry?.();setSelected(id);setFresh(null);setNotice('已打开影像补充后的原条件核查；剩余时间、覆盖与质量限制仍保留。');}}/>}
+ {!allowSupplements&&needsRecovery()&&<Btn onClick={()=>setRecoverOther(true)}>继续处理之前的补采申请</Btn>}
+ {allowSupplements&&<SupplementStudio {...{account,instanceId,Btn,Field}} assessment={row?.status==='completed'&&!scoped?row:null} onRegisterGuard={registerSupplementGuard} onBusy={setSupplementBusy} onAssessment={async id=>{await load();setSelected(id);setFresh(null);setNotice('已打开保存的核查，可对照处理记录、原缺口与剩余限制。');}}/>}
+ {!scoped&&<SavedImageryReassessmentV163 {...{account,instanceId,releaseID,currentAvailable,Btn}} assessment={row||null} onOpenTask={onViewTask} onOpenAssessment={async(id,checkEntry)=>{checkEntry?.();await load();checkEntry?.();setSelected(id);setFresh(null);setNotice('已打开影像补充后的原条件核查；剩余时间、覆盖与质量限制仍保留。');}}/>}
  </section>;
 }

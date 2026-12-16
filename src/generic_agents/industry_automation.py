@@ -19,6 +19,9 @@ from .setup_api import DB, P
 router = APIRouter(prefix='/api/industry-apps')
 
 
+PRIOR_DAYS = 365
+
+
 class IndustryAutomation(Row, Scoped, Base):
     __tablename__ = 'industry_automation'
     app_id: Mapped[str] = mapped_column(ForeignKey('domain_instances.id'), unique=True)
@@ -166,17 +169,34 @@ def read_settings(app_id: str, p: P, db: DB, response: Response):
 def configure(app_id: str, body: Change, p: P, db: DB, response: Response):
     require(p, 'admin')
     response.headers['Cache-Control'] = 'no-store'
-    app = load_app(db, p, app_id, for_write=True)
+    # The instance lock serializes grants, publication and workers. Read the
+    # current switch under it before deciding whether this strictly revokes.
+    scoped(db, DomainInstance, app_id, p, True)
+    app = load_app(db, p, app_id)
     opt = settings_for(db, app, p.workspace_id)
     if opt.revision != body.revision:
         raise HTTPException(409,'设置已变化，请重新读取。')
+    target = opt.reasoning_model_id
     if 'reasoning_model_id' in body.model_fields_set:
-        from .industry_reasoning import reasoning_models
         target = str(body.reasoning_model_id) if body.reasoning_model_id else None
-        if target and not any(item['id'] == target for item in reasoning_models(db,p)):
-            raise HTTPException(422, '该研判模型尚未授权或已停用。')
-        opt.reasoning_model_id = target
-    opt.enabled, opt.revision, opt.owner_id, opt.issue = body.enabled, opt.revision+1, p.user_id, None
+    stopping = opt.enabled and not body.enabled
+    removing = opt.reasoning_model_id is not None and target is None
+    if ((stopping and target == opt.reasoning_model_id)
+            or (removing and (not body.enabled or opt.enabled))):
+        # Archiving the source or disabling staff must not prevent revocation.
+        # Do not adopt a new execution owner or clear an unresolved failure.
+        from .instance_observation_catalog import ensure_current_principal
+        from .setup_content_review import _lock_actor
+        _lock_actor(db, p)
+        ensure_current_principal(db, p)
+    else:
+        load_app(db, p, app_id, for_write=True)
+        if target and 'reasoning_model_id' in body.model_fields_set:
+            from .industry_reasoning import reasoning_models
+            if not any(item['id'] == target for item in reasoning_models(db,p)):
+                raise HTTPException(422, '该研判模型尚未授权或已停用。')
+        opt.owner_id, opt.issue = p.user_id, None
+    opt.enabled, opt.reasoning_model_id, opt.revision = body.enabled, target, opt.revision+1
     audit(db, p, 'industry.automation.changed', app_id, dict(enabled=body.enabled,
           release_id=app['release_id'], revision=opt.revision, model_id=opt.reasoning_model_id))
     result = summary(db, app, p, opt)
@@ -208,15 +228,18 @@ def enable_agents(app_id: str, body: Upgrade, p: P, db: DB, response: Response):
     human = {s['role'] for b in frozen['businesses'] for s in b['steps'] if s['agent']=='人工确认'}
     frozen['roles'] = {k:v for k,v in frozen['roles'].items() if k in human}
     frozen['schema'] = _AGENT_SCHEMA
+    from .industry_publication import record_context
     signature = digest(frozen)
+    frozen['publication'] = {'context': record_context(db, p.workspace_id)}
     release = InstanceRelease(id=uid(), workspace_id=p.workspace_id, instance_id=app_id, actor_id=p.user_id,
-        status=_ACTIVE, release_number=previous.release_number+1, configuration_hash=signature,
+        status=_ACTIVE, release_number=previous.release_number+1, configuration_hash=digest(frozen),
         data={**previous.data, 'snapshot':frozen})
     db.add(release)
     db.flush()
     instance.namespace = 'industry_' + instance.id.replace('-', '')
     instance.status, instance.active_release_id = _ACTIVE, release.id
-    instance.data = {**instance.data, 'scope':_AGENT_SCHEMA, 'basis_hash':signature, 'previous':previous.id,
+    instance.data = {**instance.data, 'scope':_AGENT_SCHEMA, 'basis_hash':release.configuration_hash,
+                     'content_hash':signature, 'previous':previous.id,
                      'release_id':release.id, 'number':release.release_number,
                      'members':sorted({v['user_id'] for v in frozen['roles'].values()})}
     authorize(db, p, instance, release)

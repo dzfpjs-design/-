@@ -9,6 +9,7 @@ from .contracts import Contract, digest
 from .industry_automation import authorize, settings_for
 from .industry_preview import (_ACTIVE, _CONFLICT, _GENERATED, _MISSING, _app, _need,
                                load_app)
+from .industry_publication import compare, context_summary, record_context
 from .industry_task_models import IndustryTask
 from .instance_generation import lock_request
 from .models import Audit, DomainInstance, InstanceRelease, uid
@@ -62,7 +63,7 @@ def _unchanged_assignments(old, new):
     return all(new.get(role) == actor for role, actor in old.items())
 
 
-def _carry_access(db, p, instance, current, frozen, new_id):
+def _live_access(db, p, instance, current, frozen):
     """Advance only live settings, never use permissions from the restored snapshot."""
     from .industry_flight import ensure_can_publish
     from .industry_observation import IndustryObservationGrant
@@ -77,12 +78,19 @@ def _carry_access(db, p, instance, current, frozen, new_id):
     opt = settings_for(db, current, p.workspace_id)
     _need(same_scope or not opt.reasoning_model_id,
           '业务或人员范围已变，请先在应用中取消研判模型，再发布。')
+    groups = []
     for grant in (IndustryObservationGrant, IndustrySourceGrant):
         rows = db.scalars(select(grant).where(
             grant.workspace_id == p.workspace_id, grant.app_id == instance.id,
             grant.release_id == current['release_id']).with_for_update()).all()
         _need(same_scope or not any(row.bound for row in rows),
               '业务或人员范围已变，请先取消原观测授权和资料关联，再发布。')
+        groups.append(rows)
+    return opt, groups
+
+
+def _carry_access(opt, groups, new_id):
+    for rows in groups:
         for row in rows:
             row.release_id = new_id
             row.version += 1
@@ -97,18 +105,22 @@ def _content(snapshot):
 
 def _append(db, p, target, frozen, revision, restored=None):
     instance, prior, current = target
-    if _content(prior.data['snapshot']) == frozen:
+    opt, groups = _live_access(db, p, instance, current, frozen)
+    context = record_context(db, p.workspace_id, opt, *groups)
+    original = prior.data['snapshot']
+    if (_content(original) == frozen and
+            original.get('publication', {}).get('context') == context):
         return instance, prior
     number = prior.release_number + 1
     lineage = dict(previous=prior.id, number=number, restored_from=restored)
     # Including provenance allows a return to identical content as a new immutable release.
-    pinned = {**frozen, 'publication': lineage}
+    pinned = {**frozen, 'publication': {**lineage, 'context': context}}
     release = InstanceRelease(id=uid(), workspace_id=p.workspace_id, instance_id=instance.id,
         actor_id=p.user_id, status=_ACTIVE, release_number=number, configuration_hash=digest(pinned),
         data={'snapshot': pinned, 'configuration_revision': revision, 'available_business_ids': []})
     db.add(release)
     db.flush()
-    _carry_access(db, p, instance, current, frozen, release.id)
+    _carry_access(opt, groups, release.id)
     history = {**instance.data.get('history', {}),
                prior.id: {'number': prior.release_number, 'basis_hash': prior.configuration_hash}}
     instance.active_release_id = release.id
@@ -142,17 +154,18 @@ def _create(db, p, body, frozen):
         _need(_content(release.data['snapshot']) == frozen)
         return instance, release
 
+    pinned = {**frozen, 'publication': {'context': record_context(db, p.workspace_id)}} if active else frozen
     identity = uid()
     instance = DomainInstance(id=identity, workspace_id=p.workspace_id,
         namespace=('industry_' if active else 'trial_') + identity.replace('-', ''), status=status,
         data={'scope': frozen['schema'], 'name': body.name, 'domain': body.domain,
-              'basis_hash': signature, 'release_id': uid(), 'members': sorted(set(body.bindings.values()))})
+              'basis_hash': digest(pinned), 'content_hash': signature, 'release_id': uid(), 'members': sorted(set(body.bindings.values()))})
     db.add(instance)
     db.flush()
     release = InstanceRelease(id=instance.data['release_id'], workspace_id=p.workspace_id,
         instance_id=identity, actor_id=p.user_id, status=status,
-        package_id=None, release_number=1, configuration_hash=signature,
-        data={'snapshot': frozen, 'configuration_revision': body.revision, 'available_business_ids': []})
+        package_id=None, release_number=1, configuration_hash=digest(pinned),
+        data={'snapshot': pinned, 'configuration_revision': body.revision, 'available_business_ids': []})
     db.add(release)
     db.flush()
     if active:
@@ -176,6 +189,21 @@ def publish(db, p, body):
     return _finish(db, p, body.request_id, request_hash, *result)
 
 
+@router.get('/receipts/{request_id}')
+def receipt(request_id: UUID, p: P, db: DB, response: Response):
+    require(p, 'admin')
+    response.headers['Cache-Control'] = 'no-store'
+    saved = db.scalar(select(Audit).where(
+        Audit.workspace_id == p.workspace_id, Audit.actor_id == p.user_id,
+        Audit.action == _GENERATED, Audit.data['request_id'].as_string() == str(request_id)))
+    if not saved:
+        return {'saved': False}
+    app = load_app(db, p, saved.object_id, release_id=saved.data['release_id'])
+    _need(app.get('execution') == 'agents', _MISSING, 404)
+    return dict(saved=True, id=app['id'], name=app['name'], release_number=app['release_number'],
+                current=app['release_id'] == app['active_release_id'])
+
+
 @router.get('/{identity}/versions')
 def versions(identity: str, p: P, db: DB, response: Response):
     require(p, 'admin')
@@ -193,7 +221,17 @@ def versions(identity: str, p: P, db: DB, response: Response):
     for row in rows:
         app = _app(instance, row, p)
         active = row.id == current['release_id']
-        result.append(dict(release_id=row.id, release_number=row.release_number,
+        changes = [] if active else compare(current, app)
+        reason = None
+        if not active:
+            if not _unchanged_assignments(app['roles'], current['roles']):
+                reason = '岗位人员已变更，请核对后重新发布'
+            elif current['roles'] != app['roles'] and counts:
+                reason = '仍有任务使用现有岗位，请办结后再回退'
+            elif not changes and current['businesses'] == app['businesses']:
+                reason = '与当前配置相同'
+        result.append(dict(changes=changes, restorable=not active and not reason, reason=reason,
+            context=context_summary(row.data['snapshot']), release_id=row.id, release_number=row.release_number,
             created_at=row.created_at.astimezone(timezone.utc).isoformat(), active=active,
             name=app['name'], domain=app['domain'], pending_count=counts.get(row.id, 0),
             restored_from=row.data['snapshot'].get('publication', {}).get('restored_from'),

@@ -4,6 +4,7 @@ import {sameSignature} from './content-signature';
 import {destinationLabel} from './HandlingPreview';
 import {memberLabel} from './industry-display.mjs';
 import {creationTime, ReleaseChanges, VersionHistory, stepRequirements} from './IndustryVersions';
+import {acknowledgePublication, pendingPublications, publicationAttempt} from './industry-publication.mjs';
 import './industry-launcher.css';
 
 const text = value => typeof value === 'string' ? value.trim() : '';
@@ -85,10 +86,50 @@ function FlowChoice({item, checked, disabled, onChange}) {
   </div>;
 }
 
+function PublicationReceipts({account,request,busy,onEnter}) {
+  const [records, setRecords] = useState([]);
+  const [revision, retry] = useState(0);
+  useEffect(()=>{
+    const controller = new AbortController();
+    async function read() {
+      let pending;
+      try { pending=pendingPublications(account); } catch { return; }
+      for (const entry of pending) {
+        if (controller.signal.aborted) return;
+        let result=null;
+        try {
+          const reply=await request.current('/industry-apps/receipts/'+entry.id,{signal:controller.signal});
+          if (reply?.saved===false || (reply?.saved===true && text(reply.name) && text(reply.id)
+            && Number.isInteger(reply.release_number))) result=reply;
+        } catch { /* Uncertain outcome. Only an explicit retry may send the original request. */ }
+        if (controller.signal.aborted) return;
+        setRecords(items=>[...items.filter(item=>item.id!==entry.id),{...entry,result}]);
+      }
+    }
+    read();
+    return ()=>controller.abort();
+  },[account.workspace_id,account.user_id,request,revision]);
+  function dismiss(item) {
+    acknowledgePublication(item);
+    setRecords(items=>items.filter(other=>other.id!==item.id));
+  }
+  return records.map(item=>{
+    const {result}=item;
+    return <div className="industry-receipt" key={item.id} role="status">
+      <p>{result?.saved?result.name+' · 第 '+result.release_number+' 版已保存'+
+        (result.current?'':'，已有更新版本'):result?'还未查到上次发布结果，可按原选择重试。':'暂时无法核对上次发布结果。'}</p>
+      {result?.saved?<button type="button" className="industry-link" disabled={busy}
+        onClick={()=>onEnter(result.id)}>进入当前应用</button>:
+        <button type="button" className="industry-link" disabled={busy} onClick={()=>retry(r=>r+1)}>重新核对</button>}
+      <button type="button" className="industry-link" disabled={busy} onClick={()=>dismiss(item)}>知道了</button>
+    </div>;
+  });
+}
+
 function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, initialBusiness}) {
   const admin = account.role==='admin';
   const dialog = useRef(null), lock = useRef(null), request = useRef(requestJSON);
-  const latest = useRef({revision,onEnter}), attempts = useRef(new Map());
+  const latest = useRef({revision,onEnter});
   request.current = requestJSON;
   latest.current = {revision,onEnter};
   const items = useMemo(() => admin ? reviewedFlows(workspace,initialBusiness) : [],[workspace,initialBusiness,admin]);
@@ -242,18 +283,19 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
     lock.current = controller;
     setError('');
     setBusy(existingId||(restore?'restore':'create'));
-    let id = existingId;
+    let id = existingId, attempt;
     try {
       if (!id) {
         // Unknown outcome: retry with the original target, base version and nonce.
         const path=restore?'/industry-apps/'+encodeURIComponent(history.id)+'/restore':'/industry-apps';
         const body=restore?{base_release_id:restore.current.release_id,source_release_id:restore.source.release_id}
           :{...draft,confirm_manual:true};
-        const intent=JSON.stringify([path,body]);
-        if (!attempts.current.has(intent)) attempts.current.set(intent,crypto.randomUUID());
+        try { attempt=await publicationAttempt(account,path,body); }
+        catch { throw Error('无法保存发布记录，请允许浏览器使用本地存储后重试。'); }
+        if (controller.signal.aborted) return;
         const result = await request.current(path, {
           method:'POST', signal:controller.signal,
-          body:JSON.stringify({...body,request_id:attempts.current.get(intent)})
+          body:JSON.stringify({...body,request_id:attempt.id})
         });
         if (controller.signal.aborted) return;
         const expected=restore?restore.source:draft;
@@ -263,6 +305,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
           throw Error('保存结果暂时无法核对，请刷新应用列表。');
         }
         id = result.id;
+        acknowledgePublication(attempt);
         setBusy(id);
         setHistory(null);
         if (!restore) setCreated({id,signature});
@@ -277,7 +320,10 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
       if (opened===false) throw Error('应用已保存，请重新进入。');
     } catch (e) {
       if (controller.signal.aborted) return;
-      if (!id) apps.refresh();
+      if (!id) {
+        if ([400,403,404,409,422].includes(e?.status)) acknowledgePublication(attempt);
+        apps.refresh();
+      }
       setError(message(e,id?'暂时无法进入，应用仍在列表中。':'尚未确认保存结果。请查看应用列表或重试。'));
     } finally {
       if (!controller.signal.aborted) {lock.current=null;setBusy('');}
@@ -294,6 +340,7 @@ function Launcher({account, workspace, revision, requestJSON, onEnter, onClose, 
         <div className="industry-title"><h3>已生成应用</h3>
           <button type="button" className="industry-link" onClick={apps.refresh} disabled={apps.loading||!!busy}>刷新列表</button>
         </div>
+        {admin&&<PublicationReceipts account={account} request={request} busy={!!busy} onEnter={submit}/>}
         {apps.loading && <p role="status">正在读取应用…</p>}
         {apps.error && <p role="alert">{apps.error}</p>}
         {!apps.loading&&!apps.error&&!rows.length&&<p>{admin?'还没有业务应用。':'当前工作区还没有业务应用，请联系管理员创建。'}</p>}

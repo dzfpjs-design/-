@@ -111,6 +111,12 @@ def test_branch_review_and_photo_survive_restore(client, account):
         rows = _ok(client.get(base+'/versions'))
         assert [r['release_number'] for r in rows]==[3,2,1]
         assert rows[0]['restored_from']==1 and rows[0]['active']
+        assert not rows[-1]['restorable'] and rows[-1]['reason']=='与当前配置相同'
+        changes = ' '.join(rows[1]['changes'])
+        assert rows[1]['restorable'] and all(label in changes for label in
+            ['变化范围超出批准界线', '否则转到复核归档', '须上传照片', '独立审核'])
+        assert 'user_id' not in changes and 's2' not in changes
+        assert rows[0]['context']['prior_days'] == 365
         assert all(r['pending_count']==0 for r in rows)
         current = _ok(client.post(tasks,json={**start,'request_id':str(uuid4()),'release_id':third['release_id']}))
         assert current['release_number']==3
@@ -155,8 +161,17 @@ def test_no_restore_of_revoked_grants_or_tampered_history(client):
     third = _ok(client.post(base+'/restore',json=_rollback(second,first)))
     assert not _ok(client.get(path))['grants'][0]['bound']
     assert not _ok(client.get(base+'/automation'))['enabled']
+    rows = _ok(client.get(base+'/versions'))
+    assert [r['context']['observations'] for r in rows]==[0,1,0]
+    assert [r['context']['automation'] for r in rows]==[False,True,True]
+    assert all('capabilities' not in r['context'] for r in rows)
     with Session(engine()) as db:
         row = db.get(InstanceRelease,second['release_id'])
+        pins = row.data['snapshot']['publication']['context']
+        assert len(pins['capabilities'])==2
+        assert pins['observations'][0]['source']==binding['source_id']
+        assert pins['observations'][0]['threshold']==binding['threshold']
+        assert 'credentials' not in str(pins) and 'endpoint' not in str(pins)
         row.data = {**row.data,'snapshot':{**row.data['snapshot'],'name':'篡改的旧版'}}
         db.commit()
     assert client.post(base+'/restore',json=_rollback(third,second)).status_code==409
@@ -167,10 +182,15 @@ def test_first_collaborative_version_can_be_number_two(client):
     from tests.test_industry_preview import _body
     from tests.test_industry_task_versions import _update
 
-    legacy = _ok(client.post(URL, json=_body(client)))
+    manual = _body(client)
+    legacy = _ok(client.post(URL, json=manual))
     base = URL+'/'+legacy['id']
     initial = _ok(client.post(base+'/enable-agents',json=dict(release_id=legacy['release_id'])))
     assert initial['release_number']==2
+    repeated = _ok(client.post(URL, json={**manual, 'execution':'agents', 'request_id':str(uuid4()),
+        'bindings':{key: person['user_id'] for key, person in initial['roles'].items()}}))
+    assert repeated == initial
+    assert len(_ok(client.get(URL))) == 1
     next_version = _ok(_update(client,initial))
     assert next_version['release_number']==3
     # A pre-upgrade manual draft has never been a runnable agent version.
@@ -178,3 +198,111 @@ def test_first_collaborative_version_can_be_number_two(client):
     restored = _ok(client.post(base+'/restore',json=_rollback(next_version,initial)))
     assert restored['release_number']==4 and restored['name']==initial['name']
     assert [r['release_number'] for r in _ok(client.get(base+'/versions'))]==[4,3,2]
+
+
+def test_receipt_after_restart_scoped_to_publisher_and_workspace(client, account):
+    from generic_agents.models import Membership
+    with TestClient(app) as other:
+        actor, _, foreign = _operator(other, account[2])
+        body = _configure(client, actor)
+        path = URL + '/receipts/' + body['request_id']
+        assert _ok(client.get(path)) == {'saved': False}
+        first = _ok(client.post(URL, json=body))
+        engine().dispose()
+        reply = client.get(path)
+        assert 'no-store' in reply.headers['cache-control']
+        assert _ok(reply) == dict(saved=True, name=first['name'], id=first['id'], release_number=1, current=True)
+        assert other.get(path).status_code == 403
+        other.headers['X-Workspace-ID'] = foreign
+        assert _ok(other.get(path)) == {'saved': False}
+        updated = _revise(client, body, first)
+        _ok(client.post(URL, json=updated))
+        assert _ok(client.get(path))['current'] is False
+        with Session(engine()) as db, db.begin():
+            db.scalar(select(Membership).filter_by(workspace_id=account[2], user_id=actor)).role = 'admin'
+        other.headers['X-Workspace-ID'] = account[2]
+        assert _ok(other.get(path)) == {'saved': False}
+
+
+def test_independent_review_return_keeps_original_and_supplement_after_restore(client, account):
+    from io import BytesIO
+    from PIL import Image
+    from tests.test_file_perception import png
+
+    with TestClient(app) as reviewer:
+        actor, username, _ = _operator(reviewer, account[2])
+        body = _configure(client, actor)
+        first = _ok(client.post(URL, json=body))
+        second = _ok(client.post(URL, json=_revise(client, body, first)))
+        base = URL + '/' + first['id']
+        tasks = base + '/tasks'
+        start = _create(body['keys'][0], title='西坡越界核查', subject='西坡',
+                        description='比对变化范围与批文界线', release_id=second['release_id'])
+        row = _ok(client.post(tasks, json=start))
+        path = tasks + '/' + row['id']
+        row = _post(client, path, row, 'accept')
+        row = _post(client, path, row, 'advance', note='界线外有变化', condition_met=True)
+        row = _post(client, path, row, 'accept')
+        field_step = row['current_step_id']
+        original = _ok(_photo(client, path, row))['id']
+        row = _post(client, path, row, 'advance', note='已拍摄西坡现状', attachment_ids=[original])
+        review_step = row['current_step_id']
+        reason = '照片缺少西侧界桩，请补拍界桩与现场的相对位置'
+
+        assert 'return_to' not in _ok(reviewer.get(path))
+        assert reviewer.post(path, json=_command(row, 'return', note=reason)).status_code == 409
+        row = _post(reviewer, path, row, 'accept')
+        assert _ok(reviewer.get(path))['return_to'] == {'name': '越界现场取证', 'role': '核查员'}
+        assert 'return_to' not in _ok(client.get(path))
+        assert client.post(path, json=_command(row, 'return', note=reason)).status_code == 403
+        assert reviewer.post(path, json=_command(row, 'return', note='   ')).status_code == 422
+        request = _command(row, 'return', note=reason)
+        returned = _ok(reviewer.post(path, json=request))
+        assert returned['status'] == 'pending' and returned['current_step_id'] == field_step
+        assert returned['accepted_at'] is None and returned['version'] == row['version'] + 1
+        assert _ok(reviewer.post(path, json=request)) == returned
+        assert reviewer.post(path, json={**request, 'note': '另一个原因'}).status_code == 409
+        assert len(returned['history']) == 3
+        record = returned['history'][-1]
+        assert record['step_id'] == review_step and record['returned_to'] == field_step
+        assert record['note'] == reason and record['username'] == username
+        assert record['accepted_at'] == row['accepted_at'] and 'user_id' not in record
+
+        third = _ok(client.post(base + '/restore', json=_rollback(second, first)))
+        assert third['release_number'] == 3
+        engine().dispose()
+        row = _ok(client.get(path))
+        assert row['task_app']['release_id'] == second['release_id']
+        assert row['history'] == returned['history']
+        assert reviewer.post(path, json=_command(row, 'accept')).status_code == 403
+        assert client.post(path, json=_command(row, 'advance', note='未签收')).status_code == 409
+        row = _post(client, path, row, 'accept')
+        assert not row['attachment_ids'] and not row['note']
+        assert client.post(path, json=_command(row, 'advance', note='没有补拍')).status_code == 422
+
+        # 同一办理人、同一步骤的相同照片会去重，补拍必须使用不同的图片验证。
+        image = BytesIO()
+        Image.new('RGB', (100, 60), 'green').save(image, 'PNG')
+        extra = _ok(client.post(path + '/photos', params={'step_id': field_step, 'version': row['version']},
+                                files={'file': ('marker.png', image.getvalue(), 'image/png')}))['id']
+        assert extra != original
+        row = _post(client, path, row, 'save', note='已补拍西侧界桩', attachment_ids=[extra])
+        row = _ok(client.get(path))
+        assert row['attachment_ids'] == [extra] and row['history'][-1] == record
+        row = _post(client, path, row, 'advance')
+        assert row['status'] == 'pending' and row['current_step_id'] == review_step
+        assert client.post(path, json=_command(row, 'accept')).status_code == 403
+        row = _post(reviewer, path, row, 'accept')
+        assert row['note'] == '' and row['attachment_ids'] == []
+        closed = _post(reviewer, path, row, 'advance', note='照片与界线相符，予以归档')
+        engine().dispose()
+        final = _ok(client.get(path))
+        assert final['status'] == 'completed' and final['release_number'] == 2
+        assert _ok(reviewer.post(path, json=request))['version'] == closed['version'] == final['version']
+        assert final['history'][:3] == returned['history']
+        assert [entry['note'] for entry in final['history']] == [
+            '界线外有变化', '已拍摄西坡现状', reason, '已补拍西侧界桩', '照片与界线相符，予以归档']
+        assert [entry['attachment_ids'] for entry in final['history']] == [[], [original], [], [extra], []]
+        for photo, content in [(original, png()), (extra, image.getvalue())]:
+            response = reviewer.get(path + '/photos/' + photo)
+            assert response.status_code == 200 and response.content == content

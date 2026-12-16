@@ -17,7 +17,16 @@ export function installEventBrowser({account,storage}){
 // This is not a React DOM mount or a real browser.
 export function mount(Component,props){
  const hooks=[],effects=[];let index=0,tree,disposed=false;
- const dispatcher={useState(initial){const slot=index++;if(!(slot in hooks))hooks[slot]=typeof initial==='function'?initial():initial;return [hooks[slot],value=>{if(!disposed)hooks[slot]=typeof value==='function'?value(hooks[slot]):value;}];},useRef(initial){const slot=index++;if(!(slot in hooks))hooks[slot]={current:initial};return hooks[slot];},useCallback(callback,deps){const slot=index++,old=hooks[slot];assert.ok(deps==null||Array.isArray(deps),'useCallback dependencies must be an array when provided');if(old&&Array.isArray(deps)&&Array.isArray(old.deps)&&old.deps.length===deps.length&&deps.every((value,i)=>Object.is(value,old.deps[i])))return old.callback;hooks[slot]={callback,deps:deps==null?null:[...deps]};return callback;},useEffect(effect,deps){const slot=index++,old=hooks[slot];if(!old||!deps||deps.some((value,i)=>value!==old.deps?.[i])){hooks[slot]={deps,cleanup:old?.cleanup};effects.push(()=>{hooks[slot].cleanup?.();hooks[slot].cleanup=effect();});}}};
+ const dispatcher={useState(initial){const slot=index++;if(!(slot in hooks))hooks[slot]=typeof initial==='function'?initial():initial;return [hooks[slot],value=>{if(!disposed)hooks[slot]=typeof value==='function'?value(hooks[slot]):value;}];},useRef(initial){const slot=index++;if(!(slot in hooks))hooks[slot]={current:initial};return hooks[slot];},
+ useMemo(create,deps){
+  const slot=index++,old=hooks[slot];
+  assert.ok(deps==null||Array.isArray(deps),'useMemo dependencies must be an array when provided');
+  if(old?.deps&&deps&&old.deps.length===deps.length&&deps.every((value,i)=>Object.is(value,old.deps[i])))return old.value;
+  const value=create();
+  hooks[slot]={value,deps:deps==null?null:[...deps]};
+  return value;
+ },
+ useCallback(callback,deps){const slot=index++,old=hooks[slot];assert.ok(deps==null||Array.isArray(deps),'useCallback dependencies must be an array when provided');if(old&&Array.isArray(deps)&&Array.isArray(old.deps)&&old.deps.length===deps.length&&deps.every((value,i)=>Object.is(value,old.deps[i])))return old.callback;hooks[slot]={callback,deps:deps==null?null:[...deps]};return callback;},useEffect(effect,deps){const slot=index++,old=hooks[slot];if(!old||!deps||deps.some((value,i)=>value!==old.deps?.[i])){hooks[slot]={deps,cleanup:old?.cleanup};effects.push(()=>{hooks[slot].cleanup?.();hooks[slot].cleanup=effect();});}}};
  function render(){index=0;const internals=React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE,previous=internals.H;internals.H=dispatcher;try{tree=Component(props);}finally{internals.H=previous;}while(effects.length)effects.shift()();return tree;}
  function nodes(value,result=[]){if(Array.isArray(value))for(const item of value)nodes(item,result);else if(value&&typeof value==='object'&&value.props){result.push(value);nodes(value.props.children,result);}return result;}
  const label=value=>Array.isArray(value)?value.map(label).join(''):value&&typeof value==='object'?label(value.props?.children):['string','number'].includes(typeof value)?String(value):'';

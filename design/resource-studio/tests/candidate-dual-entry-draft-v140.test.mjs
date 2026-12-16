@@ -1,6 +1,7 @@
 // Real simultaneous ObjectStateStudio + NativeReceiptStudio, with their real
 // query children, React DOM and StrictMode. HTTP is synthetic and GET-only.
 // Storage failure below is a real setItem exception, not a mocked guard.
+import {background} from './object-state-background-v267.fixture.mjs';
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
@@ -43,6 +44,12 @@ test('simultaneous object and receipt drafts stay independent; saving one cannot
   try{
    assert.equal(url.origin,dom.window.location.origin);assert.equal(method,'GET','working draft isolation cannot issue a query, model, sync or gateway command');const headers=new Headers(options.headers);assert.equal(headers.get('X-Workspace-ID'),account.workspace_id);assert.equal(headers.get('X-CSRF-Token'),token);const response=value=>new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json'}});
    if(url.pathname==='/api/me'){assert.equal(url.search,'');return response(account);}
+   for(const identity of [entity,otherEntity]){
+    if(url.pathname===base+'/objects/'+identity+'/state-background'){
+     assert.equal(url.search,'');
+     return response({...background({actor:account.user_id,identity,stored:false}),workspace_id:account.workspace_id,instance_id:instance});
+    }
+   }
    if(url.pathname===base+'/native-receipts'){
     if(url.search){assert.deepEqual([...url.searchParams.keys()],['entity_ids']);assert.ok([entity,otherEntity].includes(url.searchParams.get('entity_ids')));}return response({available:0,not_ready:0,truncated:false,preview_hash:'a'.repeat(64),candidates:[],records:[],daily:[],history_count:0,has_more:false});
    }

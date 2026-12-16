@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from .contracts import digest
-from .industry_automation import enqueue, is_agent
+from .industry_automation import PRIOR_DAYS, enqueue, is_agent
 from .industry_coordination import _record, _summary, describe
 from .industry_reasoning import reason
 from .industry_sheets import _query, recommendation, submitted
@@ -49,7 +49,7 @@ def _prior(db, row):
         IndustryTask.release_id==row.release_id, IndustryTask.business_key==row.business_key,
         IndustryTask.subject==row.subject, IndustryTask.status=='completed',
         IndustryTask.completed_at < row.created_at, IndustryTask.id!=row.id,
-        IndustryTask.completed_at >= row.created_at-timedelta(days=365)
+        IndustryTask.completed_at >= row.created_at-timedelta(days=PRIOR_DAYS)
     ).order_by(IndustryTask.completed_at.desc(), IndustryTask.id).limit(1))
     if not past or not past.history:
         return []

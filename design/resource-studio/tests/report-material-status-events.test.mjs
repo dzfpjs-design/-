@@ -81,12 +81,17 @@ async function environment(run){
 }
 
 test('actual Runtime → same SetupStudio → Action updates fresh queued upload without reload or draft write',async()=>environment(async f=>{
+ const status=()=>nodes(f.runtime.render()).find(n=>n.props.className==='runtime-material-status');
+ assert.equal(status(),undefined,'an empty workspace stays uncluttered');
  await f.upload();assert.ok(f.action);assert.equal(f.action.render(),null);
+ assert.match(text(status()),/待更新/);
+ assert.deepEqual(f.studioProps.canonicalMaterials,[],'the upload has not yet reached the status list');
  field(f.studio.render(),'希望管理哪些对象、解决什么问题？可结合上传资料补充说明。').props.onChange({target:{value:'人工目标末字Z'}});
  await f.settle();
  field(f.studio.render(),'说明哪些业务或章节需要重点核对').props.onChange({target:{value:'资料说明末字Q'}});
  await f.settle();const originalStudio=f.studio,workspace=f.studioProps.workspace,writeCount=f.draftWrites.length,commitCount=f.commits,readCount=f.bootReads;
  f.setRows([f.ready]);await f.refresh();
+ assert.match(text(status()),/资料状态与原文核对（1）/);
  assert.equal(f.studio,originalStudio);assert.equal(f.studioProps.workspace,workspace);assert.equal(f.bootReads,readCount);
  assert.equal(f.draftWrites.length,writeCount);assert.equal(f.commits,commitCount);
  assert.equal(f.actionProps.material.status,'needs_input');assert.equal(f.actionProps.material.version,3);
@@ -126,6 +131,6 @@ test('actual material progress keeps full OCR coverage reasons in closed native 
 }));
 
 for(const [status,detail,expected] of [[403,'Role does not permit this operation','当前账号无权读取资料状态，请联系管理员或切换有权限的账号。'],[403,'其他权限策略尚未满足','其他权限策略尚未满足'],[500,'存储服务离线，请联系管理员','存储服务离线，请联系管理员'],[500,'Role does not permit this operation','Role does not permit this operation']])test('资料状态页面针对 '+status+' 保留准确诊断 '+detail,async()=>environment(async f=>{
- await f.upload();const count=f.draftWrites.length;f.setListDelay(async()=>new Response(JSON.stringify({detail}),{status,headers:{'Content-Type':'application/json'}}));await f.refresh();const output=text(f.runtime.render());assert.match(output,/资料状态读取失败/);assert.ok(output.includes(expected));if(status===403&&detail==='Role does not permit this operation')assert.doesNotMatch(output,/Role does not permit this operation/);assert.equal(f.draftWrites.length,count);
- f.setListDelay(null);await f.refresh();assert.doesNotMatch(text(f.runtime.render()),/资料状态读取失败/);
+ await f.upload();const count=f.draftWrites.length;f.setListDelay(async()=>new Response(JSON.stringify({detail}),{status,headers:{'Content-Type':'application/json'}}));await f.refresh();const output=text(f.runtime.render());assert.match(output,/资料状态读取失败/);assert.match(output,/状态更新失败/);assert.ok(output.includes(expected));if(status===403&&detail==='Role does not permit this operation')assert.doesNotMatch(output,/Role does not permit this operation/);assert.equal(f.draftWrites.length,count);
+ f.setListDelay(null);await f.refresh();assert.doesNotMatch(text(f.runtime.render()),/资料状态读取失败|状态更新失败/);
 }));

@@ -1,6 +1,7 @@
 // Actual parent handlers/effects; only the child's guard return is a seam.
 // The event harness does not establish React DOM, browser or DB evidence.
 import test from 'node:test';
+import {listV2} from './report-evidence-list-test-helper.mjs';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -30,7 +31,7 @@ test('actual parent preserves recovered working input, rechecks a late child gua
   calls.push({path,method:options.method||'GET'});
   if(path==='/me')return account;
   if(path==='/setup/understanding/models')return f.models;
-  if(path===base)return listing;
+  if(path===base+'/list-v2')return listV2(listing);
   if(path===base+'/'+draft.id)return draft;
   if(path==='/setup/report-drafts/active')return {blocked:false};
   if(path.startsWith('/setup/report-drafts/full-source-options/'))return f.options;

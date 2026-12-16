@@ -33,6 +33,17 @@ export function StepBrief({step, actor}) {
   </div>;
 }
 
+export function completedStepIds(receipts) {
+  const done=new Set();
+  for(const record of receipts){
+    if(record.returned_to){
+      done.delete(record.step_id);
+      done.delete(record.returned_to);
+    }else done.add(record.step_id);
+  }
+  return done;
+}
+
 export function FlowPath({steps, current, receipts=[], onSelect}) {
   const active=useRef(null);
   useEffect(()=>{
@@ -42,7 +53,7 @@ export function FlowPath({steps, current, receipts=[], onSelect}) {
     if(child.offsetLeft < rail.scrollLeft || child.offsetLeft+child.offsetWidth > rail.scrollLeft+rail.clientWidth)
       rail.scrollLeft=Math.max(0,child.offsetLeft-rail.clientWidth/3);
   },[current?.id]);
-  const done=new Set(receipts.map(r=>r.step_id));
+  const done=completedStepIds(receipts);
   return <ol className="handling-path" aria-label="流程步骤">{steps.map((s,i)=>{
     const selected=s.id===current?.id;
     const label=<><span>{done.has(s.id)&&!selected?'✓':i+1}</span><b title={s.name}>{s.name||'未命名步骤'}</b></>;

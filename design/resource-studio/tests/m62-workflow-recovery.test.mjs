@@ -6,7 +6,8 @@ import {NativeGoalJournal,nativeGoalScope} from '../src/native-goal-request-v132
 import {cancellationScope,cancellationKey,readCancellation,writeCancellation,cancellationHash,checkedCancellationReceipt} from '../src/workflow-cancel-contract.mjs';
 import {workflowTaskRefreshPolicy,readWorkflowNoteRecovery} from '../src/native-step-execution-contract.mjs';
 
-const account={workspace_id:'workspace-a',user_id:'user-a',username:'负责人甲',role:'operator'};
+const instanceId='06200000-0000-4000-8000-000000000001',releaseID='06200000-0000-4000-8000-000000000002';
+const account={workspace_id:'06200000-0000-4000-8000-000000000003',user_id:'06200000-0000-4000-8000-000000000004',username:'负责人甲',role:'operator'};
 const scope=cancellationScope(account,'task-a');
 const body={version:4,reason:' 保留取消理由 ',retained_note:'尚未提交的完整人工说明',request_id:'12345678-1234-4234-9234-123456789abc'};
 const finish=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});
@@ -15,8 +16,11 @@ const goalJournal=storage=>new NativeGoalJournal({storage,scope:nativeGoalScope(
 const receipt=async(extra={})=>({request_id:body.request_id,task_id:'task-a',saved:true,status:'saved',request_hash:await cancellationHash(body),version:5,cancellation:{actor:account.user_id,reason:body.reason.trim(),retained_note:body.retained_note},...extra});
 async function environment(run){
  const previous=Object.fromEntries(['fetch','localStorage','sessionStorage','window','location','history','setInterval','clearInterval'].map(key=>[key,globalThis[key]]));
- const storage=memory(),timers=[];
- Object.assign(globalThis,{localStorage:storage,sessionStorage:memory(),window:{addEventListener(){},removeEventListener(){}},location:{search:'?task=task-a'},history:{replaceState(){}},setInterval:fn=>{timers.push(fn);return timers.length;},clearInterval(){}});
+ const storage=memory(),session=memory(),timers=[];
+ session.setItem('ga-setup-csrf','synthetic-m62-csrf');
+ session.setItem('ga-setup-csrf-user',account.user_id);
+ session.setItem('ga-setup-csrf-workspace',account.workspace_id);
+ Object.assign(globalThis,{localStorage:storage,sessionStorage:session,window:{addEventListener(){},removeEventListener(){}},location:{search:'?task=task-a'},history:{replaceState(){}},setInterval:fn=>{timers.push(fn);return timers.length;},clearInterval(){}});
  const server=await createServer({configFile:false,server:{middlewareMode:true,hmr:false,ws:false},optimizeDeps:{noDiscovery:true,include:[]},appType:'custom'});
  const components=[];
  try{await run({server,storage,timers,mount:(Component,props)=>{const value=mount(Component,props);components.push(value);return value;}});}
@@ -26,7 +30,7 @@ async function environment(run){
 async function workspaceFixture({server,mount},sessionAccount=account,currentRole='operator'){
  const {default:Workspace}=await server.ssrLoadModule('/src/BusinessWorkspace.jsx');
  const step={id:'review',agent:'人工确认',role:'负责人',name:'核对',purpose:'核对原资料',output:'结论',condition:''};
- const business={id:'business-a',name:'核验',flow:{steps:[step,{...step,id:'followup',name:'后续核对'}]}},release={id:'release-a',package_id:'package-a',snapshot:{object_types:[],businesses:[business]}};
+ const business={id:'business-a',name:'核验',flow:{steps:[step,{...step,id:'followup',name:'后续核对'}]}},release={id:releaseID,package_id:'package-a',snapshot:{object_types:[],businesses:[business]}};
  const makeTask=(id,title)=>({id,version:4,status:'workflow_waiting',title,business_name:'核验',instance_release_number:1,business,roles:{负责人:{username:account.username}},object_snapshots:[],workflow_runtime:{current_step_id:'review',drafts:{},receipts:[]},permissions:{current_actor_role:currentRole,can_save_note:currentRole!=='viewer',can_complete_step:currentRole!=='viewer',can_cancel:currentRole!=='viewer',requires_override:currentRole==='admin'}});
  const context={tasks:{'task-a':makeTask('task-a','任务甲'),'task-b':makeTask('task-b','任务乙')},notes:[],completions:[],complete:null};
  globalThis.fetch=async(path,options={})=>{
@@ -34,13 +38,13 @@ async function workspaceFixture({server,mount},sessionAccount=account,currentRol
   if(action){const [,id,kind]=action,sent=JSON.parse(options.body);if(kind==='complete-step'){context.completions.push({id,body:sent});return context.complete(id,sent);}
    context.notes.push({id,body:sent});const old=context.tasks[id];context.tasks[id]={...old,version:old.version+1,workflow_runtime:{...old.workflow_runtime,drafts:{...old.workflow_runtime.drafts,[sent.step_id]:{...sent}}}};return finish(context.tasks[id]);
   }
-  if(path==='/api/instances')return finish([{id:'instance-a',status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
+  if(path==='/api/instances')return finish([{id:instanceId,status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
   if(path.endsWith('/releases'))return finish([release]);
-  if(path==='/api/workspace/instances/instance-a/tasks')return finish(Object.values(context.tasks));
+  if(path==='/api/workspace/instances/'+instanceId+'/tasks')return finish(Object.values(context.tasks));
   const selected=path.match(/^\/api\/workspace\/tasks\/([^/]+)$/);if(selected)return finish(context.tasks[selected[1]]);
   if(path.includes('goal-tool-options'))return finish({detail:'无本机工具'},409);return finish([]);
  };
- context.component=mount(Workspace,{instanceId:'instance-a',account:sessionAccount,Btn:'button',Field:'label'});await context.component.flush();return context;
+ context.component=mount(Workspace,{instanceId,account:sessionAccount,Btn:'button',Field:'label'});await context.component.flush();return context;
 }
 
 test('cancel journal freezes original body and verifies exact actor hash and saved tuple',async()=>{
@@ -159,17 +163,17 @@ test('selected waiting task refreshes permission changes without replacing dirty
  const {default:Workspace}=await server.ssrLoadModule('/src/BusinessWorkspace.jsx');
  const step={id:'review',agent:'人工确认',role:'负责人',name:'核对',purpose:'核对原资料',output:'结论',condition:''};
  const business={id:'business-a',name:'核验',flow:{steps:[step]}};
- const release={id:'release-a',package_id:'package-a',snapshot:{object_types:[],businesses:[business]}};
+ const release={id:releaseID,package_id:'package-a',snapshot:{object_types:[],businesses:[business]}};
  let denied=false,reads=0;
  let task={id:'task-a',version:4,status:'workflow_waiting',title:'原任务',business_name:'核验',instance_release_number:1,business,roles:{负责人:{username:'负责人甲'}},object_snapshots:[],workflow_runtime:{current_step_id:'review',drafts:{},receipts:[]},permissions:{current_actor_role:'operator',can_save_note:true,can_complete_step:true,can_cancel:true,reason:null}};
  globalThis.fetch=async(path)=>{
-  if(path==='/api/instances')return finish([{id:'instance-a',status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
+  if(path==='/api/instances')return finish([{id:instanceId,status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
   if(path.endsWith('/releases'))return finish([release]);
   if(path==='/api/workspace/tasks/task-a'){reads++;return denied?finish({detail:'当前工作区执行权限已撤回'},403):finish(task);}
   if(path.includes('goal-tool-options'))return finish({detail:'无本机工具'},409);
   return finish([]);
  };
- const component=mount(Workspace,{instanceId:'instance-a',account,Btn:'button',Field:'label'});await component.flush();await component.flush();
+ const component=mount(Workspace,{instanceId,account,Btn:'button',Field:'label'});await component.flush();await component.flush();
  await component.input('业务步骤处理结果','更新状态也不能丢失的本页说明');
  task={...task,version:5,native_execution_blocked:true,permissions:{...task.permissions,can_complete_step:false,reason:'业务已暂停'}};
  await timers[0]();await component.flush();assert.ok(reads>=2);assert.equal(component.byAria('业务步骤处理结果').props.value,'更新状态也不能丢失的本页说明');assert.equal(component.button('保存结果并继续流程').props.disabled,true);
@@ -182,18 +186,18 @@ test('selected waiting task refreshes permission changes without replacing dirty
 for(const action of ['保存处理说明','保存结果并继续流程'])test('late '+action+' receipt cannot acknowledge a newer server draft or bypass its review',async()=>environment(async({server,storage,timers,mount})=>{
  const {default:Workspace}=await server.ssrLoadModule('/src/BusinessWorkspace.jsx');
  const step={id:'review',agent:'人工确认',role:'负责人',name:'核对',purpose:'核对原资料',output:'结论',condition:''};
- const business={id:'business-a',name:'核验',flow:{steps:[step]}},release={id:'release-a',package_id:'package-a',snapshot:{object_types:[],businesses:[business]}};
+ const business={id:'business-a',name:'核验',flow:{steps:[step]}},release={id:releaseID,package_id:'package-a',snapshot:{object_types:[],businesses:[business]}};
  let task={id:'task-a',version:4,status:'workflow_waiting',title:'原任务',business_name:'核验',instance_release_number:1,business,roles:{负责人:{username:account.username}},object_snapshots:[],workflow_runtime:{current_step_id:'review',drafts:{},receipts:[]},permissions:{current_actor_role:'operator',can_save_note:true,can_complete_step:true,can_cancel:true}};
  let resolveSave,putBody,completions=0;const saving=new Promise(resolve=>resolveSave=resolve);
  globalThis.fetch=async(path,options={})=>{
   if(path.endsWith('/note')){putBody=JSON.parse(options.body);return saving;}
   if(path.endsWith('/complete-step')){completions++;throw Error('must not complete over remote human draft');}
-  if(path==='/api/instances')return finish([{id:'instance-a',status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
+  if(path==='/api/instances')return finish([{id:instanceId,status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
   if(path.endsWith('/releases'))return finish([release]);
   if(path==='/api/workspace/tasks/task-a')return finish(task);
   if(path.includes('goal-tool-options'))return finish({detail:'无本机工具'},409);return finish([]);
  };
- const component=mount(Workspace,{instanceId:'instance-a',account,Btn:'button',Field:'label'});await component.flush();await component.input('业务步骤处理结果','本页A完整人稿');
+ const component=mount(Workspace,{instanceId,account,Btn:'button',Field:'label'});await component.flush();await component.input('业务步骤处理结果','本页A完整人稿');
  const pending=component.click(action);await new Promise(resolve=>setImmediate(resolve));assert.equal(putBody.note,'本页A完整人稿');
  const savedA={...task,version:5,workflow_runtime:{...task.workflow_runtime,drafts:{review:{note:putBody.note,branch:null}}}};
  task={...task,version:6,workflow_runtime:{...task.workflow_runtime,drafts:{review:{note:'远端B较新人稿',branch:false}}}};
@@ -205,7 +209,7 @@ for(const action of ['保存处理说明','保存结果并继续流程'])test('l
 for(const pendingCompletion of [false,true])test('permission loss archives '+(pendingCompletion?'the original completion':'dirty notes')+' before task switch and restores only this actors local work',async()=>environment(async({server,storage,mount})=>{
  const {default:Workspace}=await server.ssrLoadModule('/src/BusinessWorkspace.jsx');
  const step={id:'review',agent:'人工确认',role:'负责人',name:'核对',purpose:'核对原资料',output:'结论',condition:''};
- const business={id:'business-a',name:'核验',flow:{steps:[step]}},release={id:'release-a',package_id:'package-a',snapshot:{object_types:[],businesses:[business]}};
+ const business={id:'business-a',name:'核验',flow:{steps:[step]}},release={id:releaseID,package_id:'package-a',snapshot:{object_types:[],businesses:[business]}};
  const originalAction={version:4,step_id:'review',note:'本页原稿需继续恢复',branch:false,override_reason:'原代处理原因',perception_decision:'uncertain',request_id:'aabbccdd-1234-4234-9234-123456789abc'};
  const noteKey='ga-workflow-note:'+account.workspace_id+':'+account.username+':task-a',archiveKey='ga-workflow-note-recovery:'+JSON.stringify([account.workspace_id,account.user_id,account.username,'task-a']);
  const makeTask=(id,title)=>({id,version:4,status:'workflow_waiting',title,business_name:'核验',instance_release_number:1,business,roles:{负责人:{username:account.username}},object_snapshots:[],workflow_runtime:{current_step_id:'review',drafts:{review:{note:'服务器原说明'}},receipts:[]},permissions:{current_actor_role:'operator',can_save_note:!pendingCompletion,can_complete_step:!pendingCompletion,can_cancel:true}});
@@ -215,14 +219,14 @@ for(const pendingCompletion of [false,true])test('permission loss archives '+(pe
  globalThis.fetch=async(path,options={})=>{
   if(path.endsWith('/note')){puts++;taskA.permissions={...taskA.permissions,can_save_note:false,can_complete_step:false};return finish({detail:'当前处理权限已撤回'},403);}
   if(options.method&&options.method!=='GET')throw Error('navigation must not submit original completion or cancellation');
-  if(path==='/api/instances')return finish([{id:'instance-a',status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
+  if(path==='/api/instances')return finish([{id:instanceId,status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
   if(path.endsWith('/releases'))return finish([release]);
   if(path==='/api/workspace/tasks/task-a')return finish(taskA);
   if(path==='/api/workspace/tasks/task-b'){readsB++;return finish(taskB);}
-  if(path==='/api/workspace/instances/instance-a/tasks')return finish([taskA,taskB]);
+  if(path==='/api/workspace/instances/'+instanceId+'/tasks')return finish([taskA,taskB]);
   if(path.includes('goal-tool-options'))return finish({detail:'无本机工具'},409);return finish([]);
  };
- const props={instanceId:'instance-a',account,Btn:'button',Field:'label'};let component=mount(Workspace,props);await component.flush();
+ const props={instanceId,account,Btn:'button',Field:'label'};let component=mount(Workspace,props);await component.flush();
  if(!pendingCompletion)await component.input('业务步骤处理结果',originalAction.note);
  await component.click('打开任务：任务乙');assert.equal(readsB,0);assert.equal(component.byAria('业务步骤处理结果').props.value,originalAction.note);assert.ok(component.button('保留本机草稿并切换'));
  const setItem=storage.setItem;storage.setItem=(key,value)=>{if(key===archiveKey)throw Error('archive quota');setItem(key,value);};await component.click('保留本机草稿并切换');assert.equal(readsB,0);assert.equal(component.byAria('业务步骤处理结果').props.value,originalAction.note);storage.setItem=setItem;

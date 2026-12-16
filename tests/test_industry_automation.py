@@ -199,3 +199,49 @@ def test_second_supplement_keeps_previous_signed_input(client,monkeypatch):
     assert tick()
     signed = _ok(client.get(path))['history'][-1]
     assert '已核对北区' in signed['note'] and signed['findings']['satellite']=='unknown'
+
+
+def test_revoke_after_staff_deactivation_then_replace_reviewer(client, account):
+    from fastapi.testclient import TestClient
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from generic_agents.api import app
+    from generic_agents.industry_automation import IndustryAutomation
+    from generic_agents.models import Capability, User
+    from tests.test_industry_tasks import _operator
+    from tests.test_industry_versions import _configure
+
+    with TestClient(app) as other:
+        reviewer, _, foreign = _operator(other, account[2])
+        body = _configure(client, reviewer)
+        first = _ok(client.post(URL, json=body))
+        path = URL+'/'+first['id']+'/automation'
+        with Session(engine()) as db, db.begin():
+            opt = db.scalar(select(IndustryAutomation).filter_by(app_id=first['id']))
+            cap = Capability(workspace_id=account[2], kind='foundation_model', namespace='industry',
+                name='retired', release_version='1.0.0', status='disabled', content_hash='a'*64, data={})
+            db.add(cap)
+            db.flush()
+            opt.reasoning_model_id = cap.id
+            model_id = cap.id
+        stop = dict(enabled=False, revision=_ok(client.get(path))['revision'])
+        assert other.post(path, json=stop).status_code == 403
+        other.headers['X-Workspace-ID'] = foreign
+        assert other.post(path, json=stop).status_code == 404
+        with Session(engine()) as db, db.begin():
+            db.get(User, reviewer).active = False
+        assert client.post(path, json=dict(stop, reasoning_model_id=str(uuid4()))).status_code == 409
+        stopped = _ok(client.post(path, json=stop))
+        assert not stopped['enabled'] and stopped['reasoning_model_id'] == model_id
+        assert client.post(path, json=dict(stop, reasoning_model_id=None)).status_code == 409
+        revoke = dict(enabled=False, revision=stopped['revision'], reasoning_model_id=None)
+        assert client.post(path, json=dict(revoke, enabled=True)).status_code == 409
+        _ok(client.post(path, json=revoke))
+        engine().dispose()
+        saved = _ok(client.get(path))
+        assert not saved['enabled'] and saved['reasoning_model_id'] is None
+        assert saved['revision'] == stop['revision']+2
+        revised = dict(body, request_id=str(uuid4()), target_id=first['id'], base_release_id=first['release_id'],
+                       bindings={**body['bindings'], '审核员':body['bindings']['核查员']})
+        assert _ok(client.post(URL, json=revised))['release_number'] == 2
+        assert not _ok(client.get(path))['enabled']

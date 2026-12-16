@@ -612,3 +612,132 @@ test('a historical review keeps the signed step and displays its evidence beside
   await h.change('textarea','还需补充照片');
   assert.ok(h.button('提交并归档').disabled);
 });
+
+function independentReview(){
+  const application=structuredClone(app);
+  application.execution='agents';
+  Object.assign(application.businesses[0].steps[1],{name:'独立复核',agent:'人工确认',independent_review:true,output:'审核意见'});
+  const review={...accepted,version:4,current_step_id:'visit',history:[receipt],return_to:{name:'核对来源',role:'受理岗'}};
+  const reason='补拍一张能看到水尺刻度的照片。';
+  const rejection={step_id:'visit',role:'现场岗',username:'乙',accepted_at:at,completed_at:at,
+    note:reason,condition_met:null,attachment_ids:[],returned_to:'start'};
+  const reopened={...task,version:5,history:[receipt,rejection]};
+  return {application,review,reason,reopened};
+}
+
+test('independent review returns with an explicit reason only, preserving edits, cancellation and an uncertain receipt',async t=>{
+  const {application,review,reason,reopened}=independentReview();
+  let row=review;
+  const submissions=[];
+  const h=await mount(t,(url,method,body)=>{
+    if(url!==path)return;
+    if(method==='GET')return row;
+    submissions.push(body);
+    row={...reopened,can_handle:false};
+    if(submissions.length===1)throw Error('回执丢失');
+    return row;
+  },{actor:'second',application});
+  await h.click('退回补证');
+  assert.match(h.find('.ia-confirm-return').textContent,/受理岗.*核对来源/);
+  assert.ok(h.button('确认退回').disabled);
+  await h.change('textarea','   ');
+  assert.ok(h.button('确认退回').disabled);
+  await h.change('textarea',reason);
+  await h.click('取消');
+  assert.equal(h.find('textarea').value,reason);
+  assert.equal(await h.canLeave(),false);
+  await h.remount();
+  await h.click('退回补证');
+  assert.equal(h.find('textarea[aria-label=退回原因]').value,reason);
+  assert.equal(submissions.length,0);
+  await h.click('确认退回');
+  const body=JSON.parse(submissions[0]);
+  assert.match(body.request_id,/^[a-f0-9-]{36}$/);
+  assert.deepEqual(body,{action:'return',request_id:body.request_id,version:4,step_id:'visit',note:reason});
+  assert.equal(await h.canLeave(),false);
+  await h.remount();
+  await h.click('核对并重试原请求');
+  assert.equal(submissions.length,2);
+  assert.equal(submissions[0],submissions[1]);
+  assert.equal(await h.canLeave(),true);
+  assert.match(h.find('.ia-notice').textContent,/已退回给.*受理岗/);
+  assert.equal(h.button('退回补证'),undefined);
+  assert.equal(h.button('签收补证任务'),undefined);
+  assert.equal(h.find('.ia-return-note p').textContent,reason);
+  assert.ok(h.find('.ia-review-basis .ia-thumb'));
+  assert.doesNotMatch(h.find('.handling-path').textContent,/✓/);
+  assert.match(h.find('.ia-history article').textContent,/独立复核.*退回补证.*核对来源/);
+  assert.doesNotMatch(h.find('.ia-history article').textContent,/完成/);
+});
+
+test('an attached review photo and a saved branch cannot be silently discarded on return',async t=>{
+  const {application,review,reason}=independentReview();
+  application.businesses[0].steps[1].condition='确认无误';
+  let row={...review,condition_met:false,attachment_ids:[crypto.randomUUID()]};
+  const h=await mount(t,(url,method,body)=>{
+    if(url!==path)return;
+    if(method==='GET')return row;
+    const cmd=JSON.parse(body);
+    if(cmd.action==='save')return row={...row,note:cmd.note,condition_met:cmd.condition_met,attachment_ids:cmd.attachment_ids,version:5};
+  },{actor:'second',application});
+  await h.change('textarea',reason);
+  await h.click('退回补证');
+  assert.ok(h.button('确认退回').disabled);
+  assert.match(h.find('[role=alert]').textContent,/照片/);
+  await h.click('取消');
+  assert.equal(h.find('textarea').value,reason);
+  assert.ok(h.find('.ia-file-row .ia-thumb'));
+  await h.click('移除');
+  await h.click('退回补证');
+  assert.ok(h.button('确认退回').disabled);
+  assert.match(h.find('[role=alert]').textContent,/条件/);
+  await h.click('取消');
+  await h.change('select','');
+  await h.click('退回补证');
+  assert.ok(h.button('确认退回').disabled);
+  assert.match(h.find('[role=alert]').textContent,/保存草稿/);
+  await h.click('取消');
+  assert.equal(h.calls.filter(c=>c.method==='POST').length,0);
+  await h.click('保存草稿');
+  assert.deepEqual(row.attachment_ids,[]);
+  assert.equal(row.condition_met,null);
+  await h.click('退回补证');
+  assert.equal(h.button('确认退回').disabled,false);
+  assert.equal(h.find('textarea').value,reason);
+});
+
+test('reopened work shows prior evidence, routes correction to the reviewer and counts completed steps once',async t=>{
+  const {application,reason,reopened}=independentReview();
+  const corrected={...receipt,note:'已补充水尺照片',attachment_ids:[crypto.randomUUID()]};
+  const passed={step_id:'visit',role:'现场岗',username:'乙',accepted_at:at,completed_at:at,
+    note:'水尺清晰可读，同意归档。',attachment_ids:[]};
+  let row=reopened;
+  const h=await mount(t,(url,method,body)=>{
+    if(url!==path)return;
+    if(method==='GET')return row;
+    const cmd=JSON.parse(body);
+    if(cmd.action==='accept')return row={...row,accepted_at:at,status:'in_progress',version:6};
+    if(cmd.action==='advance'&&cmd.condition_met===true)return row={...row,can_handle:false,accepted_at:null,status:'pending',
+      current_step_id:'visit',version:7,history:[...row.history,corrected]};
+  },{application});
+  assert.equal(h.find('.ia-return-note p').textContent,reason);
+  assert.ok(h.find('[aria-label=上次提交的材料] .ia-thumb'));
+  await h.click('签收补证任务');
+  assert.equal(h.button('退回补证'),undefined);
+  assert.equal(h.find('textarea').value,'');
+  await h.change('textarea',corrected.note);
+  await h.change('select','false');
+  assert.ok(h.button('交回审核').disabled);
+  assert.match(h.find('[role=alert]').textContent,/交回现场岗/);
+  await h.change('select','true');
+  await h.click('交回审核');
+  assert.equal(h.find('.ia-return-note'),null);
+  assert.match(h.find('[aria-label=待审核材料]').textContent,/已补充水尺照片/);
+  assert.doesNotMatch(h.find('[aria-label=待审核材料]').textContent,/需实地复查/);
+  assert.equal(h.find('.handling-path').textContent.match(/✓/g).length,1);
+  row={...row,status:'completed',current_step_id:null,version:9,history:[...row.history,passed]};
+  await h.remount();
+  assert.equal(h.find('.handling-path').textContent.match(/✓/g).length,2);
+  assert.match(h.find('.ia-work').textContent,/已完成 2 个步骤/);
+  assert.match(h.find('.ia-history').textContent,/同意归档.*已补充水尺照片.*退回补证.*需实地复查/);
+});

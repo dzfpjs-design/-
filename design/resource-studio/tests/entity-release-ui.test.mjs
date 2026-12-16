@@ -7,7 +7,8 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {mount} from '../scripts/react-event-harness.mjs';
 
 const require=createRequire(import.meta.url),{build}=createRequire(import.meta.resolve('vite'))('esbuild');
-const account={workspace_id:'workspace-a',user_id:'user-a',username:'负责人',role:'operator'},releaseID='release-new';
+const instanceId='06200000-0000-4000-8000-000000000001',releaseID='06200000-0000-4000-8000-000000000002';
+const account={workspace_id:'06200000-0000-4000-8000-000000000003',user_id:'06200000-0000-4000-8000-000000000004',username:'负责人',role:'operator'};
 const entity=(id='original-entity',changes={})=>({id,version:7,package_id:'package-original',entity_type:'object-measurement',attributes:{field_name:'原对象',field_value:20},object_compatibility:{usable:true,status:'compatible',reason:'',target_release_id:releaseID,source_release_number:1,source_label:'原对象',source_type:'测量对象'},...changes});
 const memory=()=>{const rows=new Map();return {get length(){return rows.size;},key:index=>[...rows.keys()][index]??null,getItem:key=>rows.get(key)??null,setItem:(key,value)=>rows.set(key,String(value)),removeItem:key=>rows.delete(key)};};
 const finish=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{'Content-Type':'application/json'}});
@@ -51,26 +52,26 @@ test('an invalid selected object can be explicitly unchecked without clearing th
 async function workspaceFixture(env,{object=entity(),pending=null,selection=[object.id]}={}){
  const Workspace=await component('BusinessWorkspace'),step={id:'review',agent:'人工确认',role:'负责人',name:'核对',purpose:'核对原资料',output:'结论',condition:''},business={id:'business-a',name:'核验',available:true,flow:{steps:[step]}};
  const release={id:releaseID,package_id:'package-new',configuration_hash:'configuration-new',snapshot:{object_types:[{key:'object-measurement',name:'测量对象',fields:[{key:'field_name',label:'名称',kind:'文本',required:true},{key:'field_value',label:'数值',kind:'数值',required:false}]}],businesses:[business]}},posts=[],lookups=[];
- const key='ga-workflow-forms:'+account.workspace_id+':'+account.username+':instance-a';
+ const key='ga-workflow-forms:'+account.workspace_id+':'+account.username+':'+instanceId;
  env.storage.setItem(key,JSON.stringify({title:'保留任务人稿',business:business.id,showTask:true,selectedObjects:selection,goalForm:{enabled:false,fields:[],purpose:''},creationAction:pending}));
  globalThis.fetch=async(path,options={})=>{
   if(path==='/api/me'){assert.ok(!options.method||options.method==='GET');return finish(account);}
-  if(options.method==='POST'&&path==='/api/workspace/instances/instance-a/task-requests/lookup'){
+  if(options.method==='POST'&&path==='/api/workspace/instances/'+instanceId+'/task-requests/lookup'){
    const body=JSON.parse(options.body);assert.ok(pending,'only an existing original request is looked up in this fixture');assert.deepEqual(body,pending);lookups.push(body);
    return finish({schema:'workflow-task-request-recovery-v1',found:false,request:null});
   }
   if(options.method==='POST'){
-   assert.equal(path,'/api/workspace/instances/instance-a/tasks','task creation and read-only lookup are distinct routes');
+   assert.equal(path,'/api/workspace/instances/'+instanceId+'/tasks','task creation and read-only lookup are distinct routes');
    assert.equal(options.headers['X-Workspace-ID'],account.workspace_id);assert.equal(options.headers['X-CSRF-Token'],'synthetic-entity-release-csrf');
    posts.push(JSON.parse(options.body));throw Error('response lost; keep original request');
   }
-  if(path==='/api/instances')return finish([{id:'instance-a',name:'测量实例',status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
+  if(path==='/api/instances')return finish([{id:instanceId,name:'测量实例',status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
   if(path.endsWith('/releases'))return finish([release]);
-  if(path==='/api/instances/instance-a/objects')return finish([object]);
+  if(path==='/api/instances/'+instanceId+'/objects')return finish([object]);
   if(path.includes('goal-tool-options'))return finish({detail:'工具清单未提供'},409);
   return finish([]);
  };
- const ui=env.mount(Workspace,{instanceId:'instance-a',account,Btn:'button',Field:'label'});await ui.flush();return {ui,posts,lookups,key,object};
+ const ui=env.mount(Workspace,{instanceId,account,Btn:'button',Field:'label'});await ui.flush();return {ui,posts,lookups,key,object};
 }
 
 test('real workspace submits original compatible IDs under new release and preserves a lost-response request',async()=>environment(async env=>{
@@ -112,17 +113,17 @@ test('source definition failure still lets an authorized person save a draft whi
  globalThis.fetch=async(path,options={})=>{
   if(options.method==='PUT'){assert.ok(path.endsWith('/note'));const body=JSON.parse(options.body);puts.push(body);task={...task,version:task.version+1,workflow_runtime:{...task.workflow_runtime,drafts:{[step.id]:body}}};return finish(task);}
   assert.notEqual(options.method,'POST','saving the draft must not dispatch or advance a flow');
-  if(path==='/api/instances')return finish([{id:'instance-a',status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
+  if(path==='/api/instances')return finish([{id:instanceId,status:'partially_active',active_release_id:release.id,enabled_business_ids:[business.id]}]);
   if(path.endsWith('/releases'))return finish([release]);
-  if(path==='/api/workspace/instances/instance-a/tasks')return finish([task]);
+  if(path==='/api/workspace/instances/'+instanceId+'/tasks')return finish([task]);
   if(path==='/api/workspace/tasks/'+task.id)return finish(task);
   if(path.includes('goal-tool-options'))return finish({detail:'工具暂不可用'},409);
   return finish([]);
  };
- let ui=env.mount(Workspace,{instanceId:'instance-a',account,Btn:'button',Field:'label'});await ui.flush();
+ let ui=env.mount(Workspace,{instanceId,account,Btn:'button',Field:'label'});await ui.flush();
  await ui.input('业务步骤处理结果','来源待恢复；先保存已完成的人工核对说明');assert.equal(ui.button('保存处理说明').props.disabled,false);assert.equal(ui.button('保存结果并继续流程').props.disabled,true);
  await ui.click('保存处理说明');assert.equal(puts.length,1);assert.equal(task.workflow_runtime.drafts[step.id].note,'来源待恢复；先保存已完成的人工核对说明');assert.deepEqual(task.workflow_runtime.receipts,[]);
- ui.unmount();ui=env.mount(Workspace,{instanceId:'instance-a',account,Btn:'button',Field:'label'});await ui.flush();assert.equal(ui.byAria('业务步骤处理结果').props.value,task.workflow_runtime.drafts[step.id].note);assert.equal(ui.button('保存结果并继续流程').props.disabled,true);
+ ui.unmount();ui=env.mount(Workspace,{instanceId,account,Btn:'button',Field:'label'});await ui.flush();assert.equal(ui.byAria('业务步骤处理结果').props.value,task.workflow_runtime.drafts[step.id].note);assert.equal(ui.button('保存结果并继续流程').props.disabled,true);
  const text=value=>Array.isArray(value)?value.map(text).join(''):value&&typeof value==='object'?text(value.props?.children):typeof value==='string'?value:'';
  assert.match(text(ui.render()),/保存处理说明不会推进流程/);
 }));
