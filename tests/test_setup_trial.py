@@ -27,10 +27,23 @@ def _fixture(client, *, confirm=True, changed=False, branch=False, opening=None)
         first = '<w:p><w:r><w:t>收到异常时，组织人员核查。</w:t></w:r><w:r><w:noBreakHyphen/></w:r></w:p>'
     evidence = p(opening) if opening else first + p('分析核查材料。') + p('安排人员复核。')
     content = doc(p('2.1 应用场景') + p('①异常复核') + evidence + '<w:p><w:txbxContent/></w:p>')
+    saved, c = _adopt_material(client, content, expected_status='needs_input')
+    if branch:
+        flow = saved['configuration']['flows'][c['name']]
+        flow['steps'][0].update(condition='有现场资料', elseId='s2')
+        saved = _ok(client.put('/api/setup/draft', json={
+            'revision': saved['revision'], 'configuration': saved['configuration']}))
+    if confirm:
+        saved = _ok(client.post('/api/setup/candidates/content-review', json={
+            'revision': saved['revision'], 'business': c['name'], 'action': 'confirm'}))['draft']
+    return '/api/setup/candidates/' + c['key'] + '/trial', saved['revision']
+
+
+def _adopt_material(client, content, *, expected_status):
     uploaded = _ok(client.post('/api/setup/materials', files={'file': ('测试.docx', content)}))
     assert process_once(uploaded['job_id'])
     m = _ok(client.get('/api/setup/materials/' + uploaded['id']))
-    assert m['status'] == 'needs_input'
+    assert m['status'] == expected_status
     pin = {k: m[k] for k in ['id', 'hash', 'version', 'engine']}
     result = _ok(client.post('/api/setup/candidates/from-material', json=pin))
     bundle = result['bundle']
@@ -52,15 +65,7 @@ def _fixture(client, *, confirm=True, changed=False, branch=False, opening=None)
                    'inferenceReason': step['inference_reason'], 'candidateUnresolvedSources': []}
                   for n, step in enumerate(c['steps'])]}
     saved = _ok(client.put('/api/setup/draft', json={'revision': draft['revision'], 'configuration': config}))
-    if branch:
-        flow = saved['configuration']['flows'][c['name']]
-        flow['steps'][0].update(condition='有现场资料', elseId='s2')
-        saved = _ok(client.put('/api/setup/draft', json={
-            'revision': saved['revision'], 'configuration': saved['configuration']}))
-    if confirm:
-        saved = _ok(client.post('/api/setup/candidates/content-review', json={
-            'revision': saved['revision'], 'business': c['name'], 'action': 'confirm'}))['draft']
-    return '/api/setup/candidates/' + c['key'] + '/trial', saved['revision']
+    return saved, c
 
 
 def _command(revision, trial=None, action='start', **kw):
