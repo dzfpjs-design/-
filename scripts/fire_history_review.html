@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟羽识别复核</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f5f4;color:#143633;font:15px/1.5 system-ui,sans-serif}
+main{max-width:1440px;margin:auto;padding:16px 2vw}
+header,nav,.row,.keys,#times,.buttons{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+header,.row{justify-content:space-between}
+h1{font-size:22px;margin:0}small,summary,.desc{color:#526e6a;font-size:13px}
+button,select{font:inherit;color:inherit;cursor:pointer;background:white;border:1px solid #c7d7d4;border-radius:7px;padding:6px 12px;max-width:100%}
+button[aria-pressed=true]{background:#07695c;color:white;border-color:#07695c}
+button:hover{border-color:#07695c}
+button:disabled{opacity:.49;cursor:default}
+#tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:13px 0}
+article,#work{background:white;border:1px solid #d6e1df;border-radius:12px;padding:12px}
+article{font-weight:500}article b{display:block;font-size:22px;letter-spacing:.2px;color:#096f60}
+article:last-child b{color:#a44219}
+em{font-size:14px;color:#627b75;font-style:normal}
+#work{display:grid;grid-template-columns:248px minmax(0,1fr);gap:14px;margin:10px 0}
+aside{min-height:0;display:flex;flex-direction:column;gap:8px;position:relative}
+#listwrap{position:relative;flex:1}
+#list{position:absolute;inset:0;overflow:auto;padding-right:4px;scrollbar-width:thin}
+#list button{display:block;width:100%;text-align:left;border-color:#fff;border-bottom-color:#e3ebe9;padding:10px;border-radius:7px}
+#list button:hover{background:#f3f7f6}
+#list button[aria-pressed=true]{background:#e1f2ec;color:#0a524a;border-color:#63a99c}
+#list span{float:right;font-size:12px;margin:3px 0;color:#1c7366}
+#list .warn{color:#a34a18}
+#list small{display:block}
+#stage{min-width:0;display:flex;flex-direction:column;gap:9px;background:white}
+#stage:fullscreen,#stage.wide{position:fixed;inset:0;z-index:3;padding:12px}
+#canvas{width:100%;height:clamp(270px,calc(100dvh - 448px),640px);background:#142526;overflow:hidden;border-radius:6px;position:relative}
+#stage:fullscreen #canvas,#stage.wide #canvas{flex:1}
+#photo{width:100%;height:100%;object-fit:contain;display:block}
+#area{position:absolute;transform-origin:0 0;pointer-events:none}
+#area img{display:block;width:100%;height:100%}
+.rect{position:absolute;border:2px solid;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009}
+#msg{position:absolute;inset:40% 0 auto;text-align:center;color:white}
+.keys{font-size:13px;gap:12px}
+.keys i{display:inline-block;width:11px;height:11px;background:var(--c);border-radius:2px;margin-right:4px;border:1px solid #0002}
+#result{color:#934116;font-weight:600}
+#times button{font-size:14px}
+summary{cursor:pointer}
+@media(max-width:800px){
+main{padding:7px}h1{font-size:18px}header small{font-size:11px}header{gap:0 6px}#tiles{grid-template-columns:1fr 1fr;gap:6px;margin:8px 0}
+article{padding:4px 8px;font-size:13px}article b{font-size:19px}
+#work{grid-template-columns:minmax(0,1fr);padding:9px;gap:8px}
+button,select{padding:6px 8px;font-size:14px}
+#listwrap{flex:auto;height:68px}#list{display:flex;gap:5px;padding:0}#list button{min-width:191px;padding:6px}
+#canvas{height:clamp(184px,calc(100dvh - 605px),400px)}.keys{gap:7px}#stage{gap:6px}#times button{font-size:12px;padding:5px 6px}#times{gap:5px}.keys button,.buttons button{font-size:13px;padding:5px 7px}
+}
+</style>
+<main>
+<header><h1>森林防火　烟羽识别复核</h1><small>历史影像　·　原方案 → 加入补查</small></header>
+<div id="tiles"></div>
+<nav id="tabs"></nav>
+<div id="work">
+<aside><div class="row"><select id="filter" aria-label="筛选结果"></select><small id="count"></small></div>
+<div id="listwrap"><div id="list"></div></div></aside>
+<section id="stage">
+<div class="row"><strong id="current"></strong><div class="buttons">
+<button id="zoom">放大目标</button><button id="full">全屏</button></div></div>
+<div id="canvas"><div id="area"><img id="photo" alt="原始监控画面"></div><div id="msg" role="status"></div></div>
+<div class="row"><div id="times"></div><div class="buttons"><button id="prev">上一张</button><button id="next">下一张</button></div></div>
+<div class="row"><div class="keys"><span><i style="--c:#36eb9a"></i>原始标注</span><span><i style="--c:#ffbe40"></i>原方案</span><span><i style="--c:#42c8ff"></i>新增补查</span><button id="boxes">隐藏标记</button></div>
+<span id="result"></span></div>
+<div id="note" class="desc"></div></section></div>
+<details><summary>判读口径与资料来源</summary>
+<p>法国 PyroNear 每个日期选一张目标图。加州 HPWREN FIgLib 以各机位自身起烟时间计时，只有首分钟内有烟羽标注的视角参与首分钟统计。不同视角或日期可能记录同一起火情。</p>
+<p>预测框和任一原始烟羽框交并比达到 0.5 才算定位成功。原方案已有提示时保留原框。起烟前的提示逐帧计数，同一片段可能反复提示。参考画面没有标注时不能据此判定无烟。图片及标注仅限本地研究。</p></details>
+</main>
+<script>
+'use strict';
+const data=/*REVIEW_DATA*/;
+const $=id=>document.getElementById(id);
+const words={found:'已定位',gain:'补查找回',wrong:'位置偏差',miss:'未提示',before:'起烟前提示'};
+const reason={proposal:'候选位置均未对准烟羽',unstable:'历史画面未能稳定对齐',history:'缺少连续且可比的历史画面',threshold:'位置吻合，分值未达到补查门槛',ranking:'有位置吻合的候选，排序未选中',clear:'未生成候选位置',located:'补查位置与标注吻合'};
+function add(parent,tag,label){const el=document.createElement(tag);el.textContent=label;parent.append(el);return el}
+function button(parent,name,click,active){const b=add(parent,'button',name);b.onclick=click;b.setAttribute('aria-pressed',active);return b}
+['法国目标画面','加州机位视角','首分钟定位','起烟前提示帧'].forEach((title,i)=>{
+ const [a,b,n]=data.totals[i],tile=add($('tiles'),'article',title);
+ const value=add(tile,'b',a+' → '+b);add(value,'em',' / '+n);
+});
+const panels=[
+ ['法国烟羽',data.east],['加州烟羽',data.west.filter(x=>x.result!='before')],
+ ['首分钟',data.west.filter(x=>x.first)],['起烟前提示',data.west.filter(x=>x.result=='before')]];
+let page=0,items=[],index=0,slot=0,zoom=false,show=true,focus=null,regions=[],ready=false;
+const stage=$('stage'),area=$('area'),photo=$('photo'),canvas=$('canvas');
+function pressed(parent,i){[...parent.children].forEach((b,n)=>b.setAttribute('aria-pressed',n===i))}
+function openPanel(i){
+ page=i;pressed($('tabs'),page);
+ $('filter').replaceChildren();const all=panels[page][1];
+ add($('filter'),'option','全部画面').value='';
+ for(const k of ['gain','miss','wrong','found']){
+ const n=all.filter(x=>x.result===k).length;if(n)add($('filter'),'option',words[k]+' '+n).value=k}
+ $('filter').hidden=page===3;list();
+}
+function list(){
+ const f=$('filter').value;items=panels[page][1].filter(x=>!f||x.result===f);
+ $('list').replaceChildren();items.forEach((x,i)=>{
+ const b=button($('list'),x.title,()=>choose(i),false);
+ const s=add(b,'span',words[x.result]);if(['miss','wrong','before'].includes(x.result))s.className='warn';
+ add(b,'small',x.view)});
+ choose(0)
+}
+function choose(i){
+ index=i;zoom=false;pressed($('list'),i);
+ const b=$('list').children[i],l=$('list');
+ if(b.offsetTop<l.scrollTop||b.offsetTop+b.offsetHeight>l.scrollTop+l.clientHeight)l.scrollTop=b.offsetTop;
+ if(b.offsetLeft<l.scrollLeft||b.offsetLeft+b.offsetWidth>l.scrollLeft+l.clientWidth)l.scrollLeft=b.offsetLeft;
+ $('count').textContent=(index+1)+' / '+items.length;
+ $('prev').disabled=i===0;$('next').disabled=i===items.length-1;
+ const x=items[i];$('current').textContent=x.title+'　'+x.view;$('times').replaceChildren();
+ x.window.forEach((key,j)=>{
+  const dt=data.frames[x.window[0]].time-data.frames[key].time;
+  const time=Math.floor(dt/60)+'分'+(dt%60?dt%60+'秒':'');
+  button($('times'),j?time+'前':'目标画面',()=>view(j),j===0)
+ });
+ view(0)
+}
+function view(j){
+ slot=j;pressed($('times'),j);const x=items[index],f=data.frames[x.window[j]];
+ const current=data.frames[x.window[0]];
+ focus=current.boxes[0]||x.base||x.added;
+ regions=f.boxes.map(b=>[b,'#36eb9a']);if(!j&&x.base)regions.push([x.base,'#ffbe40']);
+ if(!j&&x.added)regions.push([x.added,'#42c8ff']);
+ $('result').textContent=j?(f.boxes.length?'历史画面已有标注':'历史画面未标注'):words[x.result];
+ $('note').textContent=j?'当前显示同一视角的参考画面。':x.result==='before'?
+ '早于该视角的起烟时间，需结合相邻画面确认原因。':x.result==='found'?'原方案已定位到标注的烟羽。':
+ x.base?'原方案已给出位置，补查不会覆盖原提示。':reason[x.stage]||'';
+ ready=false;area.style.visibility='hidden';$('msg').textContent='正在载入原图…';
+ photo.src=f.src
+}
+function draw(){
+ $('zoom').textContent=zoom?'恢复全图':'放大目标';$('boxes').textContent=show?'隐藏标记':'显示标记';
+ if(!ready)return;
+ const W=canvas.clientWidth,H=canvas.clientHeight,w=photo.naturalWidth,h=photo.naturalHeight;
+ let scale=Math.min(W/w,H/h),cx=.5,cy=.5;
+ if(zoom&&focus){
+ const [l,t,r,b]=focus;cx=(l+r)/2;cy=(t+b)/2;
+ scale=Math.max(scale,Math.min(7*scale,W/(2*w*(r-l)),H/(2*h*(b-t))))}
+ const sw=w*scale,sh=h*scale;
+ const pos=(n,v,c)=>v<=n?(n-v)/2:Math.min(0,Math.max(n-v,n/2-c*v));
+ Object.assign(area.style,{width:sw+'px',height:sh+'px',left:pos(W,sw,cx)+'px',top:pos(H,sh,cy)+'px',visibility:'visible'});
+ area.querySelectorAll('.rect').forEach(x=>x.remove());
+ if(show)for(const [[l,t,r,b],color] of regions){
+ const el=add(area,'div','');el.className='rect';
+ Object.assign(el.style,{left:l*100+'%',top:t*100+'%',width:(r-l)*100+'%',height:(b-t)*100+'%',borderColor:color})}
+}
+photo.onload=()=>{ready=true;$('msg').textContent='';draw()};
+photo.onerror=()=>{$('msg').textContent='无法打开原图，请检查本地资料文件夹。';button($('msg'),'重试',()=>view(slot),false)};
+new ResizeObserver(draw).observe(canvas);
+$('zoom').onclick=()=>{zoom=!zoom;draw()};$('boxes').onclick=()=>{show=!show;draw()};
+$('filter').onchange=list;$('prev').onclick=()=>choose(index-1);$('next').onclick=()=>choose(index+1);
+function full(){ $('full').textContent=(document.fullscreenElement||stage.classList.contains('wide'))?'退出全屏':'全屏' }
+$('full').onclick=async()=>{
+ if(document.fullscreenElement)await document.exitFullscreen();
+ else if(stage.classList.contains('wide'))stage.classList.remove('wide');
+ else try{await stage.requestFullscreen()}catch{stage.classList.add('wide')}
+ full()
+};
+document.addEventListener('fullscreenchange',full);
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){stage.classList.remove('wide');full()}
+ if(e.target.tagName==='SELECT')return;
+ if(e.key==='ArrowLeft')$('prev').click();if(e.key==='ArrowRight')$('next').click()
+});
+panels.forEach(([name],i)=>button($('tabs'),name,()=>openPanel(i),i===0));openPanel(0);
+</script></html>
