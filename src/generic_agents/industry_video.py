@@ -91,6 +91,8 @@ def _bound(row, grant, opt, pins):
 
 @router.get('')
 def overview(app_id: str, p: P, db: DB, response: Response):
+    from .fire_review import _scope
+    from .fire_sampling import pending_counts
     require(p, 'admin')
     response.headers['Cache-Control'] = 'no-store'
     app = load_app(db, p, app_id)
@@ -101,7 +103,7 @@ def overview(app_id: str, p: P, db: DB, response: Response):
         MediaChannel.workspace_id == p.workspace_id, MediaGateway.workspace_id == p.workspace_id,
         MediaChannel.status.in_(('confirmed', 'validated')), MediaGateway.status == 'ready')
         .order_by(MediaChannel.created_at)))
-    rows = []
+    rows,scopes = [],{}
     for grant in db.scalars(_grants(p, app).order_by(IndustryObservationGrant.created_at)):
         row = _row(db, p, grant)
         ok = eligible(db, p, app, grant)
@@ -119,14 +121,20 @@ def overview(app_id: str, p: P, db: DB, response: Response):
                 approved = True
         active = bool(row and row.enabled)
         current = bool(active and approved and _bound(row, grant, opt, pins))
+        if current:
+            scopes[grant.id] = _scope(row)
         data = row.data if current else {}
         rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
             subject=grant.data['subject'], name=scoped(db, Capability, grant.source_id, p).data['description'][:120],
             channels=choices, channel_id=row.channel_id if row else None, active=active, current=current,
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
+            review_scope=scopes.get(grant.id),requested=bool(data.get('requested')),
             latest=data.get('latest'), frame=data.get('sent'), supplement=data.get('supplement'), issue=data.get('issue'),
             due=row.due if current else None, overdue=bool(current and now()-row.due>timedelta(seconds=60)),
             reading=bool(current and data.get('lease') and row.due>now())))
+    pending=pending_counts(db,p.workspace_id,scopes.values())
+    for item in rows:
+        item['pending_spot']=pending.get(scopes.get(item['grant_id']),0)
     return dict(rows=rows, ready=bool(pins), enabled=opt.enabled)
 
 
@@ -173,7 +181,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
         from .fire_review import stop_learning
         stop_learning(db,row)
         row.enabled = False
-        row.data = {**row.data, 'lease': None}
+        row.data = {**row.data, 'lease': None, 'sampling': None}
     else:
         if row.data.get('lease') and row.due > now():
             raise HTTPException(409, '正在读取画面，请稍候。')

@@ -226,6 +226,17 @@ def _post(db, p, row, grant, app, batch, results, extra):
     if quality:
         item['quality'] = quality
         needs = True
+    # An optional review sample must never change alert, recheck or upload
+    # decisions. A savepoint contains storage errors without losing this read.
+    if data.get('sampling') and not extra and not row.data.get('requested') and not alarm:
+        from .fire_sampling import collect
+        try:
+            with db.begin_nested():
+                collect(db, row, grant, batch, results)
+            data['sample_error'] = False
+        except Exception as exc:
+            logger.warning('camera spot check failed (%s)', type(exc).__name__)
+            data['sample_error'] = True
     data['latest'] = item
     data['plume'] = plume
     # A replayed frame after a reconnect must not silence the first new photo.

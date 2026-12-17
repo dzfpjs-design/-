@@ -3,21 +3,22 @@ import './industry-video-review.css';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
 const views={pending:'待复核',reviewed:'已复核'};
-const saved={authorize:'已允许本机学习',revoke:'已撤销学习授权',publish:'已启用补查方案',rollback:'已回退'};
+const saved={authorize:'已允许本机学习',revoke:'已撤销学习授权',publish:'已启用补查方案',rollback:'已回退',
+  start_sampling:'已开启抽查',stop_sampling:'已停止抽查'};
 const pageSize=20;
 const stamp=value=>new Date(value).toLocaleString('zh-CN',{
   timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,
 });
 
 function Candidate({data,blocked,confirm,ask,save}){
-  const {candidate,active,note,previous}=data;
+  const {candidate,active,note,previous,comparison}=data;
   const learning=data.learning===true;
   const permission=learning?'revoke':'authorize';
   const canPublish=candidate?.recommended&&!candidate.active;
   return <section className="ivr-model" aria-label="本机位补查">
     <div className="ia-bar">
-      {confirm===permission?<><p>{learning?'撤销后将停用本机位的学习方案，保留复核记录。':
-        '允许本机使用这个机位已确认有烟或未见烟的画面学习？'}</p>
+    {confirm===permission?<><p>{learning?'撤销后将停用本机位的学习方案，保留复核记录。':
+        '允许本机用已归档事件学习，并用抽查结果核对补查效果？'}</p>
         <div className="ia-actions">
           <button type="button" disabled={blocked} onClick={()=>ask('')}>取消</button>
           <button type="button" className="ia-primary" disabled={blocked} onClick={()=>save({action:permission})}>
@@ -42,9 +43,14 @@ function Candidate({data,blocked,confirm,ask,save}){
         </tbody>
       </table>
       <small>用于学习的事件　有烟 {candidate.train_positive} 起 · 无烟 {candidate.train_negative} 起</small>
+      {comparison&&(comparison.clear+comparison.smoke+comparison.skipped)>0&&
+        <p>未报警画面　可补查有烟 {comparison.found} / {comparison.smoke} 张 · 误判无烟 {comparison.false} / {comparison.clear} 张
+          {comparison.skipped>0&&' · 无法比对 '+comparison.skipped+' 张'}</p>}
     </details>}
-    {note&&<small>{note}</small>}
-    {confirm&&<p>{confirm==='publish'?'将新补查方案用于这个机位？':
+    {data.blocked_by_sample?<p role="alert">{comparison?.false?
+      '抽查发现补查方案会误报 '+comparison.false+' 张无烟画面，已暂停启用。':'抽查资料无法核对，暂不能启用。'}</p>:
+      note&&<small>{note}</small>}
+    {['publish','rollback'].includes(confirm)&&<p>{confirm==='publish'?'将新补查方案用于这个机位？':
       previous?'退回上一版补查方案？':'停止使用这个机位的新补查方案？'}</p>}
     <div className="ia-actions">
       {confirm?<><button type="button" disabled={blocked} onClick={()=>ask('')}>取消</button>
@@ -65,7 +71,7 @@ function Frame({frame,url,requestFile,Photo,locked,submit}){
       aria-pressed={label===frame.label} disabled={locked||(!modal&&!ready)||label===frame.label}
       onClick={()=>{
         if(modal)modal();
-        submit({action:'label',frame_id:frame.id,label});
+        submit({action:frame.spot?'spot_label':'label',frame_id:frame.id,label});
       }}>{title}</button>)}
   </div>;
   return <div className="ivr-frame">
@@ -75,19 +81,43 @@ function Frame({frame,url,requestFile,Photo,locked,submit}){
       onErrorCapture={e=>{
         if(e.target.matches('img')&&!e.target.closest('.ia-photo > dialog'))allow(false);
       }}>
-      <Photo url={url+'/'+frame.id} requestFile={requestFile} label="归档画面" renderActions={votes}/>
+      <Photo url={url+(frame.spot?'/spot/':'/')+frame.id} requestFile={requestFile}
+        label={frame.spot?'未报警画面':'归档画面'} renderActions={votes}/>
     </div>
     <div className="ivr-verdict">
       <b>{frame.subject}</b>
       <time dateTime={frame.at}>{stamp(frame.at)}</time>
       {frame.field&&<p>现场核查　{frame.field}</p>}
-      <small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>
+      {!frame.spot&&<small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>}
+      {frame.spot&&frame.label==='smoke'&&<small>{frame.next_alarm?
+        '同机位下一条警报 '+stamp(frame.next_alarm):frame.window_closed?'此后 10 分钟内未收到同机位警报':'此后暂未收到同机位警报'}</small>}
       {votes(null)}
     </div>
   </div>;
 }
 
-function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy}){
+function Sampling({data,blocked,confirm,ask,submit}){
+  const {until,token,full,failed,smoke,clear,unsure}=data.sampling;
+  const action=until?'stop_sampling':'start_sampling';
+  return <section className="ivr-sampling">
+    <div className="ia-bar">
+      {confirm===action?<><p>{until?'停止抽查并保留已有记录？':
+        '允许本机抽查 30 天？每 6 小时最多保存 1 张未报警原图，期满停止采集，保留复核记录。'}</p>
+        <div className="ia-actions">
+          <button disabled={blocked} onClick={()=>ask('')}>取消</button>
+          <button className="ia-primary" disabled={blocked} onClick={()=>submit({action,consent:token})}>
+            {until?'确认停止':'确认开启'}</button>
+        </div></>:<>
+        <small>{until?'抽查至 '+stamp(until):'未开启定时抽查'}</small>
+        <button disabled={blocked||!!confirm} onClick={()=>ask(action)}>{until?'停止抽查':'开启抽查'}</button></>}
+    </div>
+    {until&&full&&<p>待查画面已满，完成复核后自动继续。</p>}
+    {until&&failed&&<p role="alert">本次抽查保存失败，下次自动重试。</p>}
+    {data.checked>0&&<small>有烟 {smoke} 张 · 未见烟 {clear} 张 · 看不清 {unsure} 张</small>}
+  </section>;
+}
+
+function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close}){
   const [view,change]=useState('pending'), [index,position]=useState(0);
   const [data,replace]=useState(null), [confirm,ask]=useState(''), [error,warn]=useState('');
   const [notice,say]=useState(''), [retry,retryWith]=useState(null), [loading,wait]=useState(true);
@@ -95,6 +125,8 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy}){
   const offset=Math.floor(index/pageSize)*pageSize;
   const count=data?.[view]||0, frame=data?.frames[index-offset];
   const blocked=busy||loading||!!retry||!!error;
+  const spot=['spot','checked','missed'].includes(view);
+  const [flagged,flag]=useState(false);
   async function read(tab,requested){
     const generation=++serial.current;
     wait(true);warn('');ask('');retryWith(null);
@@ -123,7 +155,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy}){
   },[endpoint]);
   function navigate(tab,next){
     if(blocked)return;
-    say('');ask('');
+    say('');ask('');flag(false);
     if(tab===view&&next>=offset&&next<offset+data.frames.length)position(next);
     else read(tab,next);
   }
@@ -135,7 +167,9 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy}){
       const response=await requestJSON(endpoint,{method:'POST',body:JSON.stringify(payload)});
       if(serial.current!==generation)return;
       if(!response?.ok)throw Error();
-      say(payload.action==='label'?'已保存 · '+labels[payload.label]:saved[payload.action]);
+      const found=payload.action==='spot_label'&&payload.label==='smoke';
+      flag(found);
+      say(found?'已记录未报警的烟雾画面':payload.label?'已保存 · '+labels[payload.label]:saved[payload.action]);
       await read(view,index);
     }catch(e){
       if(serial.current!==generation)return;
@@ -150,28 +184,41 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy}){
   }
   const submit=fields=>send({version:data.version,request_id:crypto.randomUUID(),...fields});
   return <>
+    <div className="ia-bar">
+      <button className="ivr-toggle" type="button" disabled={busy} aria-expanded="true" onClick={close}>收起画面复核</button>
+      {data?.sampling&&<div className="ia-actions ivr-section">
+        <button disabled={blocked} aria-pressed={!spot} onClick={()=>navigate('pending',0)}>归档事件</button>
+        <button disabled={blocked} aria-pressed={spot} onClick={()=>navigate('spot',0)}>未报警抽查{data.spot?' · '+data.spot:''}</button>
+      </div>}
+    </div>
+    {spot&&data?.sampling&&<Sampling {...{data,blocked,confirm,ask,submit}}/>}
     {data&&<div className="ia-bar">
       <div className="ia-actions">
-        {Object.entries(views).map(([key,label])=><button key={key} type="button" disabled={blocked}
+        {Object.entries(spot?{spot:'待抽查',checked:'已抽查',missed:'有烟'}:views).map(([key,label])=><button key={key} type="button" disabled={blocked}
           aria-pressed={key===view} onClick={()=>navigate(key,0)}>{label} {data[key]}</button>)}
       </div>
       <button type="button" disabled={blocked} onClick={()=>{say('');read(view,index);}}>刷新</button>
     </div>}
     {notice&&<small role="status">{notice}</small>}
+    {check&&spot&&(flagged||frame?.label==='smoke')&&<div className="ia-actions">
+      <button disabled={blocked||reading||!!confirm} className="ia-primary"
+        onClick={async()=>{if(await check()){flag(false);say('已安排复查当前画面');}}}>复查当前画面</button>
+    </div>}
     {loading&&<small role="status">正在读取画面…</small>}
     {error&&<div role="alert">{error}
       {retry&&<button type="button" disabled={busy} onClick={()=>send(retry)}>重试保存</button>}
       <button type="button" disabled={busy} onClick={()=>read(view,index)}>重新读取</button></div>}
     {data&&!loading&&frame&&<>
       <Frame key={frame.id} locked={blocked||!!confirm} url={endpoint} {...{frame,requestFile,Photo,submit}}/>
-      <div className="ia-bar">
+      {count>1&&<div className="ia-bar">
         <button type="button" disabled={blocked||!index} onClick={()=>navigate(view,index-1)}>上一张</button>
         <small>{index+1} / {count}</small>
         <button type="button" disabled={blocked||index+1>=count} onClick={()=>navigate(view,index+1)}>下一张</button>
-      </div>
+      </div>}
     </>}
-    {data&&!loading&&!frame&&!error&&<p>{view==='pending'?'暂无待复核画面':'暂无复核记录'}</p>}
-    {data&&!loading&&<Candidate {...{data,blocked,confirm,ask}} save={submit}/>}
+    {data&&!loading&&!frame&&!error&&<p>{{pending:'暂无待复核画面',reviewed:'暂无复核记录',
+      spot:data.sampling?.until?'正在等待未报警画面':'暂无待抽查画面',checked:'暂无抽查记录',missed:'暂无确认有烟的画面'}[view]}</p>}
+    {data&&!loading&&!spot&&<Candidate {...{data,blocked,confirm,ask}} save={submit}/>}
   </>;
 }
 
@@ -179,8 +226,8 @@ export default function IndustryVideoReview({row,url,...rest}){
   const [opened,toggle]=useState(false);
   const endpoint=url+'/'+row.grant_id+'/review';
   return <section className="ivr-review" aria-label="画面复核">
-    <button className="ivr-toggle" type="button" disabled={rest.busy} aria-expanded={opened}
-      onClick={()=>toggle(!opened)}>{opened?'收起画面复核':'复核已归档画面'}</button>
-    {opened&&<Queue key={endpoint} endpoint={endpoint} {...rest}/>}
+    {opened?<Queue key={endpoint} endpoint={endpoint} close={()=>toggle(false)} {...rest}/>:
+      <button className="ivr-toggle" type="button" disabled={rest.busy} aria-expanded="false"
+        onClick={()=>toggle(true)}>画面复核与抽查{row.pending_spot>0?' · 待抽查 '+row.pending_spot+' 张':''}</button>}
   </section>;
 }

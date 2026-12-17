@@ -104,7 +104,8 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',renderActio
       <button className="ia-thumb" onClick={()=>modal.current.showModal()} aria-label={'放大查看'+label}>
         <img src={src} alt={label} onError={()=>fail(true)}/></button>:<span>读取中…</span>}
     {onRemove&&<button disabled={locked} onClick={onRemove}>移除</button>}
-    <dialog ref={modal} aria-label={label+'大图'}><button onClick={()=>modal.current.close()}>关闭大图</button>
+    <dialog ref={modal} aria-label={label+'大图'} onCancel={e=>e.stopPropagation()}>
+      <button type="button" onClick={()=>modal.current.close()}>关闭大图</button>
       {src&&<img src={src} alt={label+'大图'} onLoad={renderActions?()=>showActions(src):undefined}
         onError={renderActions?()=>showActions(null):undefined}/>}
       {src&&decoded===src&&renderActions?.(()=>modal.current.close())}</dialog>

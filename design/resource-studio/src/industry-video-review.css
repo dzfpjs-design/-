@@ -1,11 +1,15 @@
 .ivr-review,.ivr-model,.ivr-verdict {display:grid;gap:10px;min-width:0}
 .ivr-review,.ivr-model {padding-top:12px;border-top:1px solid #dae4ea}
 .ivr-review .ivr-toggle {justify-self:start}
+.ivr-section,.ivr-review .ia-actions {flex-wrap:wrap}
+.ivr-sampling {display:grid;gap:6px;padding:10px;background:#f2f7fa;border-radius:8px}
+.ivr-sampling p {margin:0;max-width:34em;line-height:1.5}
+.ivr-sampling .ia-bar {flex-wrap:wrap}
 .ivr-frame {display:grid;grid-template-columns:minmax(0,1fr) minmax(248px,1fr);align-items:center;gap:14px}
 .ivr-frame .ia-photo {min-width:0}
 .ia-desk .ivr-frame .ia-photo button.ia-thumb {width:100%;height:auto;aspect-ratio:16/9;background:#142639;border:0;padding:0}
 .ivr-frame .ia-photo .ia-thumb img {object-fit:contain}
-.ivr-frame .ia-photo dialog img {max-height:calc(94dvh - 134px)}
+.ivr-frame .ia-photo dialog img {max-height:calc(94dvh - 134px);margin-inline:auto}
 .ivr-frame .ia-photo dialog .ivr-vote {margin:10px auto 0;max-width:440px}
 .ivr-frame .ia-photo dialog {min-width:min(310px,96vw)}
 .ivr-verdict time,.ivr-review small {color:#425c73;font-size:.86rem;line-height:1.5}

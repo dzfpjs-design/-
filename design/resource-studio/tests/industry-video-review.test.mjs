@@ -78,7 +78,7 @@ test('open on demand, review only a loaded image, correct a saved decision',asyn
   const {calls,run}=setup(t);
   await run();
   assert.equal(calls.length,0);
-  await click('复核已归档画面');
+  await click('画面复核与抽查');
   assert.equal(calls[0].url,origin+'?view=pending');
   assert.equal(find('img').getAttribute('src'),origin+'/frame-0');
   assert.ok(button('有烟').disabled);
@@ -91,13 +91,13 @@ test('open on demand, review only a loaded image, correct a saved decision',asyn
   assert.ok(button('看不清').disabled);
   await click('未见烟');
   assert.equal(button('未见烟').getAttribute('aria-pressed'),'true');
-  await click('收起画面复核');await click('复核已归档画面');await click('已复核 1');
+  await click('收起画面复核');await click('画面复核与抽查');await click('已复核 1');
   assert.equal(button('未见烟').getAttribute('aria-pressed'),'true');
   assert.equal(calls.filter(c=>c.body).length,2);
 });
 test('go to the next page and return after the last pending record is labelled',async t=>{
   const {calls,run}=setup(t,{count:21});
-  await run();await click('复核已归档画面');
+  await run();await click('画面复核与抽查');
   for(let i=0;i<20;i++)await click('下一张');
   assert.equal(calls.at(-1).url,origin+'?view=pending&offset=20');
   assert.ok(button('下一张').disabled);
@@ -107,7 +107,7 @@ test('go to the next page and return after the last pending record is labelled',
 });
 test('retain exact command when save result is unknown',async t=>{
   const {calls,run}=setup(t,{failLoad:true,failSave:true});
-  await run();await click('复核已归档画面');
+  await run();await click('画面复核与抽查');
   await click('重新读取');await loaded();await click('有烟');
   assert.ok(button('未见烟').disabled);
   assert.ok(!find('main').textContent.includes('private'));
@@ -122,7 +122,7 @@ const candidate={recommended:true,baseline_hits:5,candidate_hits:7,baseline_fals
   holdout_positive:8,holdout_negative:10,train_positive:12,train_negative:12};
 test('publication requires recommendation and confirmation, rollback also confirms',async t=>{
   const {calls,run}=setup(t,{count:0,candidate,learning:true});
-  await run();await click('复核已归档画面');
+  await run();await click('画面复核与抽查');
   assert.ok(find('main').textContent.includes('暂无待复核画面'));
   await click('启用补查方案');await click('取消');assert.ok(!calls.some(c=>c.body));
   await click('启用补查方案');await click('确认启用');
@@ -133,12 +133,12 @@ test('publication requires recommendation and confirmation, rollback also confir
 });
 test('no publish control for candidate without approval',async t=>{
   const {run}=setup(t,{learning:true,candidate:{...candidate,recommended:false}});
-  await run();await click('复核已归档画面');
+  await run();await click('画面复核与抽查');
   assert.ok(!button('启用补查方案'));
 });
 test('learning is opt-in, authorized and revoked independently of saved labels',async t=>{
   const {calls,run}=setup(t,{candidate});
-  await run();await click('复核已归档画面');
+  await run();await click('画面复核与抽查');
   assert.ok(!button('启用补查方案'));
   await loaded();await click('有烟');
   await click('允许本机学习');await click('取消');
@@ -156,7 +156,7 @@ test('learning is opt-in, authorized and revoked independently of saved labels',
 });
 test('rollback names the previous revision and refreshes the active status',async t=>{
   const {calls,run}=setup(t,{active:true,previous:true,learning:true,candidate});
-  await run();await click('复核已归档画面');
+  await run();await click('画面复核与抽查');
   assert.ok(!button('退回原方案'));
   await click('退回上一版');await click('确认退回');
   assert.equal(calls.find(c=>c.body).body.action,'rollback');
@@ -167,7 +167,7 @@ test('desk photo supports direct votes, safe retry and removal on access denial'
   const requests=[];
   const requestFile=async url=>{requests.push(url);return {blob:async()=>new Blob(['image'])};};
   const {calls,run}=setup(t,{requestFile,failSave:true,denied:true});
-  await run();await click('复核已归档画面');
+  await run();await click('画面复核与抽查');
   const open=async()=>{
     await loaded();
     await click(find('[aria-label="放大查看归档画面"]'));
@@ -186,4 +186,40 @@ test('desk photo supports direct votes, safe retry and removal on access denial'
   assert.equal(writes[2].frame_id,'frame-1');assert.equal(writes[2].label,'clear');
   assert.ok(!find('dialog').open);assert.ok(button('已复核 1'));
   assert.equal(requests.at(-1),origin+'/frame-0');
+});
+
+test('spot checks hide scores, save a separate verdict, filter and request a new camera read',async t=>{
+  let label=null,version=0,until=null,checked=false;
+  const calls=[];
+  async function requestJSON(url,init){
+    const body=init?.body&&JSON.parse(init.body);
+    if(body){
+      calls.push(body);
+      assert.equal(body.version,version++);
+      if(body.action==='start_sampling')until='2027-01-01T01:00:00Z';
+      if(body.action==='spot_label')label=body.label;
+      return {ok:true};
+    }
+    const view=new URL(url,'https://local.invalid').searchParams.get('view');
+    const present=until&&(!label?view==='spot':view==='checked'||view==='missed');
+    return {pending:0,reviewed:0,spot:until&&!label?1:0,checked:+!!label,missed:+!!label,version,
+      sampling:{token:'scope',until,smoke:+!!label,clear:0,unsure:0},
+      frames:present?[{...frame(3),spot:true,label,field:null,window_closed:true}]:[]};
+  }
+  await mount(t,Review,{Photo,row:{grant_id:'grant'},url:'/industry-apps/app/video-watch',requestJSON,
+    setBusy:()=>{},check:async()=>{checked=true;return true;}});
+  await click('画面复核与抽查');await click('未报警抽查');
+  await click('开启抽查');await click('取消');
+  assert.equal(calls.length,0);
+  await click('开启抽查');await click('确认开启');
+  assert.equal(calls[0].consent,'scope');
+  assert.equal(find('img').getAttribute('src'),origin+'/spot/frame-3');
+  assert.doesNotMatch(find('main').textContent,/分值|注意云雾|允许本机学习/);
+  await loaded();await click('有烟');
+  assert.equal(calls[1].action,'spot_label');
+  assert.equal(calls[1].frame_id,'frame-3');
+  await click('有烟 1');
+  assert.match(find('main').textContent,/10 分钟内/);
+  await click('复查当前画面');
+  assert.ok(checked);
 });

@@ -13,6 +13,7 @@ from sqlalchemy import DateTime, ForeignKey, String, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
+from . import fire_sampling as samples
 from .industry_automation import IndustryAlarm, settings_for
 from .industry_camera_reports import _photo
 from .industry_observation import _grants
@@ -43,7 +44,8 @@ class FireBook(Row, Scoped, Payload, Base):
 
 
 class Change(Contract):
-    action: Literal['label','publish','rollback','authorize','revoke']
+    action: Literal['label','publish','rollback','authorize','revoke','start_sampling','stop_sampling','spot_label']
+    consent: str | None = Field(None, max_length=64)
     request_id: UUID
     frame_id: UUID | None = None
     label: Literal['smoke','clear','uncertain'] | None = None
@@ -97,11 +99,7 @@ def _book(db, row):
 
 
 def _allowed(db,book):
-    from .models import User, Membership
-    owner=book and book.data.get('authorized_by')
-    return bool(owner and db.scalar(select(User.id).join(Membership,Membership.user_id==User.id)
-        .where(User.id==owner,User.active.is_(True),Membership.role=='admin',
-               Membership.workspace_id==book.workspace_id)))
+    return bool(book and samples.is_admin(db, book.workspace_id, book.data.get('authorized_by')))
 
 
 def stop_learning(db,row):
@@ -177,6 +175,14 @@ def _image(db,p,pair):
     return _photo(db,p,frame.data['photo'],frame.data['sha'])
 
 
+@router.get('/spot/{frame_id}')
+def spot_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
+    _,row,_=_access(db,p,app_id,grant_id)
+    raw=samples.original(samples.find(db,row,frame_id))
+    return Response(raw,media_type='image/jpeg',headers={'Cache-Control':'private, no-store',
+                    'X-Content-Type-Options':'nosniff'})
+
+
 @router.get('/{frame_id}')
 def image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
     grant,row,_=_access(db,p,app_id,grant_id)
@@ -187,30 +193,42 @@ def image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
 
 @router.get('')
 def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
-           view: Literal['pending','reviewed']='pending',offset:int=Query(0,ge=0)):
+           view: Literal['pending','reviewed','spot','checked','missed']='pending',offset:int=Query(0,ge=0)):
     from sqlalchemy import func
     response.headers['Cache-Control']='no-store'
     grant,row,book=_access(db,p,app_id,grant_id)
     query=_closed(p,grant,row)
     counts=dict(db.execute(query.with_only_columns(FireFrame.label.is_(None),func.count(FireFrame.id))
                            .group_by(FireFrame.label.is_(None))).all())
-    entries=db.execute(query.where(FireFrame.label.is_(None) if view=='pending' else FireFrame.label.is_not(None))
-                   .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20))
+    extra=samples.listing(db,row,grant,view,offset)
+    if 'frames' not in extra:
+        entries=db.execute(query.where(FireFrame.label.is_(None) if view=='pending' else FireFrame.label.is_not(None))
+                       .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20))
+        extra['frames']=[dict(id=f.id,at=f.observed,subject=t.subject,score=f.data['features']['smoke_probability'],
+                              field=_field(t),label=f.label,reason=f.data['reason']) for f,t in entries]
     learning=_allowed(db,book)
     data=book.data if learning else {}
     active=data.get('active')
     candidate=data.get('candidate')
+    try:
+        comparison=samples.challenge(db,row,candidate)
+        blocked=bool(comparison and comparison['false'])
+    except HTTPException:
+        comparison=None
+        blocked=True
     return dict(version=book.version if book else 0,pending=counts.get(True,0),reviewed=counts.get(False,0),
         active=bool(active),learning=learning,previous=bool(data.get('history')),note=data.get('note',''),
-        frames=[dict(id=f.id,at=f.observed,subject=t.subject,score=f.data['features']['smoke_probability'],
-                     field=_field(t),label=f.label,reason=f.data['reason']) for f,t in entries],
+        **extra,comparison=comparison,blocked_by_sample=blocked,
         candidate=dict(**{k:candidate['report'][k] for k in _REPORT},
                        active=bool(active and active['revision']==candidate['revision']),
-                       recommended=candidate['recommended']) if candidate else None)
+                       recommended=candidate['recommended'] and not blocked) if candidate else None)
 
 def _learn(db,p,grant,row,revision,verify=False):
     from .fire_learning import train
-    query=_closed(p,grant,row).where(FireFrame.label.in_(['smoke','clear']))
+    s=samples.SpotFrame
+    duplicate=select(s.id).where(s.workspace_id==p.workspace_id,s.scope==_scope(row),
+                                s.sha==FireFrame.data['sha'].as_string()).exists()
+    query=_closed(p,grant,row).where(FireFrame.label.in_(['smoke','clear']),~duplicate)
     groups={}
     for frame,task in db.execute(query.order_by(FireFrame.observed,FireFrame.id)):
         if frame.data.get('label_revision',0)>revision:
@@ -246,7 +264,11 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     from .models import Audit
     grant,row,book=_access(db,p,app_id,grant_id,write=True)
     key=str(body.request_id)
-    sig=digest([row.id,_scope(row),body.model_dump(mode='json')])
+    # Preserve the signatures of pending requests from older clients.
+    fields=body.model_dump(mode='json')
+    if body.consent is None:
+        fields.pop('consent')
+    sig=digest([row.id,_scope(row),fields])
     event='industry.fire.review'
     repeat=db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id,action=event,object_id=key))
     if repeat:
@@ -258,18 +280,25 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     if not book:
         book=FireBook(workspace_id=p.workspace_id,scope=_scope(row),version=0,data={})
         db.add(book)
-    if body.action!='label' and (body.frame_id or body.label):
+    if body.action not in ('label','spot_label') and (body.frame_id or body.label):
         raise HTTPException(422,'请单独提交复核结果。')
     learning=_allowed(db,book)
     data=dict(book.data) if learning else {}
     previous=data.get('active')
     version=book.version+1
-    if body.action=='label':
+    if body.action in ('start_sampling','stop_sampling'):
+        samples.configure(db,p,row,body.action=='start_sampling',body.consent)
+    elif body.action in ('label','spot_label'):
         if not body.frame_id or not body.label:
             raise HTTPException(422,'请选择画面和复核结论。')
-        pair=db.execute(_closed(p,grant,row).where(FireFrame.id==str(body.frame_id))).first()
-        _image(db,p,pair)
-        frame,_=pair
+        spot=body.action=='spot_label'
+        if spot:
+            frame=samples.find(db,row,body.frame_id)
+            samples.original(frame)
+        else:
+            pair=db.execute(_closed(p,grant,row).where(FireFrame.id==str(body.frame_id))).first()
+            _image(db,p,pair)
+            frame,_=pair
         correction=frame.label in ('clear','smoke') and frame.label!=body.label
         if frame.label==body.label:
             raise HTTPException(409,'本次结论已保存，请刷新。')
@@ -277,9 +306,16 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         frame.version+=1
         frame.data={**frame.data,'reviewer':p.user_id,'reviewed':now().isoformat(),'label_revision':version}
         db.flush()
-        if learning:
+        if learning and not spot:
             data['candidate'],data['note']=_learn(db,p,grant,row,version)
-        if correction and previous:
+        if spot and previous:
+            try:
+                bad=samples.challenge(db,row,previous)['false']
+            except HTTPException:
+                bad=True
+            if bad:
+                data.update(active=None,history=[],note='抽查未通过，已恢复原补查规则。')
+        if not spot and correction and previous:
             data['history']=[]
             data['active']=None
             data['note']='已更正复核记录，已恢复原补查规则。'+data['note']
@@ -297,6 +333,8 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         check,_=_learn(db,p,grant,row,candidate['revision'],verify=True)
         if not check or not check['recommended'] or digest(check)!=digest(candidate):
             raise HTTPException(409,'核验依据已变化，请重新复核。')
+        if samples.challenge(db,row,check,verify=True)['false']:
+            raise HTTPException(409,'补查方案会增加无烟画面的误报，已保留原方案。')
         if previous:
             data['history']=[*data.get('history',[]),previous][-5:]
         data.update(active=candidate,note='已启用补查模型。')
@@ -307,7 +345,12 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         target=history.pop() if history else None
         if target:
             check,_=_learn(db,p,grant,row,target['revision'],verify=True)
-            if not check or digest(check)!=digest(target):
+            try:
+                safe=(check and digest(check)==digest(target)
+                      and not samples.challenge(db,row,check,verify=True)['false'])
+            except HTTPException:
+                safe=False
+            if not safe:
                 target,history=None,[]
         data.update(active=target,history=history,note='已退回上一版。' if target else '已恢复原补查规则。')
     book.version=version

@@ -12,8 +12,10 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
   const status=!active?'未开启':!current?'待核对':row.overdue?'值守中断':
     row.issue?'等候重试':row.reading?'正在分析':!latest?'等待画面':'值守中';
   const act=async action=>{
-    if(await save({grant_id:row.grant_id,grant_version:row.grant_version,version:row.version,
-      action,...(action==='start'?{channel_id:selected.id,monitoring_consent:selected.monitoring_consent}:{})}))ask(false);
+    const ok=await save({grant_id:row.grant_id,grant_version:row.grant_version,version:row.version,
+      action,...(action==='start'?{channel_id:selected.id,monitoring_consent:selected.monitoring_consent}:{})});
+    if(ok)ask(false);
+    return ok;
   };
   return <article className="iv-camera">
     <div className="ia-bar"><strong>{row.subject} · {row.name}</strong>
@@ -36,20 +38,23 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
         <p>{latest.reason}</p>
         {latest.processor_issue&&<small>{latest.processor_issue}</small>}
         {latest.duplicate&&<small>画面重复，已保留原记录</small>}
-        {latest.quality?<small>{latest.quality}</small>:latest.degraded&&<small>辅助识别暂不可用</small>}
+        {latest.quality&&latest.quality!==latest.reason&&<small>{latest.quality}</small>}
+        {latest.degraded&&<small>辅助识别暂不可用</small>}
       </div></div>}
     {supplement&&<p className="iv-view">{time(supplement.at)} · {supplement.duplicate?'补查画面重复':'已补查'}　{supplement.basis}</p>}
-    {asking&&<p>{active?'停止读取并撤销本机学习授权，保留复核记录。':
+    {asking&&<p>{active?'停止值守、抽查和本机学习，保留复核记录。':
       `授权“${selected?.name}”为${row.subject}自动值守、保存核查画面并上报告警。`}</p>}
     <div className="ia-actions">
       {asking?<><button disabled={busy} onClick={()=>ask(false)}>取消</button>
         <button className="ia-primary" disabled={busy||(!active&&(!selected||!ready))} onClick={()=>act(active?'stop':'start')}>
           {active?'确认停止':'确认开启'}</button></>:active?
         <><button disabled={busy} onClick={()=>ask(true)}>停止值守</button>
-          {current&&<button disabled={busy||row.reading} onClick={()=>act('check')}>立即复查</button>}</>:
+          {current&&<button disabled={busy||row.reading||row.requested} onClick={()=>act('check')}>
+            {row.requested?'复查已安排':'立即复查'}</button>}</>:
         <button disabled={busy||!selected||!ready} className="ia-primary" onClick={()=>ask(true)}>开启值守</button>}
     </div>
-    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy}}/>}
+    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy}}
+      check={()=>act('check')} reading={row.reading||row.requested}/>}
   </article>;
 }
 
@@ -90,7 +95,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
       <button disabled={busy} onClick={sources}>设置监测来源</button></div>:<>
       {!info.enabled&&<button disabled={busy} onClick={settings}>去开启智能体办理</button>}
       {!info.ready&&<p className="ia-warn">本地烟雾识别服务未就绪</p>}
-      {info.rows.map(row=><Camera key={row.grant_id+':'+row.version} ready={info.ready&&info.enabled}
+      {info.rows.map(row=><Camera key={row.grant_id+':'+(row.review_scope||row.version)} ready={info.ready&&info.enabled}
         {...{row,busy,save,url,Photo,requestFile,requestJSON,setBusy}}/>)}
     </>)}
   </section>;

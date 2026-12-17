@@ -57,3 +57,28 @@ export PYTHONPATH=src:.
 | 逐帧复核索引 | `39c89d60fec1aec5508f111573b81e459ba131217504c8aa75425fc09ac514b7` |
 
 官网坐标、关联结果、研究权重、逐帧输出和原图保存在私有目录。研究结果不会触发现场告警、控制设备或发布模型。
+
+## 可复核的卫星火场影像
+
+采用 [TS-SatFire 论文](https://pmc.ncbi.nlm.nih.gov/articles/PMC12630597/)、作者发布的 [火场清单](https://github.com/zhaoyutim/TS-SatFire/tree/da7573219967edfe17e317310b66fd8a913f4a2e/roi)、[通道定义代码](https://github.com/zhaoyutim/TS-SatFire/blob/da7573219967edfe17e317310b66fd8a913f4a2e/satimg_dataset_processor/satimg_dataset_processor.py#L52-L85) 和 [Kaggle 上 timus 发布的 TS-SatFire v12](https://www.kaggle.com/datasets/z789456sx/ts-satfire/versions/12)。数据页标示 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。本次抽取原始栅格、拆分通道、核验坐标并新增分组。仓库只保存脚本和合成测试。
+
+### 如何复测
+
+仅用于离线研究。在仓库根目录使用 Python 3.12，安装 requests、numpy、tifffile 2025.5.10、imagecodecs 2025.3.30，指定私有存储位置，保留约 4 GB 空间。以下命令按首次采集、离线复验、单测排列。
+
+```sh
+umask 077
+python -m scripts.fire_incident_catalog "$PRIVATE_DIR" --pixels --workers 4
+python -m scripts.fire_incident_catalog "$PRIVATE_DIR" --pixels --cached
+python -m unittest tests.test_fire_incident_catalog
+```
+
+单个目录只运行一个采集进程。按 HTTP Range 读 ZIP64 目录和指定成员，拒绝整包响应。中断后重用同一目录，已落盘的分片无需重新取回。像素续取预留 41 MB 计入索引和前缀开销，按请求字节保守记账并限制在 1.5 GB。缓存不一致时停止，须核对来源并隔离损坏的对应文件。不要清除记账或以缺图当作成功。省略 `--pixels` 只核对目录、地理范围和 3 对完整图，不能据此声明全量图像已解码。
+
+### 数据范围与隔离
+
+- 只接纳作者 CSV 的同一 ID、原始日期窗内的同名文件夹及影像。以首个昼间产品和晚于它的末个夜间产品抽样，核验 GeoTIFF 的 EPSG:4326 及研究区参考点。文件名仅精确到日期，两个时相跨日，不能推定为同日、首次起火、精确过境时间或连续观测。
+- CSV 共 162 个 ID，24332700 没有合格的昼夜对。其余 137 个 GlobFire、24 个 2021 年 MODIS 过火区 ID 对应 6,724 个窗内成员。两个夜间五通道异常样本 21804884、23410594 单列。其余 **159 对 318 幅**均校验完整 ZIP CRC、SHA-256，解码及离线复读。3 对存在全幅无有效热像的情况，保留缺失记录。156 对均在两个时相至少存在一处有限正值的双热通道像素，这不保证中心火点可见。
+- `ts-inputs.json` 的 frames 含相对文件路径、SHA-256、日期、范围及形状。用 `numpy.load(path, allow_pickle=False)` 读取 HWC float32 原图。白昼仅 I1–I5、M11，夜间仅 I4、I5。只把影像交给预测器，ID、参考点与日期用于审计。按 overlap_group 整组划分训练和评估，日期窗与地理范围重叠的样本传递归并。
+- `ts-labels.json` 按 key 对照原始成员和标签摘要。白昼标签数组仅含原第七通道活动火点 AF 与第八通道过火区 BA。保留原值，AF 有限且大于零才算源标记，禁止把全部非标记背景、云、缺测或夜间数据算成无火真值。活动火点产品与 VIIRS 观测相关，不能独立验证同源产品。另需明确的无火干扰资料、独立现场真值和葵花卫星实测。
+- `ts-pixel-summary.json` 记录 112 幅有 AF 及有效热观测，涉及 89 个日期和 18,265 个标记像素。同日重叠图幅合并得 100 组，这只用于检查重复取景。111 对同时有上述标记与两幅热数据，按完整时间窗与空间范围重叠归入 56 组，全部 159 对归入 82 组。ID 表示研究区，不能将画面内所有热源都归于该火场。未建立与 FIgLib 或官方处警事件的直接关联，不据此宣称完成 100 起独立现场火情验收。
