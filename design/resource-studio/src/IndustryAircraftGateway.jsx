@@ -61,6 +61,12 @@ export default function IndustryAircraftGateway({base,requestJSON,locked,onBusy}
         <option value="">请选择</option>
         {saved.options.map(o=><option key={o.id} value={o.id}>{o.name}</option>)}
       </select></label>}
+    {saved.route&&<div>
+      <b>{saved.route.home}</b> · {saved.route.stops} 个航点 · {saved.route.legs} 条核准航段
+      <div><small>授权至 {displayTime(saved.route.valid_until)}</small></div>
+      {saved.route.reason?<p className="ia-warn">{saved.route.reason}</p>:
+        <small>飞行条件更新于 {displayTime(saved.route.measured_at)}</small>}
+    </div>}
     {confirm&&<p className="ia-warn">{saved.enabled?'停用后不再接收新指令。在途任务请到设备端确认安全结束。':
       '允许第 '+saved.version+' 版应用的调度签收人通过'+selected.name+'申请航线、起飞、返航和结束任务？'}</p>}
     <div className="ia-actions">

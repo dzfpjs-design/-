@@ -175,6 +175,7 @@ AircraftAction = Literal['plan', 'start', 'return', 'finish']
 
 
 class AircraftCommand(Contract):
+    route_token: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     request_id: UUID
     version: int = Field(strict=True, ge=1, le=2147483647)
     step_id: str = Field(min_length=1, max_length=256, pattern=r'^[^\x00]*$')
@@ -208,6 +209,8 @@ class AircraftReading(Contract):
     plan: AircraftPlan | None
     actions: list[AircraftAction] = Field(max_length=4)
     observation: str | None = Field(default=None, max_length=2000)
+    route: dict | None = None
+    route_token: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 
 class AircraftProvider(Protocol):
@@ -467,8 +470,9 @@ def _authorized_aircraft(db, p, app, row):
 def _aircraft_view(state, version):
     if state is None:
         return dict(available=False, actions=[])
-    return dict(available=True, version=version,
-                **state.model_dump(mode='json', exclude={'source', 'device_id', 'scope', 'last_request_id'}))
+    excluded = {'source', 'device_id', 'scope', 'last_request_id'}
+    excluded.update(k for k in ('route', 'route_token') if getattr(state, k) is None)
+    return dict(available=True, version=version, **state.model_dump(mode='json', exclude=excluded))
 
 
 @router.get('/{app_id}/tasks/{task_id}/aircraft')
@@ -491,7 +495,7 @@ def aircraft_status(app_id: str, task_id: str, p: P, db: DB, response: Response)
 
 
 def _intent_signature(row, body):
-    return digest({'aircraft_task': row.id, 'body': body.model_dump(mode='json')})
+    return digest({'aircraft_task': row.id, 'body': body.model_dump(mode='json', exclude_none=True)})
 
 
 @router.post('/{app_id}/tasks/{task_id}/aircraft/check-request')
@@ -556,6 +560,8 @@ def aircraft_intent(app_id: str, task_id: str, body: AircraftCommand, p: P, db: 
         raise HTTPException(503, _UNAVAILABLE)
     if body.action not in state.actions:
         raise HTTPException(409, '设备状态已变化，请刷新后选择可用操作。')
+    if body.action in ('plan', 'start') and state.route_token != body.route_token:
+        raise HTTPException(409, '航线或飞行条件已变化，请更新状态后重新确认。')
     try:
         provider.record_intent(db, scope, body.action, request_id)
         db.flush()

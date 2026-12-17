@@ -235,6 +235,8 @@ def cycle(workspace_id, *, daily=False):
         reconcile_daily(workspace_id)
     if processed or daily:
         deliver_pending(workspace_id)
+    from .industry_video_worker import kick
+    kick(workspace_id)
     return bool(count or processed)
 
 

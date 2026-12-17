@@ -1,0 +1,13 @@
+.iv-watch {display:grid;gap:12px}
+.iv-watch h3,.iv-camera p {margin:0}
+.iv-camera {border:1px solid #dce6ed;border-radius:12px;padding:16px;display:grid;gap:12px;overflow-wrap:anywhere}
+.iv-camera b {color:#925111;font-size:.88rem}
+.iv-camera .iv-ok {color:#17795d}
+.iv-camera label {display:grid;gap:6px}
+.iv-camera select {width:100%;max-width:100%}
+.iv-meta {display:flex;flex-wrap:wrap;gap:6px 18px;font-size:.88rem;color:#50677d}
+.iv-result {display:flex;flex-wrap:wrap;align-items:center;background:#f3f7fa;border-radius:8px;gap:14px;padding:12px}
+.iv-result>div:last-child {flex:1 1 220px;display:grid;gap:5px;line-height:1.5}
+.iv-result small {display:block;color:#516782}
+.iv-result .iv-alarm {color:#b53225}
+.iv-view {color:#19694e;font-size:.9rem}

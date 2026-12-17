@@ -7,6 +7,7 @@ import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import IndustryPermits from './IndustryPermits';
 import {ObjectChoice, ObjectPanel} from './IndustryObject';
 import References from './IndustryReferences';
+import IndustryRisk from './IndustryRisk';
 import AgentManagement from './IndustryMonitoring';
 import './industry-desk.css';
 import IndustryScene from './IndustryScene.jsx';
@@ -118,6 +119,7 @@ function CameraFrames({incident,base,requestFile}){
     <div><b>{current.triggered?'报警画面':'摄像头画面'}</b>
       <small>{stamp(current.observed_at)}</small>
       <span>{current.summary}</span>
+      {current.assessment&&<small>{current.assessment}</small>}
       {current.basis&&<small>{current.basis}</small>}
       {frames.length>1&&<div className="ia-actions">
         <button type="button" aria-label="上一张观测画面" disabled={!index} onClick={()=>select(frames[index-1].frame)}>‹</button>
@@ -431,7 +433,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
       <div>
         {finished&&<><CameraFrames {...{incident,base,requestFile}}/><IncidentEvidence {...{incident,locked}}/></>}
         <Coordination task={{...task,coordination:deciding?{...incident.coordination,advice:null}:incident.coordination}} {...{locked,dirty,patch,draft,base,requestJSON,hold}}
-        run={action=>send({version:task.version,step_id:step.id,action},key,null,true)}/>
+        run={(action,routeToken)=>send({version:task.version,step_id:step.id,action,...(routeToken?{route_token:routeToken}:{})},key,null,true)}/>
         {app.execution==='agents'&&['patrol','harvest'].includes(biz.sheet?.code)&&
           <IndustryPermits {...{task,base,requestJSON,locked,open}} basis={draft.answers?.basis}
             revision={draft.comparison_revision}
@@ -645,6 +647,8 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
           <IncidentBell key={scope} {...{path,requestJSON,locked,deny}} quiet={!!(task||creating)} currentId={task?.id}
             version={task?.version} open={id=>leave(()=>read(id))}/>}
         {app?.execution==='agents'&&!creating&&<>
+          {app.businesses.some(b=>b.sheet?.code==='risk')&&
+            <button disabled={locked} onClick={()=>setPanel('risk')}>火险巡护</button>}
           <button disabled={locked} onClick={()=>setPanel('map')}>态势地图</button>
           <button disabled={locked} onClick={()=>setPanel('chat')}>业务助手</button>
         </>}
@@ -670,7 +674,9 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <button disabled={locked} onClick={()=>setAskLeave(null)}>继续填写</button>
       <button disabled={locked} onClick={()=>{const go=askLeave;releaseGuard();setDirty(false);setAskLeave(null);go();}}>暂存在本页并离开</button></div>}
 
-    {app&&panel&&(panel==='improve'?
+    {app&&panel&&(panel==='risk'?
+      <IndustryRisk {...{app,path,requestJSON}} onClose={()=>setPanel('')} open={id=>{setPanel('');leave(()=>read(id));}}/>:
+      panel==='improve'?
       <IndustryImprovement {...{path,requestJSON}} onClose={()=>setPanel('')} open={id=>leave(()=>read(id))}/>:
       <IndustryScene {...{task,path,requestJSON,requestFile}} mode={panel} onClose={()=>setPanel('')}
         open={id=>{if(task?.id!==id)leave(()=>read(id));}}/>)}
@@ -682,7 +688,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
           <DispatchInbox base={path} {...{requestJSON,locked}} open={id=>leave(()=>read(id))}/>}
         <CaseList {...{app,account,...filter,...list}} loading={locked}
         management={account.role==='admin'&&app.execution==='agents'&&
-          <AgentManagement base={path} {...{requestJSON,locked}} onSaved={()=>read()}
+          <AgentManagement Photo={Photo} requestFile={requestFile} smoke={app.businesses.some(b=>b.sheet?.code==='smoke')} base={path} {...{requestJSON,locked}} onSaved={()=>read()}
             onApps={()=>leave(onApps)} onResources={onResources&&(()=>leave(onResources))} open={id=>read(id)}/>}
         change={next=>read('',{...filter,offset:0,...next})} open={id=>read(id)}/></Directory>)}
   </main>;

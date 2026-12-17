@@ -205,6 +205,10 @@ from .industry_versions import router as industry_versions_router
 app.include_router(industry_versions_router)
 from .industry_observation import router as industry_observation_router
 app.include_router(industry_observation_router)
+from .industry_video import router as industry_video_router
+from .industry_risk import router as industry_risk_router
+app.include_router(industry_video_router)
+app.include_router(industry_risk_router)
 from .industry_permits import router as industry_permits_router
 from .industry_dispatch import router as industry_dispatch_router
 from .industry_objects import router as industry_objects_router

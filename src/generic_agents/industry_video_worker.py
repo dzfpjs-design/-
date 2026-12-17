@@ -1,0 +1,235 @@
+"""Short camera leases. A stalled RTSP connection never blocks the alarm worker."""
+from datetime import datetime, timedelta
+import hashlib
+import logging
+import threading
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .contracts import digest
+from .db import engine
+from .industry_automation import IndustryAlarm, IndustryAutomation
+from .industry_camera import coverage, task_point
+from .industry_camera_reports import CameraReport, receive, _ACTION
+from .industry_observation import IndustryObservationGrant
+from .industry_preview import _ACTIVE
+from .industry_task_models import IndustryTask
+from .industry_video import SECONDS, IndustryVideoWatch as Watch, _bound, eligible, models, permission
+from .industry_video_inference import capture, infer
+from .industry_worker import _Authority, _authorized
+from .models import (Audit, Capability, DomainInstance, MediaChannel, MediaGateway,
+                     Observation, now, uid)
+from .services import audit, scoped
+from .video_read_boundary import guard, reserve, ReadBudgetWait
+
+logger = logging.getLogger(__name__)
+_lock, _running = threading.Lock(), set()
+
+
+def _supplement(db, p, grant, data):
+    """Use the original signal, not subsequent readings from assisting cameras."""
+    view = grant.data.get('camera_view')
+    if not view:
+        return None
+    tasks = db.scalars(select(IndustryTask).where(
+        IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == grant.app_id,
+        IndustryTask.release_id == grant.release_id, IndustryTask.urgent.is_(True),
+        IndustryTask.subject == grant.data['subject'], IndustryTask.status.in_(['pending', 'in_progress']))
+        .order_by(IndustryTask.created_at.desc()).limit(50))
+    for task in tasks:
+        point = task_point(db, p, task)
+        state, reason = coverage(view, point)
+        if state != 'inside':
+            continue
+        key = digest([task.id, point['revision']])
+        if key in data.get('covered', []):
+            continue
+        origin = db.scalar(select(Observation).join(IndustryAlarm, IndustryAlarm.signal_id == Observation.id)
+            .where(IndustryAlarm.task_id == task.id, IndustryAlarm.workspace_id == p.workspace_id,
+                IndustryAlarm.release_id == grant.release_id, Observation.workspace_id == p.workspace_id)
+            .order_by(IndustryAlarm.created_at, IndustryAlarm.id).limit(1))
+        if not origin or origin.entity_id != grant.entity_id or origin.source_id == grant.source_id:
+            continue
+        other, own = (scoped(db, Capability, k, p) for k in (origin.source_id, grant.source_id))
+        if (other.namespace, other.name) == (own.namespace, own.name):
+            continue
+        provenance = db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id,
+            action='industry.video.frame', object_id=origin.id))
+        if provenance and provenance.data.get('endpoint') == data['endpoint']:
+            continue
+        return dict(key=key, reason=reason, task_id=task.id)
+    return None
+
+
+def _authorized_read(db, p, identity, lease, receipt=None):
+    row = scoped(db, Watch, identity, p)
+    grant = scoped(db, IndustryObservationGrant, row.grant_id, p)
+    instance = scoped(db, DomainInstance, grant.app_id, p, True)
+    opt = db.scalar(select(IndustryAutomation).filter_by(workspace_id=p.workspace_id,
+        app_id=grant.app_id, release_id=grant.release_id).with_for_update())
+    db.refresh(grant, with_for_update=True)
+    db.refresh(row, with_for_update=True)
+    if (not opt or instance.status != _ACTIVE or instance.active_release_id != grant.release_id
+            or not row.enabled or row.data.get('lease') != lease or row.actor_id != p.user_id
+            or row.due <= now() or not _bound(row, grant, opt, models())):
+        raise HTTPException(409)
+    app = _authorized(db, p, instance, opt)
+    if not eligible(db, p, app, grant):
+        raise HTTPException(409)
+    channel = scoped(db, MediaChannel, row.channel_id, p, True)
+    gateway = scoped(db, MediaGateway, channel.gateway_id, p, True)
+    proof = permission(db, p, app, grant, channel, gateway)
+    if digest(proof) != row.data['proof']:
+        raise HTTPException(409)
+    if receipt and guard(db, p, receipt).data['receipt']['authority'] != proof:
+        raise HTTPException(409)
+    return row, grant, app, channel, gateway
+
+
+def _claim(workspace):
+    with Session(engine()) as db, db.begin():
+        rows = db.scalars(select(Watch).where(Watch.workspace_id == workspace, Watch.enabled.is_(True))
+            .order_by(Watch.due, Watch.id))
+        for candidate in rows:
+            p = _Authority(workspace, candidate.actor_id)
+            grant = scoped(db, IndustryObservationGrant, candidate.grant_id, p)
+            if candidate.due > now() and (candidate.data.get('lease') or candidate.data.get('issue')
+                    or not _supplement(db, p, grant, candidate.data)):
+                continue
+            row = db.scalar(select(Watch).filter_by(id=candidate.id, enabled=True)
+                .with_for_update(skip_locked=True).execution_options(populate_existing=True))
+            if not row:
+                continue
+            extra = _supplement(db, p, grant, row.data)
+            if row.due > now() and (row.data.get('lease') or row.data.get('issue') or not extra):
+                continue
+            token = uid()
+            row.data = {**row.data, 'lease': token}
+            row.due = now() + timedelta(seconds=60)
+            return p, row.id, token, extra
+
+
+def _post(db, p, row, grant, app, batch, results, extra):
+    from .evidence import save_evidence
+    if extra and extra != _supplement(db, p, grant, row.data):
+        raise HTTPException(409)
+    index = max(range(len(batch)), key=lambda i: (
+        results[i]['alarm'], results[i]['follow_up'], results[i]['smoke_probability'], i))
+    stamp, image = batch[index]
+    result = results[index]
+    sha = hashlib.sha256(image).hexdigest()
+    data = {**row.data, 'lease': None, 'issue': None, 'attempts': 0, 'requested': False}
+    alarm = result['smoke_probability'] >= grant.data['threshold']
+    if alarm != result['alarm']:
+        raise ValueError('threshold mismatch')
+    needs = alarm or result['follow_up'] or result['category'] == 'weak'
+    last = data.get('sent')
+    publish = extra or row.data.get('requested') or (needs and (
+        not last or (alarm and not last['alarm']) or
+        (stamp-datetime.fromisoformat(last['at'])).total_seconds() >= min(180, grant.data['max_age_seconds']*.8)))
+    item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
+        score=result['smoke_probability'], category=result['category'],
+        degraded=any(entry['secondary_score'] is None for entry in results))
+    if publish:
+        duplicate = db.scalar(select(Audit.id).where(Audit.workspace_id == p.workspace_id,
+            Audit.action == _ACTION, Audit.created_at >= now()-timedelta(days=1),
+            Audit.data['sha'].as_string() == sha).limit(1))
+        if duplicate:
+            item['duplicate'] = True
+        else:
+            photo = save_evidence(db, p, image, 'image/jpeg')
+            body = CameraReport(source_id=grant.source_id, entity_id=grant.entity_id,
+                extractor_id=grant.extractor_id, release_id=grant.release_id, observed_at=stamp,
+                startup_mode='automatic', request_id=uid(), smoke_probability=item['score'],
+                evidence_id=photo.id, sha256=sha)
+            signal = receive(db, p, grant.app_id, body, worker_app=app)['id']
+            audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+                category=result['category'], models=data['models'], receipt=data['receipt'],
+                secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
+            item['signal'] = signal
+            data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
+        if extra:
+            data['covered'] = (data.get('covered', []) + [extra['key']])[-64:]
+            data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
+                                      duplicate=bool(duplicate))
+    quality = next((r.get('observation_reason') for r in reversed(results) if r.get('needs_observation')), None)
+    if quality:
+        item['quality'] = quality
+        needs = True
+    data['latest'] = item
+    row.data = data
+    row.due = now()+timedelta(seconds=10 if needs else 30)
+
+def _blocked(p, identity, lease, stage, exc):
+    with Session(engine()) as db, db.begin():
+        row = scoped(db, Watch, identity, p, True)
+        if not row.enabled or row.data.get('lease') != lease:
+            return
+        attempts = min(row.data.get('attempts', 0)+1, 6)
+        row.due = now()+timedelta(seconds=min(300, 5*2**attempts))
+        if isinstance(exc, ReadBudgetWait):
+            issue = '等待读取间隔或可用次数'
+            row.due = exc.retry_at
+        else:
+            issue = {'permissions':'请核对值守权限、监测来源及设备限制', 'capture':'未取到稳定画面，请检查通道',
+                     'detect':'识别服务暂不可用', 'save':'未能保存本次结果，请检查监测设置'}[stage]
+        row.data = {**row.data, 'lease': None, 'requested': False, 'issue': issue, 'attempts': attempts}
+        audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__))
+    logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
+
+
+def watch_once(workspace):
+    claim = _claim(workspace)
+    if not claim:
+        return False
+    p, identity, lease, extra = claim
+    stage = 'permissions'
+    try:
+        with Session(engine(), expire_on_commit=False) as db, db.begin():
+            row, grant, app, channel, gateway = _authorized_read(db, p, identity, lease)
+            reservation = reserve(db, p, channel, gateway, 'automatic', SECONDS, 'watch:'+lease)
+            receipt = reservation.id
+            row.data = {**row.data, 'receipt': receipt}
+            context = dict(scope_id=workspace, source_id=channel.id, view_id=row.data['proof'],
+                           threshold=grant.data['threshold'])
+            pins = row.data['models']
+
+        def validate():
+            with Session(engine()) as db, db.begin():
+                _authorized_read(db, p, identity, lease, receipt)
+
+        stage = 'capture'
+        validate()
+        batch = capture(gateway, channel, validate, SECONDS)
+        stage = 'detect'
+        validate()
+        results = infer(batch, context, pins)
+        stage = 'save'
+        with Session(engine()) as db, db.begin():
+            row, grant, app, _, _ = _authorized_read(db, p, identity, lease, receipt)
+            _post(db, p, row, grant, app, batch, results, extra)
+    except Exception as exc:
+        _blocked(p, identity, lease, stage, exc)
+    return True
+
+
+def kick(workspace):
+    def run():
+        try:
+            watch_once(workspace)
+        except Exception as exc:
+            logger.error('Video scheduler: %s', type(exc).__name__)
+        finally:
+            with _lock:
+                _running.discard(workspace)
+
+    with _lock:
+        if workspace in _running:
+            return
+        with Session(engine()) as db:
+            if not db.scalar(select(Watch.id).filter_by(workspace_id=workspace, enabled=True).limit(1)):
+                return
+        _running.add(workspace)
+        threading.Thread(target=run, daemon=True, name='camera-watch').start()

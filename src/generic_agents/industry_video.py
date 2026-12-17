@@ -1,0 +1,202 @@
+"""Explicit, revocable application authorizations for local fixed-camera sampling."""
+from datetime import datetime, timedelta
+from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Response
+from pydantic import Field
+from sqlalchemy import Boolean, DateTime, ForeignKey, select
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .contracts import Contract, digest
+from .industry_automation import settings_for
+from .industry_observation import IndustryObservationGrant, _grants, _recipients, _valid
+from .industry_preview import load_app
+from .industry_video_inference import runtime, _PINS
+from .models import (Base, Capability, MediaChannel, MediaGateway, Payload, Row, Scoped, now)
+from .services import audit, published, require, scoped
+from .setup_api import DB, P
+from .video_read_boundary import authority
+
+router = APIRouter(prefix='/api/industry-apps/{app_id}/video-watch')
+SECONDS = 12
+
+
+class IndustryVideoWatch(Row, Scoped, Payload, Base):
+    __tablename__ = 'industry_video_watches'
+    grant_id: Mapped[str] = mapped_column(ForeignKey('industry_observation_grants.id'), unique=True)
+    actor_id: Mapped[str] = mapped_column(ForeignKey('users.id'))
+    channel_id: Mapped[str] = mapped_column(ForeignKey('media_channels.id'))
+    due: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean)
+
+
+class Command(Contract):
+    grant_id: UUID
+    grant_version: int = Field(strict=True, gt=0)
+    version: int = Field(strict=True, ge=0)
+    channel_id: UUID | None = None
+    action: Literal['start', 'stop', 'check']
+
+def models():
+    try:
+        config = runtime()[2]
+        return [config[k] for k in _PINS]
+    except (ValueError, OSError):
+        return []
+
+
+def eligible(db, p, app, grant):
+    if (not grant or not grant.bound or grant.data['source'] != 'camera'
+            or grant.data['metric'] != 'smoke_probability' or not _valid(db, p, grant)):
+        return False
+    targets = _recipients(app, grant.data)
+    if not any(b['key'] in targets and (b.get('sheet') or {}).get('code') == 'smoke'
+               and b['key'] in app.get('coordination', {}) for b in app['businesses']):
+        return False
+    source = published(db, p, grant.source_id, 'source').data
+    extractor = published(db, p, grant.extractor_id).data['execution']
+    return (source['execution']['adapter'] == 'upload' and source['specification'].get('source_type') == 'camera'
+            and extractor['adapter'] == 'builtin' and extractor.get('handler') == 'numeric_rules')
+
+
+def permission(db, p, app, grant, channel, gateway):
+    if channel.status not in ('confirmed', 'validated'):
+        raise HTTPException(409, '通道尚未确认。')
+    proof = authority(db, p, channel, gateway, 'automatic')
+    if proof['scope'] == 'published_instance':
+        names = {b['name'] for b in app['businesses'] if b['key'] in _recipients(app, grant.data)}
+        if (proof['entity_id'] != grant.entity_id or proof['business_name'] not in names
+                or (proof['max_read_seconds'] is not None and proof['max_read_seconds'] < SECONDS)):
+            raise HTTPException(409, '所选通道的监测对象、业务或读取时长与本次值守不符。')
+    return proof
+
+
+def _row(db, p, grant, lock=False):
+    statement = select(IndustryVideoWatch).filter_by(workspace_id=p.workspace_id, grant_id=grant.id)
+    return db.scalar(statement.with_for_update() if lock else statement)
+
+
+def _bound(row, grant, opt, pins):
+    return (row and opt.enabled and pins and row.data.get('grant') == grant.version
+            and row.data.get('automation') == opt.revision and row.data.get('models') == pins)
+
+
+@router.get('')
+def overview(app_id: str, p: P, db: DB, response: Response):
+    require(p, 'admin')
+    response.headers['Cache-Control'] = 'no-store'
+    app = load_app(db, p, app_id)
+    opt = settings_for(db, app, p.workspace_id)
+    pins = models()
+    devices = list(db.execute(select(MediaChannel, MediaGateway).join(
+        MediaGateway, MediaGateway.id == MediaChannel.gateway_id).where(
+        MediaChannel.workspace_id == p.workspace_id, MediaGateway.workspace_id == p.workspace_id,
+        MediaChannel.status.in_(('confirmed', 'validated')), MediaGateway.status == 'ready')
+        .order_by(MediaChannel.created_at)))
+    rows = []
+    for grant in db.scalars(_grants(p, app).order_by(IndustryObservationGrant.created_at)):
+        row = _row(db, p, grant)
+        ok = eligible(db, p, app, grant)
+        if not ok and not (row and row.enabled):
+            continue
+        choices, approved = [], False
+        for channel, gateway in devices if ok else []:
+            try:
+                proof = permission(db, p, app, grant, channel, gateway)
+            except HTTPException:
+                continue
+            choices.append(dict(id=channel.id, name=channel.data['name'], gateway=gateway.data['name']))
+            if row and row.channel_id == channel.id and row.data['proof'] == digest(proof):
+                approved = True
+        active = bool(row and row.enabled)
+        current = bool(active and approved and _bound(row, grant, opt, pins))
+        data = row.data if current else {}
+        rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
+            subject=grant.data['subject'], name=scoped(db, Capability, grant.source_id, p).data['description'][:120],
+            channels=choices, channel_id=row.channel_id if row else None, active=active, current=current,
+            threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
+            latest=data.get('latest'), frame=data.get('sent'), supplement=data.get('supplement'), issue=data.get('issue'),
+            due=row.due if current else None, overdue=bool(current and now()-row.due>timedelta(seconds=60)),
+            reading=bool(current and data.get('lease') and row.due>now())))
+    return dict(rows=rows, ready=bool(pins), enabled=opt.enabled)
+
+
+@router.put('')
+def change(app_id: str, body: Command, p: P, db: DB):
+    from .media_monitor import node_lock
+    require(p, 'admin')
+    app = load_app(db, p, app_id, for_write=body.action != 'stop')
+    if body.action == 'stop':
+        from .setup_content_review import _lock_actor
+        _lock_actor(db, p)
+    grant = db.scalar(_grants(p, app).filter_by(id=str(body.grant_id)).with_for_update())
+    if not grant or grant.version != body.grant_version:
+        raise HTTPException(409, '监测来源已变化，请刷新。')
+    row = _row(db, p, grant, lock=True)
+    if (row.version if row else 0) != body.version:
+        raise HTTPException(409, '值守安排已变化，请刷新。')
+    if body.action == 'start':
+        opt = settings_for(db, app, p.workspace_id)
+        pins = models()
+        if not opt.enabled or not pins or not eligible(db, p, app, grant) or (row and row.enabled):
+            raise HTTPException(409, '请核对办理设置、监测来源和识别服务。')
+        node_lock(db)
+        device = scoped(db, MediaChannel, str(body.channel_id), p, True)
+        gateway = scoped(db, MediaGateway, device.gateway_id, p, True)
+        proof = permission(db, p, app, grant, device, gateway)
+        used = db.scalar(select(IndustryVideoWatch.id).join(IndustryObservationGrant)
+            .where(IndustryVideoWatch.workspace_id == p.workspace_id, IndustryVideoWatch.enabled.is_(True),
+                   IndustryObservationGrant.release_id == app['release_id'],
+                   IndustryVideoWatch.data['endpoint'].as_string() == proof['source_key']))
+        if used:
+            raise HTTPException(409, '此视频通道已在值守，请勿重复绑定。')
+        if not row:
+            row = IndustryVideoWatch(workspace_id=p.workspace_id, grant_id=grant.id, version=0)
+            db.add(row)
+        row.actor_id, row.channel_id, row.enabled = p.user_id, device.id, True
+        row.data = dict(grant=grant.version, automation=opt.revision, proof=digest(proof),
+                        endpoint=proof['source_key'], models=pins)
+    elif not row or not row.enabled:
+        raise HTTPException(409, '当前没有值守任务。')
+    elif body.action == 'stop':
+        row.enabled = False
+        row.data = {**row.data, 'lease': None}
+    else:
+        if row.data.get('lease') and row.due > now():
+            raise HTTPException(409, '正在读取画面，请稍候。')
+        if row.data.get('requested') or (row.data.get('checked') and
+                now()-datetime.fromisoformat(row.data['checked']) < timedelta(seconds=10)):
+            raise HTTPException(409, '已安排复查，请稍候。')
+        row.data = {**row.data, 'requested': True, 'lease': None, 'checked': now().isoformat()}
+    row.version += 1
+    row.due = now()
+    db.flush()
+    audit(db, p, 'industry.video.'+body.action, row.id, dict(channel=row.channel_id, grant=grant.id,
+                                                            revision=row.version))
+    db.commit()
+    return {'ok': True}
+
+@router.get('/{grant_id}/frame/{signal_id}')
+def preview(app_id: str, grant_id: str, signal_id: str, p: P, db: DB):
+    from .models import Audit, Observation
+    from .industry_camera_reports import _ACTION, _photo
+    require(p, 'admin')
+    app = load_app(db, p, app_id)
+    grant = db.scalar(_grants(p, app).filter_by(id=grant_id))
+    if eligible(db, p, app, grant):
+        row = _row(db, p, grant)
+        opt = settings_for(db, app, p.workspace_id)
+        if (_bound(row, grant, opt, models()) and row.enabled
+                and row.data.get('sent', {}).get('signal') == signal_id):
+            channel = scoped(db, MediaChannel, row.channel_id, p)
+            proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
+            obs = scoped(db, Observation, signal_id, p)
+            rec = db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id, action=_ACTION, object_id=signal_id))
+            if (digest(proof) == row.data['proof'] and rec and rec.data['app'] == app_id
+                    and rec.data['release'] == grant.release_id and obs.source_id == grant.source_id
+                    and rec.data['input_hash'] == obs.data['input_hash']):
+                photo, raw = _photo(db, p, rec.data['image'], rec.data['sha'])
+                return Response(raw, media_type=photo.media_type, headers={
+                    'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+    raise HTTPException(404, '画面已更新或读取权限已变化。')

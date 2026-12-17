@@ -1,0 +1,94 @@
+import React,{useState,useEffect,useRef} from 'react';
+import './industry-video.css';
+
+const time=s=>new Date(s).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
+const pct=n=>Math.round(n*1000)/10+'%';
+
+function Camera({row,save,busy,ready,url,Photo,requestFile}){
+  const [chosen,select]=useState(''),[asking,ask]=useState(false);
+  const selected=row.channels.find(c=>c.id===(chosen||row.channel_id));
+  const {active,current,latest,frame,supplement}=row;
+  const status=!active?'未开启':!current?'待核对':row.overdue?'值守中断':
+    row.issue?'等候重试':row.reading?'正在分析':!latest?'等待画面':'值守中';
+  const act=async action=>{
+    if(await save({grant_id:row.grant_id,grant_version:row.grant_version,version:row.version,
+      action,...(action==='start'?{channel_id:selected.id}:{})}))ask(false);
+  };
+  return <article className="iv-camera">
+    <div className="ia-bar"><strong>{row.subject} · {row.name}</strong>
+      <b className={current&&!row.issue&&!row.overdue?'iv-ok':''}>{status}</b></div>
+    <div className="iv-meta">{active&&selected&&<span>{selected.name}</span>}
+      <span>烟雾告警线 {pct(row.threshold)}</span><span>{row.has_view?'已登记视野':'未登记视野，无法按位置补查'}</span></div>
+    {!active&&(row.channels.length?<label>视频通道
+      <select disabled={busy||asking} value={selected?.id||''} onChange={e=>select(e.target.value)}>
+        <option value="">选择对应机位</option>
+        {row.channels.map(c=><option key={c.id} value={c.id}>{c.gateway} · {c.name}</option>)}
+      </select></label>:<p>请先在视频网关授权可用通道。</p>)}
+    {active&&!current&&<p className="ia-warn">授权或办理设置已变化，请停止后重新核对。</p>}
+    {current&&row.overdue&&<p role="alert">未收到新的值守结果，请检查采集服务。</p>}
+    {row.issue&&<p className="ia-warn">{row.issue} · {time(row.due)} 后重试</p>}
+    {latest&&<div className="iv-result">
+      {frame&&Photo&&<div><Photo url={url+'/'+row.grant_id+'/frame/'+frame.signal}
+        requestFile={requestFile} label="值守画面"/><small>留图 {time(frame.at)}</small></div>}
+      <div><strong className={latest.alarm?'iv-alarm':''}>{latest.alarm?'疑似烟雾':'未达告警线'} · {pct(latest.score)}</strong>
+        <small>{time(latest.at)} · {latest.count} 帧</small>
+        <p>{latest.reason}</p>
+        {latest.duplicate&&<small>画面重复，已保留原记录</small>}
+        {latest.quality?<small>{latest.quality}</small>:latest.degraded&&<small>辅助识别暂不可用</small>}
+      </div></div>}
+    {supplement&&<p className="iv-view">{time(supplement.at)} · {supplement.duplicate?'补查画面重复':'已补查'}　{supplement.basis}</p>}
+    {asking&&<p>{active?'停止后将不再自动读取该通道。':
+      '确认机位与监测对象一致。开启后定时抽帧，发现疑点或收到核查任务时自动补查。'}</p>}
+    <div className="ia-actions">
+      {asking?<><button disabled={busy} onClick={()=>ask(false)}>取消</button>
+        <button className="ia-primary" disabled={busy||(!active&&(!selected||!ready))} onClick={()=>act(active?'stop':'start')}>
+          {active?'确认停止':'确认开启'}</button></>:active?
+        <><button disabled={busy} onClick={()=>ask(true)}>停止值守</button>
+          {current&&<button disabled={busy||row.reading} onClick={()=>act('check')}>立即复查</button>}</>:
+        <button disabled={busy||!selected||!ready} className="ia-primary" onClick={()=>ask(true)}>开启值守</button>}
+    </div>
+  </article>;
+}
+
+export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,setBusy,sources,settings}){
+  const [info,set]=useState(null),[error,warn]=useState(''),[retry,refresh]=useState(0),[note,say]=useState('');
+  const generation=useRef(0),url=base+'/video-watch';
+  useEffect(()=>{
+    const n=++generation.current;
+    let timer;
+    const read=async()=>{
+      try{
+        const result=await requestJSON(url,{cache:'no-store'});
+        if(n===generation.current){
+          set(result);warn('');
+          if(result.rows.some(r=>r.active))timer=setTimeout(read,5000);
+        }
+      }catch{if(n===generation.current)warn('读取失败，请刷新后重试。');}
+    };
+    read();
+    return ()=>{generation.current++;clearTimeout(timer);};
+  },[url,requestJSON,retry]);
+  async function save(body){
+    generation.current++;setBusy(true);warn('');say('');
+    try{
+      await requestJSON(url,{method:'PUT',body:JSON.stringify(body)});
+      say(({check:'已安排复查',start:'已开启值守',stop:'已停止值守'})[body.action]);
+      refresh(v=>v+1);return true;
+    }catch(e){warn(e?.message||'保存失败，请刷新后重试。');return false;}
+    finally{setBusy(false);}
+  }
+  return <section className="iv-watch">
+    <div className="ia-bar"><h3>烟雾监测</h3><button disabled={busy} onClick={()=>{say('');refresh(v=>v+1);}}>刷新状态</button></div>
+    {error&&<p role="alert">{error}</p>}
+    {note&&<small role="status">{note}</small>}
+    {!info&&!error&&<p role="status">正在读取机位…</p>}
+    {info&&(!info.rows.length?<div className="ia-empty">
+      <p>请添加摄像头来源，选择烟雾概率和对应的监测对象。</p>
+      <button disabled={busy} onClick={sources}>设置监测来源</button></div>:<>
+      {!info.enabled&&<button disabled={busy} onClick={settings}>去开启智能体办理</button>}
+      {!info.ready&&<p className="ia-warn">本地烟雾识别服务未就绪</p>}
+      {info.rows.map(row=><Camera key={row.grant_id+':'+row.version} ready={info.ready&&info.enabled}
+        {...{row,busy,save,url,Photo,requestFile}}/>)}
+    </>)}
+  </section>;
+}

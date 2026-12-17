@@ -181,7 +181,8 @@ def attach_evidence(db, p, app, row, result):
     items = []
     for value in readings:
         key = value['observation_id']
-        items.append(dict(**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis')}
+        items.append(dict(**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
+                               **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
                              if key in frames else {}), source=_KINDS[value['source']], summary=value['summary'].split('：', 1)[-1],
                           observed_at=value['observed_at'], verdict=value['verdict'],
                           mode='人工启动' if value['startup_mode'] == 'manual' else '自动采集',

@@ -45,10 +45,12 @@ def _photo(db, p, identity, sha):
     return photo, content
 
 
-def receive(db, p, app_id, body):
+def receive(db, p, app_id, body, *, worker_app=None):
     from .api import ingest_observation_record
     require(p, 'admin', 'operator')
-    app = load_app(db, p, app_id, for_write=True)
+    app = worker_app or load_app(db, p, app_id, for_write=True)
+    if app['id'] != app_id:
+        raise HTTPException(409, '请核对应用。')
     key = {name:str(getattr(body, name)) for name in ('source_id','entity_id','extractor_id')}
     grant = db.scalar(_grants(p, app).filter_by(**key).with_for_update())
     if (str(body.release_id) != app['release_id'] or not grant or not _valid(db, p, grant)
@@ -98,7 +100,8 @@ def receive(db, p, app_id, body):
     obs = scoped(db, Observation, saved['id'], p)
     audit(db, p, _ACTION, obs.id, dict(app=app_id, release=app['release_id'], signature=signature,
         input_hash=obs.data['input_hash'], image=photo.id, sha=photo.sha256))
-    db.commit()
+    if worker_app is None:
+        db.commit()
     return {'id':obs.id}
 
 
@@ -119,6 +122,11 @@ def references(db, p, row, readings):
         if (value['app']==row.app_id and value['release']==row.release_id and
                 value['input_hash']==ids[receipt.object_id]['input_hash']):
             result[receipt.object_id]=value
+    if result:
+        for finding in db.scalars(select(Audit).filter_by(workspace_id=p.workspace_id,
+                action='industry.video.frame').where(Audit.object_id.in_(result))):
+            key = finding.object_id
+            result[key] = {**result[key], 'assessment': finding.data.get('reason')}
     return result
 
 

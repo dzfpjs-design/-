@@ -57,6 +57,16 @@ function Supplement({advice}){
   </section>;
 }
 
+function FlightPath({route}){
+  if(!route?.outbound)return null;
+  return <section aria-label="往返航线" className="ia-route">
+    <div><b>去程　</b>{route.outbound.join(' → ')}</div>
+    <div><b>返程　</b>{route.inbound.join(' → ')}</div>
+    <div>距现场 {route.offset_m} 米 · 往返 {route.distance_m} 米 · 共 {route.duration_seconds} 秒（含观察 {route.observation_seconds} 秒）</div>
+    {route.reserve_seconds!=null&&<small>扣除预留的 {route.reserve_seconds} 秒后，续航富余 {route.margin_seconds} 秒</small>}
+  </section>;
+}
+
 function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
   const [reading,show]=useState(null),[failed,fail]=useState(false),[attempt,retry]=useState(0);
   useEffect(()=>{
@@ -73,9 +83,10 @@ function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
     return ()=>{active=false;};
   },[base,task.version,attempt,hold]);
   useEffect(()=>{
-    if(!reading?.supplement)return;
+    if(!reading?.supplement&&!reading?.route)return;
     const refresh=()=>{show(null);retry(x=>x+1);};
-    const timer=setTimeout(refresh,1000*Math.min(30,Math.max(1,reading.refresh_seconds||30)));
+    const interval=reading.route&&reading.can_continue_field?10:30;
+    const timer=setTimeout(refresh,1000*Math.min(interval,Math.max(1,reading.refresh_seconds||interval)));
     window.addEventListener('focus',refresh);
     return ()=>{
       clearTimeout(timer);
@@ -88,17 +99,19 @@ function Aircraft({task,base,requestJSON,run,dirty,locked,hold}){
     <Supplement advice={reading.supplement}/>
     <button type="button" disabled={locked} onClick={()=>retry(x=>x+1)}>重新核对</button>
   </div>:<small>{reading.can_continue_field?'飞行回执待核对':'暂无可用无人机'}</small>;
-  const {device_name,message,plan,actions,observation}=reading;
+  const {device_name,message,plan,actions,observation,route,route_token}=reading;
   return <div className="ia-flight">
     <Supplement advice={reading.supplement}/>
     <b>{device_name}</b>
-    <p>{message}</p>
-    {plan&&<small>距现场 {plan.distance_m} 米 · 观察 {plan.observation_seconds} 秒 · 预计往返 {plan.duration_seconds} 秒</small>}
+    {route?.measured_at&&<small>　电量 {route.battery_pct}% · {new Date(route.measured_at).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})} 更新</small>}
+    {route?.alert?<p className="ia-warn" role="alert">{message}</p>:<p>{message}</p>}
+    <FlightPath route={route}/>
+    {plan&&!route&&<small>距现场 {plan.distance_m} 米 · 观察 {plan.observation_seconds} 秒 · 预计往返 {plan.duration_seconds} 秒</small>}
     {observation&&<p>{observation}</p>}
     {dirty&&actions.length>0&&<small>请先保存草稿</small>}
     <fieldset className="ia-actions" disabled={dirty||locked}>
       {actions.filter(action=>Object.hasOwn(operations,action)).map(action=>
-        <button key={action} type="button" onClick={()=>run(action)}>{operations[action]}</button>)}
+        <button key={action} type="button" onClick={()=>run(action,['plan','start'].includes(action)?route_token:undefined)}>{operations[action]}</button>)}
       <button type="button" onClick={()=>retry(x=>x+1)}>更新状态</button>
     </fieldset>
   </div>;

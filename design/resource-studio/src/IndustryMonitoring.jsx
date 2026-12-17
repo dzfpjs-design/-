@@ -1,5 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 
+import IndustryVideo from './IndustryVideo';
 import Operations from './IndustryOperations';
 import IndustryHandover from './IndustryHandover';
 import IndustryAircraftGateway from './IndustryAircraftGateway';
@@ -192,14 +193,14 @@ function Monitoring({data,busy,save,resources}){
   </>;
 }
 
-function Panel({base,requestJSON,onSaved,onClose,open,onApps,onResources}){
+function Panel({base,requestJSON,Photo,requestFile,smoke,onSaved,onClose,open,onApps,onResources}){
   const modal=useRef(null);
   const [tab,setTab]=useState(0),[attempt,refresh]=useState(0);
   const sources=tab===1;
   const [saved,reset]=useState(0);
   const [data,setData]=useState(null),[busy,setBusy]=useState(false);
   const [error,warn]=useState(''),[notice,say]=useState('');
-  const url=tab===4?null:base+['/automation','/observation-grants','/operations','/handovers'][tab];
+  const url=tab>=4?null:base+['/automation','/observation-grants','/operations','/handovers'][tab];
   const load=()=>requestJSON(url,{cache:'no-store'});
   useEffect(()=>{
     const dialog=modal.current;
@@ -240,13 +241,14 @@ function Panel({base,requestJSON,onSaved,onClose,open,onApps,onResources}){
   }
   return <dialog className="ia-control" ref={modal} aria-label="智能体管理" onCancel={e=>{e.preventDefault();if(!busy)onClose();}}>
     <div className="ia-bar"><h2>智能体管理</h2><button disabled={busy} onClick={onClose}>关闭</button></div>
-    <div className="ia-filters" aria-label="管理内容">{['办理设置','监测来源','运行检查','岗位交接','飞行服务'].map((label,i)=>
+    <div className="ia-filters" aria-label="管理内容">{['办理设置','监测来源','运行检查','岗位交接','飞行服务',...(smoke?['视频值守']:[])].map((label,i)=>
       <button key={label} disabled={busy} aria-pressed={tab===i}
         onClick={()=>{if(tab!==i)read(i);}}>{label}</button>)}</div>
     {error&&<div role="alert">{error}<button disabled={busy} onClick={()=>read(tab)}>重新读取</button></div>}
     {busy&&<p role="status">正在保存…</p>}
     {notice&&<p className="ia-notice" role="status">{notice}</p>}
     {url&&!data&&!error&&<p role="status">正在读取…</p>}
+    {tab===5&&<IndustryVideo {...{base,requestJSON,Photo,requestFile,busy,setBusy}} sources={()=>read(1)} settings={()=>read(0)}/>}
     {tab===4&&<IndustryAircraftGateway {...{base,requestJSON}} locked={busy} onBusy={setBusy}/>}
     {tab===3&&data&&<IndustryHandover {...{url,data,busy,requestJSON,setBusy}} refresh={()=>read(3)}
       onVerified={(latest,msg)=>{setData(latest);say(msg);reset(n=>n+1);onSaved();}} key={saved}/>}

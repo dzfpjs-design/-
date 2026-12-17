@@ -19,7 +19,9 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
+from .industry_air_route import Conditions, Corridor, evaluate, unavailable
 from .industry_automation import settings_for
+from .industry_camera import task_point
 from .industry_flight import (AircraftPlan, AircraftReading, _PROVIDERS,
                               _last_aircraft_intent)
 from .industry_incidents import is_smoke
@@ -71,10 +73,11 @@ class Service(Contract):
     device_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')
     name: str = Field(pattern=r'^[\u4e00-\u9fa5A-Za-z0-9 _-]{1,48}$')
     token_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    corridor: Corridor | None = None
 
     @property
     def pin(self):
-        return digest(self.model_dump(mode='json', exclude={'name', 'token_sha256'}))
+        return digest(self.model_dump(mode='json', exclude={'name', 'token_sha256'}, exclude_none=True))
 
 
 class Catalogue(Contract):
@@ -174,7 +177,15 @@ def _view(db, p, app):
         status = 'invalid'
     else:
         status = 'active' if _recent(link) else 'offline'
+    route = None
+    if status in ('active', 'offline') and (network := matches[selected].corridor):
+        current = _conditions(link)
+        route = dict(home=network.home, stops=len(network.stops), legs=len(network.legs),
+                     valid_until=network.valid_until, measured_at=current.measured_at if current else None,
+                     reason='航线授权已过期。' if network.valid_until <= now() else
+                     ('飞行中' if current and current.state == 'airborne' else unavailable(current)))
     return dict(enabled=enabled, revision=link.revision if link else 0, status=status, selected=selected,
+                **({'route': route} if route else {}),
                 label=link.data['name'] if link else None, last_seen=link.last_seen if link else None,
                 pending=pending, version=app['release_number'], release_id=app['release_id'],
                 options=[dict(id=k, name=item.name) for k, item in matches.items()])
@@ -244,6 +255,80 @@ def _valid_plan(order):
     return stamp and timedelta(0) <= now() - datetime.fromisoformat(stamp) < _ROUTE
 
 
+def _conditions(link):
+    if data := link.data.get('conditions'):
+        current = Conditions.model_validate(data)
+        if timedelta(0) <= now() - current.measured_at <= _LIVE:
+            return current
+    return None
+
+
+def _route(db, link, service, task_id):
+    row = db.scalar(select(IndustryTask).filter_by(workspace_id=link.workspace_id, app_id=link.app_id,
+        release_id=link.release_id, id=task_id))
+    return evaluate(service.corridor, _conditions(link), task_point(db, link, row), now())
+
+
+def _return_check(c, request_id):
+    if not c or c.state == 'link_lost':
+        return '飞行连接中断，请联系机组核对位置和返航状态。'
+    if (not c.return_authorized or str(c.request_id) != request_id
+            or c.state not in ('airborne', 'low_battery')):
+        return '返航条件待确认，请联系机组核实。'
+    return ''
+
+
+def _route_state(db, link, service, task_id, order, status, message, actions):
+    """A recommendation is not a flight clearance. Do not infer landing from telemetry."""
+    c = _conditions(link)
+    details = dict(battery_pct=c.battery_pct, measured_at=c.measured_at.isoformat()) if c else {}
+    token = None
+    if order and status in ('queued', 'claimed', 'flying') and order.action in ('start', 'return'):
+        details.update(order.data.get('itinerary', {}))
+    if status in ('ready', 'planned'):
+        route = _route(db, link, service, task_id)
+        reason = route.get('reason')
+        if not reason and order and order.data['route_digest'] != route['route_digest']:
+            reason = '现场位置或可用航段已变化，请结束原航线。'
+        if reason:
+            message = reason + ' 可先安排人员核查。'
+            details['alert'] = True
+            actions = ['finish'] if order and _recent(link) else []
+        elif status == 'ready' or 'start' in actions:
+            details.update(route['view'])
+            message = '可到达观测点，建议无人机与人员同步核查。' if status == 'ready' else message
+            token = digest([task_id, link.data['pin'], route['route_digest'], c.battery_pct,
+                            c.reserve_seconds, c.remaining_seconds])
+    elif status == 'flying':
+        reason = _return_check(c, order.request_id)
+        low = c and c.state == 'low_battery'
+        if low or reason:
+            details['alert'] = True
+            message = ('电量不足。' if low else '') + (reason or '设备已确认可返航，请及时核对。')
+        if reason:
+            actions = []
+    elif status in ('queued', 'claimed') and order.action in ('plan', 'start') and c and unavailable(c):
+        details['alert'] = True
+        message = unavailable(c) + ' 请核实设备回执，勿重复派发。'
+    elif status in ('queued', 'claimed') and (not c or c.state == 'link_lost'):
+        details['alert'] = True
+        message = '飞行状态中断，请联系机组核对回执，勿重复派发。'
+    if not _recent(link):
+        actions = []
+    return dict(route=details, route_token=token, message=message, actions=actions)
+
+
+def _flight_allowed(db, link, service, order):
+    if not service.corridor:
+        return True
+    if order.action == 'return':
+        return not _return_check(_conditions(link), order.data['airborne_request'])
+    if order.action in ('plan', 'start'):
+        route = _route(db, link, service, order.task_id)
+        return not route.get('reason') and order.data['route_digest'] == route['route_digest']
+    return True
+
+
 class SiteProvider:
     """Only persist intents here. The gateway cannot perform network I/O on this path."""
     def __init__(self, app, link, service):
@@ -259,7 +344,8 @@ class SiteProvider:
                       or order.data['pin'] != link.data['pin']):
             return None
         if not order or order.status != 'ended':
-            if not _allowed(db, self.app, link, self.service) or not _recent(link):
+            if (not _allowed(db, self.app, link, self.service)
+                    or (not self.service.corridor and not _recent(link))):
                 return None
         if not order:
             if _open(db, link):
@@ -272,9 +358,12 @@ class SiteProvider:
                 message, actions = '航线已过期，请结束任务并安排现场核查。', ['finish']
             if status == 'queued' and now() - order.updated_at >= _PICKUP:
                 message = '已超过领取时限，请在设备端核对，勿重复派发。'
+        info = dict(message=message, actions=actions)
+        if self.service and self.service.corridor and status != 'ended':
+            info = _route_state(db, link, self.service, scope.task_id, order, status, message, actions)
         return AircraftReading(source='equipment', scope=scope, device_id=link.data['device'],
             device_name=link.data['name'], last_request_id=order.request_id if order else None,
-            status=status, message=message, actions=actions,
+            status=status, **info,
             plan=order.data.get('plan') if order else None,
             observation=_OBSERVATIONS.get(order.data.get('finding')) if order else None)
 
@@ -282,6 +371,8 @@ class SiteProvider:
         state = self.read(db, scope)
         _check(state and action in state.actions)
         revision = settings_for(db, self.app, scope.workspace_id).revision
+        route = (_route(db, self.link, self.service, scope.task_id)
+                 if self.service.corridor and action == 'plan' else None)
         order = db.scalar(_orders(self.link).filter_by(task_id=scope.task_id))
         if not order:
             order = IndustryAircraftOrder(workspace_id=scope.workspace_id, link_id=self.link.id,
@@ -289,6 +380,13 @@ class SiteProvider:
                 data={'pin': self.link.data['pin'], 'receipts': []})
             db.add(order)
         order.data = dict(order.data, automation=revision)
+        if route:
+            itinerary = {k: v for k, v in route['view'].items()
+                         if k not in ('margin_seconds', 'reserve_seconds')}
+            order.data = dict(order.data, route_digest=route['route_digest'],
+                              manifest=route['manifest'], itinerary=itinerary)
+        if self.service.corridor and action == 'return':
+            order.data = dict(order.data, airborne_request=order.request_id)
         order.action, order.request_id, order.status = action, request_id, 'queued'
         order.updated_at = now()
 
@@ -346,6 +444,7 @@ def _can_deliver(db, link, service, order, row):
         _validate_source(db, p, app['source'])
         members = _member_names(db, p, {r['user_id'] for r in app['roles'].values()}, lock=False, worker=True)
         return (_allowed(db, app, link, service)
+                and _flight_allowed(db, link, service, order)
                 and order.data['automation'] == settings_for(db, app, link.workspace_id).revision
                 and all(members[r['user_id']] == r['username'] for r in app['roles'].values())
                 and _current(app, row)[2]['user_id'] == order.actor_id
@@ -381,12 +480,22 @@ def receive(service_id: UUID, request: Request, db: DB):
                 expires = order.updated_at + _PICKUP
                 if order.action == 'start':
                     expires = min(expires, datetime.fromisoformat(order.data['planned_at']) + _ROUTE)
+                if service.corridor and order.action in ('plan', 'start', 'return'):
+                    expires = min(expires, Conditions.model_validate(link.data['conditions']).measured_at + _LIVE)
+                    if order.action != 'return':
+                        result['route'] = order.data['manifest']
+                        duration = timedelta(seconds=order.data['manifest']['plan']['duration_seconds'])
+                        expires = min(expires, service.corridor.valid_until - duration)
                 result.update(kind='command', action=order.action, subject=row.subject,
                               route_digest=order.data.get('route_digest'),
                               expires_at=expires.isoformat())
             else:
                 order.status = 'cancelled'
             _event(db, link, order, order.status)
+    if service.corridor:
+        result['authorization_revision'] = link.revision
+        if order:
+            result['route_digest'] = order.data.get('route_digest')
     link.last_seen = now()
     db.commit()
     return result
@@ -421,6 +530,10 @@ def receipt(service_id: UUID, body: ServiceReceipt, request: Request, db: DB):
         _check(order.status == 'claimed' and order.action == 'plan' and body.plan and body.route_digest
                and body.plan.duration_seconds >= body.plan.observation_seconds
                and _can_deliver(db, link, service, order, row))
+        if service.corridor:
+            _check(body.route_digest == data['route_digest']
+                   and body.plan.model_dump(mode='json') == data['manifest']['plan'],
+                   '回执与核准航线不一致。')
         data.update(plan=body.plan.model_dump(mode='json'), planned_at=now().isoformat(),
                     route_digest=body.route_digest)
     else:
@@ -441,5 +554,39 @@ def receipt(service_id: UUID, body: ServiceReceipt, request: Request, db: DB):
     order.data, order.status = data, body.status
     link.last_seen = now()
     _event(db, link, order, 'receipt')
+    db.commit()
+    return {'saved': True}
+
+
+@router.post('/industry-aircraft/{service_id}/conditions')
+def conditions(service_id: UUID, body: Conditions, request: Request, db: DB):
+    """Only a bound controller can report readiness. Polling never refreshes this clock."""
+    link, service = _authenticate(db, request, service_id)
+    owner = Principal(link.actor_id, link.workspace_id, 'admin', '')
+    app = load_app(db, owner, link.app_id)
+    _check(_allowed(db, app, link, service) and service.corridor
+           and body.authorization_revision == link.revision and body.device_id == service.device_id
+           and body.approval == service.corridor.approval, '当前设备或航线未获授权。', 403)
+    _check(timedelta(0) <= now() - body.measured_at < _LIVE, '飞行条件已过期，请重新采集。')
+    _check(set(body.blocked_legs) <= {leg.code for leg in service.corridor.legs},
+           '航段不属于当前服务。')
+    data = body.model_dump(mode='json')
+    previous = link.data.get('conditions')
+    if previous == data:
+        return {'saved': True}
+    if previous:
+        _check(body.measured_at > Conditions.model_validate(previous).measured_at,
+               '已收到更新的飞行条件。')
+    link.last_seen = now()
+    link.data = dict(link.data, conditions=data)
+    order = _open(db, link)
+    if order and order.status == 'queued' and not _flight_allowed(db, link, service, order):
+        # A later "ready" update may not silently re-arm this pending command.
+        order.status = 'cancelled'
+        _event(db, link, order, 'cancelled')
+    keys = ('state', 'weather_clear', 'airspace_clear', 'blocked_legs', 'return_authorized')
+    if not previous or any(previous[k] != data[k] for k in keys):
+        audit(db, owner, 'industry.gateway.conditions', order.task_id if order else link.app_id,
+              dict(service=service.pin, revision=link.revision, state=body.state, evidence_digest=digest(data)))
     db.commit()
     return {'saved': True}
