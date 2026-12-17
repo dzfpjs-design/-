@@ -203,7 +203,7 @@ def execute(db, p, app, row, work):
         raise InputNeeded(result['missing'])
     if not result.get('note','').strip():
         raise InputNeeded([step['output']])
-    basis = evidence_basis(db, app, row, views) if smoke and stage == 'assess' else None
+    basis = evidence_basis(db, p, app, row, views) if smoke and stage == 'assess' else None
     if basis and basis['renewed']:
         warning = '同一地点再次报警，已另行接警，请一并核对。'
         result['assessment'] = {'status': '待复核', 'reason': warning}

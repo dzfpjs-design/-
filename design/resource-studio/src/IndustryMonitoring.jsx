@@ -3,6 +3,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import Operations from './IndustryOperations';
 import IndustryHandover from './IndustryHandover';
 import IndustryAircraftGateway from './IndustryAircraftGateway';
+import './industry-camera.css';
 
 const metrics={smoke_detected:'检测到烟雾',smoke_probability:'烟雾概率',smoke_concentration:'烟雾浓度',anomaly:'一般异常'};
 const kinds={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像',field:'现场核查',other:'其他'};
@@ -49,18 +50,68 @@ function usage(data,row){
   return {options,selected,fixed};
 }
 
+const sightFields=[
+  ['longitude','经度',-180,180,'−180 至 180'],
+  ['latitude','纬度',-90,90,'−90 至 90'],
+  ['heading','朝向（°）',0,360,'正北 0，正东 90'],
+  ['hfov','水平视场角（°）',0,360,'大于 0 至 360'],
+  ['range_m','有效距离（米）',0,100000,'大于 0 至 100000']
+];
+const obstacles={unknown:'待核实',clear:'无遮挡',blocked:'有遮挡'};
+function validSight([key,,min,max],value){
+  const number=Number(value);
+  return value!=null&&value!==''&&Number.isFinite(number)&&
+    (key==='hfov'||key==='range_m'?number>min:number>=min)&&(key==='heading'?number<max:number<=max);
+}
+function savedSight(value,expected){
+  if(!expected)return value==null;
+  return value?.obstruction===expected.obstruction&&sightFields.every(([key])=>value[key]===expected[key]);
+}
+function CameraView({view,update}){
+  return <div className="ia-sight-fields">
+    {sightFields.map(field=>{
+      const [key,label,min,max,hint]=field;
+      const invalid=view[key]!==''&&view[key]!=null&&!validSight(field,view[key]);
+      return <label key={key}>{label}
+        <input type="number" aria-label={label} required min={min} max={max} step="any" placeholder={hint}
+          aria-invalid={invalid} value={view[key]??''} onChange={e=>update({...view,[key]:e.target.value,
+            ...(['longitude','latitude'].includes(key)?{obstruction:'unknown'}:{})})}/>
+        {invalid&&<small>{key==='heading'?'需大于等于 0 且小于 360':hint}</small>}
+      </label>;
+    })}
+    <label>目标方向遮挡
+      <select aria-label="目标方向遮挡" value={view.obstruction}
+        onChange={e=>update({...view,obstruction:e.target.value})}>
+        {Object.entries(obstacles).map(([key,text])=><option key={key} value={key}>{text}</option>)}
+      </select>
+    </label>
+  </div>;
+}
+
 function GrantEditor({row,data,busy,save,cancel}){
   const [draft,setDraft]=useState(()=>row.version||!data.businesses||data.businesses.some(b=>b.smoke)?
     row:{...row,metric:'anomaly'});
-  const patch=next=>setDraft({...draft,...next});
+  const [viewEnabled,setViewEnabled]=useState(!!row.camera_view);
+  const [view,setView]=useState(row.camera_view||{obstruction:'unknown'});
+  const camera=draft.source==='camera'&&(data.supports_camera_view||!!row.camera_view);
+  const needsView=camera&&viewEnabled;
+  const patch=next=>{
+    if('source_id' in next&&draft.source_id)setView({obstruction:'unknown'});
+    if('entity_id' in next&&draft.entity_id)setView({...view,obstruction:'unknown'});
+    setDraft({...draft,...next});
+  };
+  const cameraFields=needsView?
+    {camera_view:{...Object.fromEntries(sightFields.map(([key])=>[key,Number(view[key])])),obstruction:view.obstruction}}:
+    row.camera_view?{camera_view:null}:{};
   const numeric=numbered(draft.metric),probability=draft.metric==='smoke_probability';
   const seconds=Number(draft.max_age_seconds),threshold=Number(draft.threshold);
   const duplicate=!row.version&&data.grants.some(other=>dimensions.every(([,key])=>other[key]===draft[key]));
   const {options,selected,fixed}=usage(data,draft);
-  const valid=(!data.businesses||selected.length>0)&&!duplicate&&dimensions.every(([rows,key])=>data[rows].some(r=>r.id===draft[key]))&&
+  const valid=(!needsView||sightFields.every(f=>validSight(f,view[f[0]])))&&
+    (!data.businesses||selected.length>0)&&!duplicate&&dimensions.every(([rows,key])=>data[rows].some(r=>r.id===draft[key]))&&
     Number.isInteger(seconds)&&seconds>=60&&seconds<=86400&&
     (!numeric||draft.threshold!==''&&draft.threshold!=null&&Number.isFinite(threshold)&&threshold>0&&(!probability||threshold<=1));
-  return <fieldset disabled={busy}>
+  return <fieldset disabled={busy} className={camera?'ia-sight-editor':undefined}>
     <div className="ia-grant-fields">
       {dimensions.map(([rows,key,label])=><label key={key}>{label}
         <select aria-label={label} disabled={row.version>0} value={draft[key]} onChange={e=>patch({[key]:e.target.value})}>
@@ -82,6 +133,15 @@ function GrantEditor({row,data,busy,save,cancel}){
         value={draft.max_age_seconds} onChange={e=>patch({max_age_seconds:e.target.value})}/></label>
     </div>
     {(!Number.isInteger(seconds)||seconds<60||seconds>86400)&&<small>有效期需为 60 至 86400 秒的整数</small>}
+    {camera&&<section className="ia-sight">
+      <label className="ia-check"><input type="checkbox" checked={viewEnabled} onChange={e=>setViewEnabled(e.target.checked)}/>
+        设置摄像头视野</label>
+      {needsView&&<>
+        <small>机位坐标 WGS84 · 朝向从正北顺时针计算</small>
+        <CameraView view={view} update={setView}/>
+      </>}
+    </section>}
+    {row.camera_view&&!needsView&&<small>保存后将移除此机位的视野设置。</small>}
     {data.businesses&&(fixed?<p className="ia-route">用于{selected[0].name}</p>:
       <fieldset className="ia-targets"><legend>用于哪些业务</legend>
         {!options.length&&<small>当前指标没有适用业务，请更换指标。</small>}
@@ -94,7 +154,7 @@ function GrantEditor({row,data,busy,save,cancel}){
     {duplicate&&<small>此来源已绑定，请返回列表修改</small>}
     <div className="ia-actions">
       <button onClick={cancel}>取消</button>
-      <button className="ia-primary" disabled={!valid} onClick={()=>save({...draft,
+      <button className="ia-primary" disabled={!valid} onClick={()=>save({...draft,...cameraFields,
         threshold:numeric?threshold:null,max_age_seconds:seconds,bound:true,
         ...(data.businesses?{business_keys:selected.map(b=>b.key)}:{})})}>{row.bound?'保存来源':'保存并启用'}</button>
     </div>
@@ -118,6 +178,8 @@ function Monitoring({data,busy,save,resources}){
       return <div className="ia-bar ia-grant" key={i}>
         <div><strong>{subject||sourceName(data.entities,row.entity_id)} · {sourceName(data.sources,row.source_id)}</strong>
           <small>{sourceName(data.extractors,row.extractor_id)} · {metrics[row.metric]}{numbered(row.metric)&&' ≥ '+row.threshold}</small>
+          {row.camera_view&&<small>朝向 {row.camera_view.heading}° · 视场角 {row.camera_view.hfov}° ·
+            有效距离 {row.camera_view.range_m} 米 · {obstacles[row.camera_view.obstruction]}</small>}
           {data.businesses&&<small>{!options.length?'请修改监测指标':unassigned?'请修改并选择适用业务':'用于'+selected.map(b=>b.name).join('、')}</small>}
           <small>{!row.bound?'已停用':unassigned?'待配置':available===false?'来源不可用':'已启用'} · 数据有效期 {row.max_age_seconds} 秒</small>
         </div>
@@ -165,7 +227,7 @@ function Panel({base,requestJSON,onSaved,onClose,open,onApps,onResources}){
       const latest=await load();
       const expectedModel='reasoning_model_id' in body?body.reasoning_model_id:data.reasoning_model_id;
       if(sources?latest.release_id!==data.release_id||!latest.grants.some(item=>Object.entries(body).every(([key,value])=>
-        key==='version'?item.version===value+1:key==='business_keys'?
+        key==='version'?item.version===value+1:key==='camera_view'?savedSight(item[key],value):key==='business_keys'?
           JSON.stringify(item[key])===JSON.stringify(value):item[key]===value)):
         latest.enabled!==body.enabled||(latest.reasoning_model_id??null)!==(expectedModel??null)){
         throw Error();

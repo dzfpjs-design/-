@@ -129,11 +129,12 @@ def _complete(client, staff, release, code, subject, *, parent_id=None, object_r
         if code == 'smoke':
             stage = row['coordination']['stage']
             if stage == 'observe':
-                extra['findings'] = {'camera': 'alarm'}
+                extra['findings'] = {'camera': 'clear'}
             elif stage == 'field':
-                extra['findings'] = {'field': 'alarm'}
+                extra['findings'] = {'field': 'clear'}
             elif stage == 'decide':
                 extra['evidence_token'] = row['incident_evidence']['token']
+                extra['fire_action'] = 'exclude'
         elif data:
             extra['answers'] = data
         accepted = _post(actor, path, row, 'accept')
@@ -141,7 +142,7 @@ def _complete(client, staff, release, code, subject, *, parent_id=None, object_r
             extra['attachment_ids'] = [_ok(_photo(actor, path, accepted))['id']]
         note = step['output'] + '已核对'
         if i == len(flow['steps']) - 1:
-            note = '。'.join(data.values()) if data else '现场已确认烟点，交由值班负责人跟进处置。'
+            note = '。'.join(data.values()) if data else '摄像头与现场均未见异常，核实后排除。'
         signed = _post(actor, path, accepted, 'advance', note=note, **extra)
         if automatic:
             assert signed['automation']['state'] == 'queued'

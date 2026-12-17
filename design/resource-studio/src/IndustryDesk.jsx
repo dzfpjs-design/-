@@ -85,7 +85,7 @@ function useSafeLeave(onRegisterGuard,locked,onBlock) {
   return ()=>{ref.current=false;};
 }
 
-function Photo({url,requestFile,onRemove,locked}){
+function Photo({url,requestFile,onRemove,locked,label='现场照片'}){
   const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
   const modal=useRef(null);
   useEffect(()=>{
@@ -99,13 +99,35 @@ function Photo({url,requestFile,onRemove,locked}){
   },[url,requestFile,attempt]);
   return <div className="ia-photo">
     {failed?<button onClick={()=>retry(attempt+1)}>重试查看</button>:src?
-      <button className="ia-thumb" onClick={()=>modal.current.showModal()} aria-label="放大查看现场照片">
-        <img src={src} alt="现场照片"/></button>:<span>读取中…</span>}
+      <button className="ia-thumb" onClick={()=>modal.current.showModal()} aria-label={'放大查看'+label}>
+        <img src={src} alt={label} onError={()=>fail(true)}/></button>:<span>读取中…</span>}
     {onRemove&&<button disabled={locked} onClick={onRemove}>移除</button>}
-    <dialog ref={modal} aria-label="现场照片大图"><button onClick={()=>modal.current.close()}>关闭大图</button>
-      {src&&<img src={src} alt="现场照片大图"/>}</dialog>
+    <dialog ref={modal} aria-label={label+'大图'}><button onClick={()=>modal.current.close()}>关闭大图</button>
+      {src&&<img src={src} alt={label+'大图'}/>}</dialog>
   </div>;
 }
+function CameraFrames({incident,base,requestFile}){
+  const frames=(incident.evidence?.items||[]).filter(item=>item.frame&&uuid.test(item.frame))
+    .sort((a,b)=>Number(b.coverage==='inside')-Number(a.coverage==='inside'));
+  const [target,select]=useState('');
+  if(!requestFile||!frames.length||incident.stale||incident.error)return null;
+  const index=Math.max(0,frames.findIndex(r=>r.frame===target));
+  const current=frames[index];
+  return <div className="ia-camera-frame">
+    <Photo key={current.frame} url={base+'/frames/'+current.frame} requestFile={requestFile} label="摄像头画面"/>
+    <div><b>{current.triggered?'报警画面':'摄像头画面'}</b>
+      <small>{stamp(current.observed_at)}</small>
+      <span>{current.summary}</span>
+      {current.basis&&<small>{current.basis}</small>}
+      {frames.length>1&&<div className="ia-actions">
+        <button type="button" aria-label="上一张观测画面" disabled={!index} onClick={()=>select(frames[index-1].frame)}>‹</button>
+        <small>{index+1} / {frames.length}</small>
+        <button type="button" aria-label="下一张观测画面" disabled={index+1===frames.length} onClick={()=>select(frames[index+1].frame)}>›</button>
+      </div>}
+    </div>
+  </div>;
+}
+
 function Photos({ids,base,requestFile,onRemove,locked}){
   return ids?.length?<div className="ia-photos">{ids.map(id=><Photo key={id} url={base+'/photos/'+id}
     {...{requestFile,locked}} onRemove={onRemove?()=>onRemove(id):null}/>)}</div>:null;
@@ -211,6 +233,7 @@ function ReviewNote({record}){
     <details><summary>原核查记录</summary><p>{lines[1].slice(marker.length)}</p></details></>;
 }
 
+const fireLabels = {recheck:'派人复查',respond:'转应急处置',exclude:'排除并归档',finish:'确认处置完成'};
 function Timeline({task,biz,base,requestFile}){
   return <div className="ia-card ia-history">
     <h3>办理记录</h3>
@@ -218,7 +241,7 @@ function Timeline({task,biz,base,requestFile}){
       const s=biz.steps.find(s=>s.id===r.step_id);
       const to=r.returned_to&&biz.steps.find(step=>step.id===r.returned_to);
       return <article key={task.history.length-1-i}>
-        <b>{s?.name}</b>{r.returned_to&&<strong className="ia-returned">退回补证{to?' · '+to.name:''}</strong>}
+        <b>{fireLabels[r.fire_action]||(r.fire_review?'现场复查反馈':s?.name)}</b>{r.returned_to&&<strong className="ia-returned">退回补证{to?' · '+to.name:''}</strong>}
         <small>{r.agent&&r.agent!=='人工确认'?r.agent:
           [r.role,safePerson(r.display_name||r.username),r.accepted_at&&stamp(r.accepted_at)+' 签收'].filter(Boolean).join(' · ')} · {stamp(r.completed_at)} {r.returned_to?'退回':'完成'}</small>
         {r.improvement?.advice&&<p className="fx-reminder">核对提醒 · {r.improvement.advice}</p>}
@@ -291,6 +314,9 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   const operation=task.automation;
   const supplement=operation?.state==='needs_input';
   const correction=correctionOf(task);
+  const fire=incident.evidence?.fire;
+  const deciding=fire&&task.coordination?.stage==='decide';
+  const reviewing=fire&&task.coordination?.stage==='field';
   const urgentAccept=incident.alert?.waiting&&waiting&&task.can_handle&&!operation&&!correction;
   const acceptButton=<button disabled={locked} className="ia-primary" onClick={()=>act('accept')}>{supplement?'签收并补充资料':correction?'签收补证任务':'签收任务'}</button>;
   const previous=(step?.independent_review||correction)&&task.history.slice().reverse().find(item=>
@@ -320,6 +346,11 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
           <small>当前步骤 · {owner(app,step)}</small>
           {urgentAccept?<div className="ia-bar"><h3>{step.name}</h3>{acceptButton}</div>:<h3>{step.name}</h3>}
           {step.purpose&&step.purpose!==step.name&&<p>{step.purpose}</p>}
+          {fire&&<div className="ia-fire-note">
+            <div><b>{fire.title}</b><p>{fire.reason}</p></div>
+            {fire.response_id&&<button type="button" disabled={locked} onClick={()=>open(fire.response_id)}>查看应急处置</button>}
+          </div>}
+          <CameraFrames {...{incident,base,requestFile}}/>
           <IncidentEvidence {...{incident,locked}}/>
           {operation&&<AgentProgress operation={operation} locked={locked} retry={()=>act('retry',{})}/>}
           {correction&&<div className="ia-return-note" aria-label="退回原因">
@@ -363,7 +394,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
             <FindingEditor coord={task.coordination} {...{draft,patch}}/>
             <label>{supplement?'补充说明'+(needsNote?'':'（选填）'):correction?'补证说明':step.output||'处理结果'}
               <textarea rows={form?.length||supplement?2:4} maxLength={5000} aria-label={supplement?'补充说明':'本步处理结果'}
-                value={draft.note} onChange={e=>patch({note:e.target.value})} placeholder={supplement?'填写相关资料或补充说明':'填写核查结果和判断依据'}/></label>
+                value={draft.note} onChange={e=>patch({note:e.target.value})} placeholder={deciding?'填写处置依据或需要复查的事项':supplement?'填写相关资料或补充说明':'填写核查结果和判断依据'}/></label>
             <div className="ia-file-row"><Photos ids={draft.attachment_ids} {...{base,requestFile,locked}}
               onRemove={id=>patch({attachment_ids:draft.attachment_ids.filter(x=>x!==id)})}/>
             <label className="ia-upload">添加照片{step.photo_required?'（必填）':''} · {draft.attachment_ids.length}/4
@@ -378,22 +409,28 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
               先派人员核查{field?' · '+owner(app,field):''}
             </label>}
             {parallel&&aircraftPending&&!continuing&&<small>设备任务待核对，可先派人员核查。</small>}
-            {!supplement&&!unanswered&&!continuing&&(wrongBranch?<div role="alert">补证后应交回{correction.role}审核，请核对分支条件。</div>:
+            {reviewing&&<div className="ia-route">复查结果交回值班负责人</div>}
+            {!deciding&&!reviewing&&!supplement&&!unanswered&&!continuing&&(wrongBranch?<div role="alert">补证后应交回{correction.role}审核，请核对分支条件。</div>:
               <div className="ia-route">{dest?'下一步 · '+dest.name+'　交给 '+owner(app,dest):'提交后归档'}</div>)}
             <div className="ia-actions">
               <small>{dirty?'草稿未保存':task.note||task.attachment_ids.length||Object.keys(task.answers||{}).length?'草稿已保存':''}</small>
               <button disabled={!dirty||locked||!!local.photo} onClick={()=>act('save')}>保存草稿</button>
               {sendBack&&<button disabled={locked||!!local.photo} className="ia-return-button" onClick={()=>setReturning(true)}>退回补证</button>}
+              {deciding?fire.choices.map((choice,i)=>
+                <button key={choice} disabled={locked||!!local.photo||changedOrigin||incident.block||
+                  (step.photo_required&&!draft.attachment_ids.length)||!draft.note.trim()}
+                  className={i===0?'ia-primary':''}
+                  onClick={()=>act('advance',{...draft,fire_action:choice})}>{fireLabels[choice]}</button>):
               <button disabled={locked||!!local.photo||changedOrigin||!!wrongBranch||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||(aircraftPending&&!continuing)||incident.block||!readyToSubmit(task.coordination,draft)} className="ia-primary"
-                onClick={()=>act('advance')}>{continuing?'确认派人核查':supplement?'提交补充资料':correction?'交回审核':dest||unanswered?'提交并交接':'提交并归档'}</button>
+                onClick={()=>act('advance')}>{reviewing?'提交复查结果':continuing?'确认派人核查':supplement?'提交补充资料':correction?'交回审核':dest||unanswered?'提交并交接':'提交并归档'}</button>}
             </div>
             </>}
           </fieldset>}
         </>}
       </section>
       <div>
-        {finished&&<IncidentEvidence {...{incident,locked}}/>}
-        <Coordination task={{...task,coordination:incident.coordination}} {...{locked,dirty,patch,draft,base,requestJSON,hold}}
+        {finished&&<><CameraFrames {...{incident,base,requestFile}}/><IncidentEvidence {...{incident,locked}}/></>}
+        <Coordination task={{...task,coordination:deciding?{...incident.coordination,advice:null}:incident.coordination}} {...{locked,dirty,patch,draft,base,requestJSON,hold}}
         run={action=>send({version:task.version,step_id:step.id,action},key,null,true)}/>
         {app.execution==='agents'&&['patrol','harvest'].includes(biz.sheet?.code)&&
           <IndustryPermits {...{task,base,requestJSON,locked,open}} basis={draft.answers?.basis}
@@ -576,6 +613,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       if(saved.taskId)discardDraft(saved.clearKey);
       persist(saved.clearKey,null);persist(pendingKey,null);setPending(null);showTask(confirmed);
       message(result.report_added?'上报内容已补入当前事件。':confirmed.status==='completed'?'已归档':confirmed.version>result.version?'已读取最新进度':
+        saved.body.fire_action==='respond'?'已转应急处置，原警情继续跟进。':
         saved.aircraft||saved.flight?'已提交，请查看飞行任务进度':saved.body.action==='save'?'草稿已保存':saved.body.action==='accept'?'已签收':
         saved.body.action==='return'&&correctionOf(confirmed)?'已退回给 '+owner(confirmed.task_app||app,getStep(confirmed.task_app||app,confirmed))+' 补证。':
         confirmed.automation?'已提交':'已交给 '+owner(confirmed.task_app||app,getStep(confirmed.task_app||app,confirmed))+'，等待签收。');

@@ -131,7 +131,7 @@ export function useIncident({task,base,requestJSON,locked,deny,recheck}){
         }
         warn('');
         const changed=fresh.incident_evidence?.token!==snapshot.incident_evidence?.token;
-        const deciding=task.coordination?.stage==='decide'&&task.can_handle&&task.status==='in_progress';
+        const deciding=(task.coordination?.stage==='decide'||(task.coordination?.stage==='field'&&snapshot.incident_evidence?.fire))&&task.can_handle&&task.status==='in_progress';
         const canUpdate=allowChanges||!changed||!deciding;
         setSnapshot(previous=>({...previous,alert:fresh.alert,aircraft_review:fresh.aircraft_review,
           ...(canUpdate?{incident_evidence:fresh.incident_evidence,coordination:fresh.coordination}:{})}));
@@ -159,13 +159,14 @@ export function useIncident({task,base,requestJSON,locked,deny,recheck}){
   },[task,active,locked,requestJSON,base,recheck,revision,deny,snapshot.incident_evidence?.token]);
   const reload=()=>{wanted.current=true;wait(true);refresh(v=>v+1);};
   const evidence=snapshot.incident_evidence;
-  const deciding=task.coordination?.stage==='decide';
+  const reviewing=task.coordination?.stage==='field'&&!!evidence?.fire;
+  const deciding=task.coordination?.stage==='decide'||reviewing;
   const needsReview=deciding&&task.status==='in_progress'&&task.can_handle&&!!evidence&&
-    (updated||evidence.conflict||evidence.changed);
+    (updated||(reviewing?evidence.fire.revised:evidence.conflict||evidence.changed));
   const reviewed=!!evidence?.token&&checked===evidence.token;
   return {alert:snapshot.alert,coordination:snapshot.coordination,aircraft:snapshot.aircraft_review,evidence,needsReview,reviewed,
     confirm:value=>check(value?evidence.token:null),stale,reload,busy,error,
-    block:deciding&&(stale||needsReview&&!reviewed||busy||snapshot.aircraft_review?.pending),
+    block:deciding&&(stale||needsReview&&!reviewed||busy||(!reviewing&&snapshot.aircraft_review?.pending)),
     token:deciding?evidence?.token:null};
 }
 

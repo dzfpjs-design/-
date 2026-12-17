@@ -15,6 +15,7 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, String, UniqueConstraint, 
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
+from .industry_camera import CameraView, coverage, task_point
 from .industry_preview import load_app
 from .instance_observation_catalog import ensure_current_principal
 from .models import Base, Capability, DomainInstance, Entity, Membership, Observation, Payload, Row, Scoped, User, now
@@ -52,6 +53,7 @@ class Binding(Contract):
     source_id: UUID
     extractor_id: UUID
     source: Literal['camera', 'sensor', 'satellite', 'field', 'other']
+    camera_view: CameraView | None = None
     business_keys: list[str] | None = Field(default=None, max_length=256)
     release_id: UUID | None = None
     metric: Literal['smoke_detected', 'smoke_concentration', 'smoke_probability', 'anomaly']
@@ -62,6 +64,8 @@ class Binding(Contract):
 
     @model_validator(mode='after')
     def valid_cutoff(self):
+        if self.camera_view is not None and self.source != 'camera':
+            raise ValueError('只有摄像头可设置机位视野。')
         numeric = self.metric in ('smoke_probability', 'smoke_concentration')
         if numeric != (self.threshold is not None):
             raise ValueError('请为浓度或概率指定阈值，开关量无需指定。')
@@ -159,7 +163,7 @@ def _recipients(app, data):
 def _view(grant, available):
     return dict(entity_id=grant.entity_id, source_id=grant.source_id, extractor_id=grant.extractor_id,
                 bound=grant.bound, version=grant.version, available=available,
-                **({'business_keys': grant.data['business_keys']} if 'business_keys' in grant.data else {}),
+                **{k: grant.data[k] for k in ('business_keys', 'camera_view') if k in grant.data},
                 **{k: grant.data[k] for k in ('source', 'metric', 'threshold', 'max_age_seconds', 'subject')})
 
 
@@ -177,7 +181,7 @@ def choices(app_id: UUID, p: P, db: DB, response: Response):
     _active(app)
     fire = _targets(app, 'smoke_detected')
     other = _targets(app, 'anomaly')
-    result = {'sources': [], 'extractors': [], 'entities': [], 'grants': [],
+    result = {'sources': [], 'extractors': [], 'entities': [], 'grants': [], 'supports_camera_view': True,
               'release_id': app['release_id'],
               'businesses': [dict(key=b['key'], name=b['name'], smoke=b['key'] in fire, anomaly=b['key'] in other)
                              for b in app['businesses']]}
@@ -238,10 +242,16 @@ def authorize(app_id: UUID, body: Binding, p: P, db: DB):
                       threshold=body.threshold, max_age_seconds=body.max_age_seconds)
         if selected is not None:
             policy['business_keys'] = selected
+        if body.source == 'camera':
+            if body.camera_view:
+                policy['camera_view'] = body.camera_view.model_dump()
+            elif 'camera_view' not in body.model_fields_set and 'camera_view' in previous:
+                policy['camera_view'] = previous['camera_view']
         grant.enabled_at = now()
         # Re-enabling the same rule may restore a case's original alert. Changing
         # the meaning of a reading must never reinterpret that receipt.
-        if previous and any(previous.get(k) != policy[k] for k in ('subject', 'pin', 'source', 'metric', 'threshold')):
+        keys = ('subject', 'pin', 'source', 'metric', 'threshold', 'camera_view')
+        if previous and any(previous.get(k) != policy.get(k) for k in keys):
             policy['rule_since'] = grant.enabled_at.isoformat()
         elif 'rule_since' in previous:
             policy['rule_since'] = previous['rule_since']
@@ -252,7 +262,8 @@ def authorize(app_id: UUID, body: Binding, p: P, db: DB):
     db.flush()
     result = _view(grant, body.bound and bool(_recipients(app, grant.data)))
     audit(db, p, 'industry.observation.grant', grant.id,
-          {'app_id': app['id'], 'release_id': app['release_id'], 'binding': result})
+          {'app_id': app['id'], 'release_id': app['release_id'], 'binding': {k: v for k, v in result.items() if k != 'camera_view'},
+           'view_configured': 'camera_view' in result})
     db.commit()
     return result
 
@@ -366,6 +377,7 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     if subject is not None:
         grants = grants.where(IndustryObservationGrant.data['subject'].as_string() == subject)
     case_filter = _incident_filter(db, incident) if incident is not None and recorded is None else None
+    point = task_point(db, p, incident) if incident is not None else None
     answers = []
     for grant in db.scalars(grants.execution_options(populate_existing=True)):
         if smoke and grant.data['metric'] == 'anomaly':
@@ -430,12 +442,21 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
             else:
                 records = records.where(func.jsonb_typeof(reading) == 'number',
                                         reading >= func.to_jsonb(grant.data['threshold']))
+        sight = None
+        if incident is not None and grant.data['source'] == 'camera':
+            sight = coverage(grant.data.get('camera_view'), point)
         for obs in db.scalars(records.execution_options(populate_existing=True)):
             try:
-                item = _reading(db, p, grant, obs, checking=checking)
+                item = _reading(db, p, grant, obs, checking=checking or sight is not None)
             except CHECK_ERRORS + (OverflowError, AttributeError):
                 continue
             if item and (not alarms_only or item['verdict'] == 'alarm'):
+                if sight:
+                    item['coverage'], item['basis'] = sight
+                    # A negative frame outside the verified field cannot clear
+                    # the incident. Keep every alarm, including the original.
+                    if sight[0] != 'inside' and item['verdict'] == 'clear':
+                        item.update(verdict='unknown', summary='摄像头：视野未经确认，无法排除异常')
                 answers.append(item)
                 if not alarms_only and incident is None:
                     # Per source and object, use the latest valid receipt only.

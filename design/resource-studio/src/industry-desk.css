@@ -191,3 +191,14 @@
 .ia-control .ia-targets .ia-check{margin:0;padding:5px 0;line-height:1.4;font-size:14px;cursor:pointer}
 .ia-targets .ia-check input{flex:none}
 .ia-targets legend{padding:0 6px;font-weight:600}
+
+.ia-fire-note{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0;padding:12px 14px;border-left:4px solid #ba5418;border-radius:8px;background:#fff5e6;color:#783912;overflow-wrap:anywhere}
+.ia-fire-note>div{flex:1 1 230px}
+.ia-fire-note p{margin:4px 0 0;white-space:pre-wrap}
+
+.ia-camera-frame{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:12px;margin:10px 0;background:#f3f7fc;border-radius:9px}
+.ia-camera-frame>div:last-child{flex:1 1 150px;display:grid;gap:4px;overflow-wrap:anywhere}
+.ia-camera-frame>.ia-photo{flex:1 1 150px;min-width:0}
+.ia-desk .ia-camera-frame .ia-photo button.ia-thumb{width:100%;height:auto;aspect-ratio:16/9;background:#142639;border:0}
+.ia-camera-frame .ia-photo .ia-thumb img{object-fit:contain}
+.ia-desk .ia-camera-frame .ia-actions button{padding:0 12px;font-size:20px;line-height:30px}

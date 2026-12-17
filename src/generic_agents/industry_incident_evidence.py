@@ -67,14 +67,16 @@ def _renewed_alerts(db, app, row):
             + [f'reports:{key}:{size}' for key, size in reports if key in same])
 
 
-def evidence_basis(db, app, row, readings, *, renewed=None):
+def evidence_basis(db, p, app, row, readings, *, renewed=None, revisions_at_close=None):
     """A daily receipt changes delivery status, not the identity or weight of a vote."""
     pins = {item['observation_id']: _pin(item) for item in readings}
     if renewed is None:
         renewed = _renewed_alerts(db, app, row)
-    basis = digest({'task': row.id, 'release': row.release_id, 'measurements': pins,
+    from .industry_fire import revisions
+    links = revisions(db, p, app, row) if revisions_at_close is None else revisions_at_close
+    basis = digest({**links, 'task': row.id, 'release': row.release_id, 'measurements': pins,
                     'reports': reports_for(db, row), 'renewed': renewed})
-    return dict(token=basis, pins=pins, renewed=renewed)
+    return dict(token=basis, pins=pins, renewed=renewed, links=links)
 
 
 def _receipt(db, row):
@@ -133,7 +135,9 @@ def _check(db, p, app, row):
     views = incident_readings(db, p, app, row, recorded=list(pins) if closed else None)
     if closed:
         views = [v for v in views if pins.get(v['observation_id']) == _pin(v)]
-    current = evidence_basis(db, app, row, views, renewed=(previous or {}).get('renewed', []) if closed else None)
+    current = evidence_basis(db, p, app, row, views,
+        renewed=(previous or {}).get('renewed', []) if closed else None,
+        revisions_at_close=(previous or {}).get('links', {}) if closed else None)
     changed = bool(previous and previous['token'] != current['token'])
     return current, views, changed
 
@@ -155,7 +159,13 @@ def verify_decision(db, p, app, row, body):
             raise HTTPException(409, '观测或上报内容已变化，请刷新核对后再提交处置决定。')
         if conflict:
             raise HTTPException(409, '核查结果有分歧，请核对观测和现场反馈后再提交。')
-    audit(db, p, _DECISION, row.id, {**current, 'changed': changed, 'conflict': conflict})
+    from .industry_fire import instruction
+    plan = instruction(db, p, app, row, readings, conflict, changed, current['token'])
+    if plan and body.evidence_token != current['token']:
+        raise HTTPException(409, '请刷新并核对最新警情。')
+    action = 'industry.fire.followup' if body.fire_action in ('recheck','respond') else _DECISION
+    audit(db, p, action, row.id, {**current, 'changed': changed, 'conflict': conflict})
+    return plan
 
 
 def attach_evidence(db, p, app, row, result):
@@ -166,10 +176,13 @@ def attach_evidence(db, p, app, row, result):
     alarm_ids = set(db.scalars(select(IndustryAlarm.signal_id).where(
         IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == row.release_id,
         IndustryAlarm.task_id == row.id)))
+    from .industry_camera_reports import references
+    frames = references(db, p, row, readings)
     items = []
     for value in readings:
         key = value['observation_id']
-        items.append(dict(source=_KINDS[value['source']], summary=value['summary'].split('：', 1)[-1],
+        items.append(dict(**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis')}
+                             if key in frames else {}), source=_KINDS[value['source']], summary=value['summary'].split('：', 1)[-1],
                           observed_at=value['observed_at'], verdict=value['verdict'],
                           mode='人工启动' if value['startup_mode'] == 'manual' else '自动采集',
                           received=key in receipt, daily=key in daily, triggered=key in alarm_ids))
@@ -184,8 +197,18 @@ def attach_evidence(db, p, app, row, result):
             messages.append('综合研判后依据发生变化，请核对最新资料。')
             if result.get('coordination'):
                 result['coordination']['advice'] = '建议 · 待复核。' + messages[-1]
+    closed = row.status == 'completed' and row.history and row.history[-1].get('fire_action')
+    if closed and result.get('coordination'):
+        result['coordination']['advice'] = ('已完成应急处置和现场复查。' if closed == 'finish'
+                                            else '已核对现场反馈，排除本次警情。')
     if conflict:
-        messages.append('观测或现场反馈不一致，请比对时间、位置和覆盖范围。')
+        messages.append('原观测与现场反馈曾有分歧，已复核。' if closed else
+                        '观测或现场反馈不一致，请比对时间、位置和覆盖范围。')
     result['incident_evidence'] = dict(items=items, total=len(items), conflict=conflict, changed=changed,
                                        token=basis['token'], message=''.join(messages))
+    from .industry_fire import instruction
+    if plan := instruction(db, p, app, row, readings, conflict, changed, basis['token']):
+        result['incident_evidence']['fire'] = plan
+        if result.get('coordination') and result['coordination']['stage'] == 'decide':
+            result['coordination']['advice'] = plan['title'] + '。' + plan['reason']
     return result

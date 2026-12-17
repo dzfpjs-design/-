@@ -43,7 +43,7 @@ def dispatch_advice(db, p, app, row, aircraft, *, outstanding):
     clock = now()
     views = read_observations(db, p, app, row, since=clock - timedelta(minutes=3))
     evidence, seen = [], set()
-    preferred = None
+    candidates = []
     refresh = 30
     for item in views:
         if origin and item['entity_id'] != origin.entity_id:
@@ -64,21 +64,38 @@ def dispatch_advice(db, p, app, row, aircraft, *, outstanding):
         expires = timestamp + timedelta(seconds=min(180, grant.data['max_age_seconds']))
         refresh = min(refresh, max(1, int((expires - clock).total_seconds())))
         label = _camera_name(source.data.get('description')) if item['source'] == 'camera' else None
-        evidence.append(dict(name=label, text=item['summary'], at=item['observed_at']))
-        if (label and preferred is None and item['verdict'] == 'alarm'
-                and (not origin or key != (origin.namespace, origin.name))):
-            preferred = evidence[-1]
+        entry = dict(name=label, text=item['summary'], at=item['observed_at'])
+        evidence.append(entry)
+        if not label:
+            continue
+        original = bool(origin and key == (origin.namespace, origin.name))
+        entry.update(coverage=item['coverage'], basis=item['basis'], origin=original)
+        if original or not item['metric_ok']:
+            continue
+        # The list is already newest first. Prefer a checked sight line,
+        # then alarms over other recent measurements of equal visibility.
+        if item['coverage'] == 'inside':
+            candidates.append((0 if item['verdict'] == 'alarm' else 1, entry))
+        elif item['coverage'] == 'unknown' and item['verdict'] == 'alarm' and not grant.data.get('camera_view'):
+            # Keep legacy uncalibrated alarms available for manual review.
+            candidates.append((2, entry))
+
+    candidates.sort(key=lambda pair: pair[0])
+    priority = [entry for _, entry in candidates]
+    evidence = priority + [entry for entry in evidence if entry not in priority]
 
     if outstanding or (aircraft and (aircraft.plan or aircraft.last_request_id) and aircraft.status != 'ended'):
         title, reason = '先核对飞行任务，人员同步核实', '已有飞行计划或请求，请核对设备回报。'
         if not aircraft:
             reason = '暂时无法确认设备状态，请核实已有请求，避免重复下发。'
         choice = 'pending'
-    elif preferred is not None:
-        return dict(choice='camera', camera=preferred['name'], evidence=[preferred] + [
-                    item for item in evidence if item is not preferred][:3],
-                    title='优先核对摄像头，安排人员到场',
-                    reason='同一地块近 3 分钟有摄像头报告异常，请核对机位和画面。'), refresh
+    elif candidates:
+        rank, preferred = candidates[0]
+        reason = ('其他机位预计能看到事件位置，近 3 分钟报告异常，请核对原画面。',
+                  '其他机位预计能看到事件位置，近 3 分钟有观测，请调阅原画面核实。',
+                  '同一地块近 3 分钟有其他摄像头报告异常，视野待核实。')[rank]
+        return dict(choice='camera', camera=preferred['name'], evidence=evidence[:4],
+                    title='优先核对摄像头，安排人员到场', reason=reason), refresh
     elif aircraft and 'plan' in aircraft.actions and not aircraft.plan and not aircraft.last_request_id:
         title, reason = '建议无人机补查，人员同步核实', '缺少其他机位的有效佐证。可先规划航线，核对后再决定是否起飞。'
         choice = 'aircraft'

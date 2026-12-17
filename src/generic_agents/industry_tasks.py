@@ -9,6 +9,7 @@ from sqlalchemy import select, tuple_
 
 from .contracts import Contract, digest
 from .db import session
+from .industry_camera_reports import CameraReport, frame, receive
 from .industry_incidents import (alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
 from .industry_preview import load_app, load_task_app
@@ -43,6 +44,7 @@ class NewIndustryTask(Contract):
 
 
 class IndustryStep(Contract):
+    fire_action: Literal['recheck', 'respond', 'exclude', 'finish'] | None = None
     continue_field: bool = Field(default=False, strict=True)
     comparison_revision: int | None = Field(default=None, strict=True, ge=1)
     origin_token: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
@@ -126,7 +128,7 @@ def _view(db, app, p, row, *, notices=None):
                 can_handle=can_handle, note=row.note if private else '',
                 condition_met=row.condition_met if private else None,
                 attachment_ids=row.attachment_ids if private else [],
-                due_at=submitted(row).get('due_at'), history=[{k: v for k, v in step.items() if k != 'user_id'} for step in row.history])
+                due_at=submitted(row).get('due_at'), history=[{k: v for k, v in step.items() if k not in ('user_id','issued_basis','review_basis')} for step in row.history])
     from .industry_flight import aircraft_review
     if review := aircraft_review(db, p, app, row):
         result['aircraft_review'] = review
@@ -161,9 +163,14 @@ def _advance(db, p, app, row, body):
     if row.version != body.version or step['id'] != body.step_id:
         raise HTTPException(409, _STALE)
     stage = app.get('coordination', {}).get(row.business_key, {}).get(step['id'])
+    from .industry_fire import integrated, transition
+    fire = integrated(app, row)
+    if body.fire_action and not (fire and body.action == 'advance' and stage == 'decide'):
+        raise HTTPException(422, '请在火情核验的处置环节选择后续安排。')
     if body.continue_field and (body.action != 'advance' or stage != 'dispatch'):
         raise HTTPException(422, '请在安排核查时选择人员先行。')
-    if body.evidence_token and (body.action != 'advance' or stage != 'decide'):
+    reviewing = fire and stage == 'field' and row.history and row.history[-1].get('fire_action') == 'recheck'
+    if body.evidence_token and (body.action != 'advance' or not (stage == 'decide' or reviewing)):
         raise HTTPException(422, '请在处置决定时核对证据。')
     if body.action == 'advance':
         origin = objects.verify_origin(db, p, app, row, body.origin_token)
@@ -218,9 +225,10 @@ def _advance(db, p, app, row, body):
         row.accepted_by = row.accepted_at = None
         row.note = ''
         return
+    decision = None
     if body.action == 'advance' and stage == 'decide':
         from .industry_incident_evidence import verify_decision
-        verify_decision(db, p, app, row, body)
+        decision = verify_decision(db, p, app, row, body)
     # Omitting a draft field keeps it. Explicit empty values clear it.
     supplied = body.model_fields_set
     note = body.note if 'note' in supplied else row.note
@@ -256,7 +264,8 @@ def _advance(db, p, app, row, body):
     if last.get('returned_to') == step['id']:
         if destination != last['step_id']:
             raise HTTPException(422, '补证后须交回原审核人，请核对分支。')
-    elif destination and any(item['step_id'] == destination for item in row.history):
+    elif (destination and any(item['step_id'] == destination for item in row.history)
+          and not (fire and stage == 'field' and last.get('fire_action') == 'recheck')):
         raise HTTPException(409, '无法重复进入已提交的步骤，请核对流程。')
     if work:
         # Supplementary facts are a signed input, never an agent's decision.
@@ -271,12 +280,17 @@ def _advance(db, p, app, row, body):
         row.accepted_by = row.accepted_at = None
         row.note, row.condition_met, row.attachment_ids, row.status = '', None, [], 'pending'
         return
+    if fire and (stage == 'decide' or (stage == 'field' and last.get('fire_action') == 'recheck')):
+        destination = transition(db, p, app, row, body, stage, report, decision)
     finished = now()
     row.history = [*row.history, dict(step_id=step['id'], role=step['role'], user_id=row.accepted_by,
                                       username=actor['username'], accepted_at=_stamp(row.accepted_at),
                                       completed_at=_stamp(finished), note=note, condition_met=choice,
                                       attachment_ids=files, **report)]
     row.current_step_id = destination
+    if body.fire_action == 'respond':
+        row.note, row.condition_met, row.attachment_ids = '', None, []
+        return
     row.accepted_by = row.accepted_at = None
     row.note, row.condition_met, row.attachment_ids = '', None, []
     row.status = 'pending' if destination else 'completed'
@@ -321,6 +335,14 @@ def _write(db, p, app_id, body, task_id=None):
                            current_step_id=steps[0]['id'])
         # A referral must be authorized even if this becomes a supplementary report.
         prepared = prepare_sheet(db, p, app, row, body.parent_id, reference=body.object_ref)
+        if body.parent_id and objects.code_of(app, body.business_key) == 'response':
+            from .industry_fire import integrated, responses
+            parent = db.get(IndustryTask, str(body.parent_id))
+            original = load_task_app(db, p, app_id, parent.id)
+            if integrated(original, parent):
+                stage = original['coordination'][parent.business_key].get(parent.current_step_id)
+                if stage == 'decide' or any(c.status != 'completed' for c in responses(db, p, original, parent)):
+                    raise HTTPException(409, '请回到原警情查看应急处置或选择下一步。')
         match = correlate(db, p, app, body.business_key, body.subject,
                           origin=body.parent_id or body.object_ref)
         if match:
@@ -436,6 +458,17 @@ def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
     result = sheet_view(db, app, p, row, result)
     objects.attach(db, p, app, row, result)
     return attach_evidence(db, p, app, row, result)
+
+
+@router.post('/{app_id}/camera-reports', status_code=201)
+def receive_camera(app_id: UUID, body: CameraReport, p: P, db: DB):
+    return receive(db, p, str(app_id), body)
+
+
+@router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}')
+def read_camera(app_id: str, task_id: str, observation_id: UUID, p: P, db: DB):
+    app = load_task_app(db, p, app_id, task_id)
+    return frame(db, p, app, _one(db, app, p, task_id), str(observation_id))
 
 
 @router.post('/{app_id}/tasks/{task_id}')

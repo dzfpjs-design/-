@@ -146,6 +146,12 @@ def _waiting(app, row):
     return app['coordination'][row.business_key].get(row.current_step_id) in ('intake','dispatch','field','decide')
 
 
+def _notice_key(row):
+    # A field recheck is a new handoff. Keep all earlier escalation receipts.
+    count = sum(h.get('fire_action') == 'recheck' for h in row.history)
+    return f'{count}/{row.current_step_id}' if count else row.current_step_id
+
+
 def escalate(db, p, app):
     """Deliver one in-app escalation per overdue handoff, including old releases."""
     at = now()
@@ -159,7 +165,7 @@ def escalate(db, p, app):
     sent = False
     for row, entry in db.execute(due):
         step = row.current_step_id
-        if (entry and step in entry.escalations) or at < _started(row) + ACK_WINDOW:
+        if (entry and _notice_key(row) in entry.escalations) or at < _started(row) + ACK_WINDOW:
             continue
         if row.release_id not in versions:
             versions[row.release_id] = load_app(db, p, app['id'], release_id=row.release_id)
@@ -173,7 +179,7 @@ def escalate(db, p, app):
         if not recipients:
             continue
         record = entry or _record(db, row)
-        record.escalations = {**record.escalations, step: dict(at=_iso(at), recipients=recipients)}
+        record.escalations = {**record.escalations, _notice_key(row): dict(at=_iso(at), recipients=recipients, step=step)}
         audit(db, p, 'industry.alert.escalated', row.id, dict(
             app_id=row.app_id, release_id=row.release_id, step_id=step, recipients=recipients,
             due_at=_iso(_started(row)+ACK_WINDOW), delivered_at=_iso(at)))
@@ -191,7 +197,7 @@ def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None):
     if detail:
         entry = _incident(db, row) if notices is None else notices.get(row.id)
     notices = entry.escalations if entry else {}
-    notice = notices.get(row.current_step_id, {})
+    notice = notices.get(_notice_key(row), {})
     history = {stages.get(r['step_id']): r for r in row.history}
     result = dict(stage=stage, role=step['role'] if step else '', waiting=waiting,
         started_at=_iso(started), deadline_at=_iso(started+ACK_WINDOW) if waiting else None,
@@ -210,11 +216,13 @@ def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None):
         label = _LABELS[stages[item['step_id']]]
         if item.get('accepted_at') and not item.get('agent'):
             events.append(dict(label=label+'签收', at=item['accepted_at'], role=item['role']))
-        events.append(dict(label=label+'完成', at=item['completed_at'], role=item['role']))
+        event = {'recheck':'发起现场复查', 'respond':'转交应急处置', 'finish':'处置完成',
+                 'exclude':'复核排除'}.get(item.get('fire_action'), label+'完成')
+        events.append(dict(label=event, at=item['completed_at'], role=item['role']))
     if row.accepted_at:
         events.append(dict(label=_LABELS[stage]+'签收', at=_iso(row.accepted_at), role=step['role']))
     for key, notice in notices.items():
-        events.append(dict(label=_LABELS[stages[key]]+'超时升级', role='工作区管理员', at=notice['at']))
+        events.append(dict(label=_LABELS[stages[notice.get('step', key)]]+'超时升级', role='工作区管理员', at=notice['at']))
     result['timeline'] = sorted(events, key=lambda e: datetime.fromisoformat(e['at']))
     return result
 

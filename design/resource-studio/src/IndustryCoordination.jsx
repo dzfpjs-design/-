@@ -1,4 +1,5 @@
 import React, {useState,useEffect} from 'react';
+import './industry-camera.css';
 
 const sources={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像',field:'现场核查',other:'其他来源'};
 const conclusions={alarm:'发现异常',clear:'未见异常',unknown:'无法核实'};
@@ -35,12 +36,20 @@ export function readyToSubmit(coord,draft){
 
 const operations={plan:'规划航线',start:'确认起飞',return:'返航',finish:'结束任务'};
 
+const coverageLabels={inside:'预计可见',outside:'视野外',blocked:'有遮挡',unknown:'视野待核'};
+
 function Supplement({advice}){
   if(!advice)return null;
   return <section className="ia-supplement" aria-label="补充核查建议">
     <strong>{advice.title}</strong><p>{advice.reason}</p>
     {advice.evidence.map((item,i)=><div key={i}>
-      <span>{item.name&&<b>{item.name}　</b>}{item.text}</span>
+      <span>{item.name&&<b>{item.name}　</b>}
+        {item.origin&&<span className="ia-sight-tag">报警来源</span>}
+        {Object.hasOwn(coverageLabels,item.coverage)&&
+          <span className="ia-sight-tag" data-coverage={item.coverage}>{coverageLabels[item.coverage]}</span>}
+        {item.coverage?<span className="ia-sight-value">{item.text}</span>:item.text}
+        {item.basis&&<small>{item.basis}</small>}
+      </span>
       <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString('zh-CN',{
         timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false
       })}</time>

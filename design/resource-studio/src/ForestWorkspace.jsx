@@ -125,7 +125,8 @@ export function RecordFields({biz,item}){
 }
 
 export function Related({app,biz,task,locked,open,create}){
-  const options=(task.object_record?.follow||biz.sheet?.follow_up||[]).map(code=>app.businesses.find(b=>b.sheet?.code===code)).filter(Boolean);
+  const options=(task.object_record?.follow||biz.sheet?.follow_up||[])
+    .filter(code=>!(task.incident_evidence?.fire&&code==='response')).map(code=>app.businesses.find(b=>b.sheet?.code===code)).filter(Boolean);
   const allow=task.history.length&&(task.status==='completed'||(task.can_handle&&task.status==='in_progress'))&&options.length;
   const [choice,choose]=useState(options[0]?.key||'');
   const cards=[task.parent,...(task.children||[])].filter(r=>r&&!task.object_record?.related.some(c=>c.task===r.id));
