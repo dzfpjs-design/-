@@ -1,0 +1,12 @@
+.ia-resource-notices{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;padding:12px 16px;background:#fff4de;border-radius:10px}
+.ia-resource,.ia-resource-notices button{overflow-wrap:anywhere}
+.ia-resource fieldset,.ia-resource label{margin:0;padding:0;display:grid;gap:.4rem;min-width:0;border:0}
+.ia-resource fieldset{gap:.65rem;margin-top:.75rem}
+.ia-resource input,.ia-resource textarea{width:100%;min-width:0;max-width:100%;box-sizing:border-box}
+.ia-resource .ia-resource-slot{padding:10px;background:#f1f6fb;margin-top:.5rem;border-radius:8px}
+.ia-resource .ia-resource-slot button{white-space:normal;text-align:left;margin:3px 0;max-width:100%}
+.ia-resource .ia-resource-slot button[aria-pressed=true]{color:white;background:#145faf;border-color:#145faf}
+.ia-resource .ia-resource-slot small{display:block;margin:.25rem 0}
+.ia-resource .ia-resource-slot .ia-clash{display:block;font-size:.9em;color:#934915}
+.ia-resource-confirm{background:#fff4df;padding:8px;border-radius:6px}
+.ia-resource [role=alert]{padding:8px;color:#9e3115;background:#fff2ea}

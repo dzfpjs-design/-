@@ -12,6 +12,7 @@ from .db import session
 from .industry_incidents import (alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
 from .industry_preview import load_app, load_task_app
+from . import industry_objects as objects
 from .industry_automation import IndustryWork, describe_work, enqueue, gate, is_agent
 from .industry_sheets import _query, Answers, create_sheet, record_answers, sheet_view, submitted
 from .industry_coordination import _create_coordination, _record, classify, coordinated_view
@@ -31,6 +32,7 @@ _STALE = '任务进度已更新，请重新读取后再处理。'
 class NewIndustryTask(Contract):
     release_id: UUID | None = None
     parent_id: UUID | None = None
+    object_ref: UUID | None = None
     request_id: UUID
     business_key: str = Field(min_length=1, max_length=40, pattern=_TEXT)
     title: str = Field(min_length=1, max_length=300, pattern=_TEXT)
@@ -42,6 +44,7 @@ class NewIndustryTask(Contract):
 
 class IndustryStep(Contract):
     continue_field: bool = Field(default=False, strict=True)
+    origin_token: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     evidence_token: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     answers: Answers = Field(default_factory=dict, max_length=16)
     request_id: UUID
@@ -142,6 +145,7 @@ def _one(db, app, p, task_id, *, lock=False):
     row = db.scalar(query.with_for_update() if lock else query)
     if row is None:
         raise HTTPException(404, '当前应用没有这项任务。')
+    objects.guard(app, p, row.business_key)
     return row
 
 
@@ -158,6 +162,8 @@ def _advance(db, p, app, row, body):
         raise HTTPException(422, '请在安排核查时选择人员先行。')
     if body.evidence_token and (body.action != 'advance' or stage != 'decide'):
         raise HTTPException(422, '请在处置决定时核对证据。')
+    if body.action == 'advance':
+        origin = objects.verify_origin(db, p, app, row, body.origin_token)
     work = gate(db, app, p, row, body, step, actor)
     if body.action == 'retry':
         return
@@ -248,6 +254,8 @@ def _advance(db, p, app, row, body):
             earlier = [*earlier, {k:v for k,v in work.supplied.items() if k!='previous'}]
         work.supplied = dict(previous=earlier, by=p.user_id, submitted_at=_stamp(now()), note=note, condition_met=choice,
                              attachment_ids=files, **report)
+        if origin:
+            work.supplied = {**work.supplied, 'origin_token': origin}
         work.state, work.waiting = 'queued', {}
         row.accepted_by = row.accepted_at = None
         row.note, row.condition_met, row.attachment_ids, row.status = '', None, [], 'pending'
@@ -263,6 +271,7 @@ def _advance(db, p, app, row, body):
     row.status = 'pending' if destination else 'completed'
     if not destination:
         row.completed_at = finished
+        objects.archive(db, app, row)
 
 
 def _write(db, p, app_id, body, task_id=None):
@@ -291,8 +300,9 @@ def _write(db, p, app_id, body, task_id=None):
         if not body.title.strip() or not body.subject.strip():
             raise HTTPException(422, '请填写任务名称和办理对象。')
         steps = _business(app, body.business_key)['steps']
+        objects.guard(app, p, body.business_key)
         _edges(steps)
-        match = None if body.parent_id else correlate(db, p, app, body.business_key, body.subject)
+        match = None if body.parent_id or body.object_ref else correlate(db, p, app, body.business_key, body.subject)
         if match:
             row, app = match
             action = 'report_linked'
@@ -303,7 +313,7 @@ def _write(db, p, app_id, body, task_id=None):
                                current_step_id=steps[0]['id'])
             db.add(row)
             db.flush()
-            create_sheet(db, p, app, row, body.parent_id)
+            create_sheet(db, p, app, row, body.parent_id, reference=body.object_ref)
             if body.coordinated or (app.get('execution')=='agents' and body.business_key in app['coordination']):
                 _create_coordination(db, app, row)
             action = 'create'
@@ -357,6 +367,10 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
                     if error.status_code != 404:
                         raise
     query = query.where(IndustryTask.release_id.in_(versions.keys()))
+    hidden = [(rid, biz['key']) for rid, pinned in versions.items() for biz in pinned['businesses']
+              if not objects.visible(pinned, p, biz['key'])]
+    if hidden:
+        query = query.where(tuple_(IndustryTask.release_id, IndustryTask.business_key).not_in(hidden))
     if bucket == 'mine':
         assigned = [(rid, b['key'], s['id']) for rid, pinned in versions.items()
                     for b in pinned['businesses'] for s in b['steps']
@@ -402,6 +416,7 @@ def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
         result['task_app'] = app
     from .industry_incident_evidence import attach_evidence
     result = sheet_view(db, app, p, row, result)
+    objects.attach(db, p, app, row, result)
     return attach_evidence(db, p, app, row, result)
 
 

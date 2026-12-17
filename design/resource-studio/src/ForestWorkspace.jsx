@@ -91,7 +91,11 @@ export function Entry({biz,task,step,base,requestJSON,draft,patch,locked}){
     }catch(e){if(n===seq.current)warn(e.message||'暂时无法核对，请重试。');}
     finally{if(n===seq.current)setWaiting(false);}
   }
+  const inherited=task.object_record?.suggested||{};
+  const fill=Object.fromEntries(fields.filter(f=>!answers[f.key]&&inherited[f.key]).map(f=>[f.key,inherited[f.key]]));
   return <div className="fw-entry">
+    {!!Object.keys(fill).length&&<button className="io-apply" disabled={locked||waiting} type="button"
+      onClick={()=>{seq.current++;setText('');patch({answers:{...answers,...fill}});}}>带入已核验资料</button>}
     <div className="fw-fields">{fields.map(f=><FormField key={f.key} field={f} value={answers[f.key]} update={v=>change(f.key,v)}/>)}</div>
     {!task.automation&&<div className="fw-review"><button type="button" onClick={review} disabled={waiting||locked}>
       {waiting?'正在核对…':warning?'重新核对':'核对并生成建议'}</button>
@@ -116,18 +120,18 @@ export function RecordFields({biz,item}){
 }
 
 export function Related({app,biz,task,locked,open,create}){
-  const options=(biz.sheet?.follow_up||[]).map(code=>app.businesses.find(b=>b.sheet?.code===code)).filter(Boolean);
+  const options=(task.object_record?.follow||biz.sheet?.follow_up||[]).map(code=>app.businesses.find(b=>b.sheet?.code===code)).filter(Boolean);
   const allow=task.history.length&&(task.status==='completed'||(task.can_handle&&task.status==='in_progress'))&&options.length;
   const [choice,choose]=useState(options[0]?.key||'');
-  if(!task.parent&&!task.children?.length&&!allow)return null;
+  const cards=[task.parent,...(task.children||[])].filter(r=>r&&!task.object_record?.related.some(c=>c.task===r.id));
+  if(!cards.length&&!allow)return null;
   const card=(r,type)=><button key={r.id} type="button" disabled={locked} className="fw-other" onClick={()=>open(r.id)}>
     <small>{type} · {r.business} · {r.stage}</small>
     <b>{r.title} ›</b>{type==='来源'&&r.result&&<small>{r.result}</small>}
   </button>;
   return <section className="ia-card fw-related">
     <h3>关联任务</h3>
-    {task.parent&&card(task.parent,'来源')}
-    {task.children?.map(c=>card(c,'后续'))}
+    {cards.map(c=>card(c,c===task.parent?'来源':'后续'))}
     {!!allow&&<div className="fw-next"><select aria-label="后续业务" disabled={locked} value={choice} onChange={e=>choose(e.target.value)}>
       {options.map(b=><option value={b.key} key={b.key}>{b.name}</option>)}</select>
       <button disabled={locked} onClick={()=>create(options.find(b=>b.key===choice),task)}>发起关联任务</button></div>}

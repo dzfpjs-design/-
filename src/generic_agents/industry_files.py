@@ -22,6 +22,8 @@ def _task(db, p, app_id, task_id, *, write):
     row = scoped(db, IndustryTask, task_id, p, write)
     if row.app_id != app_id or row.release_id != app['release_id']:
         raise HTTPException(404, '未找到这项任务。')
+    from .industry_objects import guard
+    guard(app, p, row.business_key)
     return row
 
 

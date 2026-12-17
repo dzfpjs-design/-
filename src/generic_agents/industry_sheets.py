@@ -54,20 +54,26 @@ def _query(row):
                                        IndustrySheet.app_id == row.app_id, IndustrySheet.task_id == row.id)
 
 
-def create_sheet(db, p, app, row, parent_id):
+def create_sheet(db, p, app, row, parent_id, *, reference=None):
+    from .industry_objects import bind
+    parent = None
     form = _form(app, row)
-    if not form and not parent_id:
+    if not form and not parent_id and not reference:
         return
     if parent_id:
         from .industry_tasks import _one
         pinned = load_task_app(db, p, app['id'], str(parent_id))
         parent = _one(db, pinned, p, str(parent_id), lock=True)
         source = _form(pinned, parent)
-        if (not source or not form or parent.id == row.id or form['code'] not in source['follow_up']
-                or not parent.history):
+        # Earlier releases already contain both reviewed forms but lack this shortcut.
+        repair = (app.get('execution') == 'agents' and source and form and
+                  (source['code'], form['code']) == ('storm', 'tending'))
+        if (not source or not form or parent.id == row.id or
+                (not repair and form['code'] not in source['follow_up']) or not parent.history):
             raise HTTPException(422, '请从已有办理记录的关联业务发起。')
         if parent.status != 'completed' and parent.accepted_by != p.user_id:
             raise HTTPException(403, '办理中的事项请由当前签收人发起关联任务。')
+    bind(db, p, app, row, parent, reference)
     db.add(IndustrySheet(workspace_id=row.workspace_id, app_id=row.app_id, task_id=row.id,
                          parent_id=str(parent_id) if parent_id else None))
 
@@ -113,7 +119,8 @@ def sheet_view(db, app, p, row, result):
                     raise
                 versions[task.release_id] = None
         pinned = versions[task.release_id]
-        return _card(pinned, task) if pinned else None
+        from .industry_objects import visible
+        return _card(pinned, task) if pinned and visible(pinned, p, task.business_key) else None
 
     cases = select(IndustryTask).where(IndustryTask.workspace_id == p.workspace_id,
                                        IndustryTask.app_id == app['id'])
@@ -268,11 +275,19 @@ def _check_occupancy(records, row, shared, start, end):
         # A submitted return releases the unused tail of an independent slot.
         # Keep the original plan and signed actual time unchanged for review.
         free_at = previous.get('returned_at') or other.end_at
+        if (previous_code == 'equipment' and previous.get('movement') in ('领用', '调拨')
+                and not previous.get('returned_at') and other.start_at < end):
+            from .industry_dispatch import _local
+            if free_at <= _local().isoformat(timespec='minutes'):
+                raise HTTPException(422, f'机具已安排给“{title}”，逾期未归还，请先核对归还记录。')
         if other.start_at < end and free_at > start:
             raise HTTPException(422, f'该时段机具已安排给“{title}”。请改期或选择其他机具。')
 
 
 def _book(db, row, data, sheet, *, app, code, index):
+    if index == 2 and code in _PRODUCTION | {'equipment'}:
+        from .industry_dispatch import check_booking
+        check_booking(db, row, data)
     if not data.get('equipment_id') or code not in _PRODUCTION | {'equipment'}:
         return
     # Never re-authorize an old booking while signing a return, reporting a

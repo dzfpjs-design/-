@@ -57,7 +57,9 @@ def _prior(db, row):
     if not item.get('user_id') or item.get('agent') or not item.get('note','').strip():
         return []
     day = past.completed_at.astimezone(timezone(timedelta(hours=8))).date().isoformat()
-    return [dict(id=past.id, date=day, note=item['note'])]
+    from .industry_objects import previous_note
+    note = previous_note(db, past)
+    return [dict(id=past.id, date=day, note=note)] if note else []
 
 
 def _observed(observations, supplement):
@@ -86,6 +88,10 @@ def _form_report(db, app, row, business, step, work):
     answers = existing if existing is not None else _facts(
         row.description, fields, [f for group in form['fields'] for f in group])
     missing = [f['label'] for f in fields if f.get('required') and not answers.get(f['key'])]
+    if (form['code'] == 'pest' and submitted(row).get('approval') == '同意防治'
+            and existing is None):
+        missing.extend(f['label'] for f in fields if f['key'] in ('work', 'recheck')
+                       and not answers.get(f['key']))
     if missing:
         raise InputNeeded(missing)
     try:
@@ -109,7 +115,12 @@ def execute(db, p, app, row, work):
             or row.status!='pending' or row.accepted_by or work.state!='queued'):
         raise HTTPException(409, '任务已变化。')
     started = now()
-    supplied = {k:v for k,v in work.supplied.items() if k!='previous'}
+    supplied = {k:v for k,v in work.supplied.items() if k not in ('previous', 'origin_token')}
+    from .industry_objects import verify_origin
+    try:
+        verify_origin(db, p, app, row, work.supplied.get('origin_token'), worker=True)
+    except HTTPException as exc:
+        raise InputNeeded(['来源核验意见'], str(exc.detail)) from None
     choice = supplied.get('condition_met')
     edges = _edges(steps)
     if (step['id'],choice) not in edges:
@@ -151,7 +162,13 @@ def execute(db, p, app, row, work):
         raise InputNeeded([step['output']], '请补充办理依据')
     if not records and row.description:
         records = [dict(note=row.description)]
-    prior = _prior(db,row) if step['agent']=='业务智能体' else []
+    from .industry_objects import inherited
+    origin = inherited(db, p, app, row)
+    prior = []
+    if origin:
+        prior = [{k: origin[k] for k in ('id', 'date', 'note')}]
+    elif step['agent'] == '业务智能体' and (smoke or not business.get('sheet')):
+        prior = _prior(db, row)
     context = dict(records=records, answers={**submitted(row), **report.get('answers', {})},
                    experience=prior, observations=views, suggestion=suggestion,
                    entity_ids=list(dict.fromkeys(v['entity_id'] for v in views if v.get('entity_id'))))
@@ -181,6 +198,8 @@ def execute(db, p, app, row, work):
                    version=row.version, revision=app['automation_revision'])
     if basis:
         receipt['incident'] = basis
+    if origin:
+        receipt['source_review'] = origin['token']
     if prior:
         receipt['experience_id'] = prior[0]['id']
     item = dict(step_id=step['id'], role=step['agent'], agent=step['agent'], method=result['method'],
@@ -192,6 +211,8 @@ def execute(db, p, app, row, work):
     row.current_step_id, row.version = destination, row.version+1
     if not destination:
         row.status, row.completed_at = 'completed', completed
+        from .industry_objects import archive
+        archive(db, app, row)
     work.state,work.finished_at,work.receipt,work.waiting = 'complete',completed,receipt,{}
     audit(db,p,'industry.agent.completed',row.id,dict(step_id=work.step_id, agent=work.agent, **receipt))
     enqueue(db,app,row)

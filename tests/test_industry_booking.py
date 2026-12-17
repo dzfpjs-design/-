@@ -178,3 +178,17 @@ def test_legacy_malformed_number_can_close_without_claiming_a_slot(client, make_
     work.advance(return_check='未出库', returned_at=None, machine_hours=None, usage=None)
     work.advance(result='保留原状态')
     assert work.row['status'] == 'completed'
+
+
+def test_unreturned_overdue_equipment_cannot_be_rebooked_after_the_planned_end(client, make_trial, monkeypatch):
+    from datetime import datetime
+    from generic_agents import industry_dispatch
+
+    monkeypatch.setattr(industry_dispatch, '_local', lambda: datetime(2026, 12, 22, 12, 1))
+    base = make_trial()
+    loan = Work(client, base).advance().advance().advance()
+    another = Work(client, base, 'planting', start_at='2026-12-22T13:00',
+                   end_at='2026-12-22T18:00').advance().advance()
+    another.rejection('逾期未归还')
+    loan.advance(returned_at='2026-12-22T12:10')
+    another.advance()

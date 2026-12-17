@@ -1,0 +1,15 @@
+.ia-permits{margin-bottom:12px;overflow-wrap:anywhere}
+.ia-permits .ia-bar,.ia-permits .permit-plan,.ia-permits details{margin-bottom:8px}
+.ia-permits small,.ia-permits p,.ia-permits label{display:block;margin:8px 0;line-height:1.5}
+.ia-permits .permit-plan{padding:10px 12px;background:#f3f7fa;border-radius:8px}
+.ia-permits .permit-days{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+.ia-permits .permit-verify{display:flex;gap:7px;align-items:center}
+.ia-permits .permit-verify input{width:auto}
+.ia-permits fieldset button+button{margin-left:8px}
+.ia-permits .permit-map{margin:8px 0;border:1px solid #d9e3ee;border-radius:8px;padding:8px}
+.ia-permits .permit-map svg{display:block;width:100%;height:148px}
+.ia-permits .permit-map span{color:#047857;font-size:13px;margin-right:16px}
+.ia-permits .permit-map span+span,.ia-permits .permit-check,.ia-permits [role=alert]{color:#a4490a}
+.ia-permits .permit-ok,.ia-permits [role=status]{color:#047857}
+.ia-permits summary{cursor:pointer;color:#23518c;margin:6px 0}
+.ia-permits pre{white-space:pre-wrap}

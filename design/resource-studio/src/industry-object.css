@@ -1,0 +1,21 @@
+.ia-desk .io-panel,.ia-desk .io-edit fieldset{display:grid;gap:10px;min-width:0}
+.ia-desk .io-panel h3{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin:0}
+.ia-desk .io-panel h3 small{font-weight:400}
+.ia-desk .io-current,.ia-desk .io-pick{background:#eef7f4;border-radius:9px;padding:12px;overflow-wrap:anywhere}
+.ia-desk .io-current b{color:#006f57;margin-right:12px}
+.ia-desk .io-panel p{white-space:pre-wrap;line-height:1.6;margin:5px 0;overflow-wrap:anywhere}
+.ia-desk .io-old,.ia-desk .io-panel details{border-top:1px solid #e3eaf1;padding-top:8px}
+.ia-desk .io-panel summary{cursor:pointer;color:#285c91}
+.ia-desk button.io-row{width:100%;display:block;white-space:normal;text-align:left;overflow-wrap:anywhere;padding:11px;color:#223955;line-height:1.5}
+.ia-desk .io-row b{display:block;color:#1258a6}
+.ia-desk .io-panel small,.ia-desk .io-pick small{line-height:1.5;color:#495f76}
+.ia-desk .io-edit fieldset{padding:0;border:none}
+.ia-desk .io-panel>button:not(.io-row){justify-self:start}
+.ia-desk .io-edit label{min-width:0}
+.ia-desk .io-panel [role=alert]{color:#a4251b}
+.ia-desk .io-apply{margin-bottom:10px}
+
+.ia-desk .io-facts{display:grid;gap:4px;margin:8px 0}
+.ia-desk .io-facts div{display:grid;grid-template-columns:minmax(80px,35%) minmax(0,1fr);gap:8px}
+.ia-desk .io-facts dt,.ia-desk .io-facts dd{font-size:13px;line-height:1.55;margin:0;color:#254760;overflow-wrap:anywhere}
+.ia-desk .io-facts dt{color:#526d7b}

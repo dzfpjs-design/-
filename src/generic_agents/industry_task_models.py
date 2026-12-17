@@ -60,3 +60,14 @@ class IndustryIncident(Row, Scoped, Base):
     task_id: Mapped[str] = mapped_column(ForeignKey('industry_tasks.id'), unique=True)
     reports: Mapped[list] = mapped_column(JSONB, default=list)
     escalations: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+
+class IndustryObjectRecord(Row, Scoped, Base):
+    """An explicit dossier link with an append-only series of signed findings."""
+    __tablename__ = 'industry_object_records'
+    __table_args__ = (Index('ix_industry_dossier', 'workspace_id', 'app_id', 'root_id'),)
+    app_id: Mapped[str] = mapped_column(ForeignKey('domain_instances.id'))
+    task_id: Mapped[str] = mapped_column(ForeignKey('industry_tasks.id'), unique=True)
+    root_id: Mapped[str] = mapped_column(ForeignKey('industry_tasks.id'))
+    origin_id: Mapped[str | None] = mapped_column(ForeignKey('industry_tasks.id'))
+    revisions: Mapped[list] = mapped_column(JSONB, default=list)
