@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>同机位烟羽跟踪复核</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6f8;color:#132f3d;font:15px/1.55 system-ui,sans-serif}
+main{max-width:1480px;padding:clamp(14px,3vw,40px);margin:auto}
+header,nav,.row,.caption,footer{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+header,.caption,footer{justify-content:space-between}
+h1{margin:0;font-size:clamp(22px,3vw,32px);letter-spacing:.02em}
+small,footer,.caption{color:#526976}
+#case{color:#086554;font-weight:700}
+section{background:white;border:1px solid #dce5e9;border-radius:16px;margin-top:16px;padding:16px}
+button,select,a{font:inherit;color:inherit;background:white;border:1px solid #cbdbde;padding:7px 12px;border-radius:8px;cursor:pointer}
+button:hover,button[aria-pressed=true]{color:white;background:#0a6556}
+a{color:#075e54;text-decoration:none;padding:3px 9px;font-size:14px}
+nav{padding-bottom:12px;border-bottom:1px solid #e5ebee}
+label{display:inline-flex;align-items:center;gap:5px;cursor:pointer}
+input{accent-color:#086554}
+#scene{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+figure{margin:0;min-width:0}
+figcaption{font-variant-numeric:tabular-nums;padding-bottom:6px}
+.view{position:relative;overflow:hidden;aspect-ratio:1.5;border-radius:9px;background:#122830}
+img{position:absolute;height:auto}
+.box{position:absolute;border:2px solid #55ffd8;box-shadow:0 0 1px #000,inset 0 0 1px #000}
+.box span{position:absolute;top:-21px;left:-2px;min-width:18px;background:#55ffd8;color:#0b3c31;text-align:center;font:bold 13px/19px system-ui}
+.hit{border-color:#ffdb4d;border-style:dashed}
+.miss{border-color:#ff8575;border-style:dashed}
+#tracks{margin:12px 0 6px}
+.track{padding:6px 12px;background:#fef1e5;color:#82420d;border-radius:8px}
+.ok{background:#e3f6ef;color:#066450}
+.keys{font-size:13px;color:#4a606a}
+.keys i{display:inline-block;width:18px;border-top:3px solid #17ab92;vertical-align:middle;margin-right:5px}
+.keys span:nth-child(2) i{border-color:#d79900;border-top-style:dashed}
+.keys span:nth-child(3) i{border-color:#e8654e;border-top-style:dashed}
+#choices,footer{margin-top:15px}
+footer{font-size:13px}
+@media(max-width:730px){#scene{grid-template-columns:1fr}section{padding:10px}button,select{font-size:14px;padding:7px 9px}footer{gap:4px}}
+</style>
+<main>
+<header><div><h1>同机位烟羽跟踪复核</h1><small>2020 年 8 月 6 日　Springs Fire · 加州当地时间</small></div>
+<div class="row"><button id="prev" aria-label="上一组">‹</button><strong id="case"></strong><button id="next" aria-label="下一组">›</button></div></header>
+<section>
+<nav>
+<select id="model" aria-label="检测方案">
+<option value="tiled0.5">双模型分区检测 · 0.5</option>
+<option value="top10.5">主模型最高分 · 0.5</option>
+<option value="dual0.5">双模型全图 · 0.5</option>
+<option value="tiled0.2">双模型分区检测 · 0.2</option>
+</select><div class="row" id="focus"></div>
+<label><input type="checkbox" id="grow">允许烟羽扩张</label>
+<label><input type="checkbox" id="show" checked>显示标注</label><label><input type="checkbox" id="pred" checked>显示预测</label>
+</nav>
+<div id="scene"></div><div class="row keys">
+<span><i></i>原标注</span><span><i></i>命中的预测框</span><span><i></i>未匹配的预测框</span>
+</div>
+<div class="row" id="tracks" aria-live="polite"></div>
+<small>同一字母对应本组两帧中可辨认的同一股烟。每个预测框最多匹配一个标注，交并比至少 0.5。未匹配框需单独核实。</small>
+</section>
+<div class="row" id="choices"></div>
+<footer><span>历史影像复核 · 两个机位，同一场火。烟羽数量不代表起火次数。</span><span>Data courtesy of HPWREN, University of California San Diego.</span></footer>
+</main>
+<script>
+const data=/*INPUT*/null;
+const el=id=>document.getElementById(id);
+let index=0,mode='烟羽区域';
+function button(text,active,action){
+  const b=document.createElement('button');b.textContent=text;b.setAttribute('aria-pressed',String(active));b.onclick=action;return b;
+}
+function render(){
+  const item=data[index],result=item.methods[el('model').value];
+  el('case').textContent=(index+1)+' / '+data.length+'　'+item.site+' 机位 · 相隔 '+item.seconds+' 秒';
+  el('choices').replaceChildren(...data.map((v,i)=>button(v.site+' '+v.sides[0].time,i===index,()=>choose(i))));
+  el('focus').replaceChildren(...['全图','烟羽区域',...result.status.map(r=>r[0])].map(v=>button(v,mode===v,()=>{mode=v;render()})));
+  const marks=item.sides.flatMap(f=>f.marks).filter(m=>mode.length>1||m.name===mode).map(m=>m.box);
+  const left=Math.min(...marks.map(b=>b[0])),right=Math.max(...marks.map(b=>b[2]));
+  const top=Math.min(...marks.map(b=>b[1])),bottom=Math.max(...marks.map(b=>b[3]));
+  const scale=mode==='全图'?1:1/Math.max(.062,(right-left)*1.32,(bottom-top)*1.82);
+  el('scene').replaceChildren();
+  item.sides.forEach((s,i)=>{
+    const fig=document.createElement('figure'),head=document.createElement('figcaption'),link=document.createElement('a');
+    head.className='caption';head.textContent=(i?'后帧　':'前帧　')+s.time;
+    link.href=s.url;link.target='_blank';link.rel='noopener';link.textContent='查看原图 ↗';head.append(link);
+    const view=document.createElement('div');view.className='view';fig.append(head,view);el('scene').append(fig);
+    const img=document.createElement('img');img.alt=item.site+' '+s.time;img.src=s.url;view.append(img);
+    const sy=scale*view.clientWidth/view.clientHeight/1.5;
+    const x=Math.min(1-1/scale,Math.max(0,(left+right)/2-.5/scale));
+    const y=mode==='全图'?(1-1/sy)/2:Math.min(1-1/sy,Math.max(0,(top+bottom)/2-.5/sy));
+    const pos=(node,[a,b,c,d])=>Object.assign(node.style,{left:100*(a-x)*scale+'%',top:100*(b-y)*sy+'%',width:100*(c-a)*scale+'%',height:100*(d-b)*sy+'%'});
+    pos(img,[0,0,1,1]);
+    function add(m,cls){
+      const box=document.createElement('div');box.className='box '+cls;pos(box,m.box);
+      if(m.name){const lbl=document.createElement('span');lbl.textContent=m.name;box.append(lbl)}
+      view.append(box);
+    }
+    if(el('show').checked)s.marks.forEach(m=>add(m,'ref'));
+    if(el('pred').checked)result.results[i].forEach(m=>add(m,m.found?'hit':'miss'));
+  });
+  el('tracks').replaceChildren(...result.status.map(([id,strict,grown])=>{
+    const state=el('grow').checked?grown:strict;
+    const node=document.createElement('span');node.className='track'+(state==='连续命中'?' ok':'');node.textContent=id+'　'+state;return node;
+  }));
+}
+function choose(i){index=(i+data.length)%data.length;mode='烟羽区域';render()}
+el('prev').onclick=()=>choose(index-1);el('next').onclick=()=>choose(index+1);
+for(const key of ['model','grow','show','pred'])el(key).onchange=render;
+window.addEventListener('resize',render);render();
+</script>
+</html>

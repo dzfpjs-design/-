@@ -31,6 +31,15 @@ _running = {}
 _MAX_CAMERAS = 4
 
 
+def _waiting_supplements(data):
+    pending = dict(data.get('supplement_wait') or {})
+    legacy = data.get('retry_supplement') or {}
+    if legacy.get('key'):
+        pending.setdefault(legacy['key'], legacy.get('after', ''))
+    at = now().isoformat()
+    return {key: until for key, until in pending.items() if until > at}
+
+
 def _supplement(db, p, grant, data):
     """Use the original signal, not subsequent readings from assisting cameras."""
     view = grant.data.get('camera_view')
@@ -41,13 +50,14 @@ def _supplement(db, p, grant, data):
         IndustryTask.release_id == grant.release_id, IndustryTask.urgent.is_(True),
         IndustryTask.subject == grant.data['subject'], IndustryTask.status.in_(['pending', 'in_progress']))
         .order_by(IndustryTask.created_at.desc()).limit(50))
+    waiting = _waiting_supplements(data)
     for task in tasks:
         point = task_point(db, p, task)
         state, reason = coverage(view, point)
         if state != 'inside':
             continue
         key = digest([task.id, point['revision']])
-        if key in data.get('covered', []):
+        if key in data.get('covered', []) or key in waiting:
             continue
         origin = db.scalar(select(Observation).join(IndustryAlarm, IndustryAlarm.signal_id == Observation.id)
             .where(IndustryAlarm.task_id == task.id, IndustryAlarm.workspace_id == p.workspace_id,
@@ -136,9 +146,11 @@ def _sequence(row, stamp, results, chosen, extra):
     """Track uninterrupted small plumes even between published observations."""
     from .smoke_sequence import _aligned, _box
     from .industry_incidents import VIDEO_GAP
-    prior = row.data.get('plume')
+    # A recovered camera cannot resume the pre-outage track. The first
+    # fully verified batch after recovery can anchor a new track immediately.
+    prior = None if row.data.get('issue') or row.data.get('alarm_interrupted') else row.data.get('plume')
     box = _box(chosen.get('follow_up_box'))
-    if (extra or row.data.get('requested') or row.data.get('issue') or not box
+    if (extra or row.data.get('requested') or not box
             or (box[2]-box[0]) * (box[3]-box[1]) >= .15):
         return None
     for result in results:
@@ -156,15 +168,34 @@ def _sequence(row, stamp, results, chosen, extra):
     return dict(origin=list(box), box=list(box), at=stamp.isoformat())
 
 
+def _select_frame(db, p, batch, results, requested):
+    """A replayed peak must never crowd out a fresh alarm in the same burst."""
+    ranked = sorted(range(len(batch)), key=lambda i: (
+        results[i]['alarm'], results[i]['follow_up'], bool(results[i].get('learned')),
+        results[i]['smoke_probability'], i), reverse=True)
+    first = ranked[0]
+    if len(ranked) == 1 or not (requested or results[first]['alarm'] or results[first]['follow_up']):
+        return first
+    # Never trade a replayed alarm for a non-alarm or a review for a clear.
+    tier = (results[first]['alarm'], results[first]['follow_up'])
+    candidates = {i: hashlib.sha256(batch[i][1]).hexdigest() for i in ranked
+                  if (results[i]['alarm'], results[i]['follow_up']) == tier}
+    if len(set(candidates.values())) < 2:
+        return first
+    hashes = Audit.data['sha'].as_string()
+    old = set(db.scalars(select(hashes).where(Audit.workspace_id == p.workspace_id,
+        Audit.action == _ACTION, Audit.created_at >= now()-timedelta(days=1),
+        hashes.in_(set(candidates.values())))))
+    return next((i for i, sha in candidates.items() if sha not in old), first)
+
+
 def _post(db, p, row, grant, app, batch, results, extra):
     from .evidence import save_evidence
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
     from .fire_review import boost, register
     boost(db,row,grant,results)
-    index = max(range(len(batch)), key=lambda i: (
-        results[i]['alarm'], results[i]['follow_up'], bool(results[i].get('learned')),
-        results[i]['smoke_probability'], i))
+    index = _select_frame(db, p, batch, results, extra or row.data.get('requested'))
     stamp, image = batch[index]
     result = results[index]
     sha = hashlib.sha256(image).hexdigest()
@@ -214,7 +245,14 @@ def _post(db, p, row, grant, app, batch, results, extra):
             item['signal'] = signal
             data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
         if extra:
-            data['covered'] = (data.get('covered', []) + [extra['key']])[-64:]
+            waiting = _waiting_supplements(data)
+            data.pop('retry_supplement', None)
+            if duplicate:
+                waiting[extra['key']] = (now()+timedelta(seconds=30)).isoformat()
+            else:
+                waiting.pop(extra['key'], None)
+                data['covered'] = (data.get('covered', []) + [extra['key']])[-64:]
+            data['supplement_wait'] = waiting
             data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
                                       duplicate=bool(duplicate))
     quality = next((r.get('observation_reason') for r in reversed(results) if r.get('needs_observation')), None)

@@ -128,3 +128,101 @@ def test_uncertain_continuity_opens_fresh_urgent_case(stream, station, condition
     assert linked[fresh] != first_task
     with Session(engine()) as db:
         assert db.get(IndustryTask, linked[fresh]).urgent
+
+@pytest.mark.parametrize('condition', ['moved','quiet','outage','revoked','changed_proof'])
+def test_separate_smoke_inside_window_is_not_silenced(stream, station, client, condition):
+    wid,observe=stream
+    _,url,_,change,_=station
+    first=observe(0)
+    previous=alarms(wid)[first]
+    if condition=='quiet':
+        assert observe(35,alarm=False) is None
+    elif condition=='outage':
+        observe(30,interrupt=True)
+    elif condition=='revoked':
+        assert change('stop').status_code==200
+        assert change('start').status_code==200
+    elif condition=='changed_proof':
+        with Session(engine()) as db,db.begin():
+            event=db.scalar(select(Audit).filter_by(workspace_id=wid,object_id=first,
+                                                       action="industry.video.frame"))
+            event.data={**event.data,"receipt":models.uid()}
+    kw=dict(box=(.67,.2,.82,.38)) if condition=='moved' else {}
+    second=observe(190,**kw)
+    assert second and first!=second
+    current=alarms(wid)[second]
+    assert previous!=current
+    engine().dispose()
+    feed=client.get(url+'/alerts').json()
+    assert {i["id"] for i in feed["items"]}=={previous,current}
+    assert all(i["alert"]["waiting"] for i in feed["items"])
+    a,b=[client.get(url+"/tasks/"+i).json()["incident_evidence"] for i in (previous,current)]
+    assert [i.get("frame") for i in a["items"] if i["triggered"]]==[first]
+    assert [i.get("frame") for i in b["items"] if i["triggered"]]==[second]
+    # A new case starts its own segment, even if an older receipt was unverifiable.
+    third = observe(380, **kw)
+    assert third and alarms(wid)[third] == current
+    if condition == 'changed_proof':
+        fourth = observe(570, **kw)
+        assert fourth and alarms(wid)[fourth] == current
+
+
+def test_late_delivery_replays_unbroken_track_in_capture_order(stream, monkeypatch):
+    from tests import test_industry_video as station_module
+    wid, observe = stream
+    first = observe(0)
+    run = station_module.process_workspace
+    with monkeypatch.context() as hold:
+        hold.setattr(station_module, 'process_workspace', lambda _: None)
+        later = [observe(190), observe(380)]
+    engine().dispose()
+    run(wid)
+    last = observe(570)
+    linked = alarms(wid)
+    assert set(linked) == {first, *later, last}
+    assert len(set(linked.values())) == 1
+
+
+def test_accepting_first_alarm_never_acknowledges_a_new_plume(stream, station, client):
+    from tests.test_industry_tasks import _post
+    wid, observe = stream
+    _, url, current, _, _ = station
+    first = observe(0)
+    task = alarms(wid)[first]
+    path = url + '/tasks/' + task
+    row = client.get(path).json()
+    duty = client if row['can_handle'] else current.staff
+    signed = _post(duty, path, duty.get(path).json(), 'accept')
+    assert signed['status'] == 'in_progress'
+    shifted = observe(35, box=(.7, .1, .8, .2))
+    engine().dispose()
+    new = alarms(wid)[shifted]
+    assert new != task
+    item, = duty.get(url + '/alerts').json()['items']
+    assert item['id'] == new and item['can_handle'] and item['alert']['waiting']
+    assert duty.get(path).json()['status'] == 'in_progress'
+
+
+def test_highest_score_replay_cannot_discard_fresh_alarm(stream,station,monkeypatch):
+    wid,observe=stream
+    previous=observe(0)
+    _,_,current,change,_=station
+    original=video_worker.capture
+    def capture(*args):
+        first=original(*args)[0]
+        file=BytesIO()
+        Image.new('RGB',(120,90),'orange').save(file,'JPEG')
+        return [first,(now(),file.getvalue())]
+    def predict(*args):
+        return [dict(smoke_probability=score,secondary_score=.7,alarm=True,follow_up=True,
+              follow_up_box=box,box=box,category="alert",reason="监测结果")
+                for score,box in [(.95,[.1,.2,.3,.4]),(.87,[.7,.2,.8,.3])]]
+    monkeypatch.setattr(video_worker,'capture',capture)
+    monkeypatch.setattr(video_worker,'infer',predict)
+    assert change('check').status_code==200
+    assert video_worker.watch_once(wid)
+    latest=current()["latest"]
+    assert latest.get("signal") and latest["signal"]!=previous
+    assert latest["score"]==.87
+    process(wid)
+    assert len(set(alarms(wid).values()))==2

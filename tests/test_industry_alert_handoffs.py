@@ -72,6 +72,22 @@ def test_related_smoke_keeps_each_authorized_origin_without_dispatching_twice(cl
         assert _ok(client.get(base.removesuffix('/tasks') + '/alerts'))['total'] == 3
 
 
+def test_latest_alarm_reaches_duty_officer_even_when_first_page_is_full(client):
+    release = smoke_app(client)
+    root = URL + '/' + release['id']
+    tasks = [_ok(client.post(root + '/tasks', json=_report(release, subject=f'东区第{i}号林班')))
+             for i in range(21)]
+    engine().dispose()
+    page = _ok(client.get(root + '/alerts'))
+    assert page['more'] and page['total'] == 21 and page['offset'] == 0
+    assert [t['id'] for t in page['items']] == [t['id'] for t in tasks[:20]]
+    assert page['recent']['id'] == tasks[-1]['id']
+    tail = _ok(client.get(root + '/alerts?offset=20'))
+    assert tail['items'] == [page['recent']] and not tail['more']
+    assert _ok(client.get(root + '/alerts?offset=40')) == tail
+    assert client.get(root + '/alerts?offset=-1').status_code == 422
+
+
 def test_concurrent_reports_merge_once_per_request_and_stay_local(client, monkeypatch):
     release = smoke_app(client)
     base = URL + '/' + release['id'] + '/tasks'

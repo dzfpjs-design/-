@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .db import engine
 from .industry_automation import IndustryAlarm, IndustryAutomation, IndustryWork, enqueue
-from .industry_incidents import ACK_WINDOW, correlate, continuing_video, escalate
+from .industry_incidents import ACK_WINDOW, match_alarm, escalate
 from .industry_coordination import _create_coordination
 from .industry_execution import InputNeeded, ModelPending, execute, _observed
 from .industry_observation import IndustryObservationGrant, list_smoke_signals, read_observations
@@ -60,23 +60,23 @@ def _alarms(db, p, app):
             IndustryTask.app_id == app['id'], IndustryTask.release_id == IndustryAlarm.release_id,
             IndustryAlarm.signal_id.in_([s['signal_id'] for s in pending]))))
     created = 0
-    for sign in pending:
+    # Handle earlier camera receipts before their successors during catch-up.
+    for sign in sorted(pending, key=lambda item: (item['observed_at'], item['signal_id'])):
         key = sign['signal_id']
         if key in old:
             continue
         subject = sign['subject']
         # Multiple authorized devices can observe the same incident. Preserve
         # every signal but do not open parallel, competing dispatches.
-        match = correlate(db, p, app, business['key'], subject, observed_at=sign['observed_at'])
-        if not match:
-            match = continuing_video(db, p, app, business['key'], sign)
+        match, association = match_alarm(db, p, app, business['key'], sign)
         new = match is None
         if match:
             row, _ = match
             row.urgent = True
         if new:
             row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
-                business_key=business['key'],created_by=p.user_id, title=('疑似烟雾 · '+subject)[:300],subject=subject,
+                business_key=business['key'],created_by=p.user_id,
+                title=(('再次报警 · ' if association=='separate' else '')+'疑似烟雾 · '+subject)[:300],subject=subject,
                 description=sign['summary']+' · '+sign['observed_at'],urgent=True,
                 current_step_id=business['steps'][0]['id'])
             db.add(row)
@@ -85,7 +85,8 @@ def _alarms(db, p, app):
             _create_coordination(db,app,row)
             enqueue(db,app,row)
         db.add(IndustryAlarm(workspace_id=p.workspace_id,release_id=row.release_id,signal_id=key,task_id=row.id))
-        audit(db,p,'industry.alert.created' if new else 'industry.alert.linked',row.id,dict(app_id=app['id'],signal_id=key))
+        audit(db,p,'industry.alert.created' if new else 'industry.alert.linked',row.id,
+              dict(app_id=app['id'],signal_id=key,association=association))
         old.add(key)
         created += 1
         if created>=20:

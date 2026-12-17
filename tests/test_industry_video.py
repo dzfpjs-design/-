@@ -59,6 +59,8 @@ def station(client, account, monkeypatch):
         def current():
             return _ok(client.get(endpoint))['rows'][0]
 
+        current.staff = staff
+
         def change(action):
             row=current()
             command={k:row[k] for k in ('version','grant_id','grant_version')}
@@ -158,3 +160,19 @@ def test_camera_retry_lease_and_supplement(client,station,monkeypatch):
     assert worker.watch_once(wid)
     assert current()['supplement']['duplicate']
     assert not worker.watch_once(wid)
+    with Session(engine()) as db, db.begin():
+        row=db.scalar(select(video.IndustryVideoWatch).filter_by(workspace_id=wid))
+        assert not row.data.get('covered')
+        key, = row.data['supplement_wait']
+        row.data={**row.data, 'supplement_wait':{key:(now()-timedelta(seconds=1)).isoformat(),
+            'other':(now()+timedelta(seconds=30)).isoformat()}}
+    def fresh(*args):
+        buf = BytesIO()
+        Image.new('RGB', (120, 90), 'blue').save(buf, 'JPEG')
+        return [(now(),buf.getvalue())]
+    monkeypatch.setattr(worker,'capture',fresh)
+    engine().dispose()
+    assert worker.watch_once(wid) and not current()['supplement']['duplicate']
+    with Session(engine()) as db:
+        row=db.scalar(select(video.IndustryVideoWatch).filter_by(workspace_id=wid))
+        assert row.data['covered']==[key] and set(row.data['supplement_wait'])=={'other'}

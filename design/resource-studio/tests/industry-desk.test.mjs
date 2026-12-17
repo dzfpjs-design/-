@@ -790,6 +790,62 @@ const evidence={items:[observation],total:1,token:'a'.repeat(64),conflict:true,c
 const decision={...accepted,current_step_id:'visit',incident_evidence:evidence,
   alert:{...due,waiting:false,stage:'decide',acknowledged_at:at},coordination:{stage:'decide',advice:'待核对'}};
 
+test('late alarms reach a busy officer without losing a partially written report',async t=>{
+  const next={...fire,title:'再次报警 · 南坡',alert:{...due,started_at:at}};
+  let feed=emptyAlerts;
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return feed;
+    if(url===path)return {...next,incident_evidence:evidence};
+    if(url.startsWith(base+'/tasks?'))return {items:[],more:false};
+  },{application:emergencyApp,direct:false});
+  await h.click('发起任务');
+  await h.change('.ia-new textarea','北坡的烟向东移动');
+  feed={items:[next],total:1,recent:next};
+  const refresh=()=>act(async()=>window.dispatchEvent(new window.Event('focus')));
+  await refresh();
+  assert.match(h.find('.ia-arrival').textContent,/再次报警 · 南坡/);
+  await h.click('稍后');
+  await refresh();
+  assert.equal(h.find('.ia-arrival'),null);
+  next.alert.escalated=true;
+  await refresh();
+  assert.match(h.find('.ia-arrival').textContent,/告警升级/);
+  await h.click('查看告警');
+  assert.match(h.find('.ia-case').textContent,/再次报警 · 南坡/);
+  await h.click('返回任务清单');
+  await h.remount();
+  await h.click('发起任务');
+  assert.equal(h.find('.ia-new textarea').value,'北坡的烟向东移动');
+  const proto=Object.getPrototypeOf(sessionStorage),original=proto.setItem;
+  try{
+    proto.setItem=()=>{throw Error('Storage full');};
+    await h.change('.ia-new textarea','已到现场，正在核对');
+    await h.click(h.find('.ia-alert-toggle'));
+    await h.click(h.find('.ia-alert-item'));
+    assert.match(h.find('.ia-warn').textContent,/暂存失败/);
+    await h.click('继续填写');
+    assert.equal(h.find('.ia-new textarea').value,'已到现场，正在核对');
+  }finally{proto.setItem=original;}
+  assert.ok(h.calls.every(c=>c.method==='GET'));
+});
+
+test('alarm queue includes latest when full and pages through all pending cases',async t=>{
+  const items=Array.from({length:21},(_,i)=>({...fire,id:'alarm'+i,title:'火情'+i}));
+  const recent=items[20];
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return {items:items.slice(0,20),total:21,recent,offset:0,more:true};
+    if(url===alertsPath+'?offset=20')return {items:[recent],total:21,recent,offset:20,more:false};
+    if(url.startsWith(base+'/tasks?'))return {items:[],more:false};
+  },{application:emergencyApp,direct:false});
+  assert.match(h.find('.ia-latest').textContent,/火情20/);
+  await h.click(h.find('.ia-alert-pages button:last-child'));
+  assert.equal(h.container.querySelectorAll('.ia-alert-item').length,1);
+  assert.match(h.find('.ia-alert-item').textContent,/火情20/);
+  await h.click(h.find('.ia-alert-pages button:first-child'));
+  assert.match(h.find('.ia-alert-pages').textContent,/1–20/);
+  assert.ok(h.calls.every(c=>c.method==='GET'));
+});
+
 test('floating incident tray distinguishes overdue from escalated and opens the chosen event',async t=>{
   const second={...fire,id:crypto.randomUUID(),title:'二号林班疑似烟雾',alert:{...due,escalated:true,escalated_to:'工作区管理员'}};
   const h=await mount(t,url=>{

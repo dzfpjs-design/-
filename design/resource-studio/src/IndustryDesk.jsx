@@ -139,7 +139,7 @@ function Photos({ids,base,requestFile,onRemove,locked}){
     {...{requestFile,locked}} onRemove={onRemove?()=>onRemove(id):null}/>)}</div>:null;
 }
 
-function StartTask({app,scope,path,requestJSON,businessKey,onCancel,submit,locked,parent}){
+function StartTask({app,scope,path,requestJSON,businessKey,onCancel,submit,locked,parent,setDirty}){
   const defaultBiz=app.businesses.find(b=>b.key===businessKey)||app.businesses[0];
   const defaults=b=>({urgent:['smoke','response'].includes(b.sheet?.code),coordinated:b.sheet?.code==='smoke'&&!!app.coordination?.[b.key]});
   const key=scope+':new:'+businessKey+(parent?':'+parent.id:'');
@@ -152,7 +152,8 @@ function StartTask({app,scope,path,requestJSON,businessKey,onCancel,submit,locke
   const smoke=!!(selected?.sheet?.code==='smoke'&&app.coordination?.[selected.key]&&app.execution==='agents');
   const patch=changes=>{
     const next={...values,...changes};setValues(next);
-    try{persist(key,next);setError('');}catch{setError('本页暂存失败，请勿刷新。');}
+    try{persist(key,next);setDirty(false);setError('');}
+    catch{setDirty(true);setError('暂存失败，请保留此页。');}
   };
   const canSend=!!(selected&&values.subject.trim()&&values.title.trim());
   return <form className="ia-card ia-new" onSubmit={e=>{e.preventDefault();if(canSend)submit({...values,...(smoke?{urgent:true,coordinated:true}:{}),...(app.release_id?{release_id:app.release_id}:{})},key);}}>
@@ -674,9 +675,9 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
     {error&&<div role="alert">{error} {!pending&&!task&&!creating&&<button disabled={busy} onClick={()=>read()}>重新读取清单</button>}</div>}
     {pending&&!busy&&<div className="ia-warn">{pending.aircraft?'设备请求状态待确认。':'上次提交还需核对，原内容已保留。'}
       <button onClick={()=>write(null,null,pending)}>{pending.aircraft?'核对设备请求':'核对并重试原请求'}</button></div>}
-    {askLeave&&<div className="ia-warn">还有未保存的内容，请先保存草稿。
+    {askLeave&&<div className="ia-warn">{creating?'暂存失败，离开将丢失未保存的内容。':'还有未保存的内容，请先保存草稿。'}
       <button disabled={locked} onClick={()=>setAskLeave(null)}>继续填写</button>
-      <button disabled={locked} onClick={()=>{const go=askLeave;releaseGuard();setDirty(false);setAskLeave(null);go();}}>暂存在本页并离开</button></div>}
+      <button disabled={locked} onClick={()=>{const go=askLeave;releaseGuard();setDirty(false);setAskLeave(null);go();}}>{creating?'放弃更改并离开':'暂存在本页并离开'}</button></div>}
 
     {app&&panel&&(panel==='risk'?
       <IndustryRisk {...{app,path,requestJSON}} onClose={()=>setPanel('')} open={id=>{setPanel('');leave(()=>read(id));}}/>:
@@ -684,7 +685,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <IndustryImprovement {...{path,requestJSON}} onClose={()=>setPanel('')} open={id=>leave(()=>read(id))}/>:
       <IndustryScene {...{task,path,requestJSON,requestFile}} mode={panel} onClose={()=>setPanel('')}
         open={id=>{if(task?.id!==id)leave(()=>read(id));}}/>)}
-    {app&&(creating?<StartTask {...{app,scope,locked,path,requestJSON}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>setCreating(false)}/>:
+    {app&&(creating?<StartTask {...{app,scope,locked,path,requestJSON,setDirty}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>leave(()=>setCreating(false))}/>:
       task?<CaseDetail key={task.id+':'+task.version+':'+flightRead} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError,deny,recheck}}
         refresh={()=>read(task.id)} create={start} open={id=>leave(()=>read(id))} changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
       list&&<Directory {...{app,locked,start}} businessKey={filter.businessKey} select={businessKey=>read('',{...filter,offset:0,businessKey})}>

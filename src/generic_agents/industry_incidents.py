@@ -82,7 +82,8 @@ def correlate(db, p, app, key, subject, *, observed_at=None, origin=None):
     for row in rows:
         # Once the field team has reported all clear, renewed smoke needs
         # a fresh intake/acknowledgement, even while review is still open.
-        if any(item.get('findings', {}).get('field') == 'clear' for item in row.history):
+        if any(item.get('findings', {}).get('field') == 'clear'
+               or item.get('fire_action') == 'exclude' for item in row.history):
             continue
         pinned = app
         if row.release_id != app['release_id']:
@@ -106,7 +107,7 @@ def _frame_audit(db, p, signal, action):
     return rows[0].data
 
 
-def _live_frame(db, p, watch, grant, signal, proof, first):
+def _live_frame(db, p, watch, grant, signal, proof, first, *, successor=None, historical_anchor=False):
     """Recheck two actual camera reports. A historic receipt never permits another read."""
     from .industry_camera_reports import _ACTION
     from .industry_observation import _reading
@@ -121,10 +122,14 @@ def _live_frame(db, p, watch, grant, signal, proof, first):
     request = receipt.data['receipt']['request']
     stamp = obs.observed_at
     box = _box(frame['box'])
+    # Only the incoming report is live. A previously accepted receipt must
+    # have been current when the next frame was taken. An older segment
+    # anchor is geometry only and cannot initiate or refresh a notice.
+    as_of = successor if successor is not None else now()
     if (obs.status != 'processed' or obs.data['extractor_id'] != grant.extractor_id
             or obs.entity_id != grant.entity_id or obs.source_id != grant.source_id
-            or not grant.enabled_at <= stamp <= now()
-            or now() - stamp > timedelta(seconds=grant.data['max_age_seconds'])
+            or not grant.enabled_at <= stamp <= as_of
+            or (not historical_anchor and as_of - stamp > timedelta(seconds=grant.data['max_age_seconds']))
             or photo['input_hash'] != obs.data['input_hash'] or photo['app'] != grant.app_id
             or photo['release'] != grant.release_id or frame['watch'] != watch.id
             or frame['models'] != watch.data['models'] or frame['endpoint'] != proof['source_key']
@@ -140,7 +145,70 @@ def _live_frame(db, p, watch, grant, signal, proof, first):
         return stamp, box, receipt.id, photo['sha']
 
 
-def continuing_video(db, p, app, key, sign):
+def _camera_history(db, p, row, sign):
+    """Only observations from this camera can establish its track."""
+    from .industry_automation import IndustryAlarm
+    from .models import Observation
+    return (select(IndustryAlarm.signal_id).join(Observation, Observation.id == IndustryAlarm.signal_id)
+            .where(IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == row.release_id,
+                   IndustryAlarm.task_id == row.id, Observation.workspace_id == p.workspace_id,
+                   Observation.source_id == sign['source_id'], Observation.entity_id == sign['entity_id'])
+            .order_by(Observation.observed_at.desc(), IndustryAlarm.created_at.desc()))
+
+
+def match_alarm(db, p, app, key, sign):
+    """The place name alone cannot resume a broken camera track, even in minute one."""
+    match = correlate(db, p, app, key, sign['subject'], observed_at=sign['observed_at'])
+    if (sign['source'] != 'camera' or sign['startup_mode'] != 'automatic'
+            or sign['metric'] != 'smoke_probability' or not is_smoke(app, key)):
+        return match, None
+    if match:
+        row, _ = match
+        previous = db.scalar(_camera_history(db, p, row, sign).limit(1))
+        if not previous:
+            # Do not reassign another camera's ongoing track to the newest
+            # case merely because two dispatches share the same place name.
+            other = db.scalar(select(IndustryTask.id).filter_by(
+                workspace_id=p.workspace_id, app_id=app['id'], business_key=key,
+                subject=sign['subject'].strip()).where(IndustryTask.id != row.id,
+                    IndustryTask.created_at >= now()-MERGE_WINDOW).limit(1))
+            if other or row.release_id != app['release_id']:
+                return None, 'separate'
+            try:
+                current = _frame_audit(db, p, sign['signal_id'], 'industry.video.frame')
+            except ValueError:
+                current = {}
+            if (current.get('continuity') or {}).get('previous'):
+                return None, 'separate'
+            # A first supporting camera may join one unambiguous sensor alert.
+            return match, None
+    verified = continuing_video(db, p, app, key, sign, within=match)
+    if verified:
+        return verified, 'continuation'
+    return None, 'separate' if match else None
+
+
+def _on_active_track(db, p, watch, signal, first):
+    """A live head may already be ahead of the processor during catch-up."""
+    tip = watch.data.get('plume') or {}
+    if tip.get('first') != first:
+        return False
+    cursor = tip.get('last')
+    for _ in range(16):
+        if not cursor:
+            return False
+        if cursor == signal:
+            return True
+        spec = _frame_audit(db, p, cursor, 'industry.video.frame')
+        proof = spec['continuity']
+        if (spec['watch'] != watch.id or proof['version'] != watch.version
+                or proof['first'] != first):
+            return False
+        cursor = proof['previous']
+    return False
+
+
+def continuing_video(db, p, app, key, sign, *, within=None):
     """Extend an existing dispatch only along an uninterrupted, audited camera track."""
     from .contracts import digest
     from .industry_automation import IndustryAlarm, settings_for
@@ -156,13 +224,14 @@ def continuing_video(db, p, app, key, sign):
     row = db.scalar(select(IndustryTask).filter_by(workspace_id=p.workspace_id, app_id=app['id'],
         business_key=key, subject=sign['subject'].strip())
         .order_by(IndustryTask.created_at.desc(), IndustryTask.id).limit(1).with_for_update())
-    if (not row or row.created_at >= now()-MERGE_WINDOW or row.release_id != app['release_id']
-            or row.status not in ('pending', 'in_progress') or row.created_by != p.user_id
+    if (not row or (within and row.id != within[0].id)
+            or (not within and row.created_at >= now()-MERGE_WINDOW) or row.release_id != app['release_id']
+            or row.status not in ('pending', 'in_progress') or (not within and row.created_by != p.user_id)
             or any(item.get('findings', {}).get('field') == 'clear'
                    or item.get('fire_action') == 'exclude' for item in row.history)):
         return None
     incident = _incident(db, row)
-    if incident and incident.reports:
+    if not within and incident and incident.reports:
         return None
     try:
         signal = sign['signal_id']
@@ -171,16 +240,36 @@ def continuing_video(db, p, app, key, sign):
         if not track or not track['previous']:
             return None
         previous, first = track['previous'], track['first']
-        latest = db.scalar(select(IndustryAlarm.signal_id).filter_by(workspace_id=p.workspace_id,
-            release_id=row.release_id, task_id=row.id).order_by(IndustryAlarm.created_at.desc()).limit(1))
-        creation = _frame_audit(db, p, row.id, 'industry.alert.created')
-        if latest != previous or creation['signal_id'] != first or creation['app_id'] != app['id']:
+        history = _camera_history(db, p, row, sign)
+        if db.scalar(history.limit(1)) != previous or not first:
+            return None
+        origin_here = db.scalar(history.where(IndustryAlarm.signal_id == first).limit(1)) == first
+        if not within or not origin_here:
+            creation = _frame_audit(db, p, row.id, 'industry.alert.created')
+            if creation['app_id'] != app['id']:
+                return None
+        if not origin_here:
+            # An exclusion or a bad earlier receipt can split a physical
+            # track. Anchor this segment to its own audited opening frame.
+            anchor = creation['signal_id']
+            if db.scalar(history.where(IndustryAlarm.signal_id == anchor).limit(1)) != anchor:
+                return None
+        elif not within and creation['signal_id'] != first:
+            # Another source may have opened the case. A linked camera track
+            # needs its own audited origin, not just a matching subject.
+            from .models import Audit
+            links = db.scalars(select(Audit).filter_by(workspace_id=p.workspace_id,
+                object_id=row.id, action='industry.alert.linked',actor_id=p.user_id)
+                .where(Audit.data['signal_id'].as_string() == first).limit(2)).all()
+            if len(links) != 1 or links[0].data.get('app_id') != app['id']:
+                return None
+        if sign['signal_id'] in (first,previous):
             return None
         grant = db.scalar(_grants(p, app).filter_by(id=sign['grant_id']))
         watch = scoped(db, IndustryVideoWatch, frame['watch'], p)
         if (not grant or grant.version != sign['grant_version'] or not watch.enabled
                 or watch.actor_id != p.user_id or watch.grant_id != grant.id
-                or (watch.data.get('plume') or {}).get('last') != signal
+                or not _on_active_track(db, p, watch, signal, first)
                 or not _bound(watch, grant, settings_for(db, app, p.workspace_id), models())
                 or not eligible(db, p, app, grant)):
             return None
@@ -188,9 +277,15 @@ def continuing_video(db, p, app, key, sign):
         proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
         if digest(proof) != watch.data['proof']:
             return None
-        a = _live_frame(db, p, watch, grant, previous, proof, first)
         b = _live_frame(db, p, watch, grant, signal, proof, first)
-        if (a and b and timedelta(0) < b[0]-a[0] <= VIDEO_GAP and _aligned(a[1], b[1], .5)
+        if not b:
+            return None
+        a = _live_frame(db, p, watch, grant, previous, proof, first, successor=b[0])
+        if not origin_here and anchor != previous:
+            start = _live_frame(db, p, watch, grant, anchor, proof, first, historical_anchor=True)
+            if not (start and a and start[0] < a[0] and _aligned(start[1], b[1], .5)):
+                return None
+        if (a and timedelta(0) < b[0]-a[0] <= VIDEO_GAP and _aligned(a[1], b[1], .5)
                 and a[2] != b[2] and a[3] != b[3]):
             return row, app
     except CHECK_ERRORS + (OverflowError, AttributeError):
@@ -330,7 +425,7 @@ def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None):
     return result
 
 
-def pending_alerts(db, p, app, responsible):
+def pending_alerts(db, p, app, responsible, offset=0):
     """Read-only delivery. It never consumes a notice or takes over a task."""
     versions = {app['release_id']: app}
     candidates = db.execute(select(IndustryTask, IndustryIncident).outerjoin(IndustryIncident,
@@ -358,4 +453,10 @@ def pending_alerts(db, p, app, responsible):
             current_step_name=step['name'], can_handle=can_handle,
             alert=alert_view(db, pinned, row, step, detail=False, entry=entry)))
     items.sort(key=lambda item: (not item['alert']['escalated'], item['alert']['started_at'], item['id']))
-    return dict(items=items[:20], total=len(items))
+    # Oldest outstanding handoffs lead the queue. A fresh alarm must also
+    # reach a duty officer who is looking at another page or writing a report.
+    recent = max(items, key=lambda item: (item['alert']['escalated_at'] or
+                 item['alert']['started_at'], item['id']), default=None)
+    start = min(offset // 20, max(len(items)-1, 0) // 20) * 20
+    return dict(items=items[start:start+20], total=len(items), offset=start, recent=recent,
+                more=start + 20 < len(items), has_escalated=bool(items and items[0]['alert']['escalated']))
