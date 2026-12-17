@@ -25,9 +25,22 @@ class LivePreviewTest(unittest.TestCase):
                          'backend_source_proof': {'source_kind': 'media_recorded_video', 'channel_id': 'c', 'hash': 'ok'}}
         self.db = SimpleNamespace(get=lambda model, _: self.auth if model is AuthSession else self.user if model is User else None,
                                   scalar=lambda _: self.member, expire_all=lambda: None)
+        # These transport tests mock Popen. A checkout does not contain the
+        # operator's private decoder venv. Use a real executable for preflight.
         configured_runtime = patch.object(video, 'settings', return_value=SimpleNamespace(
-            specialist_python=Path('.runtime/venvs/rtdetr/bin/python')))
+            specialist_python=Path(sys.executable)))
         configured_runtime.start(); self.addCleanup(configured_runtime.stop)
+
+    def test_missing_decoder_blocks_before_opening_channel(self):
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(video, 'settings', return_value=SimpleNamespace(specialist_python=Path(temp)/'missing')), \
+             patch.object(video, '_current', return_value=('channel', 'gateway', {})), \
+             patch.object(video, 'source_state', return_value={'source_id':'live'}), \
+             patch.object(video.subprocess, 'Popen') as spawn:
+            with self.assertRaises(HTTPException) as issue:
+                video.live('i','c',self.p,self.db)
+            self.assertEqual(issue.exception.status_code,409)
+            spawn.assert_not_called()
 
     def test_session_membership_and_frozen_proof_are_required(self):
         with patch.object(video, 'one_resource', return_value=self.resource), \

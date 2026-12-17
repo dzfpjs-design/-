@@ -347,12 +347,14 @@ test('follow-ups have blind labels, survive reopening, and can veto a learned ru
     return {pending:0,reviewed:0,spot:0,checked:0,missed:0,version,learning:true,
       blocked_by_hint:label==='clear',hint_check:{false:1},candidate:{...candidate,recommended:true},
       sampling:{token:'scope'},hints:+!label,examined:+!!label,confirmed:+(label==='smoke'),
-      frames:present?[{...frame(2),hint:true,label,field:null}]:[]};
+      frames:present?[{...frame(2),hint:true,label,field:null,earlier:'2026-02-07T14:20:07Z',
+        area:[.38,.12,.53,.21]}]:[]};
   }
   await mount(t,Review,{Photo,row:{grant_id:'grant',pending_hints:1},url:'/industry-apps/app/video-watch',
     requestJSON,setBusy:()=>{},check:async()=>{checked=true;return true;}});
   await click('画面复核与抽查 · 待核对 1 张');
   assert.equal(find('img').getAttribute('src'),origin+'/hint/frame-2');
+  assert.match(find('main').textContent,/画面上方 · 3 秒前同一位置也有疑点/);
   assert.ok(button('有烟').disabled);
   assert.doesNotMatch(find('main').textContent,/分值|注意云雾|允许本机学习/);
   await loaded();await click('有烟');

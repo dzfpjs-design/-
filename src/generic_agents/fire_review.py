@@ -88,12 +88,14 @@ def _revisit(db,row,grant,stamp,result):
     return None
 
 
-def register(db, row, grant, signal, stamp, photo, result, extra):
+def register(db, row, grant, signal, stamp, photo, result, extra, *, temporal=None):
     frame=FireFrame(workspace_id=row.workspace_id,scope=_scope(row),signal=signal,observed=stamp,
         task_id=extra['task_id'] if extra else _revisit(db,row,grant,stamp,result),
         data=dict(photo=photo.id,sha=photo.sha256,features=_features(result,row,grant),
                   reason=result['reason'], learned=bool(result.get('learned')),
                   model_revision=result.get('model_revision')))
+    if temporal:
+        frame.data['temporal']=temporal
     hints.mark(frame,row,result,extra)
     db.add(frame)
 

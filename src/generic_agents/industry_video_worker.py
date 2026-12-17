@@ -174,18 +174,43 @@ def _sequence(row, stamp, results, chosen, extra):
     return dict(origin=list(box), box=list(box), at=stamp.isoformat())
 
 
-def _select_frame(db, p, batch, results, requested):
+def _temporal(result):
+    interval = (result.get('temporal_review') or {}).get('media_interval_us')
+    return (result.get('visibility') == 'detail' and result.get('category') == 'weak'
+            and not result['alarm'] and not result['follow_up']
+            and type(interval) is int and 2000000 <= interval <= 6000000)
+
+
+def _alarm_box(result):
+    from .smoke_sequence import _box
+    if result['alarm'] and result['category']=='alert':
+        box=_box(result.get('follow_up_box'))
+        if box and (box[2]-box[0])*(box[3]-box[1])<.15:
+            return box
+
+
+def _new_location(last, result):
+    from .smoke_sequence import _aligned, _box
+    if last and last.get('alarm') and (old:=_box(last.get('box'))) and (box:=_alarm_box(result)):
+        return not _aligned(old,box,0)
+    return False
+
+
+def _select_frame(db, p, batch, results, requested, last=None):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
     ranked = sorted(range(len(batch)), key=lambda i: (
-        results[i]['alarm'], results[i]['follow_up'], bool(results[i].get('learned')),
+        results[i]['alarm'], _new_location(last,results[i]), results[i]['follow_up'],
+        not requested and _temporal(results[i]), bool(results[i].get('learned')),
         results[i]['smoke_probability'], i), reverse=True)
     first = ranked[0]
-    if len(ranked) == 1 or not (requested or results[first]['alarm'] or results[first]['follow_up']):
+    if len(ranked) == 1 or not (requested or results[first]['alarm'] or results[first]['follow_up']
+                                or _temporal(results[first])):
         return first
     # Never trade a replayed alarm for a non-alarm or a review for a clear.
-    tier = (results[first]['alarm'], results[first]['follow_up'])
+    def tier(r):
+        return (r['alarm'], r['follow_up'], not requested and _temporal(r))
     candidates = {i: hashlib.sha256(batch[i][1]).hexdigest() for i in ranked
-                  if (results[i]['alarm'], results[i]['follow_up']) == tier}
+                  if tier(results[i]) == tier(results[first])}
     if len(set(candidates.values())) < 2:
         return first
     hashes = Audit.data['sha'].as_string()
@@ -201,7 +226,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
         raise HTTPException(409)
     from .fire_review import boost, register
     boost(db,row,grant,results)
-    index = _select_frame(db, p, batch, results, extra or row.data.get('requested'))
+    index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'))
     stamp, image = batch[index]
     result = results[index]
     sha = hashlib.sha256(image).hexdigest()
@@ -211,16 +236,25 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
         raise ValueError('threshold mismatch')
     needs = alarm or result['follow_up'] or result.get('learned') or result['category'] == 'weak'
     last = data.get('sent')
+    matched = (sequence is not None and not extra and not row.data.get('requested') and _temporal(result))
+    if matched:
+        result = {**result, 'reason':'同一位置多次出现疑点，请核对画面。'}
     plume = _sequence(row, stamp, results, result, extra) if alarm else None
     # The last published photo can predate a quiet interval. Keep it viewable
     # without treating a later alarm as a repeat, even without a usable box.
     interrupted = row.data.get('alarm_interrupted', bool(row.data.get('issue')) or
                                (row.data.get('latest') or {}).get('alarm') is False)
     new_plume = (plume or row.data.get('plume')) and not (plume or {}).get('last')
-    restarted = alarm and (interrupted or new_plume)
+    restarted = alarm and (interrupted or new_plume or _new_location(last,result))
     publish = restarted or extra or row.data.get('requested') or (needs and (
         not last or (alarm and not last['alarm']) or
         (stamp-datetime.fromisoformat(last['at'])).total_seconds() >= min(180, grant.data['max_age_seconds']*.8)))
+    if matched:
+        # One extra review opportunity after an isolated weak frame. A recent
+        # alarm keeps its own clock. Repeated matches cannot flood the inbox.
+        prior = data.get('last_temporal')
+        publish = ((not last or not last['alarm'] or publish) and
+                   (not prior or (stamp-datetime.fromisoformat(prior)).total_seconds() >= 120))
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
         score=result['smoke_probability'], category=result['category'],
         degraded=any(entry['secondary_score'] is None for entry in results))
@@ -253,12 +287,19 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
                 **(dict(repeat_of=repeat) if repeat else {}),
                 **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
                 **(dict(segment_batch=sequence) if sequence is not None else {}),
+                **(dict(media_clock=result['media_clock']) if 'media_clock' in result else {}),
                 continuity=continuity,
                 category=result['category'], models=data['models'], receipt=data['receipt'],
                 secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
-            register(db,row,grant,signal,stamp,photo,result,extra)
+            register(db,row,grant,signal,stamp,photo,result,extra,
+                     temporal=result['temporal_review'] if matched else None)
             item['signal'] = signal
-            data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
+            if matched:
+                data['last_temporal'] = stamp.isoformat()
+            if not matched or not last:
+                data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
+                if (location:=_alarm_box(result)):
+                    data['sent']['box'] = list(location)
         if extra:
             waiting = _waiting_supplements(data)
             data.pop('retry_supplement', None)
@@ -272,6 +313,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
                                       duplicate=bool(duplicate))
     quality = next((r.get('observation_reason') for r in reversed(results) if r.get('needs_observation')), None)
     visibility = visibility_status(results)
+    if matched:
+        quality = result['reason']
+    if any(r.get('comparison_failed') for r in results):
+        quality = '连续画面对比暂不可用，请核对单帧画面。'
     if visibility:
         item['visibility'] = visibility
         needs = True
@@ -323,7 +368,8 @@ def _blocked(p, identity, lease, stage, exc):
         row.data = {**row.data, 'lease': None, 'stream_until':None,
                     'requested': False, 'issue': issue, 'attempts': attempts,
                     'plume': None, 'alarm_interrupted': True}
-        audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__))
+        audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__,
+              **(dict(capture=row.data['capture']) if row.data.get('capture') and stage!='permissions' else {})))
     logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
 
 
@@ -357,7 +403,7 @@ def watch_once(workspace):
             until = began+timedelta(seconds=seconds)
             deadline = time.monotonic()+min(seconds,(until-now()).total_seconds())
             row.data = {**row.data, 'receipt': receipt, 'stream_until':until.timestamp(),
-                        'segment_batch':0,'repeat_track':None}
+                        'segment_batch':0,'repeat_track':None,'capture':None}
             if continuous:
                 row.due = until+timedelta(seconds=30)
             context = dict(scope_id=workspace, source_id=channel.id, view_id=row.data['proof'],
@@ -370,14 +416,22 @@ def watch_once(workspace):
 
         stage = 'capture'
         if continuous:
+            from .fire_media_clock import Capture, Timeline
+            timeline=Timeline()
             serial = 0
+            context['_segment'] = dict(segment=digest([workspace,lease,receipt,context['view_id']]),batch=0)
             def submit(batch):
                 nonlocal serial,stage
                 stage = 'detect'
                 if not batch or any(not began <= stamp < until for stamp,_ in batch):
                     raise HTTPException(409)
                 validate()
+                context['_segment']['batch'] = serial+1
+                if isinstance(batch,Capture):
+                    timeline.before(batch,context['_segment'])
                 results = infer(batch,context,pins,validate)
+                if isinstance(batch,Capture):
+                    timeline.after(batch,results,context['_segment'])
                 stage = 'save'
                 with Session(engine()) as db, db.begin():
                     row,grant,app,_,_ = _authorized_read(db,p,identity,lease,receipt)
@@ -385,6 +439,8 @@ def watch_once(workspace):
                         raise HTTPException(409)
                     supplement = _supplement(db,p,grant,row.data)
                     _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1)
+                    if isinstance(batch,Capture):
+                        row.data = {**row.data,'capture':dict(timeline.data,receipt=receipt)}
                 serial += 1
                 stage = 'capture'
             read_segment(gateway,channel,deadline,validate,submit)
@@ -392,7 +448,9 @@ def watch_once(workspace):
                 row,_,_,_,_ = _authorized_read(db,p,identity,lease,receipt)
                 if not serial:
                     raise EOFError('Empty segment')
-                row.data = {**row.data,'lease':None,'stream_until':None}
+                if row.data.get('capture'):
+                    audit(db,p,'industry.video.captured',row.id,row.data['capture'])
+                row.data = {**row.data,'lease':None,'stream_until':None,'plume':None,'repeat_track':None}
                 row.due = now()
             return True
         validate()

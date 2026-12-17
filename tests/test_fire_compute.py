@@ -202,7 +202,11 @@ def test_one_shot_worker_waits_for_camera_and_reports_overrun(monkeypatch):
         return (thread,)
     monkeypatch.setattr(cameras,'kick',start)
     jobs.run('demo',once=True)
-    assert seen[0]==('demo',True) and 0<seen[1]<=60
+    # Read stops at 60 s. The one-shot command must also wait for authorized
+    # inference and persistence, bounded by the receipt's 30 s commit grace.
+    from generic_agents.industry_video import CONTINUOUS_SECONDS
+    assert CONTINUOUS_SECONDS==60
+    assert seen[0]==('demo',True) and CONTINUOUS_SECONDS<seen[1]<=CONTINUOUS_SECONDS+30
     active=True
     with pytest.raises(TimeoutError):
         jobs.run('demo',once=True)

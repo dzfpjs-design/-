@@ -29,7 +29,7 @@ def main():
     with av.open(request['url'], format='rtsp', timeout=(5., 5.), options=options) as incoming:
         if not incoming.streams.video or incoming.streams.video[0].codec_context.name != 'h264':
             raise ValueError('unsupported codec')
-        for frame in incoming.decode(incoming.streams.video[0]):
+        for ordinal,frame in enumerate(incoming.decode(incoming.streams.video[0]),1):
             clock = time.monotonic()
             if clock - started > 75: break
             if clock - previous < interval: continue
@@ -39,6 +39,15 @@ def main():
             buffer = io.BytesIO(); image.save(buffer, format='JPEG', quality=72, optimize=False)
             data = buffer.getvalue()
             if not 0 < len(data) <= 1024 * 1024: raise ValueError('frame size')
+            if request.get('media_clock') is True and request.get('segmented') is True:
+                # Relative timestamps only. Invalid clocks must not cost an alarm.
+                try:
+                    pts=round(frame.pts*frame.time_base*1000000)
+                    if not -(1<<63)<pts<1<<63:
+                        pts=-(1<<63)
+                except (ArithmeticError,TypeError,ValueError):
+                    pts=-(1<<63)
+                sys.stdout.buffer.write(struct.pack('>qI',pts,ordinal))
             sys.stdout.buffer.write(struct.pack('>I', len(data)) + data)
             sys.stdout.buffer.flush()
             previous = clock

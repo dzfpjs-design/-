@@ -51,7 +51,11 @@ def infer(batch, context, pins, validate=None):
     if pins != [config[k] for k in _PINS]:
         raise ValueError('model changed')
     from .fire_inference_worker import analyze
-    return analyze(python, config, batch, context, validate)
+    rows = analyze(python, config, batch, context, validate)
+    window = context.get('_segment')
+    if window and rows:
+        window['history'] = rows[-1].pop('_next_window',{})
+    return rows
 
 
 def capture(gateway, channel, validate, seconds):

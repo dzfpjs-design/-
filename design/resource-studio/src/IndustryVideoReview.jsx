@@ -10,6 +10,15 @@ const stamp=value=>new Date(value).toLocaleString('zh-CN',{
   timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,
 });
 
+function RecurringArea({frame}){
+  const elapsed=(frame.interval_ms??(Date.parse(frame.at)-Date.parse(frame.earlier)))/1000;
+  if(!Array.isArray(frame.area)||frame.area.length!==4||!(elapsed>=2&&elapsed<=6))return null;
+  const [l,t,r,b]=frame.area;
+  const x=Math.min(2,Math.floor(1.5*(l+r))),y=Math.min(2,Math.floor(1.5*(t+b)));
+  const area=['左上方','上方','右上方','左侧','中央','右侧','左下方','下方','右下方'][y*3+x];
+  return <p>画面{area} · {Math.round(elapsed)} 秒前同一位置也有疑点</p>;
+}
+
 function Candidate({data,blocked,confirm,ask,save}){
   const {candidate,active,note,previous,comparison}=data;
   const learning=data.learning===true;
@@ -89,6 +98,7 @@ function Frame({frame,url,requestFile,Photo,locked,submit}){
     <div className="ivr-verdict">
       <b>{frame.subject}</b>
       <time dateTime={frame.at}>{stamp(frame.at)}</time>
+      {frame.hint&&frame.earlier&&<RecurringArea frame={frame}/>}
       {frame.field&&<p>现场核查　{frame.field}</p>}
       {!frame.spot&&!frame.hint&&<small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>}
       {frame.spot&&frame.label==='smoke'&&<small>{frame.next_alarm?

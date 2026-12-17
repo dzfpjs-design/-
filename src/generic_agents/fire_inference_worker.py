@@ -91,7 +91,8 @@ class _Child:
         size = bytearray(4)
         _transfer(self.process.stdout,deadline,size)
         length = int.from_bytes(size,'big')
-        if not 0 < length <= _MAX_REPLY:
+        limit = _MAX_REPLY + (520 * 1024 if packet.get('context',{}).get('_segment') else 0)
+        if not 0 < length <= limit:
             raise ValueError('Invalid smoke response length')
         buf = bytearray(length)
         _transfer(self.process.stdout,deadline,buf)
@@ -196,11 +197,23 @@ def _execute(key, python, config, packet):
 
 
 def _score(detector, frames, context):
-    # History may be used only within an authorized capture. Neither samples
-    # nor temporal features pass between dispatches, even for the same camera.
+    # Reusable children never own history. A single authorized read can
+    # carry its own bounded descriptor window across adjacent requests.
+    context=dict(context)
+    window=context.pop('_segment',None)
     detector._history.clear()
     try:
-        return [detector.analyze(raw,captured_at=stamp,**context) for stamp,raw in frames]
+        rows=[detector.analyze(raw,captured_at=stamp,**context) for stamp,raw in frames]
+        if window and rows:
+            try:
+                from generic_agents.fire_visibility import inspect_frames
+                from generic_agents.fire_temporal import handoff
+                inspect_frames(rows,frames)
+                rows[-1]['_next_window']=handoff(detector,frames,context,rows,window)
+            except Exception:
+                # A broken optional comparison must not discard a primary alarm.
+                rows[-1]['comparison_failed']=True
+        return rows
     finally:
         detector._history.clear()
 
@@ -229,7 +242,7 @@ def _infer(detector, packet, provider):
         for row in rows:
             row['compute_recovered']=True
         detector=None
-    return detector,inspect_frames(rows,frames)
+    return detector,rows if all('visibility' in row for row in rows) else inspect_frames(rows,frames)
 
 
 def _serve():

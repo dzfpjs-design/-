@@ -12,9 +12,12 @@ from .models import Observation
 
 
 def _integrity(frame):
-    return digest([frame.workspace_id, frame.scope, frame.signal, frame.observed.timestamp(),
+    fields = [frame.workspace_id, frame.scope, frame.signal, frame.observed.timestamp(),
                    frame.data['photo'], frame.data['sha'], frame.data['features'],
-                   frame.data.get('model_revision'), frame.data.get('learned')])
+                   frame.data.get('model_revision'), frame.data.get('learned')]
+    if 'temporal' in frame.data:
+        fields.append(frame.data['temporal'])
+    return digest(fields)
 
 
 def mark(frame, row, result, extra):
@@ -61,8 +64,17 @@ def listing(db, row, grant, view, offset):
     states = dict(hints=f.label.is_(None), examined=f.label.is_not(None), confirmed=f.label == 'smoke')
     if view in states:
         rows = db.scalars(query.where(states[view]).order_by(f.observed.desc(), f.id).offset(offset).limit(20))
-        info['frames'] = [dict(id=frame.id, at=frame.observed, subject=grant.data['subject'],
-                               label=frame.label, hint=True) for frame in rows]
+        info['frames'] = []
+        for frame in rows:
+            item = dict(id=frame.id, at=frame.observed, subject=grant.data['subject'],
+                        label=frame.label, hint=True)
+            if 'temporal' in frame.data:
+                validate(frame)
+                item['earlier'] = frame.data['temporal']['earlier']
+                item['area'] = frame.data['temporal']['box']
+                if 'media_interval_us' in frame.data['temporal']:
+                    item['interval_ms'] = round(frame.data['temporal']['media_interval_us']/1000)
+            info['frames'].append(item)
     return info
 
 
