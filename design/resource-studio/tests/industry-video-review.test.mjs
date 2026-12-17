@@ -223,3 +223,42 @@ test('spot checks hide scores, save a separate verdict, filter and request a new
   await click('复查当前画面');
   assert.ok(checked);
 });
+
+test('follow-ups have blind labels, survive reopening, and can veto a learned rule',async t=>{
+  let label=null,version=0,checked=false;
+  const calls=[];
+  async function requestJSON(url,init){
+    const body=init?.body&&JSON.parse(init.body);
+    if(body){
+      calls.push(body);
+      assert.equal(body.version,version++);
+      assert.equal(body.action,'hint_label');
+      assert.equal(body.frame_id,'frame-2');
+      label=body.label;
+      return {ok:true,restored:label==='clear'};
+    }
+    const view=new URL(url,'https://local.invalid').searchParams.get('view');
+    const present=!label?view==='hints':view==='examined'||(label==='smoke'&&view==='confirmed');
+    return {pending:0,reviewed:0,spot:0,checked:0,missed:0,version,learning:true,
+      blocked_by_hint:label==='clear',hint_check:{false:1},candidate:{...candidate,recommended:true},
+      sampling:{token:'scope'},hints:+!label,examined:+!!label,confirmed:+(label==='smoke'),
+      frames:present?[{...frame(2),hint:true,label,field:null}]:[]};
+  }
+  await mount(t,Review,{Photo,row:{grant_id:'grant',pending_hints:1},url:'/industry-apps/app/video-watch',
+    requestJSON,setBusy:()=>{},check:async()=>{checked=true;return true;}});
+  await click('画面复核与抽查 · 待核对 1 张');
+  assert.equal(find('img').getAttribute('src'),origin+'/hint/frame-2');
+  assert.ok(button('有烟').disabled);
+  assert.doesNotMatch(find('main').textContent,/分值|注意云雾|允许本机学习/);
+  await loaded();await click('有烟');
+  await click('复查当前画面');
+  assert.ok(checked);
+  await click('收起画面复核');
+  await click('画面复核与抽查 · 待核对 1 张');
+  await click('有烟 1');await loaded();await click('未见烟');
+  assert.match(find('main').textContent,/已恢复原补查规则/);
+  await click('归档事件');
+  assert.match(find('main').textContent,/已排除的画面/);
+  assert.ok(!button('启用补查方案'));
+  assert.equal(calls.length,2);
+});

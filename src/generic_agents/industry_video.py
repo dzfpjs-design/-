@@ -91,6 +91,7 @@ def _bound(row, grant, opt, pins):
 
 @router.get('')
 def overview(app_id: str, p: P, db: DB, response: Response):
+    from . import fire_hints
     from .fire_review import _scope
     from .fire_sampling import pending_counts
     require(p, 'admin')
@@ -133,8 +134,10 @@ def overview(app_id: str, p: P, db: DB, response: Response):
             due=row.due if current else None, overdue=bool(current and now()-row.due>timedelta(seconds=60)),
             reading=bool(current and data.get('lease') and row.due>now())))
     pending=pending_counts(db,p.workspace_id,scopes.values())
+    leads=fire_hints.pending_counts(db,p.workspace_id,scopes.values())
     for item in rows:
         item['pending_spot']=pending.get(scopes.get(item['grant_id']),0)
+        item['pending_hints']=leads.get(scopes.get(item['grant_id']),0)
     return dict(rows=rows, ready=bool(pins), enabled=opt.enabled)
 
 

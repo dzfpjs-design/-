@@ -36,7 +36,7 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
     {active&&!current&&<p className="ia-warn">授权或办理设置已变化，请停止后重新核对。</p>}
     {current&&row.overdue&&<p role="alert">未收到新的值守结果，请检查采集服务。</p>}
     {row.issue&&<p className="ia-warn">{row.issue} · {time(row.due)} 后重试</p>}
-    {latest&&<div className="iv-result">
+    {latest&&<div className="iv-result" data-routine={!latest.alarm&&!detail&&!latest.quality&&!latest.processor_issue&&!latest.degraded}>
       {frame&&Photo&&(currentImage||(!detail&&!latest.alarm))&&<div><Photo url={url+'/'+row.grant_id+'/frame/'+frame.signal}
         requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/><small>{currentImage?'值守画面':'上次留图'} {time(frame.at)}</small></div>}
       <div><strong className={latest.alarm?'iv-alarm':''}>

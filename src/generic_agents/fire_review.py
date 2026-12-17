@@ -1,7 +1,8 @@
-"""Per-camera, revocable review of signed, closed incidents.
+"""Per-camera incident learning with independent spot checks and follow-up review.
 
 Only a person looking at a particular image can label that image. A field visit
 after the event may not describe what was visible minutes earlier.
+Non-incident frames can veto a candidate but never grant it training credit.
 """
 from datetime import datetime, timedelta
 from typing import Literal
@@ -13,7 +14,7 @@ from sqlalchemy import DateTime, ForeignKey, String, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
-from . import fire_sampling as samples
+from . import fire_sampling as samples, fire_hints as hints
 from .industry_automation import IndustryAlarm, settings_for
 from .industry_camera_reports import _photo
 from .industry_observation import _grants
@@ -44,7 +45,7 @@ class FireBook(Row, Scoped, Payload, Base):
 
 
 class Change(Contract):
-    action: Literal['label','publish','rollback','authorize','revoke','start_sampling','stop_sampling','spot_label']
+    action: Literal['label','publish','rollback','authorize','revoke','start_sampling','stop_sampling','spot_label','hint_label']
     consent: str | None = Field(None, max_length=64)
     request_id: UUID
     frame_id: UUID | None = None
@@ -87,11 +88,13 @@ def _revisit(db,row,grant,stamp,result):
 
 
 def register(db, row, grant, signal, stamp, photo, result, extra):
-    db.add(FireFrame(workspace_id=row.workspace_id,scope=_scope(row),signal=signal,observed=stamp,
+    frame=FireFrame(workspace_id=row.workspace_id,scope=_scope(row),signal=signal,observed=stamp,
         task_id=extra['task_id'] if extra else _revisit(db,row,grant,stamp,result),
         data=dict(photo=photo.id,sha=photo.sha256,features=_features(result,row,grant),
                   reason=result['reason'], learned=bool(result.get('learned')),
-                  model_revision=result.get('model_revision'))))
+                  model_revision=result.get('model_revision')))
+    hints.mark(frame,row,result,extra)
+    db.add(frame)
 
 
 def _book(db, row):
@@ -102,10 +105,15 @@ def _allowed(db,book):
     return bool(book and samples.is_admin(db, book.workspace_id, book.data.get('authorized_by')))
 
 
+def _review_proof(book):
+    # Revoking learning must not discard evidence of independent reviews.
+    return {k: book.data[k] for k in ('hint_basis',) if k in book.data}
+
+
 def stop_learning(db,row):
     book=_book(db,row)
     if book:
-        book.data={}
+        book.data=_review_proof(book)
         book.version+=1
 
 
@@ -113,6 +121,8 @@ def boost(db, row, grant, results):
     """A review ranker cannot lower scores, suppress alarms or open an incident."""
     book=_book(db,row)
     if not book or not (active:=book.data.get('active')) or not _allowed(db,book):
+        return
+    if not hints.intact(db,row,grant,book):
         return
     from .fire_learning import predict
     for entry in results:
@@ -175,6 +185,14 @@ def _image(db,p,pair):
     return _photo(db,p,frame.data['photo'],frame.data['sha'])
 
 
+@router.get('/hint/{frame_id}')
+def hint_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
+    grant,row,_=_access(db,p,app_id,grant_id)
+    _,(photo,raw)=hints.load(db,p,row,grant,frame_id)
+    return Response(raw,media_type=photo.media_type,headers={'Cache-Control':'private, no-store',
+                    'X-Content-Type-Options':'nosniff'})
+
+
 @router.get('/spot/{frame_id}')
 def spot_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
     _,row,_=_access(db,p,app_id,grant_id)
@@ -193,7 +211,8 @@ def image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
 
 @router.get('')
 def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
-           view: Literal['pending','reviewed','spot','checked','missed']='pending',offset:int=Query(0,ge=0)):
+           view: Literal['pending','reviewed','spot','checked','missed','hints','examined','confirmed']='pending',
+           offset:int=Query(0,ge=0)):
     from sqlalchemy import func
     response.headers['Cache-Control']='no-store'
     grant,row,book=_access(db,p,app_id,grant_id)
@@ -201,6 +220,7 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
     counts=dict(db.execute(query.with_only_columns(FireFrame.label.is_(None),func.count(FireFrame.id))
                            .group_by(FireFrame.label.is_(None))).all())
     extra=samples.listing(db,row,grant,view,offset)
+    extra.update(hints.listing(db,row,grant,view,offset))
     if 'frames' not in extra:
         entries=db.execute(query.where(FireFrame.label.is_(None) if view=='pending' else FireFrame.label.is_not(None))
                        .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20))
@@ -216,12 +236,22 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
     except HTTPException:
         comparison=None
         blocked=True
+    try:
+        lead_check=hints.challenge(db,p,row,grant,candidate)
+        unsafe=bool(lead_check and lead_check['false'])
+    except HTTPException:
+        lead_check=None
+        unsafe=True
+    if not hints.intact(db,row,grant,book):
+        active,lead_check,unsafe=None,None,True
+        data={**data,'note':'补查记录无法核对，当前使用原补查规则。'}
     return dict(version=book.version if book else 0,pending=counts.get(True,0),reviewed=counts.get(False,0),
         active=bool(active),learning=learning,previous=bool(data.get('history')),note=data.get('note',''),
         **extra,comparison=comparison,blocked_by_sample=blocked,
+        hint_check=lead_check,blocked_by_hint=unsafe,
         candidate=dict(**{k:candidate['report'][k] for k in _REPORT},
                        active=bool(active and active['revision']==candidate['revision']),
-                       recommended=candidate['recommended'] and not blocked) if candidate else None)
+                       recommended=candidate['recommended'] and not blocked and not unsafe) if candidate else None)
 
 def _learn(db,p,grant,row,revision,verify=False):
     from .fire_learning import train
@@ -273,6 +303,8 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     repeat=db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id,action=event,object_id=key))
     if repeat:
         if repeat.actor_id==p.user_id and repeat.data['signature']==sig:
+            if body.action=='hint_label':
+                return dict(ok=True, restored=bool(repeat.data.get('previous') and not repeat.data.get('active')))
             return {'ok':True}
         raise HTTPException(409,'复核请求已变化，请刷新后重试。')
     if (book.version if book else 0)!=body.version:
@@ -280,19 +312,25 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     if not book:
         book=FireBook(workspace_id=p.workspace_id,scope=_scope(row),version=0,data={})
         db.add(book)
-    if body.action not in ('label','spot_label') and (body.frame_id or body.label):
+    if body.action not in ('label','spot_label','hint_label') and (body.frame_id or body.label):
         raise HTTPException(422,'请单独提交复核结果。')
     learning=_allowed(db,book)
-    data=dict(book.data) if learning else {}
+    proof=_review_proof(book)
+    data=dict(book.data) if learning else dict(proof)
     previous=data.get('active')
     version=book.version+1
+    if body.action in ('hint_label','publish') and not hints.intact(db,row,grant,book):
+        raise HTTPException(409,'补查记录无法核对，请先恢复原记录。')
     if body.action in ('start_sampling','stop_sampling'):
         samples.configure(db,p,row,body.action=='start_sampling',body.consent)
-    elif body.action in ('label','spot_label'):
+    elif body.action in ('label','spot_label','hint_label'):
         if not body.frame_id or not body.label:
             raise HTTPException(422,'请选择画面和复核结论。')
         spot=body.action=='spot_label'
-        if spot:
+        hint=body.action=='hint_label'
+        if hint:
+            frame,_=hints.load(db,p,row,grant,body.frame_id)
+        elif spot:
             frame=samples.find(db,row,body.frame_id)
             samples.original(frame)
         else:
@@ -306,8 +344,17 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         frame.version+=1
         frame.data={**frame.data,'reviewer':p.user_id,'reviewed':now().isoformat(),'label_revision':version}
         db.flush()
-        if learning and not spot:
+        if hint:
+            data['hint_basis']=hints.basis(db,row,grant)
+        if learning and not (spot or hint):
             data['candidate'],data['note']=_learn(db,p,grant,row,version)
+        if hint and previous:
+            try:
+                unsafe=hints.challenge(db,p,row,grant,previous)['false']
+            except HTTPException:
+                unsafe=True
+            if unsafe:
+                data.update(active=None,history=[],note='新增补查出现误判，已恢复原补查规则。')
         if spot and previous:
             try:
                 bad=samples.challenge(db,row,previous)['false']
@@ -315,17 +362,17 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
                 bad=True
             if bad:
                 data.update(active=None,history=[],note='抽查未通过，已恢复原补查规则。')
-        if not spot and correction and previous:
+        if not (spot or hint) and correction and previous:
             data['history']=[]
             data['active']=None
             data['note']='已更正复核记录，已恢复原补查规则。'+data['note']
     elif body.action=='authorize':
         if learning:
             raise HTTPException(409,'已允许在本机学习。')
-        data={'authorized_by':p.user_id}
+        data={**proof,'authorized_by':p.user_id}
         data['candidate'],data['note']=_learn(db,p,grant,row,version,verify=True)
     elif body.action=='revoke':
-        data={}
+        data=proof
     elif body.action=='publish':
         candidate=data.get('candidate')
         if not candidate or not candidate['recommended'] or (previous and previous['revision']==candidate['revision']):
@@ -335,6 +382,8 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
             raise HTTPException(409,'核验依据已变化，请重新复核。')
         if samples.challenge(db,row,check,verify=True)['false']:
             raise HTTPException(409,'补查方案会增加无烟画面的误报，已保留原方案。')
+        if hints.challenge(db,p,row,grant,check,verify=True)['false']:
+            raise HTTPException(409,'补查结果包含已排除的画面，暂不能启用。')
         if previous:
             data['history']=[*data.get('history',[]),previous][-5:]
         data.update(active=candidate,note='已启用补查模型。')
@@ -346,8 +395,9 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         if target:
             check,_=_learn(db,p,grant,row,target['revision'],verify=True)
             try:
-                safe=(check and digest(check)==digest(target)
-                      and not samples.challenge(db,row,check,verify=True)['false'])
+                safe=(check and digest(check)==digest(target) and hints.intact(db,row,grant,book)
+                      and not samples.challenge(db,row,check,verify=True)['false']
+                      and not hints.challenge(db,p,row,grant,check,verify=True)['false'])
             except HTTPException:
                 safe=False
             if not safe:
@@ -360,4 +410,6 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         previous=previous and previous['revision'],active=(data.get('active') or {}).get('revision'),
         basis=(data.get('candidate') or {}).get('training_digest')))
     db.commit()
+    if body.action=='hint_label':
+        return dict(ok=True, restored=bool(previous and not data.get('active')))
     return {'ok':True}

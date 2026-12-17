@@ -1,0 +1,131 @@
+"""Human review of unassigned camera follow-ups. These are not dispatches."""
+from uuid import UUID
+
+from fastapi import HTTPException
+from sqlalchemy import func, select
+
+from .contracts import digest
+from . import fire_sampling
+from .industry_automation import IndustryAlarm
+from .industry_camera_reports import _photo
+from .models import Observation
+
+
+def _integrity(frame):
+    return digest([frame.workspace_id, frame.scope, frame.signal, frame.observed.timestamp(),
+                   frame.data['photo'], frame.data['sha'], frame.data['features'],
+                   frame.data.get('model_revision'), frame.data.get('learned')])
+
+
+def mark(frame, row, result, extra):
+    # Only new autonomous follow-ups with an explicit origin. A manually
+    # requested view, a task supplement and an alarm have their own review paths.
+    if (not extra and not row.data.get('requested') and frame.task_id is None and
+            result.get('alarm') is False and (result.get('follow_up') or result.get('learned')
+                                             or result.get('category') == 'weak')):
+        frame.data = {**frame.data, 'hint': _integrity(frame)}
+
+
+def _unassigned(workspace, scopes):
+    from .fire_review import FireFrame as f
+    s, a, o = fire_sampling.SpotFrame, IndustryAlarm, Observation
+    # Sampling takes priority even when the same capture was also queued for review.
+    return select(f).join(o, o.id == f.signal).where(
+        f.workspace_id == workspace, f.scope.in_(scopes), f.data['hint'].as_string().is_not(None),
+        f.task_id.is_(None), o.workspace_id == workspace, o.status == 'processed',
+        ~select(a.id).where(a.workspace_id == workspace, a.signal_id == f.signal).exists(),
+        ~select(s.id).where(s.workspace_id == workspace, s.scope == f.scope,
+                           s.sha == f.data['sha'].as_string()).exists())
+
+
+def _frames(row, grant):
+    from .fire_review import _scope
+    return _unassigned(row.workspace_id, [_scope(row)]).where(
+        Observation.source_id == grant.source_id, Observation.entity_id == grant.entity_id)
+
+
+def pending_counts(db, workspace, scopes):
+    from .fire_review import FireFrame as f
+    if not scopes:
+        return {}
+    query = _unassigned(workspace, list(scopes)).where(f.label.is_(None))
+    return dict(db.execute(query.with_only_columns(f.scope, func.count(f.id)).group_by(f.scope)).all())
+
+
+def listing(db, row, grant, view, offset):
+    from .fire_review import FireFrame as f
+    query = _frames(row, grant)
+    counts = dict(db.execute(query.with_only_columns(f.label, func.count(f.id)).group_by(f.label)).all())
+    pending = counts.get(None, 0)
+    info = dict(hints=pending, examined=sum(counts.values())-pending, confirmed=counts.get('smoke', 0))
+    states = dict(hints=f.label.is_(None), examined=f.label.is_not(None), confirmed=f.label == 'smoke')
+    if view in states:
+        rows = db.scalars(query.where(states[view]).order_by(f.observed.desc(), f.id).offset(offset).limit(20))
+        info['frames'] = [dict(id=frame.id, at=frame.observed, subject=grant.data['subject'],
+                               label=frame.label, hint=True) for frame in rows]
+    return info
+
+
+def validate(frame):
+    try:
+        if frame.data['hint'] == _integrity(frame):
+            return
+    except (KeyError, TypeError, ValueError):
+        pass
+    raise HTTPException(409, '补查画面与原记录不符，请核对。')
+
+
+def load(db, p, row, grant, identity: UUID):
+    from .fire_review import FireFrame as f
+    frame = db.scalar(_frames(row, grant).where(f.id == str(identity)))
+    if not frame:
+        raise HTTPException(404, '未找到这张补查画面。')
+    validate(frame)
+    return frame, _photo(db, p, frame.data['photo'], frame.data['sha'])
+
+
+def basis(db, row, grant):
+    """Bind reviewed hints as a set. A missing row or lost hint must not erase a veto."""
+    from .fire_review import FireFrame as f
+    checked = _frames(row, grant).where(f.label.is_not(None)).order_by(f.id)
+    proofs = []
+    for frame in db.scalars(checked.execution_options(yield_per=64)):
+        validate(frame)
+        proofs.append([frame.id, frame.data['hint'], frame.label, frame.version])
+    return digest(proofs) if proofs else None
+
+
+def intact(db, row, grant, book):
+    expected = book.data.get('hint_basis') if book else None
+    if expected is None:
+        return True  # Older scopes predate independent follow-up review.
+    try:
+        return expected == basis(db, row, grant)
+    except HTTPException:
+        return False
+
+
+def challenge(db, p, row, grant, candidate, *, verify=False):
+    """Veto an added false follow-up. No training or positive release credit."""
+    if not candidate:
+        return None
+    from .fire_learning import predict
+    from .fire_review import FireFrame as f
+    report = dict(smoke=0, clear=0, found=0, false=0, skipped=0)
+    for frame in db.scalars(_frames(row, grant).where(f.label.in_(['smoke', 'clear']))
+                            .execution_options(yield_per=16)):
+        validate(frame)
+        if verify:
+            _photo(db, p, frame.data['photo'], frame.data['sha'])
+        feat = frame.data['features']
+        if feat.get('secondary_score') is None:
+            report['skipped'] += 1
+            continue
+        try:
+            added = predict(candidate['model'], feat)['follow_up']
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(409, '无法核对补查结果。') from exc
+        report[frame.label] += 1
+        if added:
+            report['found' if frame.label == 'smoke' else 'false'] += 1
+    return report
