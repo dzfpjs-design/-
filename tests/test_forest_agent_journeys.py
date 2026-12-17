@@ -217,3 +217,53 @@ def test_published_forestry_agent_journeys(client, account):
             linked = storm['object_record']['related']
             assert {card['task'] for card in linked} == {results[k]['id'] for k in ('pest', 'tending', 'planting')}
             assert all(card['completed'] and card['valid'] for card in linked)
+
+
+def test_smoke_verification_and_response_share_equipment_after_publication(client, account):
+    from datetime import timedelta
+
+    from generic_agents.industry_dispatch import _local
+    from tests.test_industry_dispatch import _allocation, _command
+
+    with TestClient(app) as staff:
+        operator_id, _, _ = _operator(staff, account[2])
+        release = _publish(client, operator_id)
+        _complete(client, staff, release, 'equipment', '一号机具')
+        tasks = URL + '/' + release['id'] + '/tasks'
+
+        def opened(code):
+            flow = next(b for b in release['businesses'] if b['sheet']['code'] == code)
+            item = _ok(client.post(tasks, json=_create(flow['key'], title=flow['name'],
+                subject='东岭', description=flow['trigger'], release_id=release['release_id'])))
+            return tasks + '/' + item['id']
+
+        def accept(path):
+            item = _ok(client.get(path))
+            actor = client if item['can_handle'] else staff
+            _post(actor, path, item, 'accept')
+            return actor, _ok(actor.get(path))
+
+        smoke = opened('smoke')
+        duty, received = accept(smoke)
+        assert not _ok(duty.get(smoke + '/dispatch'))['can_request']
+        _post(duty, smoke, received, 'advance', note='已收到东岭烟点报告')
+        officer, assigned = accept(smoke)
+        assert assigned['coordination']['stage'] == 'dispatch'
+        route = smoke + '/dispatch'
+        start = _local() + timedelta(days=2)
+        period = dict(start_at=start.isoformat(timespec='minutes'),
+                      end_at=(start + timedelta(hours=2)).isoformat(timespec='minutes'))
+        number = PRODUCTION['equipment']['equipment_id']
+        booking = _allocation(officer, route, period, number, 'reserve')
+        assert _ok(officer.post(route, json=booking))['saved']
+        response = opened('response')
+        assert process_app(account[2], release['id'])
+        coordinator, _ = accept(response)
+        check = response + '/dispatch/check'
+        window = dict(start=period['start_at'], end=period['end_at'], crew='应急四班')
+        busy, = _ok(coordinator.post(check, json=window))['choices']
+        assert busy['equipment_id'] == number and busy['blocked']
+        record, = _ok(officer.get(route))['records']
+        assert _ok(officer.post(route, json=_command(record, 'release')))['saved']
+        available, = _ok(coordinator.post(check, json=window))['choices']
+        assert available['equipment_id'] == number and not available['blocked']
