@@ -181,3 +181,111 @@ def test_same_coverage_updated_location_blocks_pending_order(client, routes):
     updated = _ok(machine.post(service+'/receive'))
     assert updated['kind'] == 'reconcile' and 'action' not in updated
     assert _ok(client.get(path+'/aircraft'))['status'] == 'cancelled'
+
+
+def _fire_app(client):
+    from tests.test_forest_agent_journeys import _publish
+    return _publish(client, _ok(client.get('/api/me'))['user_id'])
+
+
+@pytest.mark.parametrize('site', [_fire_app], indirect=True)
+def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(client, routes, site):
+    from uuid import uuid4
+    from generic_agents.industry_worker import process_app
+    from tests.test_industry_camera_views import VIEW
+    from tests.test_industry_multisource import _camera
+    from tests.test_industry_observation import _ingest
+    from tests.test_industry_tasks import _post
+
+    machine, path, manage, service = routes
+    place(client, path)
+    workspace = _ok(client.get('/api/me'))['workspace_id']
+    app_id = manage.split('/')[-2]
+
+    def tick():
+        return process_app(workspace, app_id)
+
+    def read():
+        return _ok(client.get(path))
+
+    def sign():
+        row = read()
+        if row['status'] == 'pending':
+            _post(client, path, row, 'accept')
+        return read()
+
+    def advance(note, **data):
+        row = sign()
+        if origin := (row.get('object_record') or {}).get('origin_token'):
+            data['origin_token'] = origin
+        if row['incident_evidence'].get('fire'):
+            data['evidence_token'] = row['incident_evidence']['token']
+        _post(client, path, row, 'advance', note=note, **data)
+
+    def send(kind):
+        _ok(machine.post(service+'/conditions', json=feed()))
+        request = action(client, path, kind)
+        _ok(client.post(path+'/aircraft', json=request))
+        record = _ok(machine.post(service+'/receive'))
+        assert record['request_id'] == request['request_id'] and record['action'] == kind
+        return record
+
+    receipt = service+'/receipt'
+    plan = send('plan')
+    result = dict(request_id=plan['request_id'], task_id=plan['task_id'], device_id='DOCK-1',
+                  status='planned', route_digest=plan['route_digest'], evidence_digest='1'*64,
+                  plan=plan['route']['plan'])
+    assert machine.post(receipt, json=dict(result, finding='alarm')).status_code == 409
+    _ok(machine.post(receipt, json=result))
+    start = send('start')
+    flying = dict(result, status='flying', plan=None, request_id=start['request_id'], evidence_digest='2'*64)
+    _ok(machine.post(receipt, json=flying))
+
+    # Withdraw the detector grant. The new flight report must be sufficient
+    # by itself to challenge the signed clear camera and ground observations.
+    grants = manage.rsplit('/', 1)[0] + '/observation-grants'
+    grant, = _ok(client.get(grants))['grants']
+    binding = {k: v for k, v in grant.items() if k not in ('available', 'subject')}
+    _ok(client.put(grants, json=dict(binding, bound=False)))
+    camera = dict(_camera(client, binding), version=0, camera_view=VIEW,
+                  metric='smoke_detected', threshold=None)
+    _ok(client.put(grants, json=camera))
+    _ingest(client, camera, dict(smoke_detected=False))
+
+    # Dispatch and field feedback proceed while the flight is still open.
+    advance('现场人员同步核实', continue_field=True)
+    assert tick()
+    assert sign()['coordination']['stage'] == 'field'
+    advance('现场未见烟雾', findings={'field': 'clear'})
+    assert tick() and tick()
+    before = sign()['incident_evidence']
+    assert 'exclude' in before['fire']['choices']
+    assert not before['fusion']['sources'] and not before['conflict']
+
+    landed = dict(flying, status='landed', grounded=True, finding='alarm', evidence_digest='3'*64)
+    assert client.post(receipt, json=landed).status_code == 401
+    assert machine.post(receipt, json=dict(landed, route_digest='0'*64)).status_code == 409
+    assert read()['incident_evidence']['token'] == before['token']
+    _ok(machine.post(receipt, json=landed))
+    _ok(machine.post(receipt, json=landed))
+    _ok(machine.post(receipt, json=dict(landed, status='ended', finding=None, evidence_digest='4'*64)))
+    _ok(client.post(path+'/aircraft/reconcile', json={}))
+    engine().dispose()
+    row = read()
+    current = row['incident_evidence']
+    assert current['fusion']['sources'].count('无人机') == 1
+    assert current['fusion']['conflict'] and current['conflict']
+    assert current['token'] != before['token']
+    assert 'exclude' not in current['fire']['choices'] and 'recheck' in current['fire']['choices']
+    for token in (before['token'], current['token']):
+        cmd = _command(row, 'advance', note='按原反馈排除', evidence_token=token, fire_action='exclude')
+        assert client.post(path, json=cmd).status_code == 409
+    assert read()['version'] == row['version']
+
+    release = site[3]['release_id']
+    revoke = dict(request_id=str(uuid4()), revision=1, enabled=False, release_id=release)
+    _ok(client.post(manage, json=revoke))
+    engine().dispose()
+    revoked = read()['incident_evidence']
+    assert revoked['token'] != current['token']
+    assert '无人机' not in revoked['fusion']['sources']

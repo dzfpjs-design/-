@@ -71,6 +71,7 @@ def migrate():
     from .industry_observation import IndustryObservationGrant
     from .industry_risk import IndustryRiskPlan
     from .industry_video import IndustryVideoWatch
+    from .fire_review import FireFrame, FireBook
     from .signal_dual_models import SignalDualHandoff
     from .signal_graph_routing_models_v134 import SignalGraphDelivery
     from .signal_approval_models_v247 import SignalApprovalRouteV247,SignalApprovalOccurrenceV247,SignalApprovalCommandV247

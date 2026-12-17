@@ -1109,3 +1109,17 @@ test('event location, assistant thread and work record follow the same task',asy
   await h.click(h.find('.fx-open'));
   assert.match(h.find('.ia-case h2').textContent,/东岸复测/);
 });
+
+test('distinguish corroborating heat and weather from independent smoke alarms',async t=>{
+  const row={...decision,incident_evidence:{...evidence,conflict:false,message:'',
+    fusion:{title:'多类观测提示异常，请优先核查',sources:['卫星热异常','烟雾传感器'],reasons:['同期有低湿或较强风记录']},
+    items:[observation,{source:'火场气象',verdict:'unknown',use:'气象参考',summary:'湿度 24%',observed_at:at},
+      {source:'卫星热红外',verdict:'unknown',use:'热源线索',summary:'连续 3 次热异常',observed_at:at}],total:3}};
+  const h=await mount(t,url=>url===alertsPath?emptyAlerts:url===path?row:undefined,{application:emergencyApp});
+  const info=h.find('.ia-incident-evidence').textContent;
+  assert.match(info,/卫星热异常、烟雾传感器/);
+  assert.match(info,/同期有低湿/);
+  assert.match(info,/气象参考/);
+  assert.match(info,/热源线索/);
+  assert.doesNotMatch(info,/无法核实/);
+});

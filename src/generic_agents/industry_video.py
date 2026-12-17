@@ -36,6 +36,7 @@ class Command(Contract):
     grant_version: int = Field(strict=True, gt=0)
     version: int = Field(strict=True, ge=0)
     channel_id: UUID | None = None
+    monitoring_consent: str | None = Field(None, max_length=64)
     action: Literal['start', 'stop', 'check']
 
 def models():
@@ -77,8 +78,14 @@ def _row(db, p, grant, lock=False):
     return db.scalar(statement.with_for_update() if lock else statement)
 
 
+def _consent(grant, proof):
+    # A standalone probe authorizes source validation only. Require the
+    # administrator to approve this exact device for this released business.
+    return digest(['monitor-v1',grant.workspace_id,grant.release_id,grant.id,grant.version,proof])
+
+
 def _bound(row, grant, opt, pins):
-    return (row and opt.enabled and pins and row.data.get('grant') == grant.version
+    return (row and opt.enabled and pins and row.data.get('monitoring_consent') and row.data.get('grant') == grant.version
             and row.data.get('automation') == opt.revision and row.data.get('models') == pins)
 
 
@@ -106,7 +113,8 @@ def overview(app_id: str, p: P, db: DB, response: Response):
                 proof = permission(db, p, app, grant, channel, gateway)
             except HTTPException:
                 continue
-            choices.append(dict(id=channel.id, name=channel.data['name'], gateway=gateway.data['name']))
+            choices.append(dict(id=channel.id, name=channel.data['name'], gateway=gateway.data['name'],
+                                monitoring_consent=_consent(grant,proof)))
             if row and row.channel_id == channel.id and row.data['proof'] == digest(proof):
                 approved = True
         active = bool(row and row.enabled)
@@ -145,6 +153,8 @@ def change(app_id: str, body: Command, p: P, db: DB):
         device = scoped(db, MediaChannel, str(body.channel_id), p, True)
         gateway = scoped(db, MediaGateway, device.gateway_id, p, True)
         proof = permission(db, p, app, grant, device, gateway)
+        if body.monitoring_consent != _consent(grant, proof):
+            raise HTTPException(409, '请核对视频通道，确认授权本次业务值守。')
         used = db.scalar(select(IndustryVideoWatch.id).join(IndustryObservationGrant)
             .where(IndustryVideoWatch.workspace_id == p.workspace_id, IndustryVideoWatch.enabled.is_(True),
                    IndustryObservationGrant.release_id == app['release_id'],
@@ -156,10 +166,12 @@ def change(app_id: str, body: Command, p: P, db: DB):
             db.add(row)
         row.actor_id, row.channel_id, row.enabled = p.user_id, device.id, True
         row.data = dict(grant=grant.version, automation=opt.revision, proof=digest(proof),
-                        endpoint=proof['source_key'], models=pins)
+                        endpoint=proof['source_key'], models=pins, monitoring_consent=body.monitoring_consent)
     elif not row or not row.enabled:
         raise HTTPException(409, '当前没有值守任务。')
     elif body.action == 'stop':
+        from .fire_review import stop_learning
+        stop_learning(db,row)
         row.enabled = False
         row.data = {**row.data, 'lease': None}
     else:
@@ -173,7 +185,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
     row.due = now()
     db.flush()
     audit(db, p, 'industry.video.'+body.action, row.id, dict(channel=row.channel_id, grant=grant.id,
-                                                            revision=row.version))
+                                                            revision=row.version,consent=body.monitoring_consent))
     db.commit()
     return {'ok': True}
 

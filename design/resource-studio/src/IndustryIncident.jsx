@@ -174,7 +174,7 @@ export function IncidentEvidence({incident,locked}){
   const {alert,evidence,stale,busy,error,reload,needsReview,reviewed,confirm}=incident;
   const reports=alert?.reports||[];
   const entries=evidence?.items||[];
-  if(!entries.length&&!reports.length&&!error&&!stale&&!needsReview&&!evidence?.message&&!evidence?.token)return null;
+  if(!entries.length&&!reports.length&&!evidence?.fusion&&!error&&!stale&&!needsReview&&!evidence?.message&&!evidence?.token)return null;
   return <section className="ia-incident-evidence" aria-label="核查依据">
     <div className="ia-bar"><b>核查依据</b>
       {alert?.stage!=='archived'&&<button disabled={busy||locked} type="button" onClick={reload}>
@@ -182,7 +182,12 @@ export function IncidentEvidence({incident,locked}){
     </div>
     {stale&&<p role="alert">观测已更新，请刷新材料后重新核对。</p>}
     {error&&<p role="alert">{error}</p>}
-    {!stale&&!error&&!entries.length&&!reports.length&&!evidence?.message&&<small>暂无可核对的观测</small>}
+    {!stale&&!error&&evidence?.fusion&&<div className="ia-fusion">
+      <strong>{evidence.fusion.title}</strong>
+      {evidence.fusion.sources.length>0&&<small>异常来源　{evidence.fusion.sources.join('、')}</small>}
+      {evidence.fusion.reasons.length>0&&<span>{evidence.fusion.reasons.join('。')}</span>}
+    </div>}
+    {!stale&&!error&&!entries.length&&!reports.length&&!evidence?.message&&!evidence?.fusion&&<small>暂无可核对的观测</small>}
     {!stale&&evidence?.message&&<p className={evidence.conflict||evidence.changed?'ia-incident-conflict':''}>{evidence.message}</p>}
     {!stale&&evidence?.conflict&&!evidence.message&&<p className="ia-incident-conflict">观测结果有分歧，需核对原始记录。</p>}
     {reports.length>0&&<details open={reports.length===1}>
@@ -199,7 +204,7 @@ export function IncidentEvidence({incident,locked}){
           <b>{sourceLabels[entry.source]||entry.source}</b>
           <time>{displayTime(entry.observed_at)}</time>
           <span>{entry.summary}</span>
-          <small>{[verdictLabels[entry.verdict],entry.mode,entry.daily&&'已纳入每日汇总',entry.triggered&&'关联告警',entry.received&&'已接收'].filter(Boolean).join(' · ')}</small>
+          <small>{[entry.use||verdictLabels[entry.verdict],entry.mode,entry.daily&&'已纳入每日汇总',entry.triggered&&'关联告警',entry.received&&'已接收'].filter(Boolean).join(' · ')}</small>
         </div>)}
       </div>
     </details>}

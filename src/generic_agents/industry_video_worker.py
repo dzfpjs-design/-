@@ -106,17 +106,47 @@ def _claim(workspace):
             if row.due > now() and (row.data.get('lease') or row.data.get('issue') or not extra):
                 continue
             token = uid()
+            if row.data.get('lease'):
+                # A worker died before committing this sample. Its outcome is unknown.
+                row.data = {**row.data, 'plume': None}
             row.data = {**row.data, 'lease': token}
             row.due = now() + timedelta(seconds=60)
             return p, row.id, token, extra
+
+
+def _sequence(row, stamp, results, chosen, extra):
+    """Track uninterrupted small plumes even between published observations."""
+    from .smoke_sequence import _aligned, _box
+    from .industry_incidents import VIDEO_GAP
+    prior = row.data.get('plume')
+    box = _box(chosen.get('follow_up_box'))
+    if (extra or row.data.get('requested') or row.data.get('issue') or not box
+            or (box[2]-box[0]) * (box[3]-box[1]) >= .15):
+        return None
+    for result in results:
+        other = _box(result.get('follow_up_box'))
+        if (not result['alarm'] or result['category'] != 'alert' or not other
+                or result.get('secondary_score') is None or not _aligned(box, other, .5)):
+            return None
+    try:
+        if (prior and timedelta(0) < stamp - datetime.fromisoformat(prior['at']) <= VIDEO_GAP
+                and _box(prior['origin']) and _box(prior['box']) and prior.get('last')
+                and _aligned(box, prior['origin'], .5) and _aligned(box, prior['box'], .5)):
+            return {**prior, 'box': list(box), 'at': stamp.isoformat()}
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        pass  # A damaged continuity hint must never block the next alarm.
+    return dict(origin=list(box), box=list(box), at=stamp.isoformat())
 
 
 def _post(db, p, row, grant, app, batch, results, extra):
     from .evidence import save_evidence
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
+    from .fire_review import boost, register
+    boost(db,row,grant,results)
     index = max(range(len(batch)), key=lambda i: (
-        results[i]['alarm'], results[i]['follow_up'], results[i]['smoke_probability'], i))
+        results[i]['alarm'], results[i]['follow_up'], bool(results[i].get('learned')),
+        results[i]['smoke_probability'], i))
     stamp, image = batch[index]
     result = results[index]
     sha = hashlib.sha256(image).hexdigest()
@@ -124,9 +154,12 @@ def _post(db, p, row, grant, app, batch, results, extra):
     alarm = result['smoke_probability'] >= grant.data['threshold']
     if alarm != result['alarm']:
         raise ValueError('threshold mismatch')
-    needs = alarm or result['follow_up'] or result['category'] == 'weak'
+    needs = alarm or result['follow_up'] or result.get('learned') or result['category'] == 'weak'
     last = data.get('sent')
-    publish = extra or row.data.get('requested') or (needs and (
+    plume = _sequence(row, stamp, results, result, extra) if alarm else None
+    # A new location or a return after a break must not wait for the repeat timer.
+    restarted = alarm and (plume or row.data.get('plume')) and not (plume or {}).get('last')
+    publish = restarted or extra or row.data.get('requested') or (needs and (
         not last or (alarm and not last['alarm']) or
         (stamp-datetime.fromisoformat(last['at'])).total_seconds() >= min(180, grant.data['max_age_seconds']*.8)))
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
@@ -138,6 +171,7 @@ def _post(db, p, row, grant, app, batch, results, extra):
             Audit.data['sha'].as_string() == sha).limit(1))
         if duplicate:
             item['duplicate'] = True
+            plume = None
         else:
             photo = save_evidence(db, p, image, 'image/jpeg')
             body = CameraReport(source_id=grant.source_id, entity_id=grant.entity_id,
@@ -145,9 +179,16 @@ def _post(db, p, row, grant, app, batch, results, extra):
                 startup_mode='automatic', request_id=uid(), smoke_probability=item['score'],
                 evidence_id=photo.id, sha256=sha)
             signal = receive(db, p, grant.app_id, body, worker_app=app)['id']
+            continuity = None
+            if plume:
+                plume.setdefault('first', signal)
+                continuity = dict(first=plume['first'], previous=plume.get('last'), version=row.version)
+                plume['last'] = signal
             audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+                continuity=continuity,
                 category=result['category'], models=data['models'], receipt=data['receipt'],
                 secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
+            register(db,row,grant,signal,stamp,photo,result,extra)
             item['signal'] = signal
             data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
         if extra:
@@ -155,12 +196,19 @@ def _post(db, p, row, grant, app, batch, results, extra):
             data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
                                       duplicate=bool(duplicate))
     quality = next((r.get('observation_reason') for r in reversed(results) if r.get('needs_observation')), None)
+    if result.get('learned'):
+        item['review_revision']=result['model_revision']
+    if any(r.get('review_unavailable') for r in results):
+        quality = '补查模型暂不可用，已沿用原识别规则。'
     if quality:
         item['quality'] = quality
         needs = True
     data['latest'] = item
+    data['plume'] = plume
     row.data = data
-    row.due = now()+timedelta(seconds=10 if needs else 30)
+    # A confirmed local review pattern may shorten the next wait. Budget
+    # and grant checks still run independently for every capture.
+    row.due = now()+timedelta(seconds=5 if result.get('learned') else 10 if needs else 30)
 
 def _blocked(p, identity, lease, stage, exc):
     with Session(engine()) as db, db.begin():
@@ -175,7 +223,8 @@ def _blocked(p, identity, lease, stage, exc):
         else:
             issue = {'permissions':'请核对值守权限、监测来源及设备限制', 'capture':'未取到稳定画面，请检查通道',
                      'detect':'识别服务暂不可用', 'save':'未能保存本次结果，请检查监测设置'}[stage]
-        row.data = {**row.data, 'lease': None, 'requested': False, 'issue': issue, 'attempts': attempts}
+        row.data = {**row.data, 'lease': None, 'requested': False, 'issue': issue, 'attempts': attempts,
+                    'plume': None}
         audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__))
     logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
 

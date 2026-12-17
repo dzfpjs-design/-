@@ -86,9 +86,10 @@ function useSafeLeave(onRegisterGuard,locked,onBlock) {
   return ()=>{ref.current=false;};
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片'}){
+function Photo({url,requestFile,onRemove,locked,label='现场照片',renderActions}){
   const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
   const modal=useRef(null);
+  const [decoded,showActions]=useState(null);
   useEffect(()=>{
     let ok=true,objectURL;
     const ctrl=new AbortController();
@@ -104,7 +105,9 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片'}){
         <img src={src} alt={label} onError={()=>fail(true)}/></button>:<span>读取中…</span>}
     {onRemove&&<button disabled={locked} onClick={onRemove}>移除</button>}
     <dialog ref={modal} aria-label={label+'大图'}><button onClick={()=>modal.current.close()}>关闭大图</button>
-      {src&&<img src={src} alt={label+'大图'}/>}</dialog>
+      {src&&<img src={src} alt={label+'大图'} onLoad={renderActions?()=>showActions(src):undefined}
+        onError={renderActions?()=>showActions(null):undefined}/>}
+      {src&&decoded===src&&renderActions?.(()=>modal.current.close())}</dialog>
   </div>;
 }
 function CameraFrames({incident,base,requestFile}){

@@ -36,3 +36,7 @@
 @media(min-width:901px){
   .ia-alerts .ia-inbox{left:auto;right:0}
 }
+
+.ia-fusion{display:grid;gap:.28rem;background:#edf6f4;border-left:3px solid #238270;padding:10px 13px;margin:8px 0 12px;border-radius:0 8px 8px 0;line-height:1.55}
+.ia-fusion strong{color:#164e45}
+.ia-fusion small,.ia-fusion span{color:#304f55;overflow-wrap:anywhere}

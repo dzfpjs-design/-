@@ -550,6 +550,8 @@ def receipt(service_id: UUID, body: ServiceReceipt, request: Request, db: DB):
             _check(order.status in {'claimed', 'cancelled', 'planned', 'flying', 'landed'})
     if body.finding:
         data['finding'] = body.finding
+        data['flight_observation'] = dict(finding=body.finding, at=now().isoformat(),
+            route=data.get('route_digest'), receipt=signature, revision=link.revision)
     data.update(evidence_digest=body.evidence_digest, receipts=[*data['receipts'], signature])
     order.data, order.status = data, body.status
     link.last_seen = now()

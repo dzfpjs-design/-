@@ -1,0 +1,165 @@
+"""Local fire decision support. A measurement may add context without casting a vote."""
+from datetime import datetime, timedelta
+from math import asin, cos, isfinite, radians, sin, sqrt
+
+from .contracts import digest
+from .industry_camera import task_point
+
+CONTEXT = {'thermal_anomaly': 'satellite', 'fire_weather': 'sensor'}
+_QUALITY = {'missing': '卫星缺测', 'possibly_obscured': '可能有云层遮挡',
+            'insufficient_background': '背景像元不足', 'fixed_source': '邻近固定热源',
+            'twilight': '晨昏交界', 'suspect': '像元质量存疑'}
+_NAMES = {'camera':'摄像头', 'sensor':'烟雾传感器', 'satellite':'遥感观测'}
+
+
+def _number(v, a, b):
+    return type(v) in (float,int) and a <= v <= b and isfinite(v)
+
+
+def _distance(point, lat, lon):
+    a, b = radians(lat - point['lat']), radians(lon - point['lon'])
+    return 12742000*asin(sqrt(min(1, sin(a/2)**2 + cos(radians(lat))*cos(radians(point['lat']))*sin(b/2)**2)))
+
+
+def project(metric, attributes, observed_at):
+    """Whitelist flat fields. Never copy arbitrary sensor contents to an assessment."""
+    if metric == 'fire_weather':
+        wind, humidity, rain = (attributes.get(k) for k in ('wind_m_s','humidity_pct','rain_mm'))
+        if (_number(wind,0,150) and _number(humidity,0,100)
+                and (rain is None or _number(rain,0,3000))):
+            label = f'风速 {wind:g} 米/秒，相对湿度 {humidity:g}%'
+            if rain is not None:
+                label += f'，降水 {rain:g} 毫米'
+            return dict(kind='weather', text=label, elevated=wind>=8 or humidity<=35)
+        return None
+    try:
+        stamp = datetime.fromisoformat(attributes['observed_at'])
+    except (KeyError,TypeError,ValueError):
+        return None
+    if not stamp.tzinfo or abs(stamp-observed_at)>timedelta(seconds=1):
+        return None
+    quality = attributes.get('quality')
+    if not isinstance(quality,str):
+        return None
+    if quality in _QUALITY:
+        return dict(kind='gap',text=_QUALITY[quality]+'，需补充观测')
+    if quality != 'usable':
+        return None
+    lat,lon,radius = (attributes.get(k) for k in ('latitude','longitude','uncertainty_m'))
+    anomaly, consecutive = attributes.get('anomaly'), attributes.get('consecutive')
+    if (not _number(lat,-90,90) or not _number(lon,-180,180) or not _number(radius,1,10000)
+            or type(anomaly) is not bool or type(consecutive) is not int or consecutive<0
+            or anomaly != (consecutive>0) or attributes.get('persistent') is not (consecutive>=3)):
+        return None
+    result = '未发现热异常，仍需核查地面情况'
+    if anomaly:
+        result = f'连续 {consecutive} 次热异常' if consecutive>=3 else '热异常待复测'
+    return dict(kind='thermal', text=result, lat=lat,lon=lon,radius=radius,
+                persistent=consecutive>=3, anomaly=anomaly)
+
+
+def relate(item, point, task):
+    facts = item.get('context')
+    if not facts:
+        return
+    kind=facts['kind']
+    label=facts['text']
+    stamp=datetime.fromisoformat(item['observed_at'])
+    within=abs((stamp-task.created_at).total_seconds())<=900
+    if not within:
+        label='与接警相隔超过 15 分钟，仅供回顾'
+    elif kind=='thermal':
+        if not point:
+            label+='，待确认现场位置'
+        else:
+            distance=_distance(point, facts['lat'], facts['lon'])
+            if distance>facts['radius']:
+                label='热红外像元未覆盖已确认位置'
+            else:
+                label+=f"。距像元中心约 {distance:.0f} 米，足迹半径约 {facts['radius']:.0f} 米"
+                if facts['anomaly']:
+                    # Keep separate from the smoke threshold. This can request
+                    # renewed verification, never confirm or clear a fire.
+                    item['context_alert']=True
+                    item['persistent']=facts['persistent']
+    elif kind=='weather':
+        item['exposure']=facts['elevated']
+    item['summary']=('气象' if kind=='weather' else '卫星')+'：'+label
+
+
+def aircraft(db, p, app, row):
+    from .industry_aircraft_gateway import _allowed, _link, _options, _orders
+    link=_link(db,p,app)
+    if not link or not link.enabled or app.get('active_release_id',row.release_id)!=row.release_id:
+        return None
+    order=db.scalar(_orders(link).filter_by(task_id=row.id))
+    if not order or not (value:=order.data.get('flight_observation')):
+        return None
+    service=_options(p,app).get(link.data['service'])
+    if (value['revision']!=link.revision or not _allowed(db,app,link,service) or order.data['pin']!=service.pin
+            or value['receipt'] not in order.data['receipts']):
+        return None
+    point=task_point(db,p,row)
+    aligned=bool(point and order.data.get('manifest') and
+                 digest([point,order.data['manifest']])==value['route'])
+    return dict(verdict=value['finding'], at=value['at'], aligned=aligned,
+                pin=digest([value,aligned]))
+
+
+def combine(readings, records, flight, *, has_location):
+    """Group by modality, screen spatial conflicts, never count weather as fire."""
+    reasons=[]
+    sources=set()
+    weak=False
+    weather=None
+    satellite=False
+    advisory=False
+    for item in readings:
+        if item.get('context'):
+            if item.get('context_alert'):
+                satellite=True
+                if item.get('persistent'):
+                    sources.add('卫星热异常')
+            elif 'exposure' in item and weather is None:
+                weather=item['exposure']
+            continue
+        if item['verdict']!='alarm':
+            continue
+        source=item['source']
+        if source=='camera' and item.get('coverage')!='inside':
+            weak=True
+        elif source in _NAMES:
+            sources.add(_NAMES[source])
+    if weak:
+        reasons.append('报警机位视野待核实')
+    if satellite:
+        reasons.append('现场位于热异常像元范围内，需核对热源')
+    if weather:
+        reasons.append('同期有低湿或较强风记录')
+    if flight:
+        advisory=flight['verdict']=='alarm'
+        if flight['aligned'] and advisory:
+            sources.add('无人机')
+        label={'alarm':'发现异常','clear':'未见异常，仍需地面核实','unknown':'画面无法判明'}[flight['verdict']]
+        if not flight['aligned']:
+            label+='，航线与当前位置尚未核对'
+        reasons.append('无人机回报'+label)
+    field=next((r['findings']['field'] for r in reversed(records) if r.get('findings',{}).get('field')),None)
+    if field:
+        reasons.append('现场反馈'+{'alarm':'发现异常','clear':'未见异常','unknown':'暂无法判断'}[field])
+    if not (readings or flight or field):
+        return None
+    conflict=bool(field=='clear' and (sources or satellite or advisory or weak))
+    if conflict:
+        title='现场反馈与异常线索不一致，请复核'
+    elif field=='alarm':
+        title='现场报告异常，请核对应急处置'
+    elif not has_location:
+        title='请确认位置，再核对各路观测范围'
+    elif len(sources)>=2:
+        title='多类观测提示异常，请优先核查'
+    elif satellite or advisory or sources or weak:
+        title='异常线索待核实，请补充独立观测'
+    else:
+        title='现有观测不足以排除火情'
+    return dict(title=title, sources=sorted(sources), reasons=reasons, conflict=conflict)

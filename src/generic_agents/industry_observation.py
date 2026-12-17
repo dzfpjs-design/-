@@ -16,6 +16,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
 from .industry_camera import CameraView, coverage, task_point
+from .fire_fusion import CONTEXT, project, relate
 from .industry_preview import load_app
 from .instance_observation_catalog import ensure_current_principal
 from .models import Base, Capability, DomainInstance, Entity, Membership, Observation, Payload, Row, Scoped, User, now
@@ -30,7 +31,7 @@ from .simulation_observation_origin_v177 import guard as simulation_guard
 router = APIRouter(prefix='/api/industry-apps/{app_id}/observation-grants')
 _KINDS = {'camera': '摄像头', 'sensor': '传感器', 'satellite': '遥感影像', 'field': '现场', 'other': '观测点'}
 _METRICS = {'smoke_detected': '烟雾信号', 'smoke_concentration': '烟雾浓度',
-            'smoke_probability': '烟雾概率', 'anomaly': '一般异常'}
+            'smoke_probability': '烟雾概率', 'thermal_anomaly': '卫星热异常', 'fire_weather': '火场气象', 'anomaly': '一般异常'}
 _CHANGED = '授权或来源已变更，请刷新后重新核对。'
 
 
@@ -56,7 +57,7 @@ class Binding(Contract):
     camera_view: CameraView | None = None
     business_keys: list[str] | None = Field(default=None, max_length=256)
     release_id: UUID | None = None
-    metric: Literal['smoke_detected', 'smoke_concentration', 'smoke_probability', 'anomaly']
+    metric: Literal['thermal_anomaly', 'fire_weather', 'smoke_detected', 'smoke_concentration', 'smoke_probability', 'anomaly']
     threshold: float | None = Field(default=None, strict=True, gt=0, allow_inf_nan=False)
     max_age_seconds: int = Field(strict=True, ge=60, le=86400)
     bound: StrictBool
@@ -66,6 +67,8 @@ class Binding(Contract):
     def valid_cutoff(self):
         if self.camera_view is not None and self.source != 'camera':
             raise ValueError('只有摄像头可设置机位视野。')
+        if self.metric in CONTEXT and self.source != CONTEXT[self.metric]:
+            raise ValueError('请核对卫星或气象监测来源。')
         numeric = self.metric in ('smoke_probability', 'smoke_concentration')
         if numeric != (self.threshold is not None):
             raise ValueError('请为浓度或概率指定阈值，开关量无需指定。')
@@ -181,7 +184,7 @@ def choices(app_id: UUID, p: P, db: DB, response: Response):
     _active(app)
     fire = _targets(app, 'smoke_detected')
     other = _targets(app, 'anomaly')
-    result = {'sources': [], 'extractors': [], 'entities': [], 'grants': [], 'supports_camera_view': True,
+    result = {'sources': [], 'extractors': [], 'entities': [], 'grants': [], 'supports_camera_view': True, 'supports_fire_context': True,
               'release_id': app['release_id'],
               'businesses': [dict(key=b['key'], name=b['name'], smoke=b['key'] in fire, anomaly=b['key'] in other)
                              for b in app['businesses']]}
@@ -301,13 +304,23 @@ def _reading(db, p, grant, obs, *, checking=False):
             or (obs.data.get('human_verification') and not report['review'])):
         return None
     processing_anchor(db, p, obs)
-    verdict, result = _evaluate(grant.data, report['attributes'])
-    metric_ok = verdict != 'unknown'
+    context = {}
+    metric = grant.data['metric']
+    if metric in CONTEXT:
+        facts = project(metric,report['attributes'],obs.observed_at)
+        if not facts and not checking:
+            return None
+        context['context'] = facts
+        verdict, result = 'unknown', facts['text'] if facts else '观测信息不完整'
+        metric_ok = bool(facts)
+    else:
+        verdict, result = _evaluate(grant.data, report['attributes'])
+        metric_ok = verdict != 'unknown'
     source = grant.data['source']
     if source == 'camera' and grant.data['metric'] == 'smoke_probability' and verdict == 'clear':
         # A detector below its alert threshold is not evidence of absence.
         verdict, result = 'unknown', result + '，未达告警线'
-    return dict(**({'metric_ok': metric_ok} if checking else {}),
+    return dict(**context, **({'metric_ok': metric_ok} if checking else {}),
                 source=source, verdict=verdict, summary=f'{_KINDS[source]}：{result}',
                 metric=grant.data['metric'], entity_id=obs.entity_id, subject=grant.data['subject'],
                 signal_id=obs.id, observation_id=obs.id,
@@ -380,6 +393,8 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     point = task_point(db, p, incident) if incident is not None else None
     answers = []
     for grant in db.scalars(grants.execution_options(populate_existing=True)):
+        if grant.data['metric'] in CONTEXT and (alarms_only or (incident is None and not checking)):
+            continue
         if smoke and grant.data['metric'] == 'anomaly':
             continue
         if not checking:
@@ -451,6 +466,8 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
             except CHECK_ERRORS + (OverflowError, AttributeError):
                 continue
             if item and (not alarms_only or item['verdict'] == 'alarm'):
+                if incident is not None and item.get('context'):
+                    relate(item, point, incident)
                 if sight:
                     item['coverage'], item['basis'] = sight
                     # A negative frame outside the verified field cannot clear

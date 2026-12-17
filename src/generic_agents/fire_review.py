@@ -1,0 +1,320 @@
+"""Per-camera, revocable review of signed, closed incidents.
+
+Only a person looking at a particular image can label that image. A field visit
+after the event may not describe what was visible minutes earlier.
+"""
+from datetime import datetime, timedelta
+from typing import Literal
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import Field
+from sqlalchemy import DateTime, ForeignKey, String, select
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .contracts import Contract, digest
+from .industry_automation import IndustryAlarm, settings_for
+from .industry_camera_reports import _photo
+from .industry_observation import _grants
+from .industry_preview import load_app
+from .industry_task_models import IndustryTask
+from .industry_video import _row, _bound, eligible, permission
+from .models import (Base, MediaChannel, MediaGateway, Observation, Payload, Row, Scoped, now)
+from .services import audit, require, scoped
+from .setup_api import DB, P
+
+router = APIRouter(prefix='/api/industry-apps/{app_id}/video-watch/{grant_id}/review')
+_REPORT = ('train_positive','train_negative','holdout_positive','holdout_negative',
+           'baseline_hits','candidate_hits','baseline_false','candidate_false')
+
+
+class FireFrame(Row, Scoped, Payload, Base):
+    __tablename__ = 'industry_fire_review_frames'
+    scope: Mapped[str] = mapped_column(String(64), index=True)
+    signal: Mapped[str] = mapped_column(ForeignKey('observations.id'), unique=True)
+    observed: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    task_id: Mapped[str | None] = mapped_column(ForeignKey('industry_tasks.id'), index=True)
+    label: Mapped[str | None] = mapped_column(String(16))
+
+
+class FireBook(Row, Scoped, Payload, Base):
+    __tablename__ = 'industry_fire_review_books'
+    scope: Mapped[str] = mapped_column(String(64), unique=True)
+
+
+class Change(Contract):
+    action: Literal['label','publish','rollback','authorize','revoke']
+    request_id: UUID
+    frame_id: UUID | None = None
+    label: Literal['smoke','clear','uncertain'] | None = None
+    version: int = Field(ge=0, strict=True)
+
+
+def _scope(row):
+    return digest([row.workspace_id,row.grant_id,row.channel_id,row.data['proof'],
+                   row.data['models'],row.data['grant'],row.data['automation']])
+
+
+def _features(result, row, grant):
+    keys=('smoke_probability','secondary_score','box','secondary_box','support_count','follow_up')
+    return dict(models=row.data['models'], threshold=grant.data['threshold'],
+                **{key:result.get(key) for key in keys})
+
+
+def _revisit(db,row,grant,stamp,result):
+    # A requested recheck may show a faint plume missed by the normal alarm.
+    # Link only to one unfinished task with a confirmed point in this view,
+    # an alarm from this exact generation of this camera, and a recent frame.
+    if result['alarm'] or not row.data.get('requested'):
+        return None
+    from types import SimpleNamespace
+    from .industry_camera import coverage, task_point
+    f,a,t=FireFrame,IndustryAlarm,IndustryTask
+    tasks=db.scalars(select(t).join(a,a.task_id==t.id).join(f,f.signal==a.signal_id)
+        .where(t.workspace_id==row.workspace_id,t.app_id==grant.app_id,t.release_id==grant.release_id,
+            t.status.in_(['pending','in_progress']),t.subject==grant.data['subject'],t.urgent.is_(True),
+            a.workspace_id==row.workspace_id,a.release_id==grant.release_id,
+            f.workspace_id==row.workspace_id,f.scope==_scope(row),
+            f.observed.between(stamp-timedelta(minutes=15),stamp)).distinct().limit(2)).all()
+    if len(tasks)!=1:
+        return None
+    point=task_point(db,SimpleNamespace(workspace_id=row.workspace_id),tasks[0])
+    if coverage(grant.data.get('camera_view'),point)[0]=='inside':
+        return tasks[0].id
+    return None
+
+
+def register(db, row, grant, signal, stamp, photo, result, extra):
+    db.add(FireFrame(workspace_id=row.workspace_id,scope=_scope(row),signal=signal,observed=stamp,
+        task_id=extra['task_id'] if extra else _revisit(db,row,grant,stamp,result),
+        data=dict(photo=photo.id,sha=photo.sha256,features=_features(result,row,grant),
+                  reason=result['reason'], learned=bool(result.get('learned')),
+                  model_revision=result.get('model_revision'))))
+
+
+def _book(db, row):
+    return db.scalar(select(FireBook).filter_by(workspace_id=row.workspace_id,scope=_scope(row)))
+
+
+def _allowed(db,book):
+    from .models import User, Membership
+    owner=book and book.data.get('authorized_by')
+    return bool(owner and db.scalar(select(User.id).join(Membership,Membership.user_id==User.id)
+        .where(User.id==owner,User.active.is_(True),Membership.role=='admin',
+               Membership.workspace_id==book.workspace_id)))
+
+
+def stop_learning(db,row):
+    book=_book(db,row)
+    if book:
+        book.data={}
+        book.version+=1
+
+
+def boost(db, row, grant, results):
+    """A review ranker cannot lower scores, suppress alarms or open an incident."""
+    book=_book(db,row)
+    if not book or not (active:=book.data.get('active')) or not _allowed(db,book):
+        return
+    from .fire_learning import predict
+    for entry in results:
+        if entry.get('alarm') or entry.get('follow_up') or entry.get('secondary_score') is None:
+            continue
+        try:
+            extra=predict(active['model'],_features(entry,row,grant))
+        except (KeyError,TypeError,ValueError,OverflowError):
+            entry['review_unavailable']=True
+            continue
+        if extra['follow_up']:
+            entry['learned']=True
+            entry['model_revision']=active['revision']
+            entry['reason']='与已核实的烟雾画面特征相似，已安排补查。'
+
+
+def _access(db,p,app_id,grant_id,write=False):
+    from .industry_video import models
+    require(p,'admin')
+    app=load_app(db,p,app_id,for_write=write)
+    grant=db.scalar(_grants(p,app).filter_by(id=str(grant_id)))
+    if not eligible(db,p,app,grant):
+        raise HTTPException(409,'监测来源已变化，请重新核对。')
+    row=_row(db,p,grant,lock=write)
+    if not _bound(row,grant,settings_for(db,app,p.workspace_id),models()) or not row.enabled:
+        raise HTTPException(409,'值守未开启或授权已变化。')
+    channel=scoped(db,MediaChannel,row.channel_id,p)
+    proof=permission(db,p,app,grant,channel,scoped(db,MediaGateway,channel.gateway_id,p))
+    if row.data['proof']!=digest(proof):
+        raise HTTPException(409,'机位授权已变化。')
+    return grant,row,_book(db,row)
+
+
+def _closed(p, grant, row):
+    f,a,t,o=FireFrame,IndustryAlarm,IndustryTask,Observation
+    # Explicitly supplemented frames belong to the requested task, even when
+    # that same frame also carries an alarm in a later verification.
+    from sqlalchemy import func
+    return (select(f,t).select_from(f).join(o,o.id==f.signal)
+        .outerjoin(a,(a.signal_id==f.signal)&(a.workspace_id==p.workspace_id)&(a.release_id==grant.release_id))
+        .join(t,t.id==func.coalesce(f.task_id,a.task_id))
+        .where(f.scope==_scope(row),f.workspace_id==p.workspace_id,o.workspace_id==p.workspace_id,
+            o.entity_id==grant.entity_id,o.source_id==grant.source_id,o.status=='processed',
+            t.workspace_id==p.workspace_id,t.app_id==grant.app_id,t.release_id==grant.release_id,
+            t.subject==grant.data['subject'],t.status=='completed'))
+
+
+def _field(task):
+    values=[e['findings']['field'] for e in task.history if e.get('findings',{}).get('field')]
+    if not values:
+        return '未记录现场结论'
+    labels={'alarm':'发现异常','clear':'未见异常','unknown':'无法判明'}
+    return ' → '.join(labels.get(v,'无法判明') for v in values)
+
+
+def _image(db,p,pair):
+    if pair is None:
+        raise HTTPException(404,'未找到可复核的归档画面。')
+    frame,_=pair
+    return _photo(db,p,frame.data['photo'],frame.data['sha'])
+
+
+@router.get('/{frame_id}')
+def image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
+    grant,row,_=_access(db,p,app_id,grant_id)
+    photo,raw=_image(db,p,db.execute(_closed(p,grant,row).where(FireFrame.id==str(frame_id))).first())
+    return Response(raw,media_type=photo.media_type,headers={'Cache-Control':'private, no-store',
+                    'X-Content-Type-Options':'nosniff'})
+
+
+@router.get('')
+def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
+           view: Literal['pending','reviewed']='pending',offset:int=Query(0,ge=0)):
+    from sqlalchemy import func
+    response.headers['Cache-Control']='no-store'
+    grant,row,book=_access(db,p,app_id,grant_id)
+    query=_closed(p,grant,row)
+    counts=dict(db.execute(query.with_only_columns(FireFrame.label.is_(None),func.count(FireFrame.id))
+                           .group_by(FireFrame.label.is_(None))).all())
+    entries=db.execute(query.where(FireFrame.label.is_(None) if view=='pending' else FireFrame.label.is_not(None))
+                   .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20))
+    learning=_allowed(db,book)
+    data=book.data if learning else {}
+    active=data.get('active')
+    candidate=data.get('candidate')
+    return dict(version=book.version if book else 0,pending=counts.get(True,0),reviewed=counts.get(False,0),
+        active=bool(active),learning=learning,previous=bool(data.get('history')),note=data.get('note',''),
+        frames=[dict(id=f.id,at=f.observed,subject=t.subject,score=f.data['features']['smoke_probability'],
+                     field=_field(t),label=f.label,reason=f.data['reason']) for f,t in entries],
+        candidate=dict(**{k:candidate['report'][k] for k in _REPORT},
+                       active=bool(active and active['revision']==candidate['revision']),
+                       recommended=candidate['recommended']) if candidate else None)
+
+def _learn(db,p,grant,row,revision,verify=False):
+    from .fire_learning import train
+    query=_closed(p,grant,row).where(FireFrame.label.in_(['smoke','clear']))
+    groups={}
+    for frame,task in db.execute(query.order_by(FireFrame.observed,FireFrame.id)):
+        if frame.data.get('label_revision',0)>revision:
+            continue
+        if frame.data['features'].get('secondary_score') is None:
+            continue
+        if verify:
+            try:
+                _image(db,p,(frame,task))
+            except (HTTPException,OSError):
+                return None,'部分原图不可用，请先核对归档资料。'
+        # Freeze the split per camera / local capture day before considering
+        # labels. Repeated dispatches at the same site cannot cross the split.
+        from zoneinfo import ZoneInfo
+        day=task.created_at.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+        bucket=digest([row.channel_id,day])
+        groups.setdefault(task.id,[]).append(dict(**frame.data['features'],
+            frame_sha256=frame.data['sha'],positive=frame.label=='smoke',group=task.id,
+            split='holdout' if int(bucket[:8],16)%3==0 else 'train'))
+    # An empty landscape and a later plume can legitimately belong to one
+    # event. A mixed case is not an all-positive or all-negative control.
+    examples=[r for items in groups.values() if len({x['positive'] for x in items})==1 for r in items]
+    try:
+        candidate=train(examples,threshold=grant.data['threshold'])
+    except ValueError as exc:
+        return None,str(exc)
+    candidate.update(revision=revision, training_digest=digest(examples))
+    return candidate,candidate['reason']
+
+
+@router.post('')
+def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
+    from .models import Audit
+    grant,row,book=_access(db,p,app_id,grant_id,write=True)
+    key=str(body.request_id)
+    sig=digest([row.id,_scope(row),body.model_dump(mode='json')])
+    event='industry.fire.review'
+    repeat=db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id,action=event,object_id=key))
+    if repeat:
+        if repeat.actor_id==p.user_id and repeat.data['signature']==sig:
+            return {'ok':True}
+        raise HTTPException(409,'复核请求已变化，请刷新后重试。')
+    if (book.version if book else 0)!=body.version:
+        raise HTTPException(409,'复核进度已变化，请刷新后核对。')
+    if not book:
+        book=FireBook(workspace_id=p.workspace_id,scope=_scope(row),version=0,data={})
+        db.add(book)
+    if body.action!='label' and (body.frame_id or body.label):
+        raise HTTPException(422,'请单独提交复核结果。')
+    learning=_allowed(db,book)
+    data=dict(book.data) if learning else {}
+    previous=data.get('active')
+    version=book.version+1
+    if body.action=='label':
+        if not body.frame_id or not body.label:
+            raise HTTPException(422,'请选择画面和复核结论。')
+        pair=db.execute(_closed(p,grant,row).where(FireFrame.id==str(body.frame_id))).first()
+        _image(db,p,pair)
+        frame,_=pair
+        correction=frame.label in ('clear','smoke') and frame.label!=body.label
+        if frame.label==body.label:
+            raise HTTPException(409,'本次结论已保存，请刷新。')
+        frame.label=body.label
+        frame.version+=1
+        frame.data={**frame.data,'reviewer':p.user_id,'reviewed':now().isoformat(),'label_revision':version}
+        db.flush()
+        if learning:
+            data['candidate'],data['note']=_learn(db,p,grant,row,version)
+        if correction and previous:
+            data['history']=[]
+            data['active']=None
+            data['note']='已更正复核记录，已恢复原补查规则。'+data['note']
+    elif body.action=='authorize':
+        if learning:
+            raise HTTPException(409,'已允许在本机学习。')
+        data={'authorized_by':p.user_id}
+        data['candidate'],data['note']=_learn(db,p,grant,row,version,verify=True)
+    elif body.action=='revoke':
+        data={}
+    elif body.action=='publish':
+        candidate=data.get('candidate')
+        if not candidate or not candidate['recommended'] or (previous and previous['revision']==candidate['revision']):
+            raise HTTPException(409,'暂无可启用的补查模型。')
+        check,_=_learn(db,p,grant,row,candidate['revision'],verify=True)
+        if not check or not check['recommended'] or digest(check)!=digest(candidate):
+            raise HTTPException(409,'核验依据已变化，请重新复核。')
+        if previous:
+            data['history']=[*data.get('history',[]),previous][-5:]
+        data.update(active=candidate,note='已启用补查模型。')
+    else:
+        if not previous:
+            raise HTTPException(409,'当前已使用原补查规则。')
+        history=list(data.get('history',[]))
+        target=history.pop() if history else None
+        if target:
+            check,_=_learn(db,p,grant,row,target['revision'],verify=True)
+            if not check or digest(check)!=digest(target):
+                target,history=None,[]
+        data.update(active=target,history=history,note='已退回上一版。' if target else '已恢复原补查规则。')
+    book.version=version
+    book.data=data
+    audit(db,p,event,key,dict(signature=sig,watch=row.id,version=version,action=body.action,
+        frame=str(body.frame_id) if body.frame_id else None,label=body.label,
+        previous=previous and previous['revision'],active=(data.get('active') or {}).get('revision'),
+        basis=(data.get('candidate') or {}).get('training_digest')))
+    db.commit()
+    return {'ok':True}

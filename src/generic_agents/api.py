@@ -208,6 +208,8 @@ app.include_router(industry_observation_router)
 from .industry_video import router as industry_video_router
 from .industry_risk import router as industry_risk_router
 app.include_router(industry_video_router)
+from .fire_review import router as fire_review_router
+app.include_router(fire_review_router)
 app.include_router(industry_risk_router)
 from .industry_permits import router as industry_permits_router
 from .industry_dispatch import router as industry_dispatch_router

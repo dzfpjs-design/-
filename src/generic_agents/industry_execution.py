@@ -71,7 +71,7 @@ def _prior(db, row):
 def _observed(observations, supplement):
     by_source = defaultdict(set)
     for item in observations:
-        if item['source'] in ('camera','sensor','satellite'):
+        if not item.get('context') and item['source'] in ('camera','sensor','satellite'):
             by_source[item['source']].add(item['verdict'])
     for key, value in supplement.items():
         by_source[key].add(value)
@@ -204,6 +204,16 @@ def execute(db, p, app, row, work):
     if not result.get('note','').strip():
         raise InputNeeded([step['output']])
     basis = evidence_basis(db, p, app, row, views) if smoke and stage == 'assess' else None
+    if basis and (basis['links'].get('aircraft') or any(v.get('context') for v in views)):
+        from .fire_fusion import combine
+        fusion = combine(views,records,basis['links'].get('aircraft'),has_location='location' in basis['links'])
+        if fusion:
+            text = '。'.join([fusion['title'], *fusion['reasons']])
+            if fusion['conflict'] or any(v.get('context_alert') for v in views):
+                result['assessment'] = {'status': '待复核', 'reason': text}
+                result['note'] = text
+            else:
+                result['note'] = text+'。'+result['note']
     if basis and basis['renewed']:
         warning = '同一地点再次报警，已另行接警，请一并核对。'
         result['assessment'] = {'status': '待复核', 'reason': warning}

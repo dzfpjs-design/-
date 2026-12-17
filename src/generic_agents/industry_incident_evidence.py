@@ -144,7 +144,9 @@ def _check(db, p, app, row):
 
 def _conflict(db, row, readings, basis):
     _, stats = _summary({'observations': readings, 'records': reasoning_records(db, row)})
-    return stats['conflict'] or bool(basis['renewed'])
+    context_alarm = any(item.get('context_alert') for item in readings) or (
+        basis.get('links',{}).get('aircraft',{}).get('verdict') == 'alarm')
+    return stats['conflict'] or bool(basis['renewed']) or (context_alarm and stats['field']=='clear')
 
 
 def verify_decision(db, p, app, row, body):
@@ -181,9 +183,13 @@ def attach_evidence(db, p, app, row, result):
     items = []
     for value in readings:
         key = value['observation_id']
-        items.append(dict(**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
+        context=(value.get('context') or {}).get('kind')
+        use={'weather':'气象参考','thermal':'热源线索' if value.get('context_alert') else '卫星参考',
+             'gap':'需补充观测'}.get(context)
+        items.append(dict(**({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
                                **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
-                             if key in frames else {}), source=_KINDS[value['source']], summary=value['summary'].split('：', 1)[-1],
+                             if key in frames else {}), source={'weather':'火场气象','thermal':'卫星热红外','gap':'卫星热红外'}.get(
+                                 context,_KINDS[value['source']]), summary=value['summary'].split('：', 1)[-1],
                           observed_at=value['observed_at'], verdict=value['verdict'],
                           mode='人工启动' if value['startup_mode'] == 'manual' else '自动采集',
                           received=key in receipt, daily=key in daily, triggered=key in alarm_ids))
@@ -207,6 +213,10 @@ def attach_evidence(db, p, app, row, result):
                         '观测或现场反馈不一致，请比对时间、位置和覆盖范围。')
     result['incident_evidence'] = dict(items=items, total=len(items), conflict=conflict, changed=changed,
                                        token=basis['token'], message=''.join(messages))
+    from .fire_fusion import combine
+    if not closed and (fusion := combine(readings,reasoning_records(db,row),basis['links'].get('aircraft'),
+                                         has_location=bool(basis['links'].get('location')))):
+        result['incident_evidence']['fusion'] = fusion
     from .industry_fire import instruction
     if plan := instruction(db, p, app, row, readings, conflict, changed, basis['token']):
         result['incident_evidence']['fire'] = plan

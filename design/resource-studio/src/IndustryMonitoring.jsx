@@ -6,7 +6,8 @@ import IndustryHandover from './IndustryHandover';
 import IndustryAircraftGateway from './IndustryAircraftGateway';
 import './industry-camera.css';
 
-const metrics={smoke_detected:'检测到烟雾',smoke_probability:'烟雾概率',smoke_concentration:'烟雾浓度',anomaly:'一般异常'};
+const contextTypes={thermal_anomaly:'satellite',fire_weather:'sensor'};
+const metrics={thermal_anomaly:'卫星热异常',fire_weather:'火场气象',smoke_detected:'检测到烟雾',smoke_probability:'烟雾概率',smoke_concentration:'烟雾浓度',anomaly:'一般异常'};
 const kinds={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像',field:'现场核查',other:'其他'};
 const totals={queued:'等待办理',processed:'已办理步骤',waiting:'待补资料',failed:'办理失败',learned:'关联历史的步骤',automatic_alerts:'自动告警'};
 const modelName=name=>name.replace(/^deepseek-v(\d+)-(pro|flash)(?= · |$)/i,
@@ -99,6 +100,8 @@ function GrantEditor({row,data,busy,save,cancel}){
   const patch=next=>{
     if('source_id' in next&&draft.source_id)setView({obstruction:'unknown'});
     if('entity_id' in next&&draft.entity_id)setView({...view,obstruction:'unknown'});
+    if(next.source&&contextTypes[draft.metric]&&next.source!==contextTypes[draft.metric])
+      next={...next,metric:'smoke_detected',threshold:'',business_keys:[]};
     setDraft({...draft,...next});
   };
   const cameraFields=needsView?
@@ -123,7 +126,7 @@ function GrantEditor({row,data,busy,save,cancel}){
         {Object.entries(kinds).map(([value,label])=><option key={value} value={value}>{label}</option>)}
       </select></label>
       <label>监测指标<select aria-label="监测指标" value={draft.metric} onChange={e=>patch({metric:e.target.value,threshold:'',...(data.businesses?{business_keys:[]}:{})})}>
-        {Object.entries(metrics).map(([value,label])=><option key={value} value={value}
+        {Object.entries(metrics).filter(([key])=>!contextTypes[key]||(data.supports_fire_context&&contextTypes[key]===draft.source)).map(([value,label])=><option key={value} value={value}
           disabled={!!data.businesses&&!usage(data,{metric:value}).options.length}>{label}</option>)}
       </select></label>
       {numeric&&<label>告警阈值{probability?'（大于 0，至多 1）':''}

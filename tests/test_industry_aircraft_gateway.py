@@ -17,8 +17,9 @@ from tests.test_setup_trial import _ok
 
 
 @pytest.fixture
-def site(client, tmp_path, monkeypatch):
-    release = smoke_app(client)
+def site(client, tmp_path, monkeypatch, request):
+    publish_app = getattr(request, 'param', smoke_app)
+    release = publish_app(client)
     workspace = _ok(client.get('/api/me'))['workspace_id']
     token = secrets.token_urlsafe(32)
     gateway = dict(service_id=str(uuid4()), workspace_id=workspace,

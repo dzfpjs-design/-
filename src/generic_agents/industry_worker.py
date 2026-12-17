@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .db import engine
 from .industry_automation import IndustryAlarm, IndustryAutomation, IndustryWork, enqueue
-from .industry_incidents import ACK_WINDOW, correlate, escalate
+from .industry_incidents import ACK_WINDOW, correlate, continuing_video, escalate
 from .industry_coordination import _create_coordination
 from .industry_execution import InputNeeded, ModelPending, execute, _observed
 from .industry_observation import IndustryObservationGrant, list_smoke_signals, read_observations
@@ -68,6 +68,8 @@ def _alarms(db, p, app):
         # Multiple authorized devices can observe the same incident. Preserve
         # every signal but do not open parallel, competing dispatches.
         match = correlate(db, p, app, business['key'], subject, observed_at=sign['observed_at'])
+        if not match:
+            match = continuing_video(db, p, app, business['key'], sign)
         new = match is None
         if match:
             row, _ = match

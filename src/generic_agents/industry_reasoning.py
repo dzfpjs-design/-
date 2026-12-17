@@ -96,7 +96,8 @@ def _summary(context):
         if source in _SOURCES and verdict in _RESULTS:
             votes.setdefault(source, set()).add(verdict)
     for item in context.get('observations') or []:
-        accept(item.get('source'), item.get('verdict'))
+        if not item.get('context'):
+            accept(item.get('source'), item.get('verdict'))
     for item in context.get('records') or []:
         photos.update(item.get('attachment_ids') or [])
         for source, verdict in (item.get('findings') or {}).items():

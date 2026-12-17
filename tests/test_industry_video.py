@@ -43,7 +43,7 @@ def station(client, account, monkeypatch):
         url = URL+'/'+release['id']
         endpoint = url+'/video-watch'
         assert staff.get(endpoint).status_code == 403
-        monkeypatch.setattr(video,'models',lambda:['a','b'])
+        monkeypatch.setattr(video,'models',lambda:['a'*64,'b'*64])
         monkeypatch.setattr(worker,'models',video.models)
         monkeypatch.setattr(worker,'capture',sample)
         monkeypatch.setattr(worker,'infer',lambda *a:[dict(smoke_probability=.81,secondary_score=.9,
@@ -64,6 +64,8 @@ def station(client, account, monkeypatch):
             command={k:row[k] for k in ('version','grant_id','grant_version')}
             if action=='start':
                 command['channel_id']=row['channels'][0]['id']
+                assert client.put(endpoint,json=dict(command,action=action)).status_code==409
+                command['monitoring_consent']=row['channels'][0]['monitoring_consent']
             return client.put(endpoint,json=dict(command, action=action))
 
         _ok(change('start'))

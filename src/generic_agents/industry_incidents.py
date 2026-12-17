@@ -14,6 +14,7 @@ from .models import Membership, User, now
 from .services import audit
 
 MERGE_WINDOW = timedelta(minutes=15)
+VIDEO_GAP = timedelta(seconds=240)
 ACK_WINDOW = timedelta(minutes=2)
 _LABELS = {'intake': '接警', 'dispatch': '安排核查', 'observe': '核对观测',
            'field': '现场核查', 'collect': '整理证据', 'assess': '综合研判', 'decide': '处置决定'}
@@ -93,6 +94,108 @@ def correlate(db, p, app, key, subject, *, observed_at=None, origin=None):
                 raise
         if is_smoke(pinned, key):
             return row, pinned
+    return None
+
+
+def _frame_audit(db, p, signal, action):
+    from .models import Audit
+    rows = list(db.scalars(select(Audit).filter_by(workspace_id=p.workspace_id,
+        object_id=signal, action=action).limit(2)))
+    if len(rows) != 1 or rows[0].actor_id != p.user_id:
+        raise ValueError('ambiguous video provenance')
+    return rows[0].data
+
+
+def _live_frame(db, p, watch, grant, signal, proof, first):
+    """Recheck two actual camera reports. A historic receipt never permits another read."""
+    from .industry_camera_reports import _ACTION
+    from .industry_observation import _reading
+    from .models import Observation, VideoReadReservation
+    from .services import scoped
+    from .smoke_sequence import _box
+    from .video_read_boundary import checked
+    obs = scoped(db, Observation, signal, p)
+    frame = _frame_audit(db, p, signal, 'industry.video.frame')
+    photo = _frame_audit(db, p, signal, _ACTION)
+    receipt = checked(scoped(db, VideoReadReservation, frame['receipt'], p))
+    request = receipt.data['receipt']['request']
+    stamp = obs.observed_at
+    box = _box(frame['box'])
+    if (obs.status != 'processed' or obs.data['extractor_id'] != grant.extractor_id
+            or obs.entity_id != grant.entity_id or obs.source_id != grant.source_id
+            or not grant.enabled_at <= stamp <= now()
+            or now() - stamp > timedelta(seconds=grant.data['max_age_seconds'])
+            or photo['input_hash'] != obs.data['input_hash'] or photo['app'] != grant.app_id
+            or photo['release'] != grant.release_id or frame['watch'] != watch.id
+            or frame['models'] != watch.data['models'] or frame['endpoint'] != proof['source_key']
+            or frame['continuity']['first'] != first or frame['continuity']['version'] != watch.version
+            or frame['category'] != 'alert' or not box
+            or receipt.actor_id != p.user_id or receipt.channel_id != watch.channel_id
+            or receipt.data['receipt']['authority'] != proof or request['mode'] != 'automatic'
+            or not receipt.request_key.startswith('watch:')
+            or not receipt.created_at <= stamp < receipt.created_at + timedelta(seconds=request['seconds']+30)):
+        return None
+    item = _reading(db, p, grant, obs)
+    if item and item['startup_mode'] == 'automatic' and item['verdict'] == 'alarm':
+        return stamp, box, receipt.id, photo['sha']
+
+
+def continuing_video(db, p, app, key, sign):
+    """Extend an existing dispatch only along an uninterrupted, audited camera track."""
+    from .contracts import digest
+    from .industry_automation import IndustryAlarm, settings_for
+    from .industry_observation import CHECK_ERRORS, _grants
+    from .industry_video import IndustryVideoWatch, _bound, eligible, models, permission
+    from .models import MediaChannel, MediaGateway
+    from .services import scoped
+    from .smoke_sequence import _aligned
+    if (sign['source'] != 'camera' or sign['startup_mode'] != 'automatic'
+            or sign['metric'] != 'smoke_probability' or not is_smoke(app, key)):
+        return None
+    # Never jump over a newer (even completed) case to find an older match.
+    row = db.scalar(select(IndustryTask).filter_by(workspace_id=p.workspace_id, app_id=app['id'],
+        business_key=key, subject=sign['subject'].strip())
+        .order_by(IndustryTask.created_at.desc(), IndustryTask.id).limit(1).with_for_update())
+    if (not row or row.created_at >= now()-MERGE_WINDOW or row.release_id != app['release_id']
+            or row.status not in ('pending', 'in_progress') or row.created_by != p.user_id
+            or any(item.get('findings', {}).get('field') == 'clear'
+                   or item.get('fire_action') == 'exclude' for item in row.history)):
+        return None
+    incident = _incident(db, row)
+    if incident and incident.reports:
+        return None
+    try:
+        signal = sign['signal_id']
+        frame = _frame_audit(db, p, signal, 'industry.video.frame')
+        track = frame['continuity']
+        if not track or not track['previous']:
+            return None
+        previous, first = track['previous'], track['first']
+        latest = db.scalar(select(IndustryAlarm.signal_id).filter_by(workspace_id=p.workspace_id,
+            release_id=row.release_id, task_id=row.id).order_by(IndustryAlarm.created_at.desc()).limit(1))
+        creation = _frame_audit(db, p, row.id, 'industry.alert.created')
+        if latest != previous or creation['signal_id'] != first or creation['app_id'] != app['id']:
+            return None
+        grant = db.scalar(_grants(p, app).filter_by(id=sign['grant_id']))
+        watch = scoped(db, IndustryVideoWatch, frame['watch'], p)
+        if (not grant or grant.version != sign['grant_version'] or not watch.enabled
+                or watch.actor_id != p.user_id or watch.grant_id != grant.id
+                or (watch.data.get('plume') or {}).get('last') != signal
+                or not _bound(watch, grant, settings_for(db, app, p.workspace_id), models())
+                or not eligible(db, p, app, grant)):
+            return None
+        channel = scoped(db, MediaChannel, watch.channel_id, p)
+        proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
+        if digest(proof) != watch.data['proof']:
+            return None
+        a = _live_frame(db, p, watch, grant, previous, proof, first)
+        b = _live_frame(db, p, watch, grant, signal, proof, first)
+        if (a and b and timedelta(0) < b[0]-a[0] <= VIDEO_GAP and _aligned(a[1], b[1], .5)
+                and a[2] != b[2] and a[3] != b[3]):
+            return row, app
+    except CHECK_ERRORS + (OverflowError, AttributeError):
+        # Missing, legacy, revoked or malformed continuity evidence always splits.
+        return None
     return None
 
 
