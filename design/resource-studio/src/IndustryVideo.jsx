@@ -34,6 +34,7 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
       <div><strong className={latest.alarm?'iv-alarm':''}>{latest.alarm?'疑似烟雾':'未达告警线'} · {pct(latest.score)}</strong>
         <small>{time(latest.at)} · {latest.count} 帧</small>
         <p>{latest.reason}</p>
+        {latest.processor_issue&&<small>{latest.processor_issue}</small>}
         {latest.duplicate&&<small>画面重复，已保留原记录</small>}
         {latest.quality?<small>{latest.quality}</small>:latest.degraded&&<small>辅助识别暂不可用</small>}
       </div></div>}

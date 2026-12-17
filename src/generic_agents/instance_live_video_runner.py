@@ -19,9 +19,13 @@ def main():
     import av
     started = time.monotonic()
     previous = 0.
-    with av.open(request['url'], format='rtsp', timeout=(5., 5.), options={
-        'rtsp_transport': 'tcp', 'allowed_media_types': 'video',
-        'protocol_whitelist': 'rtsp,tcp', 'rw_timeout': '5000000'}) as incoming:
+    options = {'rtsp_transport': 'tcp', 'allowed_media_types': 'video',
+               'protocol_whitelist': 'rtsp,tcp', 'rw_timeout': '5000000'}
+    if request.get('watch') is True:
+        # A short H.264 sampling lease cannot afford several seconds of
+        # default packet probing before the first usable keyframe.
+        options.update(analyzeduration='500000', probesize='262144')
+    with av.open(request['url'], format='rtsp', timeout=(5., 5.), options=options) as incoming:
         if not incoming.streams.video or incoming.streams.video[0].codec_context.name != 'h264':
             raise ValueError('unsupported codec')
         for frame in incoming.decode(incoming.streams.video[0]):

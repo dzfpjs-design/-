@@ -1,0 +1,211 @@
+"""The resident worker is isolated per workspace and never allows old batches to vote."""
+import base64
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from generic_agents import fire_inference_worker as resident, fire_compute
+from scripts.fire_compute_check import differences
+
+
+def capture():
+    data=BytesIO()
+    Image.new('RGB',(512,288),'darkgreen').save(data,'JPEG')
+    t=datetime(2026,1,2,tzinfo=timezone.utc)
+    return [(t+timedelta(seconds=i*.5),data.getvalue()) for i in range(5)]
+
+
+def packet():
+    return dict(context={'threshold':.5},frames=[
+        (t.isoformat(),base64.b64encode(raw).decode()) for t,raw in capture()])
+
+
+class Controlled:
+    def __init__(self, value):
+        self.value=value
+        self._history=['stale']
+    def analyze(self,raw,**kw):
+        self._history.append(kw['captured_at'])
+        if self.value=='fault':
+            raise RuntimeError()
+        return dict(smoke_probability=self.value,secondary_score=.2,sequence=len(self._history))
+
+
+@pytest.mark.parametrize('accelerated',[.500001,.499999,'fault'])
+def test_reference_recheck_near_boundary_or_on_fault(monkeypatch,accelerated):
+    fast,cpu=Controlled(accelerated),Controlled(.54)
+    monkeypatch.setattr(fire_compute,'load_detector',lambda name:cpu if name=='cpu' else fast)
+    for _ in range(2):
+        detector,result=resident._infer(fast,packet(),'coreml')
+        assert not fast._history and not cpu._history
+        assert [r['sequence'] for r in result]==[1,2,3,4,5]
+        assert all(r['smoke_probability']==.54 for r in result)
+        assert (detector is None)==(accelerated=='fault')
+        assert all(bool(r.get('compute_recovered'))==(accelerated=='fault') for r in result)
+    with pytest.raises(RuntimeError):
+        resident._infer(Controlled('fault'),packet(),'cpu')
+
+
+def test_compare_decisions_pin_boxes_and_flags():
+    before=dict(yolo11n=.500001,yolov8s=.1,category='weak',primary_or_review=True,
+                issue=None,box=None,second_box=None,review_box=None)
+    after=dict(smoke_probability=.499999,secondary_score=.1,category='weak',alarm=False,
+               follow_up=True,box=None,secondary_box=None,follow_up_box=None)
+    assert differences(before,after)[2]
+    after.update(alarm=True,smoke_probability=.500001)
+    assert differences(before,after)==(0,0,False)
+    after['secondary_box']=[0,0,.1,.1]
+    assert differences(before,after)[1]==1.
+    with pytest.raises(ValueError):
+        differences(before,{**after,'secondary_score':None})
+
+
+def test_pipe_timeout_and_stale_reply_are_not_accepted(monkeypatch):
+    import json
+    def send(payload):
+        raw=json.dumps(payload).encode()
+        a,b=os.pipe()
+        os.write(b,len(raw).to_bytes(4,'big')+raw)
+        return a,b
+    monkeypatch.setattr(resident,'_TIMEOUT',.15)
+    req=dict(id='request',frames=[1])
+    a,b=send(dict(id='old',rows=[{}]))
+    with os.fdopen(a,'rb') as source,os.fdopen(b,'wb') as sink:
+        child=resident._Child.__new__(resident._Child)
+        # Separate writes from reads as for a real subprocess.
+        r,w=os.pipe()
+        with os.fdopen(r,'rb'),os.fdopen(w,'wb') as target:
+            child.process=SimpleNamespace(stdin=target,stdout=source)
+            with pytest.raises(ValueError,match='Mismatched'):
+                child.request(req)
+            with pytest.raises(TimeoutError):
+                child.request(req)
+
+
+def test_pool_bounds_and_binary_identity(monkeypatch,tmp_path):
+    model=tmp_path/'model'
+    model.write_bytes(b'one')
+    cfg={k:str(model) for k in ('GA_SMOKE_PRIMARY_ONNX','GA_SMOKE_SECONDARY_ONNX')}
+    args=('one',sys.executable,cfg)
+    first=resident._identity(*args)
+    model.write_bytes(b'replaced')
+    assert first!=resident._identity(*args)
+    assert resident._identity(*args)!=resident._identity('two',*args[1:])
+    with pytest.raises(ValueError):
+        resident.analyze(sys.executable,cfg,capture()*2,{'scope_id':'one'})
+
+
+@pytest.mark.skipif(os.environ.get('GA_VERIFY_RESIDENT')!='1',reason='requires local pinned vision runtime')
+def test_real_worker_reuse_isolation_crash_and_recovery():
+    from generic_agents.industry_video_inference import runtime, infer
+    python,_,config=runtime()
+    pins=[config['GA_SMOKE_'+k+'_SHA256'] for k in ('PRIMARY','SECONDARY')]
+    sample=capture()
+    info=dict(scope_id='alpha',source_id='cam',view_id='watch',threshold=.5)
+    resident.close_workers()
+    try:
+        result=infer(sample,info,pins)
+        assert all(r['secondary_score'] is not None and not r.get('compute_recovered') for r in result)
+        assert result[0]['observation_issue']!='stale'
+        pid=resident._pool[0].process.pid
+        assert infer(sample,info,pins)==result
+        assert len(resident._pool)==1 and resident._pool[0].process.pid==pid
+        assert infer(sample,dict(info,scope_id='beta'),pins)==result
+        assert len(resident._pool)==2
+        prior=resident._pool[0].process
+        prior.kill()
+        prior.wait(timeout=3)
+        assert infer(sample,info,pins)==result
+        assert len(resident._pool)==2 and all(w.process.pid!=pid for w in resident._pool)
+        with pytest.raises(ValueError,match='model changed'):
+            infer(sample,info,pins[::-1])
+        with pytest.raises((EOFError,BrokenPipeError)):
+            infer([(sample[0][0],b'not a JPEG')],info,pins)
+        fallback = infer(sample,info,pins)
+        if config['GA_SMOKE_PROVIDER']=='coreml':
+            assert all(r['compute_recovered'] for r in fallback)
+        assert [r['alarm'] for r in fallback]==[r['alarm'] for r in result]
+    finally:
+        resident.close_workers()
+
+
+def test_native_failure_checks_permission_and_cools_down_only_one_scope(monkeypatch):
+    identity=lambda scope, python, config: (scope,config['GA_SMOKE_PROVIDER'],python,())
+    monkeypatch.setattr(resident,'_identity',identity)
+    seen=[]
+    def call(key, python, config, packet):
+        seen.append(key[:2])
+        if key[1]=='coreml':
+            raise BrokenPipeError()
+        return [{} for _ in packet['frames']]
+    monkeypatch.setattr(resident,'_execute',call)
+    monkeypatch.setattr(resident,'_cooldowns',{})
+    pins={'GA_SMOKE_PROVIDER':'coreml'}
+    def invoke(scope,check):
+        return resident.analyze('python',pins,capture(),{'scope_id':scope},check)
+    def deny():
+        raise PermissionError()
+    with pytest.raises(PermissionError):
+        invoke('one',deny)
+    assert seen==[('one','coreml')]
+    rows=invoke('two',lambda:seen.append('allowed'))
+    assert all(r['compute_recovered'] for r in rows)
+    assert seen[1:]==[('two','coreml'),'allowed',('two','cpu')]
+    invoke('one',None)
+    assert seen[-1]==('one','cpu')
+    for key in resident._cooldowns:
+        resident._cooldowns[key]=0
+    with pytest.raises(BrokenPipeError):
+        invoke('one',None)
+    assert seen[-1]==('one','coreml')
+
+
+def test_timeout_changes_next_cycle_without_replaying_old_capture(monkeypatch):
+    monkeypatch.setattr(resident,'_identity',lambda *a:('cam','model','python',()))
+    monkeypatch.setattr(resident,'_cooldowns',{})
+    seen=[]
+    def call(key, python, config, packet):
+        seen.append(config['GA_SMOKE_PROVIDER'])
+        if len(seen)==1:
+            raise TimeoutError()
+        return [{} for _ in packet['frames']]
+    monkeypatch.setattr(resident,'_execute',call)
+    # Simulate a fully consumed deadline.
+    monkeypatch.setattr(resident,'_TIMEOUT',0.)
+    args=('python',{'GA_SMOKE_PROVIDER':'coreml'},capture(),{'scope_id':'cam'},lambda:None)
+    with pytest.raises(TimeoutError):
+        resident.analyze(*args)
+    assert seen==['coreml']
+    assert resident.analyze(*args)[0]['compute_recovered']
+    assert seen==['coreml','cpu']
+
+
+def test_one_shot_worker_waits_for_camera_and_reports_overrun(monkeypatch):
+    from generic_agents import industry_worker as jobs, industry_video_worker as cameras
+    from generic_agents import worker, workspace_observation_intake as intake
+    seen=[]
+    monkeypatch.setattr(worker, 'process_once', lambda **kw:False)
+    monkeypatch.setattr(jobs, 'process_workspace', lambda w:0)
+    monkeypatch.setattr(intake, 'workspace', lambda w:w)
+    for name in ('reconcile_daily','deliver_pending'):
+        monkeypatch.setattr(intake, name, lambda w:None)
+    active=False
+    thread=SimpleNamespace(join=lambda t:seen.append(t),is_alive=lambda:active)
+    def start(w, *, once):
+        seen.append((w,once))
+        return (thread,)
+    monkeypatch.setattr(cameras,'kick',start)
+    jobs.run('demo',once=True)
+    assert seen[0]==('demo',True) and 0<seen[1]<=60
+    active=True
+    with pytest.raises(TimeoutError):
+        jobs.run('demo',once=True)
+    seen.clear()
+    jobs.cycle('demo')
+    assert seen==[('demo',False)]

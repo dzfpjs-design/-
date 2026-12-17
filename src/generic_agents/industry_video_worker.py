@@ -25,7 +25,9 @@ from .services import audit, scoped
 from .video_read_boundary import guard, reserve, ReadBudgetWait
 
 logger = logging.getLogger(__name__)
-_lock, _running = threading.Lock(), set()
+_lock = threading.Lock()
+_running = {}
+_MAX_CAMERAS = 4
 
 
 def _supplement(db, p, grant, data):
@@ -90,25 +92,40 @@ def _authorized_read(db, p, identity, lease, receipt=None):
 
 def _claim(workspace):
     with Session(engine()) as db, db.begin():
-        rows = db.scalars(select(Watch).where(Watch.workspace_id == workspace, Watch.enabled.is_(True))
-            .order_by(Watch.due, Watch.id))
-        for candidate in rows:
+        # The fast path selects a single due camera in PostgreSQL. Concurrent
+        # readers lease different rows. Do not re-scan a whole fleet per frame.
+        current = now()
+        ready = select(Watch).where(Watch.workspace_id == workspace, Watch.enabled.is_(True))
+        due = db.scalar(ready.where(Watch.due <= current).order_by(Watch.due, Watch.id)
+            .limit(1).with_for_update(skip_locked=True))
+        if due:
+            candidates = (due,)
+        else:
+            pending = select(IndustryTask.subject).where(IndustryTask.workspace_id == workspace,
+                IndustryTask.urgent.is_(True), IndustryTask.status.in_(['pending','in_progress']))
+            candidates = db.scalars(ready.join(IndustryObservationGrant)
+                .where(Watch.data['lease'].as_string().is_(None), Watch.data['issue'].as_string().is_(None),
+                       IndustryObservationGrant.data['subject'].as_string().in_(pending))
+                .order_by(Watch.due,Watch.id))
+        for candidate in candidates:
             p = _Authority(workspace, candidate.actor_id)
             grant = scoped(db, IndustryObservationGrant, candidate.grant_id, p)
-            if candidate.due > now() and (candidate.data.get('lease') or candidate.data.get('issue')
-                    or not _supplement(db, p, grant, candidate.data)):
-                continue
-            row = db.scalar(select(Watch).filter_by(id=candidate.id, enabled=True)
-                .with_for_update(skip_locked=True).execution_options(populate_existing=True))
-            if not row:
-                continue
+            row = candidate
             extra = _supplement(db, p, grant, row.data)
-            if row.due > now() and (row.data.get('lease') or row.data.get('issue') or not extra):
-                continue
+            if not due:
+                if not extra:
+                    continue
+                row = db.scalar(ready.where(Watch.id == candidate.id)
+                    .with_for_update(skip_locked=True).execution_options(populate_existing=True))
+                if not row or row.data.get('lease') or row.data.get('issue'):
+                    continue
+                extra = _supplement(db, p, grant, row.data)
+                if not extra:
+                    continue
             token = uid()
             if row.data.get('lease'):
                 # A worker died before committing this sample. Its outcome is unknown.
-                row.data = {**row.data, 'plume': None}
+                row.data = {**row.data, 'plume': None, 'alarm_interrupted': True}
             row.data = {**row.data, 'lease': token}
             row.due = now() + timedelta(seconds=60)
             return p, row.id, token, extra
@@ -157,8 +174,12 @@ def _post(db, p, row, grant, app, batch, results, extra):
     needs = alarm or result['follow_up'] or result.get('learned') or result['category'] == 'weak'
     last = data.get('sent')
     plume = _sequence(row, stamp, results, result, extra) if alarm else None
-    # A new location or a return after a break must not wait for the repeat timer.
-    restarted = alarm and (plume or row.data.get('plume')) and not (plume or {}).get('last')
+    # The last published photo can predate a quiet interval. Keep it viewable
+    # without treating a later alarm as a repeat, even without a usable box.
+    interrupted = row.data.get('alarm_interrupted', bool(row.data.get('issue')) or
+                               (row.data.get('latest') or {}).get('alarm') is False)
+    new_plume = (plume or row.data.get('plume')) and not (plume or {}).get('last')
+    restarted = alarm and (interrupted or new_plume)
     publish = restarted or extra or row.data.get('requested') or (needs and (
         not last or (alarm and not last['alarm']) or
         (stamp-datetime.fromisoformat(last['at'])).total_seconds() >= min(180, grant.data['max_age_seconds']*.8)))
@@ -198,6 +219,8 @@ def _post(db, p, row, grant, app, batch, results, extra):
     quality = next((r.get('observation_reason') for r in reversed(results) if r.get('needs_observation')), None)
     if result.get('learned'):
         item['review_revision']=result['model_revision']
+    if result.get('compute_recovered'):
+        item['processor_issue']='加速服务中断，本次由本机处理器完成识别。'
     if any(r.get('review_unavailable') for r in results):
         quality = '补查模型暂不可用，已沿用原识别规则。'
     if quality:
@@ -205,6 +228,8 @@ def _post(db, p, row, grant, app, batch, results, extra):
         needs = True
     data['latest'] = item
     data['plume'] = plume
+    # A replayed frame after a reconnect must not silence the first new photo.
+    data['alarm_interrupted'] = not alarm or (interrupted and 'signal' not in item)
     row.data = data
     # A confirmed local review pattern may shorten the next wait. Budget
     # and grant checks still run independently for every capture.
@@ -224,7 +249,7 @@ def _blocked(p, identity, lease, stage, exc):
             issue = {'permissions':'请核对值守权限、监测来源及设备限制', 'capture':'未取到稳定画面，请检查通道',
                      'detect':'识别服务暂不可用', 'save':'未能保存本次结果，请检查监测设置'}[stage]
         row.data = {**row.data, 'lease': None, 'requested': False, 'issue': issue, 'attempts': attempts,
-                    'plume': None}
+                    'plume': None, 'alarm_interrupted': True}
         audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__))
     logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
 
@@ -254,7 +279,7 @@ def watch_once(workspace):
         batch = capture(gateway, channel, validate, SECONDS)
         stage = 'detect'
         validate()
-        results = infer(batch, context, pins)
+        results = infer(batch, context, pins, validate)
         stage = 'save'
         with Session(engine()) as db, db.begin():
             row, grant, app, _, _ = _authorized_read(db, p, identity, lease, receipt)
@@ -264,21 +289,34 @@ def watch_once(workspace):
     return True
 
 
-def kick(workspace):
+def kick(workspace, *, once=False):
+    """Keep capture independent of the job/alert loop, with finite, per-process concurrency."""
     def run():
         try:
-            watch_once(workspace)
+            # Drain already due work without waiting a full scheduler interval
+            # per camera. Yield slots periodically for another workspace.
+            for _ in range(1 if once else 8):
+                if not watch_once(workspace):
+                    break
         except Exception as exc:
             logger.error('Video scheduler: %s', type(exc).__name__)
         finally:
             with _lock:
-                _running.discard(workspace)
+                _running.pop(threading.current_thread(), None)
 
+    with Session(engine()) as db:
+        limit = len(db.scalars(select(Watch.id).filter_by(workspace_id=workspace, enabled=True)
+                               .limit(_MAX_CAMERAS)).all())
+    started = []
     with _lock:
-        if workspace in _running:
-            return
-        with Session(engine()) as db:
-            if not db.scalar(select(Watch.id).filter_by(workspace_id=workspace, enabled=True).limit(1)):
-                return
-        _running.add(workspace)
-        threading.Thread(target=run, daemon=True, name='camera-watch').start()
+        capacity = min(limit - list(_running.values()).count(workspace), _MAX_CAMERAS - len(_running))
+        for _ in range(capacity):
+            thread = threading.Thread(target=run, daemon=True, name='camera-watch')
+            _running[thread] = workspace
+            try:
+                thread.start()
+            except BaseException:
+                _running.pop(thread, None)
+                raise
+            started.append(thread)
+    return tuple(started)

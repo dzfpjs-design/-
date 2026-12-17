@@ -13,12 +13,11 @@ import os
 import time
 
 
-def _init(path):
+def _init(path, provider='cpu'):
     global images, detector
     import cv2
-    from generic_agents.smoke_detector import SmokeDetector
-    cv2.setNumThreads(1)
-    detector = SmokeDetector.from_env()
+    from generic_agents.fire_compute import load_detector
+    detector = load_detector(provider)
     images = []
     source = cv2.VideoCapture(str(path))
     try:
@@ -41,17 +40,19 @@ def _batch(slot):
     start = time.perf_counter()
     stamp = datetime.now(timezone.utc)
     for i in range(5):
-        detector.analyze(images[(slot*5+i)%len(images)],captured_at=stamp+timedelta(seconds=i*.5),
+        result=detector.analyze(images[(slot*5+i)%len(images)],captured_at=stamp+timedelta(seconds=i*.5),
                          scope_id='load',source_id=str(slot),view_id='load',threshold=.5)
+        if result['secondary_score'] is None:
+            raise ValueError('No auxiliary result')
     return time.perf_counter()-start
 
 
-def measure(clip, directory, slots=295, workers=4):
+def measure(clip, directory, slots=295, workers=4, provider='cpu'):
     if not 1 <= workers <= 16 or not 1 <= slots <= 5000:
         raise ValueError('invalid capacity request')
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
     with clip.open('rb') as stream:
-        info=dict(clip=file_digest(stream,'sha256').hexdigest(),slots=slots,workers=workers,
+        info=dict(clip=file_digest(stream,'sha256').hexdigest(),slots=slots,workers=workers,provider=provider,
                   models=[os.environ[f'GA_SMOKE_{s}_SHA256'] for s in ('PRIMARY','SECONDARY')])
     if (directory/'progress.json').exists():
         raise FileExistsError('choose a new output directory for each burst')
@@ -62,7 +63,7 @@ def measure(clip, directory, slots=295, workers=4):
         tmp.replace(directory/'progress.json')
     update(complete=False,finished=0)
     values=[]
-    with ProcessPoolExecutor(max_workers=workers,initializer=_init,initargs=(clip,)) as pool:
+    with ProcessPoolExecutor(max_workers=workers,initializer=_init,initargs=(clip,provider)) as pool:
         futures={pool.submit(_batch,n):n for n in range(slots)}
         with (directory/'batches.jsonl').open('x') as file:
             for future in as_completed(futures):
@@ -89,5 +90,6 @@ if __name__=='__main__':
     parser.add_argument('directory',type=Path)
     parser.add_argument('--slots',type=int,default=295)
     parser.add_argument('--workers',type=int,default=4)
+    parser.add_argument('--provider',choices=('cpu','coreml'),default='cpu')
     args=parser.parse_args()
     measure(**vars(args))

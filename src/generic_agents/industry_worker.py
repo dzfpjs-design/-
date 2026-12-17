@@ -225,7 +225,7 @@ def process_workspace(workspace_id):
     return count
 
 
-def cycle(workspace_id, *, daily=False):
+def cycle(workspace_id, *, daily=False, once=False):
     """Run only existing, authorized observation jobs; never dispatch a device command."""
     from .worker import process_once
     from .workspace_observation_intake import workspace, reconcile_daily, deliver_pending
@@ -238,7 +238,14 @@ def cycle(workspace_id, *, daily=False):
     if processed or daily:
         deliver_pending(workspace_id)
     from .industry_video_worker import kick
-    kick(workspace_id)
+    threads = kick(workspace_id, once=once)
+    if once:
+        from time import monotonic
+        deadline = monotonic() + 60
+        for thread in threads:
+            thread.join(max(0., deadline - monotonic()))
+            if thread.is_alive():
+                raise TimeoutError('Camera watch still running at lease expiry')
     return bool(count or processed)
 
 
@@ -250,7 +257,7 @@ def run(workspace_id, *, once=False):
     while True:
         try:
             due = monotonic() >= next_daily
-            busy = cycle(workspace_id, daily=due)
+            busy = cycle(workspace_id, daily=due, once=once)
             if due:
                 next_daily = monotonic()+900
             if once:

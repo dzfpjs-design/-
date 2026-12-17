@@ -1,5 +1,4 @@
 """Local only. Neither decoder nor inference process inherits service credentials."""
-import base64
 from datetime import datetime
 import json
 import os
@@ -7,7 +6,6 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-import sys
 import time
 
 _PINS = ('GA_SMOKE_PRIMARY_SHA256', 'GA_SMOKE_SECONDARY_SHA256')
@@ -42,23 +40,18 @@ def runtime():
             or not all(re.fullmatch('[0-9a-f]{64}', config[n]) for n in _PINS)
             or config[_PINS[0]] == config[_PINS[1]]):
         raise ValueError('missing detector')
+    config['GA_SMOKE_PROVIDER']=env.get('GA_SMOKE_PROVIDER','cpu')
+    if config['GA_SMOKE_PROVIDER'] not in ('cpu','coreml'):
+        raise ValueError('invalid smoke processor')
     return python, decoder, config
 
 
-def infer(batch, context, pins):
+def infer(batch, context, pins, validate=None):
     python, _, config = runtime()
     if pins != [config[k] for k in _PINS]:
         raise ValueError('model changed')
-    request = dict(context=context, frames=[
-        [stamp.isoformat(), base64.b64encode(image).decode('ascii')] for stamp, image in batch])
-    raw = subprocess.run([str(python), '-I', str(Path(__file__).absolute())],
-        input=json.dumps(request).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=20, check=True, env={**config, 'PATH': os.defpath, 'LANG': 'C.UTF-8',
-                                     'OMP_NUM_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1'})
-    rescored = json.loads(raw.stdout)
-    if len(rescored) != len(batch):
-        raise ValueError('incomplete predictions')
-    return rescored
+    from .fire_inference_worker import analyze
+    return analyze(python, config, batch, context, validate)
 
 
 def capture(gateway, channel, validate, seconds):
@@ -73,7 +66,7 @@ def capture(gateway, channel, validate, seconds):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True,
         env={'PATH': os.defpath, 'LANG': 'C.UTF-8'})
     try:
-        proc.stdin.write(json.dumps(dict(url=stream_url(gateway, channel), parent_pid=os.getpid())).encode()+b'\n')
+        proc.stdin.write(json.dumps(dict(url=stream_url(gateway, channel), parent_pid=os.getpid(), watch=True)).encode()+b'\n')
         proc.stdin.close()
         for _ in range(5):
             jpeg = _read_frame(proc, end)
@@ -85,13 +78,3 @@ def capture(gateway, channel, validate, seconds):
     if source_state(gateway, channel)['source_id'] != first:
         raise ValueError('feed changed')
     return frames
-
-
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from generic_agents.smoke_detector import SmokeDetector
-    packet = json.load(sys.stdin.buffer)
-    detector = SmokeDetector.from_env()
-    rows = [detector.analyze(base64.b64decode(raw, validate=True),
-        captured_at=datetime.fromisoformat(stamp), **packet['context']) for stamp, raw in packet['frames']]
-    print(json.dumps(rows, allow_nan=False))
