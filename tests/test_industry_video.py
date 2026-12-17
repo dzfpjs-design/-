@@ -100,6 +100,23 @@ def test_gate_image_duplicate_and_stop(client,station):
     assert client.get(photo).status_code == 404 and not worker.watch_once(wid)
 
 
+def test_visibility_survives_reload_and_clears_after_recovery(client,station,monkeypatch):
+    wid,url,current,change,_=station
+    def check(state):
+        monkeypatch.setattr(worker,'infer',lambda *args:[dict(smoke_probability=.02,secondary_score=.03,
+            alarm=False,follow_up=False,category='insufficient',reason='无明显烟羽',visibility=state)])
+        assert worker.watch_once(wid)
+        with Session(engine()) as db:
+            row=db.scalar(select(video.IndustryVideoWatch).filter_by(workspace_id=wid))
+            assert row.data['latest'].get('visibility')==current()['latest'].get('visibility')
+            assert not row.data['latest']['alarm']
+    check('limited')
+    assert current()['latest']['visibility']=='limited'
+    _ok(change('check'))
+    check('detail')
+    assert 'visibility' not in current()['latest']
+
+
 def test_no_write_after_midflight_revoke(client,station,monkeypatch):
     wid,url,current,change,_=station
     def stop(*args):

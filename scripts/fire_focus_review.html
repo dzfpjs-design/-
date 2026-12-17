@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src file: 'self';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<title>连续值守复核</title>
+<style>
+*{box-sizing:border-box}body{font:15px/1.5 system-ui;color:#182f2e;background:#eef4f2;margin:0}
+main{max-width:1340px;padding:20px 3vw;margin:auto}header,nav,.line,.tools,label{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+header{margin-bottom:15px}h1{font-size:22px;margin:0 auto 0 0}small,p,a{font-size:13px;color:#4d6a65;margin:0}
+button,select{background:white;border:1px solid #cedbd7;padding:8px 13px;min-height:40px;font:inherit;color:#264844;cursor:pointer;border-radius:9px}
+button:hover{border-color:#11715c}.on{background:#096451;border-color:#096451;color:white}button:disabled{opacity:.45}
+section{display:grid;grid-template-columns:minmax(0,1fr) 278px;gap:18px;padding:16px;border-radius:16px;background:#fff;border:1px solid #d3e1dd}
+figure{margin:0;min-width:0}article{display:flex;flex-direction:column;gap:12px}strong{font-size:18px}
+#image{display:flex;align-items:center;justify-content:center;background:#14211e;border-radius:10px;overflow:hidden}
+#frame{line-height:0;position:relative;max-width:100%}img{max-height:calc(100dvh - 276px);max-width:100%}
+.box{position:absolute;border:2px solid #ffbf44;box-shadow:0 0 0 1px #0006}
+#trialBox{border-color:#38e4ec}.line{justify-content:space-between;margin:10px 0}
+#timeline{height:34px;display:flex;background:#e5efea;overflow:hidden;border-radius:5px}
+#timeline div{flex:1;min-width:0;cursor:pointer}input{accent-color:#096451}#seek{width:100%;margin:6px 0 0}
+#time{font-weight:700;font-variant-numeric:tabular-nums}#warn{background:#e6f4ef;border-radius:9px;color:#075c44;padding:11px}
+#warn.shade{background:#fff0d9;color:#895111}#warn.alarm{background:#fde7df;color:#b23422}
+label{gap:6px;font-size:14px}i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+#hits{display:grid;gap:6px;max-height:31vh;overflow:auto}#hits button{display:flex;justify-content:space-between;gap:10px}
+#hits .active{background:#eff8f4;border-color:#096451}#error{color:#b42318}hr{width:100%;margin:0;border:0;border-top:1px solid #dae4e1}
+@media(max-width:860px){section{grid-template-columns:1fr}#hits{max-height:230px}img{max-height:52vh}}
+@media(max-width:550px){main,section{padding:10px}nav{width:100%}button{padding:6px 9px}nav button{flex:1}#time{width:100%}section{gap:8px}}
+</style>
+<main>
+<header><h1>连续值守复核 <small>历史档案 · 2026</small></h1><nav id="days"></nav></header>
+<section><figure>
+<div id="image"><div id="frame"><img id="photo" alt="监控画面"><div id="orig" class="box"></div><div id="trialBox" class="box"></div></div></div>
+<div class="line"><span id="time"></span><button id="back">上一帧</button><button id="next">下一帧</button><button id="fire">下一次提示</button><a id="raw" target="_blank" rel="noopener">原图</a></div>
+<div id="timeline" title="点击跳转"></div>
+<input type="range" id="seek" min="0" aria-label="监控时间">
+<div class="line"><small>00:00</small><small>06:00</small><small>12:00</small><small>18:00</small><small>24:00</small></div>
+<small><i style="background:#c8dcd4"></i>有画面　<i style="background:#d59c46"></i>视野受限　<i style="background:#c43423"></i>烟雾告警</small><p id="error"></p>
+</figure>
+<article><strong id="title"></strong><div id="warn"></div>
+<label><input type="checkbox" id="ref" checked><i style="background:#ffbf44"></i>原模型定位</label>
+<label><input type="checkbox" id="candidate"><i style="background:#25c2ce"></i>局部复核候选</label>
+<p id="result"></p><hr><b id="count"></b><div id="hits"></div>
+<p>相邻告警间隔不超过 5 分钟归为一段。档案没有现场核实结论。</p>
+<a href="火情影像复核.html">查看火场与烟羽标注</a>
+</article></section>
+<p lang="en" style="margin:12px 0 0">Data courtesy of <a href="https://www.hpwren.ucsd.edu/" rel="noreferrer" target="_blank">HPWREN, University of California San Diego</a>.</p>
+</main>
+<script>
+const sets=/*INPUT*/null,$=id=>document.getElementById(id)
+let frames,alerts,at,day
+const memory=[720,sets[1].alerts[0]?.start??720]
+function mark(id,b,enabled){
+ let d=$(id);d.hidden=!b||!enabled
+ if(!d.hidden)Object.assign(d.style,{left:b[0]*100+'%',top:b[1]*100+'%',width:(b[2]-b[0])*100+'%',height:(b[3]-b[1])*100+'%'})
+}
+function show(i){
+ if(i<0||i>=frames.length)return
+ at=memory[day]=i;const f=frames[i];$('seek').value=i
+ $('photo').src=$('raw').href=f.url;$('error').textContent=''
+ $('time').textContent=f.time+' · 机位当地时间'
+ $('back').disabled=!i;$('next').disabled=i===frames.length-1
+ $('fire').disabled=!frames.slice(i+1).some(t=>t.alarm||t.review||t.local)
+ $('warn').textContent=(f.alarm?'疑似烟雾':f.review?'需要复核':f.limited?'视野受限':'未达告警线')+(f.alarm&&f.limited?' · 视野受限':'')
+ $('warn').className=f.alarm?'alarm':f.limited?'shade':''
+ $('result').textContent='主模型得分 '+f.score+'% · '+(f.local?'局部复核有提示':'局部复核无提示')
+ mark('orig',f.box,$('ref').checked);mark('trialBox',f.local,$('candidate').checked)
+ Array.from($('hits').children).forEach((b,k)=>b.classList.toggle('active',alerts[k].start<=i&&i<=alerts[k].end))
+}
+function switchTo(n){
+ day=n;frames=sets[n].frames;alerts=sets[n].alerts
+ Array.from($('days').children).forEach((b,k)=>b.className=k===n?'on':'')
+ $('seek').max=frames.length-1;$('title').textContent=frames.length.toLocaleString()+' 帧 · 视野受限 '+frames.filter(f=>f.limited).length+' 帧'
+ $('count').textContent='告警 '+alerts.length+' 段 · 共 '+frames.filter(f=>f.alarm).length+' 帧'
+ $('hits').replaceChildren(...alerts.map(a=>{
+ const b=document.createElement('button'),c=document.createElement('span')
+ b.textContent=frames[a.start].time.slice(0,5)+' – '+frames[a.end].time.slice(0,5)
+ c.textContent=a.count+' 帧';b.append(c);b.onclick=()=>show(a.start);return b}))
+ const bands=[]
+ for(let j=0;j<frames.length;j+=5){
+ const b=document.createElement('div'),s=frames.slice(j,j+5)
+ const pick=s.find(x=>x.alarm)||s.find(x=>x.limited)||s[0]
+ b.style.background=pick.alarm?'#c43423':pick.limited?'#d59c46':'#c8dcd4'
+ b.onclick=()=>show(j+s.indexOf(pick));b.title=pick.time;bands.push(b)}
+ $('timeline').replaceChildren(...bands);show(memory[n])
+}
+sets.forEach((s,n)=>{const b=document.createElement('button');b.textContent=s.frames[0].day;b.onclick=()=>switchTo(n);$('days').append(b)})
+$('back').onclick=()=>show(at-1);$('next').onclick=()=>show(at+1)
+$('fire').onclick=()=>show(frames.findIndex((t,i)=>i>at&&(t.alarm||t.review||t.local)))
+$('seek').oninput=e=>show(+e.target.value);$('ref').onchange=$('candidate').onchange=()=>show(at)
+$('photo').onerror=()=>$('error').textContent='请检查本地影像文件。'
+switchTo(1)
+</script></html>

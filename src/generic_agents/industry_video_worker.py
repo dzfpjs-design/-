@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from .contracts import digest
 from .db import engine
+from .fire_visibility import visibility_status
 from .industry_automation import IndustryAlarm, IndustryAutomation
 from .industry_camera import coverage, task_point
 from .industry_camera_reports import CameraReport, receive, _ACTION
@@ -217,6 +218,10 @@ def _post(db, p, row, grant, app, batch, results, extra):
             data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
                                       duplicate=bool(duplicate))
     quality = next((r.get('observation_reason') for r in reversed(results) if r.get('needs_observation')), None)
+    visibility = visibility_status(results)
+    if visibility:
+        item['visibility'] = visibility
+        needs = True
     if result.get('learned'):
         item['review_revision']=result['model_revision']
     if result.get('compute_recovered'):

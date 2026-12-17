@@ -207,6 +207,7 @@ def _score(detector, frames, context):
 
 def _infer(detector, packet, provider):
     from generic_agents.fire_compute import load_detector
+    from generic_agents.fire_visibility import inspect_frames
     frames=[(datetime.fromisoformat(stamp),base64.b64decode(raw,validate=True))
             for stamp,raw in packet['frames']]
     context=packet['context']
@@ -221,14 +222,14 @@ def _infer(detector, packet, provider):
             # at the configured boundary. Recompute the original batch.
             if any(abs(r['smoke_probability']-context['threshold'])<=.0001 for r in rows):
                 rows=_score(load_detector('cpu'),frames,context)
-        return detector,rows
     except Exception:
         if provider!='coreml':
             raise
         rows=_score(load_detector('cpu'),frames,context)
         for row in rows:
             row['compute_recovered']=True
-        return None,rows
+        detector=None
+    return detector,inspect_frames(rows,frames)
 
 
 def _serve():

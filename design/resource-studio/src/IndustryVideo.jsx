@@ -9,8 +9,14 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
   const [chosen,select]=useState(''),[asking,ask]=useState(false);
   const selected=row.channels.find(c=>c.id===(chosen||row.channel_id));
   const {active,current,latest,frame,supplement}=row;
+  const currentImage=frame&&latest&&new Date(frame.at).getTime()===new Date(latest.at).getTime();
+  const limited=latest?.visibility==='limited';
+  const unclear=latest?.visibility==='unknown';
+  const detail=limited?'画面细节不足，请调看其他机位。':unclear?'画面质量检查失败，请复查。':
+    latest?.visibility==='partial'?'部分画面细节不足。':'';
   const status=!active?'未开启':!current?'待核对':row.overdue?'值守中断':
-    row.issue?'等候重试':row.reading?'正在分析':!latest?'等待画面':'值守中';
+    row.issue?'等候重试':limited?'视野受限':unclear?'画面待核':detail?'视野部分受限':
+      row.reading?'正在分析':!latest?'等待画面':'值守中';
   const act=async action=>{
     const ok=await save({grant_id:row.grant_id,grant_version:row.grant_version,version:row.version,
       action,...(action==='start'?{channel_id:selected.id,monitoring_consent:selected.monitoring_consent}:{})});
@@ -19,7 +25,7 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
   };
   return <article className="iv-camera">
     <div className="ia-bar"><strong>{row.subject} · {row.name}</strong>
-      <b className={current&&!row.issue&&!row.overdue?'iv-ok':''}>{status}</b></div>
+      <b className={current&&!row.issue&&!row.overdue&&!detail?'iv-ok':''}>{status}</b></div>
     <div className="iv-meta">{active&&selected&&<span>{selected.name}</span>}
       <span>烟雾告警线 {pct(row.threshold)}</span><span>{row.has_view?'已登记视野':'未登记视野，无法按位置补查'}</span></div>
     {!active&&(row.channels.length?<label>视频通道
@@ -31,14 +37,17 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
     {current&&row.overdue&&<p role="alert">未收到新的值守结果，请检查采集服务。</p>}
     {row.issue&&<p className="ia-warn">{row.issue} · {time(row.due)} 后重试</p>}
     {latest&&<div className="iv-result">
-      {frame&&Photo&&<div><Photo url={url+'/'+row.grant_id+'/frame/'+frame.signal}
-        requestFile={requestFile} label="值守画面"/><small>留图 {time(frame.at)}</small></div>}
-      <div><strong className={latest.alarm?'iv-alarm':''}>{latest.alarm?'疑似烟雾':'未达告警线'} · {pct(latest.score)}</strong>
+      {frame&&Photo&&(currentImage||(!detail&&!latest.alarm))&&<div><Photo url={url+'/'+row.grant_id+'/frame/'+frame.signal}
+        requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/><small>{currentImage?'值守画面':'上次留图'} {time(frame.at)}</small></div>}
+      <div><strong className={latest.alarm?'iv-alarm':''}>
+        {latest.alarm?'疑似烟雾 · '+pct(latest.score):limited?'无法看清监测区域':
+          unclear?'请核对监控画面':'未达告警线 · '+pct(latest.score)}</strong>
         <small>{time(latest.at)} · {latest.count} 帧</small>
-        <p>{latest.reason}</p>
+        {detail&&<p className="ia-warn">{detail}</p>}
+        {latest.reason!==detail&&(!limited||latest.alarm||latest.category!=='insufficient')&&<p>{latest.reason}</p>}
         {latest.processor_issue&&<small>{latest.processor_issue}</small>}
         {latest.duplicate&&<small>画面重复，已保留原记录</small>}
-        {latest.quality&&latest.quality!==latest.reason&&<small>{latest.quality}</small>}
+        {latest.quality&&latest.quality!==latest.reason&&latest.quality!==detail&&<small>{latest.quality}</small>}
         {latest.degraded&&<small>辅助识别暂不可用</small>}
       </div></div>}
     {supplement&&<p className="iv-view">{time(supplement.at)} · {supplement.duplicate?'补查画面重复':'已补查'}　{supplement.basis}</p>}
