@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟羽变化核对</title>
+<style>
+*{box-sizing:border-box}
+:root{font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft Yahei",sans-serif;color:#183735;background:#eff3f2;--green:#026752;--line:#d6e1df}
+body,h1,h2,p{margin:0}button,select{font:inherit;color:inherit;border:1px solid var(--line);background:white;border-radius:7px;padding:6px 11px;cursor:pointer}button:hover:not(:disabled),select:hover{background:#e6f3ee}button:disabled{opacity:.42;cursor:default}button:focus-visible,select:focus-visible,canvas:focus-visible{outline:3px solid #138a77;outline-offset:2px}
+body{height:100dvh;display:flex;flex-direction:column}header,.row,.bar,.switch,.line{display:flex;align-items:center;gap:10px}header{padding:12px 20px;color:#fff;background:#133d37}header svg{color:#95ebbc;width:30px;height:30px}
+h1{font-weight:650;font-size:20px;letter-spacing:1px}header small{font-size:13px;color:#d6e9e4;margin-left:auto}.bar{justify-content:space-between;flex-wrap:wrap;background:white;border-bottom:1px solid var(--line);padding:8px 17px}
+.switch{gap:4px}.switch button{border:0;background:transparent;font-weight:550}.switch button[aria-pressed=true],.switch button[aria-pressed=true]:hover{background:var(--green);color:white}#summary{font-size:13px;color:#40605a}
+main{flex:1;min-height:0;display:grid;grid-template-columns:245px minmax(0,1fr);gap:12px;padding:12px}
+aside,article{background:white;min-width:0;min-height:0;border-radius:12px;border:1px solid var(--line);display:flex;flex-direction:column}aside{overflow:hidden}aside .row{padding:10px 10px 8px;justify-content:space-between}aside select{max-width:75%;font-size:13px}small{font-size:12px;color:#5d7371}nav{overflow:auto;padding:0 7px 8px}
+nav button{display:block;width:100%;padding:9px 8px;text-align:left;border:1px solid transparent;border-bottom-color:#eef2f1}nav button[aria-current=true]{background:#e6f4ef;border-color:#8cc8b4}nav small{display:block}.line{justify-content:space-between;gap:4px;font-variant-numeric:tabular-nums}.line b{font-size:13px;font-weight:600}
+.tag{font-size:12px;border-radius:5px;display:inline-block;padding:2px 7px;background:#edf0f2;color:#586d72;white-space:nowrap}.gain,.base{color:#00684d;background:#d8f3e9}.off{background:#fff1da;color:#9c5100}.day{background:#e9f0ff;color:#295b92}
+article{padding:12px 15px;overflow:auto;gap:10px}.controls{justify-content:space-between;flex-wrap:wrap}h2{font-size:17px;font-weight:630}.row{flex-wrap:wrap}.row button,.row select{font-size:13px;padding:5px 9px}.row select{max-width:100%}
+.legend{gap:14px;font-size:13px;color:#486460}.key{display:flex;align-items:center;gap:5px}.key i{width:18px;height:12px;border:2px solid var(--c);border-radius:2px;box-shadow:0 0 0 1px #94a4a5}.key:first-child i{border-style:dashed}.key input{accent-color:var(--green);margin:0}
+#note{color:#6b5540;font-size:13px;margin-left:auto}.compare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;flex:1;min-height:320px}
+figure{display:grid;grid-template-rows:auto minmax(120px,1.25fr) auto minmax(100px,1fr);margin:0;gap:6px;min-width:0}figcaption{height:32px}.line button,.line select{font-size:12px;padding:4px 8px}.line select{max-width:64%}canvas{display:block;width:100%;height:100%;min-width:0;min-height:0;cursor:crosshair;border-radius:6px;background:#122322}
+footer{font-size:11px;color:#607674}dialog{padding:0;border:none;border-radius:10px;background:#142b29;color:#fff;width:96vw;height:94dvh}dialog::backdrop{background:#061510c7}dialog .line{padding:8px 14px}dialog button{color:#133d37}dialog canvas{height:calc(100% - 46px);border-radius:0}#phone{display:none}
+[hidden]{display:none!important}
+@media(max-width:1040px){main{grid-template-columns:196px minmax(0,1fr);padding:7px;gap:7px}article{padding:10px;gap:7px}aside .row{padding:7px}.compare{gap:7px}.bar{padding:6px 10px;gap:6px}.legend{gap:9px}h2{font-size:15px}}
+@media(max-width:880px){main{display:flex;flex-direction:column}aside{flex-shrink:0}nav{display:none}#phone{display:block;flex:1;min-width:90px;max-width:none}aside select{max-width:47%}aside .row{flex-wrap:nowrap}article{flex:1}header{padding:8px 11px}h1{font-size:17px}.bar button{font-size:13px;padding:6px 7px}.compare{min-height:360px}}
+@media(max-width:560px){body{height:auto}article{overflow:visible}header small{font-size:11px}.switch{flex-wrap:wrap}#total{display:none}.compare{display:flex;flex-direction:column}figure{height:430px}figure:last-child{order:-1}.controls{gap:5px}#note{margin:0}}
+.compare{grid-template-rows:minmax(0,1fr);min-height:285px}
+figure{min-height:0}
+</style></head>
+<body>
+<header><svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M11 3 4 15h3L2 24h18l-5-9h3zM11 24v5m9-14 4-7 7 14h-9m2 0v6"/></svg><h1>烟羽变化核对</h1><small>加州历史影像 · 当地时间</small></header>
+<section class="bar"><div class="switch"><button id="all"></button><button id="weak"></button><button id="day"></button></div><p id="summary"></p></section>
+<main>
+<aside><div class="row"><select id="filter" aria-label="按结果或日期筛选"></select><small id="total"></small><select id="phone" aria-label="切换记录"></select></div><nav id="list" aria-label="拍摄日期与机位"></nav></aside>
+<article>
+<div class="row controls"><div class="row"><h2 id="title"></h2><span id="status" class="tag"></span></div>
+<div class="row"><button id="prev">上一组</button><button id="next">下一组</button></div></div>
+<div class="row controls"><div class="row"><button id="back" aria-label="上一张">‹</button><select id="frames" aria-label="当前画面"></select><button id="forward" aria-label="下一张">›</button></div><small id="note"></small></div>
+<div class="row legend">
+<span class="key"><i style="--c:#30e8a5"></i>人工标注</span>
+<span class="key"><i style="--c:#ffb52e"></i>原提示</span>
+<span class="key"><i style="--c:#ff5286"></i>新增提示</span>
+<label class="key" id="proposal"><input id="best" type="checkbox">查看未提示位置</label>
+<label class="key"><input id="boxes" type="checkbox" checked>显示标框</label></div>
+<div class="compare">
+<figure><figcaption class="line"><b>此前画面</b><select id="refs" aria-label="切换此前画面"></select><button id="oldFull">原片</button></figcaption><canvas id="past" aria-label="此前原片"></canvas><div class="line"><small>同一位置放大</small></div><canvas id="pastCrop" aria-label="此前局部"></canvas></figure>
+<figure><figcaption class="line"><b id="stamp">当前画面</b><button id="newFull">原片</button></figcaption><canvas id="now" aria-label="当前原片"></canvas><div class="line"><small>点原片切换位置</small><button id="reset">回到关注位置</button></div><canvas id="nowCrop" aria-label="当前局部"></canvas></figure>
+</div>
+<footer>影像由美国加州大学圣迭戈分校 HPWREN 提供。定位按提示框与人工标注的交并比达到 50% 统计。</footer>
+</article></main>
+<dialog id="large"><div class="line"><b id="caption"></b><button id="close">关闭</button></div><canvas id="full" aria-label="放大查看原片"></canvas></dialog>
+<script>
+const data=/*PAYLOAD*/;
+const $=id=>document.getElementById(id), count=g=>g.photos.length;
+const labels={gain:'新增定位',base:'原已定位',off:'位置未达标',none:'未提示',day:'新增提示'};
+const groups=data.groups, weak=groups.filter(g=>g.weak), hours=data.hours;
+let tab='all', options=[], index=0, pos=0, photos=[null,null], focus=null, current=null, modal=1;
+let restoring=false;
+function remember(){
+ if(restoring||!current||!focus)return;
+ const state=new URLSearchParams({view:tab,filter:$('filter').value,group:index,frame:pos,
+   prior:$('refs').selectedIndex,boxes:Number($('boxes').checked),best:Number($('best').checked),
+   focus:focus.map(v=>v.toFixed(6)).join(',')});
+ const hash='#'+state;
+ if(location.hash!==hash)history.replaceState(null,'',hash);
+}
+function restore(){
+ restoring=true;
+ const state=new URLSearchParams(location.hash.slice(1));
+ const number=(field,n,defaultValue)=>{
+   const value=Number(state.get(field));
+   return state.has(field)&&Number.isInteger(value)&&value>=0&&value<n?value:defaultValue;
+ };
+ const view=state.get('view');
+ stage(['weak','day'].includes(view)?view:'all');
+ if(state.get('filter')&&[...$('filter').options].some(o=>o.value===state.get('filter'))){
+   $('filter').value=state.get('filter');refresh()
+ }
+ select(number('group',options.length,0));
+ frame(number('frame',options[index].photos.length,pos));
+ $('refs').selectedIndex=number('prior',$('refs').length,0);
+ $('boxes').checked=state.get('boxes')!=='0';
+ $('best').checked=!!current.best&&state.get('best')==='1';
+ home();
+ const area=(state.get('focus')||'').split(',').map(Number);
+ if(area.length===3&&area.every(v=>Number.isFinite(v)&&v>=0&&v<=1)&&area[2]>=.08)focus=area;
+ restoring=false;prior()
+}
+const name=g=>g.state==='day'?g.date+' '+g.hour+' 时':g.date+' '+g.site;
+const text=(el,s)=>el.textContent=s;
+function menu(el,choices){el.replaceChildren(...choices.map(([value,label])=>new Option(label,value)))}
+function button(el,fn){$(el).onclick=fn}
+function stage(next){
+ tab=next;
+ for(const id of ['all','weak','day'])$(id).setAttribute('aria-pressed',id===tab);
+ const day=tab==='day', g=tab==='weak'?weak:groups;
+ const original=g.filter(x=>x.state==='base').length, gained=g.filter(x=>x.state==='gain').length;
+ const atLimit=g.filter(x=>x.state==='gain'&&!x.photos.some(y=>y.status==='gain'&&y.seconds<60)).length;
+ text($('summary'),day?'两日共提示 '+data.total+' 张，按拍摄小时分组':'原定位 '+original+' 组，新增 '+gained+' 组，其中 '+atLimit+' 组在第 60 秒');
+ const sets=day?[...new Set(hours.map(g=>g.date))].map(d=>[d,d]):
+ ['gain','base','off','none'].filter(k=>g.some(x=>x.state===k)).map(k=>[k,labels[k]]);
+ menu($('filter'),[['',day?'全部日期':'全部结果'],...sets]);
+ refresh()
+}
+function refresh(){
+ const day=tab==='day', f=$('filter').value;
+ options=(day?hours:tab==='weak'?weak:groups).filter(g=>!f||(day?g.date:g.state)===f);
+ text($('total'),options.length+' 组');
+ menu($('phone'),options.map((g,i)=>[i,name(g)]));
+ $('list').replaceChildren(...options.map((g,i)=>{
+  const b=document.createElement('button'),top=document.createElement('span'),date=document.createElement('b'),tag=document.createElement('span'),desc=document.createElement('small');
+  top.className='line';tag.className='tag '+g.state;
+  text(date,g.date);text(tag,day?count(g)+' 张':labels[g.state]);text(desc,day?g.hour+':00 – '+g.hour+':59':g.site);
+  top.append(date,tag);b.append(top,desc);b.onclick=()=>select(i);return b
+ }));
+ select(0)
+}
+function select(i){
+ index=i;const group=options[i];
+ $('phone').selectedIndex=i;
+ [...$('list').children].forEach((b,j)=>b.setAttribute('aria-current',i===j));
+ $('list').children[i].scrollIntoView({block:'nearest'});
+ text($('title'),group.date+'  '+group.site);
+ $('prev').disabled=i===0;$('next').disabled=i===options.length-1;
+ menu($('frames'),group.photos.map((r,j)=>[j,(j+1)+' / '+count(group)+'　'+(tab==='day'?r.time:'第 '+r.seconds+' 秒')]));
+ frame(Math.max(0,group.photos.findIndex(r=>r.status===group.state)))
+}
+function frame(j){
+ pos=j; const group=options[index];current=group.photos[j];
+ $('frames').selectedIndex=j;$('back').disabled=j===0;$('forward').disabled=j===count(group)-1;
+ text($('status'),labels[current.status]);$('status').className='tag '+current.status;
+ text($('stamp'),'当前画面　'+current.time);
+ text($('note'),tab==='day'?'无现场结论，提示数不能作为误报数':tab==='weak'?'原方案未提示，也未进入单次放大':'仅核对首分钟内有人工标注的画面');
+ $('proposal').hidden=!current.best;$('best').checked=false;
+ menu($('refs'),current.refs.length?current.refs.map((r,k)=>[k,r.ago+' 秒前']):[['','无此前画面']]);
+ $('oldFull').disabled=$('refs').disabled=!current.refs.length;
+ home(); load(1,current.src); prior()
+}
+function prior(){load(0,current.refs[$('refs').selectedIndex]?.src)}
+function load(i,src){
+ const img=src?new Image():null; photos[i]=img;
+ if(img){img.onload=redraw;img.onerror=redraw;img.src=src}
+ redraw()
+}
+function home(){
+ const a=current.truth[0]||current.base||current.added||($('best').checked&&current.best);
+ const boxes=[...current.truth,current.base,current.added,$('best').checked&&current.best].filter(Boolean);
+ if(!a){focus=[.5,.5,.32];return}
+ const l=Math.min(...boxes.map(b=>b[0])),t=Math.min(...boxes.map(b=>b[1])),r=Math.max(...boxes.map(b=>b[2])),b=Math.max(...boxes.map(b=>b[3]));
+ focus=[(l+r)/2,(t+b)/2,Math.min(1,Math.max(.08,(r-l)*1.7,(b-t)*1.7))]
+}
+function paint(id,i,crop){
+ const el=$(id),ctx=el.getContext('2d'),img=photos[i],W=el.clientWidth,H=el.clientHeight;
+ if(!W||!H)return;
+ const d=Math.min(window.devicePixelRatio||1,2);el.width=W*d;el.height=H*d;ctx.scale(d,d);
+ el.onclick=null;
+ if(!img||!img.complete||!img.naturalWidth){
+  ctx.fillStyle='#d3e5df';ctx.textAlign='center';ctx.font='14px sans-serif';
+  ctx.fillText(!img?'无此前画面':img.complete?'原片读取失败，点击重试':'正在读取原片',W/2,H/2);
+  if(img&&img.complete)el.onclick=()=>load(i,img.src);return
+ }
+ const a=img.naturalWidth,h=img.naturalHeight;
+ let w=a,v=h,u=0,z=0;
+ if(crop){
+  const radius=focus[2];w=Math.min(a,Math.max(a*radius,h*radius*W/H));v=Math.min(h,Math.max(h*radius,a*radius*H/W));
+  u=Math.min(a-w,Math.max(0,a*focus[0]-w/2));z=Math.min(h-v,Math.max(0,h*focus[1]-v/2))
+ }
+ const scale=Math.min(W/w,H/v),x=(W-w*scale)/2,y=(H-v*scale)/2;
+ ctx.drawImage(img,u,z,w,v,x,y,w*scale,v*scale);
+ ctx.beginPath();ctx.rect(x,y,w*scale,v*scale);ctx.clip();
+ function rect(b,color,dash){
+  const X=x+(b[0]*a-u)*scale,Y=y+(b[1]*h-z)*scale,ww=(b[2]-b[0])*a*scale,hh=(b[3]-b[1])*h*scale;
+  ctx.setLineDash(dash?[5,3]:[]);ctx.strokeStyle='#07151199';ctx.lineWidth=3.7;ctx.strokeRect(X,Y,ww,hh);
+  ctx.strokeStyle=color;ctx.lineWidth=2;ctx.strokeRect(X,Y,ww,hh)
+ }
+ if(i&&$('boxes').checked){
+  if(current.base)rect(current.base,'#ffb52e');
+  if(current.added)rect(current.added,'#ff5286');
+  if($('best').checked&&current.best)rect(current.best,'#c2a8ff',true);
+  current.truth.forEach(b=>rect(b,'#30e8a5',true))
+ }
+ if(!crop)el.onclick=e=>{
+  const xx=(e.offsetX-x)/(a*scale),yy=(e.offsetY-y)/(h*scale);
+  if(xx<0||xx>1||yy<0||yy>1)return;
+  focus=[xx,yy,.10];if(id==='full')$('large').close();redraw()
+ }
+}
+function redraw(){
+ remember();
+ paint('past',0,false);paint('now',1,false);paint('pastCrop',0,true);paint('nowCrop',1,true);
+ if($('large').open)paint('full',modal,false)
+}
+function enlarge(i){modal=i;text($('caption'),i?'当前原片 · '+current.time:'此前原片 · '+current.refs[$('refs').selectedIndex].ago+' 秒前');$('large').showModal();redraw()}
+for(const id of ['all','weak','day'])button(id,()=>stage(id));
+text($('all'),'首分钟 '+groups.length+' 组');text($('weak'),'原方案无候选 '+weak.length+' 组');
+text($('day'),'连续观测新增 '+hours.reduce((s,g)=>s+count(g),0)+' 张');
+button('prev',()=>select(index-1));button('next',()=>select(index+1));
+button('back',()=>frame(pos-1));button('forward',()=>frame(pos+1));
+button('oldFull',()=>enlarge(0));button('newFull',()=>enlarge(1));button('close',()=>$('large').close());
+button('reset',()=>{home();redraw()});$('refs').onchange=prior;
+$('filter').onchange=refresh;$('phone').onchange=e=>select(e.target.selectedIndex);
+$('frames').onchange=e=>frame(e.target.selectedIndex);$('boxes').onchange=redraw;
+$('best').onchange=()=>{home();redraw()};
+window.addEventListener('resize',redraw);window.addEventListener('hashchange',restore);restore()
+</script></body></html>
