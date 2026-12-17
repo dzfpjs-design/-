@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>火情影像复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf3f2;font:15px/1.45 system-ui,sans-serif;color:#15302d}
+main,header{max-width:1400px;margin:auto;padding:0 3vw}header,nav,.bar,.buttons,.row,label{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding-block:16px}h1{font-size:21px;margin:0 auto 0 0}h1 small{font-size:13px;margin-left:12px;color:#55716d;font-weight:500}
+button,select{border:1px solid #c9d9d4;border-radius:9px;color:#173f38;background:white;min-height:38px;font:inherit;padding:6px 12px;cursor:pointer}
+button:disabled{opacity:.45}button.on{color:white;background:#096451;border-color:#096451}button:hover,select:hover{border-color:#096451}
+section{background:#fff;padding:16px;border-radius:16px;border:1px solid #d4e2de}select{max-width:100%;min-width:0}
+.bar{margin-bottom:12px}#list{flex:1;min-width:160px;font-weight:650}#count{font-variant-numeric:tabular-nums}
+#view{display:grid;grid-template-columns:minmax(0,1fr) 275px;gap:16px}.photo,.chart{position:relative;display:flex;justify-content:center;background:#122421;border-radius:11px;overflow:hidden}
+#canvas{position:relative;display:inline-block;line-height:0;max-width:100%;align-self:center}#source{max-width:100%;max-height:calc(100dvh - 289px);min-height:50px}
+.box{position:absolute;border:2px solid;box-shadow:0 0 0 1px #152e2d99;pointer-events:none}
+aside{min-width:0;display:flex;flex-direction:column;gap:11px}aside strong{font-size:19px}
+aside label{font-size:14px}input{accent-color:#096451;cursor:pointer;margin:0}input[type=checkbox]{width:16px;height:16px}
+hr{border:0;border-bottom:1px solid #dce7e2;width:100%;margin:2px 0}.row{justify-content:space-between}.row b{font-variant-numeric:tabular-nums}
+p{font-size:13px;color:#54716a;margin:0}.key{width:13px;height:13px;border:2px solid #16985a;border-radius:3px;background:#b4ffd6}
+.gold{background:#ffb100;border-color:#dd8205}.sky{background:#7adaff;border-color:#1373bc}
+#seek{width:100%;display:block;margin:12px 0}.buttons{justify-content:space-between}#clock{font-size:13px}
+#maps{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-self:start}.chart{aspect-ratio:1}
+.chart img{position:absolute;width:100%;height:100%}.chart span{position:absolute;left:8px;top:8px;padding:4px 8px;background:#081914c9;color:white;border-radius:6px;font-size:13px}
+#notice{border-radius:8px;color:#075443;background:#e6f5ed;padding:10px}#notice.warn{color:#823709;background:#fff1da}
+[hidden]{display:none!important}#error{color:#942800}#focus{margin-left:auto}a{color:#125d50}
+@media(max-width:920px){#view{grid-template-columns:1fr}aside{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:center}aside>*:not(label){grid-column:1/-1}#source{max-height:57dvh}}
+@media(max-width:600px){main{padding:0 8px}header{padding:11px}section{padding:10px}nav{width:100%}nav button{flex:1}button,select{font-size:14px;padding:6px 9px}
+#list{flex-basis:100%}#count{margin-right:auto}#maps{grid-template-columns:1fr}#clock{width:100%}.buttons{gap:5px}aside{gap:9px}}
+</style>
+<header><h1>火情影像复核<small>历史档案</small></h1><nav><button id="smoke">烟羽定位</button><button id="burn">过火范围</button></nav></header>
+<main><section>
+<div class="bar"><select aria-label="选择档案" id="list"></select><span id="count"></span><button id="prev">上一组</button><button id="next">下一组</button></div>
+<div id="view">
+<div id="camera">
+<div class="photo"><div id="canvas"><img id="source" alt="山林监控原始画面"></div></div>
+<input id="seek" aria-label="切换画面" type="range" min="0">
+<div class="buttons"><span id="clock"></span><button id="back">上一帧</button><button id="ahead">下一帧</button><button id="first">首个标注</button><a id="full" target="_blank" rel="noopener">查看原图</a></div>
+</div>
+<div id="maps" hidden></div>
+<aside>
+<strong id="title"></strong>
+<div id="notice"></div>
+<select id="method" aria-label="定位方案"><option value="candidate">首烟模型补查</option><option value="more">第二检测器补查 · 复盘</option><option value="inner">去除扩框 · 复盘</option></select>
+<label><input type="checkbox" id="ref" checked><span class="key"></span><span id="reftext">人工标注</span></label>
+<label><input type="checkbox" id="result" checked><span class="key gold"></span><span id="resulttext">候选方案</span></label>
+<label id="bl"><input type="checkbox" id="base" checked><span class="key sky"></span>原方案</label>
+<label id="gl" hidden><input type="checkbox" id="gap" checked>暗色为未计分区域</label>
+<hr><div id="info"></div><p id="note"></p><p id="error" role="alert"></p>
+</aside></div></section></main>
+<script>
+const data=/*DATA*/null;
+const $=id=>document.getElementById(id), fields=['ref','base','result','gap','method']
+let sat=false,ids=[0,0],pos=[],active,frames,rows
+function stats(list){
+ $('info').replaceChildren()
+ list.forEach(([k,v])=>{const el=document.createElement('div'),b=document.createElement('b');el.className='row';b.textContent=v;el.append(k,b);$('info').append(el)})
+}
+function select(i){
+ ids[+sat]=i;active=rows[i];$('list').selectedIndex=i
+ $('count').textContent=(i+1)+' / '+rows.length;$('prev').disabled=i===0;$('next').disabled=i===rows.length-1
+ if(!sat){
+ frames=active.photos;$('seek').max=frames.length-1
+ const at=frames.findIndex(x=>x.truth.length)
+ $('first').disabled=at===-1;$('seek').value=pos[i]??(at>=0?at:Math.max(0,frames.findIndex(x=>x.seconds>=0)))
+ }
+ draw()
+}
+function change(s){
+ sat=s;rows=sat?data.fires:data.sets
+ $('list').replaceChildren(...rows.map((row,i)=>new Option(row.name,i)))
+ $('smoke').classList.toggle('on',!sat);$('burn').classList.toggle('on',sat)
+ for(const key of ['camera','bl','method'])$(key).hidden=sat
+ $('maps').hidden=$('gl').hidden=!sat
+ $('reftext').textContent=sat?'官方周界':'人工标注';$('resulttext').textContent=sat?'预测范围':'候选方案'
+ select(ids[+s])
+}
+function iou(a,b){
+ if(!a||!b)return 0
+ const area=r=>(r[2]-r[0])*(r[3]-r[1])
+ let inter=Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]))
+ return inter/(area(a)+area(b)-inter)
+}
+const pct=x=>(100*x).toFixed(1)+'%'
+function draw(){
+ $('error').textContent=''
+ if(sat){
+ $('maps').replaceChildren()
+ active.urls.forEach((url,i)=>{
+ let area=document.createElement('div');area.className='chart'
+ const add=src=>{let img=document.createElement('img');img.onerror=lost;img.alt='';img.src=src;area.append(img)}
+ add(url);if($('gap').checked)add(active.gap)
+ if($('result').checked&&i)add(active.pred)
+ if($('ref').checked)add(active.truth)
+ let date=document.createElement('span');date.textContent=['火前 ','火后 '][i]+active.dates[i]
+ area.append(date);$('maps').append(area)})
+ $('title').textContent='周界重合度 '+pct(active.iou)
+ $('notice').textContent=active.fp>active.tp?'周界外多划的面积大于划对的面积':'逐像素对照 · 包含周界外缘'
+ $('notice').className=active.fp>active.tp?'warn':''
+ const ha=x=>(x*.04).toFixed(1)+' 公顷'
+ stats([['划对',ha(active.tp)],['多划',ha(active.fp)],['漏划',ha(active.miss)]])
+ $('note').textContent='按重合度从低到高排列。哨兵二号近红外与短波红外合成图，官方周界内可以有未燃区域。仅评估两期均可见地表。'
+ return
+ }
+ const j=+$('seek').value,x=frames[j],k=$('method').value,box=x[k]
+ pos[ids[0]]=j;$('source').src=$('full').href=x.url
+ $('clock').textContent=x.clock+' UTC · 第 '+(j+1)+' / '+frames.length+' 帧'
+ $('back').disabled=!j;$('ahead').disabled=j===frames.length-1
+ $('canvas').querySelectorAll('.box').forEach(d=>d.remove())
+ function mark(b,color){
+ if(!b)return
+ const [l,t,r,h]=b,el=document.createElement('span');el.className='box'
+ Object.assign(el.style,{left:l*100+'%',top:t*100+'%',width:(r-l)*100+'%',height:(h-t)*100+'%',borderColor:color})
+ $('canvas').append(el)}
+ if($('base').checked)mark(x.base,'#67cdff')
+ if($('result').checked)mark(box,'#ffb100')
+ if($('ref').checked)x.truth.forEach(t=>mark(t,'#2ff669'))
+ $('title').textContent='档案起点'+(x.seconds<0?'前 ':'后 ')+Math.abs(x.seconds)+' 秒'
+ const overlap=b=>Math.max(0,...x.truth.map(t=>iou(b,t)))
+ const score=b=>!b?'未提示':x.truth.length?pct(overlap(b)):'有提示'
+ $('notice').textContent=x.truth.length?(overlap(box)>=.5?'候选框定位命中':box?'候选框重合度不足':'候选方案未发现烟羽'):x.pre?(box?'起点前已有提示':'起点前画面'):'缺少标注，无法判定'
+ $('notice').className=(x.truth.length?overlap(box)<.5:x.pre&&box)?'warn':''
+ stats([['原方案',score(x.base)],['候选方案',score(box)]])
+ $('note').textContent='百分比为预测框与标注框的交并比。达到 50% 计一次定位命中。两框重叠时可分别开关查看。'
+}
+function move(j){$('seek').value=j;draw()}
+function lost(){$('error').textContent='图层无法读取，请检查本地档案目录。'}
+$('source').onerror=lost;$('seek').oninput=draw;fields.forEach(k=>$(k).onchange=draw)
+$('back').onclick=()=>move(+$('seek').value-1);$('ahead').onclick=()=>move(+$('seek').value+1)
+$('first').onclick=()=>move(frames.findIndex(x=>x.truth.length))
+$('list').onchange=e=>select(e.target.selectedIndex);$('next').onclick=()=>select(ids[+sat]+1);$('prev').onclick=()=>select(ids[+sat]-1)
+$('smoke').onclick=()=>change(false);$('burn').onclick=()=>change(true)
+change(false)
+</script></html>
