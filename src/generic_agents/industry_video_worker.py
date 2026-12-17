@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import hashlib
 import logging
 import threading
+import time
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -17,8 +18,10 @@ from .industry_camera_reports import CameraReport, receive, _ACTION
 from .industry_observation import IndustryObservationGrant
 from .industry_preview import _ACTIVE
 from .industry_task_models import IndustryTask
-from .industry_video import SECONDS, IndustryVideoWatch as Watch, _bound, eligible, models, permission
+from .industry_video import (SECONDS, CONTINUOUS_SECONDS, IndustryVideoWatch as Watch,
+                             _bound, consent_matches, eligible, models, permission)
 from .industry_video_inference import capture, infer
+from .industry_video_segment import read_segment
 from .industry_worker import _Authority, _authorized
 from .models import (Audit, Capability, DomainInstance, MediaChannel, MediaGateway,
                      Observation, now, uid)
@@ -94,10 +97,13 @@ def _authorized_read(db, p, identity, lease, receipt=None):
     channel = scoped(db, MediaChannel, row.channel_id, p, True)
     gateway = scoped(db, MediaGateway, channel.gateway_id, p, True)
     proof = permission(db, p, app, grant, channel, gateway)
-    if digest(proof) != row.data['proof']:
+    if not consent_matches(row, grant, proof):
         raise HTTPException(409)
-    if receipt and guard(db, p, receipt).data['receipt']['authority'] != proof:
-        raise HTTPException(409)
+    if receipt:
+        ticket = guard(db, p, receipt)
+        if (ticket.data['receipt']['authority'] != proof or ticket.request_key != 'watch:'+lease
+                or row.data.get('receipt') != receipt):
+            raise HTTPException(409)
     return row, grant, app, channel, gateway
 
 
@@ -137,8 +143,8 @@ def _claim(workspace):
             if row.data.get('lease'):
                 # A worker died before committing this sample. Its outcome is unknown.
                 row.data = {**row.data, 'plume': None, 'alarm_interrupted': True}
-            row.data = {**row.data, 'lease': token}
-            row.due = now() + timedelta(seconds=60)
+            row.data = {**row.data, 'lease': token, 'stream_until': None}
+            row.due = now() + timedelta(seconds=CONTINUOUS_SECONDS+30 if row.data.get('continuous') else 60)
             return p, row.id, token, extra
 
 
@@ -189,7 +195,7 @@ def _select_frame(db, p, batch, results, requested):
     return next((i for i, sha in candidates.items() if sha not in old), first)
 
 
-def _post(db, p, row, grant, app, batch, results, extra):
+def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
     from .evidence import save_evidence
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
@@ -218,12 +224,16 @@ def _post(db, p, row, grant, app, batch, results, extra):
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
         score=result['smoke_probability'], category=result['category'],
         degraded=any(entry['secondary_score'] is None for entry in results))
+    from .fire_repeat import advance
+    if sequence is not None and not publish:
+        advance(data,sequence,stamp,result,None)
     if publish:
         duplicate = db.scalar(select(Audit.id).where(Audit.workspace_id == p.workspace_id,
             Audit.action == _ACTION, Audit.created_at >= now()-timedelta(days=1),
             Audit.data['sha'].as_string() == sha).limit(1))
         if duplicate:
             item['duplicate'] = True
+            data.pop('repeat_track',None)
             plume = None
         else:
             photo = save_evidence(db, p, image, 'image/jpeg')
@@ -238,8 +248,11 @@ def _post(db, p, row, grant, app, batch, results, extra):
                 continuity = dict(first=plume['first'], previous=plume.get('last'), version=row.version)
                 plume['last'] = signal
             from .fire_notice import marker
+            repeat = advance(data,sequence,stamp,result,signal) if sequence is not None else None
             audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+                **(dict(repeat_of=repeat) if repeat else {}),
                 **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
+                **(dict(segment_batch=sequence) if sequence is not None else {}),
                 continuity=continuity,
                 category=result['category'], models=data['models'], receipt=data['receipt'],
                 secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
@@ -286,7 +299,10 @@ def _post(db, p, row, grant, app, batch, results, extra):
     data['plume'] = plume
     # A replayed frame after a reconnect must not silence the first new photo.
     data['alarm_interrupted'] = not alarm or (interrupted and 'signal' not in item)
-    row.data = data
+    if sequence is not None:
+        row.data = {**data, 'lease':row.data['lease'], 'segment_batch':sequence}
+        return
+    row.data = {**data,'stream_until':None}
     # A confirmed local review pattern may shorten the next wait. Budget
     # and grant checks still run independently for every capture.
     row.due = now()+timedelta(seconds=5 if result.get('learned') else 10 if needs else 30)
@@ -304,10 +320,24 @@ def _blocked(p, identity, lease, stage, exc):
         else:
             issue = {'permissions':'请核对值守权限、监测来源及设备限制', 'capture':'未取到稳定画面，请检查通道',
                      'detect':'识别服务暂不可用', 'save':'未能保存本次结果，请检查监测设置'}[stage]
-        row.data = {**row.data, 'lease': None, 'requested': False, 'issue': issue, 'attempts': attempts,
+        row.data = {**row.data, 'lease': None, 'stream_until':None,
+                    'requested': False, 'issue': issue, 'attempts': attempts,
                     'plume': None, 'alarm_interrupted': True}
         audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__))
     logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
+
+
+def _duration(db,row):
+    if not row.data.get('continuous'):
+        return SECONDS
+    # Never allow one busy group to reserve all workers for a minute
+    # while other due cameras in this workspace are waiting.
+    cap = row.data['continuous_seconds']
+    if type(cap) is not int or not SECONDS <= cap <= CONTINUOUS_SECONDS:
+        raise HTTPException(409)
+    fleet = db.scalars(select(Watch.id).filter_by(workspace_id=row.workspace_id,enabled=True)
+                       .limit(_MAX_CAMERAS+1)).all()
+    return SECONDS if len(fleet)>_MAX_CAMERAS else cap
 
 
 def watch_once(workspace):
@@ -319,9 +349,17 @@ def watch_once(workspace):
     try:
         with Session(engine(), expire_on_commit=False) as db, db.begin():
             row, grant, app, channel, gateway = _authorized_read(db, p, identity, lease)
-            reservation = reserve(db, p, channel, gateway, 'automatic', SECONDS, 'watch:'+lease)
+            continuous = row.data.get('continuous',False)
+            seconds = _duration(db,row)
+            reservation = reserve(db, p, channel, gateway, 'automatic', seconds, 'watch:'+lease)
             receipt = reservation.id
-            row.data = {**row.data, 'receipt': receipt}
+            began = reservation.created_at
+            until = began+timedelta(seconds=seconds)
+            deadline = time.monotonic()+min(seconds,(until-now()).total_seconds())
+            row.data = {**row.data, 'receipt': receipt, 'stream_until':until.timestamp(),
+                        'segment_batch':0,'repeat_track':None}
+            if continuous:
+                row.due = until+timedelta(seconds=30)
             context = dict(scope_id=workspace, source_id=channel.id, view_id=row.data['proof'],
                            threshold=grant.data['threshold'])
             pins = row.data['models']
@@ -331,6 +369,32 @@ def watch_once(workspace):
                 _authorized_read(db, p, identity, lease, receipt)
 
         stage = 'capture'
+        if continuous:
+            serial = 0
+            def submit(batch):
+                nonlocal serial,stage
+                stage = 'detect'
+                if not batch or any(not began <= stamp < until for stamp,_ in batch):
+                    raise HTTPException(409)
+                validate()
+                results = infer(batch,context,pins,validate)
+                stage = 'save'
+                with Session(engine()) as db, db.begin():
+                    row,grant,app,_,_ = _authorized_read(db,p,identity,lease,receipt)
+                    if row.data.get('segment_batch') != serial:
+                        raise HTTPException(409)
+                    supplement = _supplement(db,p,grant,row.data)
+                    _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1)
+                serial += 1
+                stage = 'capture'
+            read_segment(gateway,channel,deadline,validate,submit)
+            with Session(engine()) as db, db.begin():
+                row,_,_,_,_ = _authorized_read(db,p,identity,lease,receipt)
+                if not serial:
+                    raise EOFError('Empty segment')
+                row.data = {**row.data,'lease':None,'stream_until':None}
+                row.due = now()
+            return True
         validate()
         batch = capture(gateway, channel, validate, SECONDS)
         stage = 'detect'
@@ -351,8 +415,9 @@ def kick(workspace, *, once=False):
         try:
             # Drain already due work without waiting a full scheduler interval
             # per camera. Yield slots periodically for another workspace.
+            started_at = time.monotonic()
             for _ in range(1 if once else 8):
-                if not watch_once(workspace):
+                if not watch_once(workspace) or time.monotonic()-started_at >= CONTINUOUS_SECONDS-5:
                     break
         except Exception as exc:
             logger.error('Video scheduler: %s', type(exc).__name__)

@@ -48,6 +48,23 @@ def tagged(workspace, grant):
         Audit.data['alarm_watch'].as_string().is_not(None)).exists()
 
 
+def authorized_frame(watch, grant, proof, stamp, receipt, frame):
+    """Inference may finish after capture. The read itself must end on time."""
+    from .industry_video import consent_matches, CONTINUOUS_SECONDS
+    if not consent_matches(watch,grant,proof):
+        return False
+    seconds = receipt.data['receipt']['request']['seconds']
+    serial = frame.get('segment_batch')
+    if watch.data.get('continuous'):
+        if (type(serial) is not int or not 1 <= serial <= 1 + seconds*4//5
+                or seconds > min(CONTINUOUS_SECONDS,watch.data['continuous_seconds'])
+                or frame.get('alarm_watch') != marker(watch,grant)):
+            return False
+    elif serial is not None:
+        return False
+    return receipt.created_at <= stamp < receipt.created_at + timedelta(seconds=seconds)
+
+
 def authenticated(db, p, app, grant, obs, item):
     from .fire_sampling import is_admin
     from .industry_automation import settings_for
@@ -82,7 +99,7 @@ def authenticated(db, p, app, grant, obs, item):
             or photo['input_hash'] != obs.data['input_hash'] or receipt.actor_id != watch.actor_id
             or receipt.channel_id != watch.channel_id or request['mode'] != 'automatic'
             or not receipt.request_key.startswith('watch:') or receipt.data['receipt']['authority'] != proof
-            or not receipt.created_at <= obs.observed_at < receipt.created_at + timedelta(seconds=request['seconds']+30)):
+            or not authorized_frame(watch,grant,proof,obs.observed_at,receipt,frame)):
         return False
     _photo(db, p, photo['image'], photo['sha'])
     return True

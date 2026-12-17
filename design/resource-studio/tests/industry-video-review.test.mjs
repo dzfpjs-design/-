@@ -7,7 +7,7 @@ import React,{act} from 'react';
 import {build} from 'vite';
 import {JSDOM} from 'jsdom';
 
-let dir,dom,createRoot,Review,DeskPhoto;
+let dir,dom,createRoot,Video,Review,DeskPhoto;
 before(async()=>{
   const project=fileURLToPath(new URL('..',import.meta.url));
   dir=await mkdtemp(join(project,'.test-video-review-'));
@@ -18,14 +18,14 @@ before(async()=>{
   window.HTMLDialogElement.prototype.close=function(){this.open=false;};
   ({createRoot}=await import('react-dom/client'));
   const entry=join(dir,'entry.js'),bundle=join(dir,'camera.mjs');
-  await writeFile(entry,"export {default as Review} from '../src/IndustryVideoReview.jsx'; export {DeskPhoto} from '../src/IndustryDesk.jsx';");
+  await writeFile(entry,"export {default as Video} from '../src/IndustryVideo.jsx'; export {default as Review} from '../src/IndustryVideoReview.jsx'; export {DeskPhoto} from '../src/IndustryDesk.jsx';");
   const {output}=await build({root:project,configFile:false,logLevel:'error',
     plugins:[{name:'test-desk-photo',transform(code,id){
       if(id.endsWith('/IndustryDesk.jsx'))return code+'\nexport {Photo as DeskPhoto};';
     }}],
     build:{ssr:entry,write:false,minify:false,rollupOptions:{output:{inlineDynamicImports:true}}}});
   await writeFile(bundle,output.find(part=>part.isEntry).code);
-  ({Review,DeskPhoto}=await import(pathToFileURL(bundle)));
+  ({Video,Review,DeskPhoto}=await import(pathToFileURL(bundle)));
 });
 after(async()=>{dom?.window.close();if(dir)await rm(dir,{force:true,recursive:true});});
 
@@ -37,6 +37,111 @@ async function mount(t,component,props){
 const find=selector=>document.querySelector(selector);
 const button=name=>[...document.querySelectorAll('button')].find(node=>node.textContent===name);
 const click=target=>act(async()=>(typeof target==='string'?button(target):target).click());
+
+const continuous=()=>find('input[value=continuous]');
+const poll=()=>find('input[value=poll]');
+const choose=id=>act(async()=>{
+  const field=find('.iv-setup select');
+  field.value=id;
+  field.dispatchEvent(new window.Event('change',{bubbles:true}));
+});
+
+async function watch(t){
+  const calls=[];
+  const row={grant_id:'g1',grant_version:2,version:0,subject:'北坡',name:'防火监控',threshold:.5,
+    has_view:true,active:false,current:false,channels:[
+      {id:'c1',gateway:'山顶',name:'一号机位',monitoring_consent:'poll1',continuous_consent:'stream1',continuous_seconds:60},
+      {id:'c2',gateway:'山顶',name:'二号机位',monitoring_consent:'poll2',continuous_consent:'stream2',continuous_seconds:30},
+      {id:'c3',gateway:'山顶',name:'三号机位',monitoring_consent:'poll3'}]};
+  const base='/industry-apps/app';
+  async function requestJSON(url,init){
+    assert.equal(url,base+'/video-watch');
+    if(init.method==='PUT'){
+      const body=JSON.parse(init.body);
+      calls.push(body);
+      row.version++;
+      row.current=row.active=body.action==='start';
+      row.streaming=row.continuous=!!body.continuous;
+      if(row.active){
+        row.channel_id=body.channel_id;
+        row.continuous_seconds=row.channels.find(c=>c.id===body.channel_id).continuous_seconds;
+      }
+      return {ok:true};
+    }
+    return {ready:true,enabled:true,rows:[structuredClone(row)]};
+  }
+  await mount(t,Video,{base,requestJSON,busy:false,setBusy:()=>{}});
+  return {row,calls};
+}
+
+test('default polling remains compatible, continuous permission never follows a channel change',async t=>{
+  const {calls}=await watch(t);
+  assert.ok(button('开启值守').disabled);
+  await choose('c1');
+  assert.ok(poll().checked);
+  await click(continuous());
+  assert.ok(continuous().checked);
+  await choose('c2');
+  assert.ok(poll().checked);
+  await choose('c3');
+  assert.ok(continuous().disabled);
+  await click('开启值守');
+  assert.match(find('.iv-camera').textContent,/三号机位.*按需轮询/);
+  await click('确认开启');
+  assert.deepEqual(calls,[{action:'start',grant_id:'g1',grant_version:2,version:0,channel_id:'c3',monitoring_consent:'poll3'}]);
+});
+
+test('continuous authorization is explicit and scoped, stop can interrupt active reading',async t=>{
+  const {calls,row}=await watch(t);
+  await choose('c1');
+  await click(continuous());
+  await click('开启值守');
+  assert.match(find('.iv-limit').textContent,/最长 60 秒.*频次.*冷却.*繁忙/);
+  assert.ok(find('.iv-setup select').disabled);
+  assert.ok(poll().matches(':disabled'));
+  await click('取消');
+  assert.equal(calls.length,0);
+  await choose('c2');
+  await click(continuous());
+  await click('开启值守');
+  assert.match(find('.iv-limit').textContent,/最长 30 秒/);
+  await click('确认开启');
+  assert.deepEqual(calls,[{action:'start',grant_id:'g1',grant_version:2,version:0,channel_id:'c2',
+    continuous:true,monitoring_consent:'stream2'}]);
+  assert.equal(find('.iv-setup'),null);
+  assert.match(find('.iv-meta').textContent,/二号机位.*连续值守.*30 秒/);
+  assert.match(find('.iv-camera').textContent,/正在取流/);
+  assert.ok(button('立即复查').disabled);
+  row.streaming=false;
+  await click('刷新状态');
+  assert.doesNotMatch(find('.iv-camera').textContent,/正在取流/);
+  row.streaming=true;
+  await click('刷新状态');
+  await click('停止值守');
+  await click('取消');
+  assert.equal(calls.length,1);
+  await click('停止值守');
+  await click('确认停止');
+  assert.deepEqual(calls[1],{action:'stop',grant_id:'g1',grant_version:2,version:1});
+  assert.ok(poll().checked);
+  assert.equal(find('.iv-setup select').value,'c2');
+});
+
+test('a refresh with changed authorization cancels a pending confirmation',async t=>{
+  const {row,calls}=await watch(t);
+  await choose('c1');
+  await click(continuous());
+  await click('开启值守');
+  row.channels[0].continuous_consent='renewed';
+  await click('刷新状态');
+  assert.equal(button('确认开启'),undefined);
+  await click('开启值守');
+  row.channels.shift();
+  await click('刷新状态');
+  assert.equal(button('确认开启'),undefined);
+  assert.ok(button('开启值守').disabled);
+  assert.equal(calls.length,0);
+});
 
 const frame=i=>({id:'frame-'+i,at:'2026-02-07T14:20:10Z',subject:'东坡',score:.72,reason:'注意云雾干扰',label:null,field:'现场未发现异常'});
 const origin='/industry-apps/app/video-watch/grant/review';

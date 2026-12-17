@@ -260,7 +260,8 @@ def cycle(workspace_id, *, daily=False, once=False):
     threads = kick(workspace_id, once=once)
     if once:
         from time import monotonic
-        deadline = monotonic() + 60
+        from .industry_video import CONTINUOUS_SECONDS
+        deadline = monotonic() + CONTINUOUS_SECONDS + 30
         for thread in threads:
             thread.join(max(0., deadline - monotonic()))
             if thread.is_alive():

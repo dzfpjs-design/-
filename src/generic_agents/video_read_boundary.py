@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
-from sqlalchemy import select
+from sqlalchemy import DateTime, and_, case, cast, func, or_, select
 from fastapi import HTTPException
 from .contracts import digest
 from .models import (VideoReadReservation, StreamSession, ContinuousStream,
@@ -167,17 +167,60 @@ def checked(row):
     return row
 
 
+def _watch_open(db, key, current):
+    # The claim precedes reserve. Only a committed read has a deadline.
+    # A physical source may have aliases in several workspaces.
+    from .industry_video import IndustryVideoWatch as Watch
+    leases = db.scalars(select(Watch.data['stream_until']).where(
+        Watch.enabled.is_(True), Watch.data['endpoint'].as_string() == key,
+        Watch.data['lease'].as_string().is_not(None),
+        Watch.data['stream_until'].as_string().is_not(None)))
+    for until in leases:
+        if type(until) not in (int, float) or not math.isfinite(until):
+            raise HTTPException(409, '值守读取时限无效，请先停止原值守。')
+        if until > current.timestamp():
+            return True
+    return False
+
+
+def _reservation_times(db, key, ids, start):
+    r = VideoReadReservation
+    # Both physical key and channel are indexed. A moved source_key on a
+    # channel must not hide a reservation from the receipt integrity check.
+    scoped_rows = select(r).where(or_(r.source_key == key, and_(
+        r.channel_id.in_(ids), r.data['receipt']['authority']['source_key'].as_string() == key)))
+    recent = scoped_rows
+    if db.get_bind().dialect.server_version_info >= (16,):
+        stamp = r.data['receipt']['reserved_at'].as_string()
+        valid = and_(stamp.op('~')(r'^\d{4}-\d\d-\d\dT.+(Z|[+-]\d\d:\d\d)$'),
+                     func.pg_input_is_valid(stamp, 'timestamptz'))
+        saved = case((valid, cast(stamp, DateTime(timezone=True))))
+        # Check malformed or shifted clocks even when created_at was moved
+        # outside today's window. Never cast untrusted text without CASE.
+        recent = recent.where(or_(r.created_at >= start, saved.is_distinct_from(r.created_at)))
+    times = []
+    for entry in db.scalars(recent.execution_options(yield_per=128)):
+        if checked(entry).created_at >= start:
+            times.append(entry.created_at)
+            if len(times)>10000:
+                raise HTTPException(409, '来源今日读取超过当前预算核对上限，不能跳过历史继续读取')
+    if not times:
+        previous = db.scalar(scoped_rows.where(r.created_at >= start - timedelta(days=1),
+            r.created_at < start).order_by(r.created_at.desc()).limit(1))
+        if previous:
+            times.append(checked(previous).created_at)
+    return times
+
+
 def usage(db, channel, gateway, current):
     key, channels = physical(db, channel, gateway)
     start = current.astimezone(CHINA).replace(hour=0, minute=0, second=0, microsecond=0)
-    from sqlalchemy import or_
-    entries = list(db.scalars(select(VideoReadReservation).where(or_(
-        VideoReadReservation.source_key == key,
-        VideoReadReservation.data['receipt']['authority']['source_key'].as_string()==key)).limit(10001)))
+    ids = [c.id for c in channels]
+    stamps = _reservation_times(db, key, ids, start)
     legacy = list(db.scalars(select(StreamSession).where(
         StreamSession.channel_id.in_([c.id for c in channels]), StreamSession.created_at >= start,
         StreamSession.data['read_reservation_id'].as_string().is_(None)).limit(10001)))
-    if len(entries) > 10000 or len(legacy) > 10000:
+    if len(legacy) > 10000:
         raise HTTPException(409, '来源今日读取超过当前预算核对上限，不能跳过历史继续读取')
     legacy_units = {}
     for s in legacy:
@@ -197,12 +240,18 @@ def usage(db, channel, gateway, current):
         known = sum(1 for unit in legacy_units if unit.startswith(prefix))
         for i in range(max(0, stream.data.get('connections', 0) - known)):
             legacy_units['legacy-connection:' + stream.id + ':' + str(i)] = stream.created_at
-    validated=[checked(r) for r in entries]
     from .audio_stream_budget import read_times as audio_read_times
     audio_times=audio_read_times(db,channel,gateway,current)
-    times = ([r.created_at for r in validated if r.created_at >= start]
-             + list(legacy_units.values()) + [stamp for stamp in audio_times if stamp>=start])
-    return {'business_day': start.date().isoformat(), 'used': len(times),
+    times = stamps + list(legacy_units.values()) + audio_times
+    if not any(t >= start for t in times):
+        for model, old in ((StreamSession, StreamSession.data['read_reservation_id'].as_string().is_(None)),
+                           (ContinuousStream, ~ContinuousStream.data.has_key('read_reservation_ids'))):
+            last = db.scalar(select(func.max(model.created_at)).where(model.channel_id.in_(ids),
+                model.created_at >= start-timedelta(days=1), model.created_at < start, old))
+            if last:
+                times.append(last)
+    return {'business_day': start.date().isoformat(), 'used': sum(t >= start for t in times),
+            'watch_active': _watch_open(db,key,current),
             'last_read_at': max(times).isoformat() if times else None,
             'legacy_units': len(legacy_units)}
 
@@ -210,7 +259,9 @@ def usage(db, channel, gateway, current):
 def available(db, p, channel, gateway, mode, seconds, current, controller_id=None):
     value = authority(db, p, channel, gateway, mode)
     state = usage(db, channel, gateway, current)
-    if value['daily_limit'] is not None and state['used'] >= value['daily_limit']:
+    if state['watch_active']:
+        raise ReadBudgetWait('这个来源正在值守，请等待本段结束或停止原值守', current+timedelta(seconds=5))
+    if state['used'] >= (value['daily_limit'] or 10000):
         start = current.astimezone(CHINA).replace(hour=0, minute=0, second=0, microsecond=0)
         raise ReadBudgetWait('这个来源今日读取次数已用完；手动、定时、持续与补充读取共用次数，失败也计一次', start + timedelta(days=1))
     if state['last_read_at'] and current < datetime.fromisoformat(state['last_read_at']) + timedelta(minutes=value['cooldown_minutes']):

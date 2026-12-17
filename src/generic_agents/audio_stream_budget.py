@@ -100,7 +100,9 @@ def reserve(db,p,stream,channel,gateway,seconds,connection_id,generation):
     continuous=db.scalar(select(ContinuousStream.id).where(ContinuousStream.channel_id.in_(ids),ContinuousStream.status.in_(['queued','recording','reconnecting','paused','blocked'])).limit(1))
     if video or continuous:raise ReadBudgetWait('来源已有未结束的视频读取，请先完成或停止原读取',current+timedelta(seconds=5))
     state=usage(db,channel,gateway,current)
-    if bounds['daily_limit'] is not None and state['used']>=bounds['daily_limit']:
+    if state.get('watch_active'):
+        raise ReadBudgetWait('这个来源正在值守，请等待本段结束或停止原值守',current+timedelta(seconds=5))
+    if state['used'] >= (bounds['daily_limit'] or 10000):
         retry=current.astimezone(CHINA).replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)
         raise ReadBudgetWait('来源今日共享读取次数已用完；音轨、视频和失败连接共用次数',retry)
     if state['last_read_at'] and current<datetime.fromisoformat(state['last_read_at'])+timedelta(minutes=bounds['cooldown_minutes']):

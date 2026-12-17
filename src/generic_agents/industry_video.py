@@ -4,7 +4,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import Field
+from pydantic import Field, StrictBool
 from sqlalchemy import Boolean, DateTime, ForeignKey, select
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -20,6 +20,7 @@ from .video_read_boundary import authority
 
 router = APIRouter(prefix='/api/industry-apps/{app_id}/video-watch')
 SECONDS = 12
+CONTINUOUS_SECONDS = 60
 
 
 class IndustryVideoWatch(Row, Scoped, Payload, Base):
@@ -37,6 +38,7 @@ class Command(Contract):
     version: int = Field(strict=True, ge=0)
     channel_id: UUID | None = None
     monitoring_consent: str | None = Field(None, max_length=64)
+    continuous: StrictBool = False
     action: Literal['start', 'stop', 'check']
 
 def models():
@@ -78,10 +80,17 @@ def _row(db, p, grant, lock=False):
     return db.scalar(statement.with_for_update() if lock else statement)
 
 
-def _consent(grant, proof):
+def _consent(grant, proof, continuous=False):
     # A standalone probe authorizes source validation only. Require the
     # administrator to approve this exact device for this released business.
-    return digest(['monitor-v1',grant.workspace_id,grant.release_id,grant.id,grant.version,proof])
+    mode = ['continuous-v1',CONTINUOUS_SECONDS] if continuous else 'monitor-v1'
+    return digest([mode,grant.workspace_id,grant.release_id,grant.id,grant.version,proof])
+
+
+def consent_matches(row, grant, proof):
+    continuous = row.data.get('continuous', False)
+    return (type(continuous) is bool and row.data.get('proof') == digest(proof)
+            and row.data.get('monitoring_consent') == _consent(grant, proof, continuous))
 
 
 def _bound(row, grant, opt, pins):
@@ -117,8 +126,10 @@ def overview(app_id: str, p: P, db: DB, response: Response):
             except HTTPException:
                 continue
             choices.append(dict(id=channel.id, name=channel.data['name'], gateway=gateway.data['name'],
-                                monitoring_consent=_consent(grant,proof)))
-            if row and row.channel_id == channel.id and row.data['proof'] == digest(proof):
+                                monitoring_consent=_consent(grant,proof),
+                                continuous_consent=_consent(grant,proof,True),
+                                continuous_seconds=min(CONTINUOUS_SECONDS,proof['max_read_seconds'] or CONTINUOUS_SECONDS)))
+            if row and row.channel_id == channel.id and consent_matches(row,grant,proof):
                 approved = True
         active = bool(row and row.enabled)
         current = bool(active and approved and _bound(row, grant, opt, pins))
@@ -128,6 +139,10 @@ def overview(app_id: str, p: P, db: DB, response: Response):
         rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
             subject=grant.data['subject'], name=scoped(db, Capability, grant.source_id, p).data['description'][:120],
             channels=choices, channel_id=row.channel_id if row else None, active=active, current=current,
+            continuous=bool(active and row.data.get('continuous')),
+            continuous_seconds=row.data.get('continuous_seconds') if active else None,
+            streaming=bool(current and data.get('continuous') and data.get('lease')
+                           and data.get('stream_until') and data['stream_until'] > now().timestamp()),
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
             review_scope=scopes.get(grant.id),requested=bool(data.get('requested')),
             latest=data.get('latest'), frame=data.get('sent'), supplement=data.get('supplement'), issue=data.get('issue'),
@@ -155,6 +170,8 @@ def change(app_id: str, body: Command, p: P, db: DB):
     row = _row(db, p, grant, lock=True)
     if (row.version if row else 0) != body.version:
         raise HTTPException(409, '值守安排已变化，请刷新。')
+    if body.continuous and body.action != 'start':
+        raise HTTPException(409, '请重新选择值守方式。')
     if body.action == 'start':
         opt = settings_for(db, app, p.workspace_id)
         pins = models()
@@ -164,7 +181,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
         device = scoped(db, MediaChannel, str(body.channel_id), p, True)
         gateway = scoped(db, MediaGateway, device.gateway_id, p, True)
         proof = permission(db, p, app, grant, device, gateway)
-        if body.monitoring_consent != _consent(grant, proof):
+        if body.monitoring_consent != _consent(grant, proof, body.continuous):
             raise HTTPException(409, '请核对视频通道，确认授权本次业务值守。')
         used = db.scalar(select(IndustryVideoWatch.id).join(IndustryObservationGrant)
             .where(IndustryVideoWatch.workspace_id == p.workspace_id, IndustryVideoWatch.enabled.is_(True),
@@ -177,14 +194,17 @@ def change(app_id: str, body: Command, p: P, db: DB):
             db.add(row)
         row.actor_id, row.channel_id, row.enabled = p.user_id, device.id, True
         row.data = dict(grant=grant.version, activation=row.version+1, automation=opt.revision, proof=digest(proof),
-                        endpoint=proof['source_key'], models=pins, monitoring_consent=body.monitoring_consent)
+                        endpoint=proof['source_key'], models=pins, monitoring_consent=body.monitoring_consent,
+                        continuous=body.continuous,
+                        continuous_seconds=min(CONTINUOUS_SECONDS,proof['max_read_seconds'] or CONTINUOUS_SECONDS)
+                        if body.continuous else None)
     elif not row or not row.enabled:
         raise HTTPException(409, '当前没有值守任务。')
     elif body.action == 'stop':
         from .fire_review import stop_learning
         stop_learning(db,row)
         row.enabled = False
-        row.data = {**row.data, 'lease': None, 'sampling': None}
+        row.data = {**row.data, 'lease': None, 'sampling': None, 'stream_until': None}
     else:
         if row.data.get('lease') and row.due > now():
             raise HTTPException(409, '正在读取画面，请稍候。')
@@ -196,7 +216,8 @@ def change(app_id: str, body: Command, p: P, db: DB):
     row.due = now()
     db.flush()
     audit(db, p, 'industry.video.'+body.action, row.id, dict(channel=row.channel_id, grant=grant.id,
-                                                            revision=row.version,consent=body.monitoring_consent))
+                                                            revision=row.version,consent=body.monitoring_consent,
+                                                            continuous=body.continuous))
     db.commit()
     return {'ok': True}
 
@@ -216,7 +237,7 @@ def preview(app_id: str, grant_id: str, signal_id: str, p: P, db: DB):
             proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
             obs = scoped(db, Observation, signal_id, p)
             rec = db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id, action=_ACTION, object_id=signal_id))
-            if (digest(proof) == row.data['proof'] and rec and rec.data['app'] == app_id
+            if (consent_matches(row, grant, proof) and rec and rec.data['app'] == app_id
                     and rec.data['release'] == grant.release_id and obs.source_id == grant.source_id
                     and rec.data['input_hash'] == obs.data['input_hash']):
                 photo, raw = _photo(db, p, rec.data['image'], rec.data['sha'])

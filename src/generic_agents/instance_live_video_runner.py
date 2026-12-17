@@ -19,6 +19,7 @@ def main():
     import av
     started = time.monotonic()
     previous = 0.
+    interval = .25 if request.get('watch') is True and request.get('segmented') is True else .5
     options = {'rtsp_transport': 'tcp', 'allowed_media_types': 'video',
                'protocol_whitelist': 'rtsp,tcp', 'rw_timeout': '5000000'}
     if request.get('watch') is True:
@@ -31,7 +32,7 @@ def main():
         for frame in incoming.decode(incoming.streams.video[0]):
             clock = time.monotonic()
             if clock - started > 75: break
-            if clock - previous < .5: continue
+            if clock - previous < interval: continue
             if frame.width <= 0 or frame.height <= 0 or frame.width * frame.height > 16000000:
                 raise ValueError('invalid dimensions')
             image = frame.to_image(); image.thumbnail((1280, 720))

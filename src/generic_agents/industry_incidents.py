@@ -111,6 +111,7 @@ def _frame_audit(db, p, signal, action):
 def _live_frame(db, p, watch, grant, signal, proof, first, *, successor=None, historical_anchor=False):
     """Recheck two actual camera reports. A historic receipt never permits another read."""
     from .industry_camera_reports import _ACTION
+    from .fire_notice import authorized_frame
     from .industry_observation import _reading
     from .models import Observation, VideoReadReservation
     from .services import scoped
@@ -139,11 +140,11 @@ def _live_frame(db, p, watch, grant, signal, proof, first, *, successor=None, hi
             or receipt.actor_id != p.user_id or receipt.channel_id != watch.channel_id
             or receipt.data['receipt']['authority'] != proof or request['mode'] != 'automatic'
             or not receipt.request_key.startswith('watch:')
-            or not receipt.created_at <= stamp < receipt.created_at + timedelta(seconds=request['seconds']+30)):
+            or not authorized_frame(watch,grant,proof,stamp,receipt,frame)):
         return None
     item = _reading(db, p, grant, obs)
     if item and item['startup_mode'] == 'automatic' and item['verdict'] == 'alarm':
-        return stamp, box, receipt.id, photo['sha']
+        return stamp, box, receipt.id, photo['sha'], frame.get('segment_batch')
 
 
 def _camera_history(db, p, row, sign):
@@ -168,12 +169,17 @@ def match_alarm(db, p, app, key, sign):
     if match:
         row, _ = match
         previous = db.scalar(_camera_history(db, p, row, sign).limit(1))
+        if previous:
+            from .fire_repeat import pending_repeat
+            if pending_repeat(db,p,app,row,sign,previous):
+                return match, 'same_read'
         if not previous:
             # Do not reassign another camera's ongoing track to the newest
             # case merely because two dispatches share the same place name.
+            from .fire_notice import live_case
             other = db.scalar(select(IndustryTask.id).filter_by(
                 workspace_id=p.workspace_id, app_id=app['id'], business_key=key,
-                subject=sign['subject'].strip()).where(IndustryTask.id != row.id,
+                subject=sign['subject'].strip()).where(live_case(IndustryTask), IndustryTask.id != row.id,
                     IndustryTask.created_at >= now()-MERGE_WINDOW).limit(1))
             if other or row.release_id != app['release_id']:
                 return None, 'separate'
@@ -300,7 +306,8 @@ def continuing_video(db, p, app, key, sign, *, within=None):
             if not (start and a and start[0] < a[0] and _aligned(start[1], b[1], .5)):
                 return None
         if (a and timedelta(0) < b[0]-a[0] <= VIDEO_GAP and _aligned(a[1], b[1], .5)
-                and a[2] != b[2] and a[3] != b[3]):
+                and a[3] != b[3] and (a[2] != b[2] or
+                    (a[4] is not None and b[4] is not None and a[4] < b[4]))):
             return row, app
     except CHECK_ERRORS + (OverflowError, AttributeError):
         # Missing, legacy, revoked or malformed continuity evidence always splits.
