@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>首分钟烟羽定位核对</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f1f5f6;color:#142d36;font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+main{height:100dvh;max-width:1840px;margin:auto;padding:14px 20px;display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;gap:12px}
+h1,h2,p{margin:0}h1{font-size:21px}h2{font-size:15px}small,footer,a{color:#526a73;font-size:12px}
+button,select{font:inherit;background:#fff;border:1px solid #ccdadd;border-radius:7px;padding:6px 10px;color:inherit;cursor:pointer}
+button:hover,button[aria-pressed=true]{background:#e3f6f1;border-color:#1a806c;color:#0a6755}
+button:focus-visible,select:focus-visible{outline:3px solid #5499ba}
+header,.row,footer,.split{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header,footer,.split{justify-content:space-between}header small{padding:3px 9px;border-radius:18px;background:#e1e9ed}
+.panel{background:white;border:1px solid #d6e2e5;border-radius:12px;min-height:0}
+#stats{display:grid;grid-template-columns:repeat(4,1fr);padding:10px 0}
+#stats div{border-right:1px solid #e2eaec;padding:0 18px}
+#stats div:last-child{border:none}
+#stats b{font-size:21px;display:block;letter-spacing:.3px;font-variant-numeric:tabular-nums}
+#stats div:first-child b{color:#097060}
+#workspace{display:grid;grid-template-columns:240px minmax(0,1fr);gap:12px;min-height:0}
+aside{padding:12px;display:flex;flex-direction:column;gap:10px}
+#tabs button,#times button{padding:4px 8px;font-size:13px}
+#tabs{gap:4px}
+#list{overflow:auto;min-height:0;display:flex;flex-direction:column;gap:5px}
+#list button{text-align:left;display:flex;flex-direction:column;gap:2px;border:1px solid transparent;padding:8px}
+#list button[aria-pressed=true]{background:#e3f6f1;border-color:#8fc7bc}
+#list span{display:flex;justify-content:space-between;align-items:center;width:100%;font-weight:600}
+em{font-size:12px;font-style:normal;color:#586b74}
+[data-status="定位吻合"]{color:#08725d}
+[data-status="位置有偏差"]{color:#945400}
+article{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:10px;padding:12px;min-width:0}
+#pictures{display:grid;grid-template-columns:minmax(0,1.78fr) minmax(220px,1fr);gap:8px;min-height:0}
+#detail{display:grid;grid-template-rows:1fr 1fr;gap:8px;min-height:0}
+figure{position:relative;overflow:hidden;min-height:0;min-width:0;margin:0;background:#101d24;border-radius:8px;color:#fff}
+canvas{position:absolute;inset:0;display:block;width:100%;height:100%}
+figcaption,#enlarge{position:absolute;top:9px;padding:4px 8px;font-size:12px;background:#0a202ec9;color:white;border:none;border-radius:5px}
+figcaption{left:9px;pointer-events:none}
+#enlarge{right:9px}#enlarge:hover{background:#295463}
+label{display:flex;align-items:center;gap:4px;cursor:pointer;font-size:13px}
+input{margin:0;accent-color:#176057}
+i{width:12px;height:10px;display:inline-block;border:2px solid #15898b}
+.model{border-color:#ec8616;border-style:dashed}
+#verdict{font-weight:600}#target{font-size:12px;max-width:110px}
+#mobileNav,#empty[hidden],#active[hidden],#target[hidden]{display:none}
+#mobileNav{gap:4px;align-items:center;min-width:0;max-width:100%}
+#mobileNav button{padding:2px 11px;font-size:18px}
+#mobileNav button:disabled{color:#a1b1b6;cursor:default}
+#times button[data-hit=true]::before{content:'✓ ';color:#08725d}
+#empty{display:grid;place-items:center}
+dialog{width:98vw;height:96dvh;max-width:none;max-height:none;background:#101d24;border:none;border-radius:12px;color:white;padding:12px}
+dialog::backdrop{background:#07131ad9}
+dialog[open]{display:grid;grid-template-rows:auto minmax(0,1fr);gap:8px}#close{color:#132b36}
+@media(max-width:1050px){
+ main{gap:7px;padding:9px}#workspace{grid-template-columns:200px minmax(0,1fr);gap:7px}
+ aside,article{padding:8px}#tabs button{font-size:12px;padding:3px 5px}
+ #pictures{grid-template-columns:minmax(0,1.65fr) minmax(140px,1fr)}#stats div{padding:0 10px}
+ #stats b{font-size:18px}#stats{padding:6px 0}.row,.split{gap:6px}
+}
+@media(max-width:850px){
+ #workspace{display:flex;flex-direction:column}#active{flex:1}#list,aside h2,aside>small{display:none}
+ aside{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+ #mobileNav{display:flex;flex:1;max-width:400px}
+ #mobile{display:block;max-width:100%;min-width:0;flex:1}
+ h1{font-size:17px}#stats b{font-size:16px}#stats small,footer,footer a{font-size:11px}#stats div{padding:0 6px}
+ #mobile,#method{padding:4px 6px;font-size:13px}footer{gap:3px}
+}
+@media(max-width:590px){
+ main{height:auto;min-height:100dvh;padding:8px;grid-template-columns:minmax(0,1fr)}#mobileNav{min-width:100%}
+ header{gap:5px}header label,header select{width:100%;min-width:0}header label{white-space:nowrap}
+ #stats div{padding:0 4px}#stats b{font-size:14px}#stats small{line-height:1.25;display:block;margin-bottom:4px}
+ #pictures{grid-template-columns:1fr;grid-template-rows:clamp(190px,31dvh,320px) clamp(104px,18dvh,220px)}
+ #detail{grid-template-columns:1fr 1fr;grid-template-rows:auto}figcaption{top:5px;left:5px;font-size:11px}
+ article{gap:7px}#title{font-size:13px}#active{display:flex;flex-direction:column}#active[hidden]{display:none}
+ #verdict{font-size:13px}#stats{grid-template-columns:1fr 1fr 1.2fr 1fr}
+}
+@media(max-width:370px){
+ #method,#mobile{font-size:12px}#mobileNav button{padding:2px 7px}
+ #pictures{grid-template-rows:170px 104px}#stats small{font-size:10px}
+ #stats b{font-size:13px}#stats{padding:5px 0}
+}
+@media(max-height:525px) and (min-width:591px){main{height:550px}}
+</style>
+</head><body><main>
+<header><div class="row"><h1>首分钟烟羽定位核对</h1><small>加州历史影像</small></div>
+<label>识别方案<select id="method">
+<option value="verified">双模型交叉核对＋时序复核</option><option value="base">原双模型</option>
+<option value="paired">双模型交叉核对</option><option value="overlap">时序复核 · 更严格的位置要求</option>
+<option value="strict">双模型高分一致</option><option value="contrast">双模型一致且局部变化明显</option>
+</select></label></header>
+<section class="panel" id="stats"></section>
+<section id="workspace">
+<aside class="panel"><h2>拍摄日期与机位</h2><div class="row" id="tabs"></div>
+<small id="total"></small><nav id="list"></nav>
+<div id="mobileNav"><button id="prev" aria-label="上一组">‹</button><select id="mobile" aria-label="日期和机位"></select>
+<button id="next" aria-label="下一组">›</button></div></aside>
+<article class="panel" id="active">
+<div class="split"><h2 id="title"></h2><div class="row" id="times"></div></div>
+<div id="pictures">
+<figure><canvas id="scene" role="img" aria-label="当前机位原图及位置标记"></canvas><figcaption>原始画面</figcaption><button id="enlarge">放大查看</button></figure>
+<div id="detail"><figure><canvas id="then"></canvas><figcaption id="ago"></figcaption></figure>
+<figure><canvas id="now"></canvas><figcaption>当前局部</figcaption></figure></div>
+</div>
+<div class="split"><div class="row">
+<label><input type="checkbox" checked id="manual"><i></i>人工标注</label>
+<label><input type="checkbox" checked id="proposed"><i class="model"></i>模型提示</label>
+<select id="target" aria-label="对比位置"></select></div>
+<div id="verdict" aria-live="polite"></div></div>
+</article>
+<section class="panel" id="empty" hidden>没有符合条件的画面</section>
+</section>
+<footer><span>同一日期、同一视角计一组。两框交集占并集的比例达到 50% 计为定位吻合。</span>
+<span>两日提示按帧计，未核定误报。影像 © <a href="https://www.hpwren.ucsd.edu/" target="_blank" rel="noreferrer">HPWREN · UC San Diego</a></span></footer>
+</main>
+<dialog id="large"><div class="split"><strong id="bigTitle"></strong><button id="close">关闭</button></div>
+<figure><canvas id="big"></canvas></figure></dialog>
+<script>
+'use strict';
+const data=/*DATA*/, $=id=>document.getElementById(id);
+const method=()=>$('method').value, active=()=>data.groups[current], frame=()=>active().frames[position];
+const mark=f=>f.marks[method()], hit=f=>Math.max(...mark(f).overlaps)>=.5;
+const state=g=>g.frames.some(hit)?1:g.frames.some(f=>mark(f).box)?2:3;
+const status=['全部','定位吻合','位置有偏差','未提示'],labels=['全部','吻合','偏差','未提示'];
+const title=g=>g.day+'　'+g.camera;
+let current=-1,position=0,filter=0,generation=0,loaded=null;
+const create=(t,s)=>{const n=document.createElement(t);n.textContent=s;return n};
+function toggle(text,yes,act){
+ const el=create('button',text);el.setAttribute('aria-pressed',String(yes));el.onclick=act;return el;
+}
+function choose(id){
+ current=id;position=0;
+ const g=active();const index=g.frames.findIndex(hit);
+ if(index>=0)position=index;
+ else if(g.frames.some(f=>mark(f).box))position=g.frames.findIndex(f=>mark(f).box);
+ $('mobile').value=String(id);
+ for(const el of $('list').children)el.setAttribute('aria-pressed',String(Number(el.value)===id));
+ render();
+}
+function refresh(){
+ const names=['首分钟定位（组）','全时段定位（组）','档案起点前提示（帧）','两天新增提示（帧）'];
+ $('stats').replaceChildren(...data.metrics[method()].map((x,i)=>{
+  const el=create('div','');el.append(create('small',names[i]),create('b',x));return el;
+ }));
+ $('tabs').replaceChildren(...labels.map((x,i)=>toggle(x,filter===i,()=>{filter=i;refresh()})));
+ const ids=data.groups.map((_,i)=>i).filter(i=>!filter||state(data.groups[i])===filter)
+     .sort((a,b)=>state(data.groups[a])-state(data.groups[b]));
+ $('list').replaceChildren();$('mobile').replaceChildren();
+ for(const i of ids){
+  const g=data.groups[i],s=status[state(g)],row=toggle('',false,()=>choose(i)),line=create('span',g.day);
+  row.value=i;const tag=create('em',s);tag.dataset.status=s;
+  line.append(tag);row.append(line,create('small',g.camera));$('list').append(row);
+  $('mobile').append(new Option(title(g)+'　'+s,i));
+ }
+ $('total').textContent=new Set(ids.map(i=>data.groups[i].day)).size+' 天 · '+ids.length+' 组 · '+ids.reduce((s,i)=>s+data.groups[i].frames.length,0)+' 张';
+ $('mobileNav').style.visibility=ids.length?'visible':'hidden';
+ $('active').hidden=!ids.length;$('empty').hidden=!!ids.length;
+ if(ids.length){
+  if(ids.includes(current)){
+   $('mobile').value=String(current);
+   for(const el of $('list').children)el.setAttribute('aria-pressed',String(Number(el.value)===current));
+   render();
+  }else choose(ids[0]);
+  $('list').querySelector('[aria-pressed=true]').scrollIntoView({block:'nearest'});
+ }
+}
+function imageOf(record){
+ return new Promise((resolve,reject)=>{
+  const pic=new Image();pic.onload=()=>pic.naturalWidth===record.size[0]&&pic.naturalHeight===record.size[1]?resolve(pic):reject();
+  pic.onerror=reject;pic.src=record.src;
+ });
+}
+async function render(){
+ const seq=++generation, f=frame(),m=mark(f);
+ loaded=null;$('enlarge').disabled=true;$('title').textContent=title(active());
+ $('prev').disabled=$('mobile').selectedIndex<=0;$('next').disabled=$('mobile').selectedIndex>=$('mobile').length-1;
+ $('times').replaceChildren(...active().frames.map((x,i)=>{
+  const btn=toggle('+'+x.seconds+' 秒',i===position,()=>{position=i;render()});
+  btn.dataset.hit=hit(x);return btn;
+ }));
+ $('ago').textContent=Math.floor(f.ago/60)+' 分'+(f.ago%60?' '+f.ago%60+' 秒':'钟')+'前';
+ $('target').replaceChildren(...f.truth.map((_,i)=>new Option('标注 '+(i+1),i)));
+ if(m.box)$('target').append(new Option('提示位置',-1));
+ $('target').hidden=$('target').options.length<2;
+ $('verdict').textContent='正在载入画面';paint();
+ try{
+  const [now,past]=await Promise.all([imageOf(f.now),imageOf(f.past)]);
+  if(seq!==generation)return;
+  loaded={now,past};$('enlarge').disabled=false;
+  const tag=hit(f)?status[1]:m.box?status[2]:status[3];
+  $('verdict').dataset.status=tag;
+  $('verdict').textContent=tag+(m.box?' · 重合度 '+(100*Math.max(...m.overlaps)).toFixed(1)+'%':'');
+  paint();
+ }catch(e){
+  if(seq!==generation)return;
+  const b=create('button','重新加载');b.onclick=render;$('verdict').replaceChildren('原图读取失败 ',b);
+ }
+}
+function draw(id,source,local,boxes){
+ const el=$(id), w=el.clientWidth,h=el.clientHeight,ratio=Math.min(devicePixelRatio,2);
+ if(!w||!h)return;
+ el.width=Math.round(w*ratio);el.height=Math.round(h*ratio);
+ if(!loaded)return;
+ const ctx=el.getContext('2d');ctx.scale(ratio,ratio);
+ const {naturalWidth:iw,naturalHeight:ih}=source, f=frame(), m=mark(f);
+ const target=Number($('target').value)<0?m.box:f.truth[Number($('target').value)];
+ let zoom=Math.min(w/iw,h/ih),x=(w-iw*zoom)/2,y=(h-ih*zoom)/2;
+ if(local){
+  const [l,t,r,b]=target;
+  zoom=Math.max(zoom,Math.min(w/Math.max(96,(r-l)*iw*2.5),h/Math.max(78,(b-t)*ih*2.5)));
+  x=Math.min(0,Math.max(w-iw*zoom,w/2-(l+r)*.5*iw*zoom));
+  y=Math.min(0,Math.max(h-ih*zoom,h/2-(t+b)*.5*ih*zoom));
+ }
+ ctx.drawImage(source,x,y,iw*zoom,ih*zoom);
+ function box([l,t,r,b],manual){
+  ctx.setLineDash(manual?[]:[6,3]);ctx.lineWidth=2;
+  ctx.strokeStyle=manual?'#34ffe6':'#ffb146';ctx.shadowColor='#000';ctx.shadowBlur=2;
+  ctx.strokeRect(x+l*iw*zoom,y+t*ih*zoom,(r-l)*iw*zoom,(b-t)*ih*zoom);
+ }
+ if(boxes&&$('manual').checked)f.truth.forEach(b=>box(b,true));
+ if(boxes&&$('proposed').checked&&m.box)box(m.box,false);
+}
+function paint(){
+ draw('scene',loaded?.now,false,true);draw('then',loaded?.past,true,false);draw('now',loaded?.now,true,true);
+ if($('large').open)draw('big',loaded?.now,false,true);
+}
+$('mobile').onchange=()=>choose(+$('mobile').value);
+for(const [id,step] of [['prev',-1],['next',1]])$(id).onclick=()=>{
+ const opt=$('mobile').options[$('mobile').selectedIndex+step];if(opt)choose(Number(opt.value));
+};
+$('method').onchange=()=>{filter=0;refresh()};
+for(const name of ['manual','proposed','target'])$(name).onchange=paint;
+$('enlarge').onclick=()=>{$('bigTitle').textContent=$('title').textContent+'　+'+frame().seconds+' 秒';$('large').showModal();paint()};
+$('close').onclick=()=>$('large').close();
+new ResizeObserver(paint).observe($('pictures'));window.onresize=paint;refresh();
+</script></body></html>
