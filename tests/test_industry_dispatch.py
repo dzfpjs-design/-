@@ -27,6 +27,8 @@ def scheduling(client, monkeypatch, account):
     with TestClient(app) as operator:
         actor, name, foreign = _operator(operator, account[2])
         body = _body(client)
+        # The member list is not ordered by duty. Assign the storekeeper explicitly.
+        body['bindings'] = dict.fromkeys(body['bindings'], _ok(client.get('/api/me'))['user_id'])
         original = industry_preview._snapshot
 
         def synthetic(db, p, request):

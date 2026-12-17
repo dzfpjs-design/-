@@ -27,7 +27,7 @@ class ModelPending(Exception):
     pass
 
 
-def _facts(text, fields, all_fields):
+def _facts(text, fields, all_fields, carried):
     """Only a unique, explicitly labeled fact can fill a field. Never parse instructions or choices."""
     lines = defaultdict(list)
     names = defaultdict(set)
@@ -35,8 +35,14 @@ def _facts(text, fields, all_fields):
         names[f['label']].add(f['key'])
     for line in text.splitlines():
         pair = re.split(r'[：:]', line.strip(), 1)
-        if len(pair)==2 and pair[1].strip() and len(pair[1].strip())<=600:
-            lines[pair[0].strip()].append(pair[1].strip())
+        if len(pair) == 2 and pair[1].strip():
+            label, value = (part.strip() for part in pair)
+            if len(value) <= 600 or label in carried:
+                lines[label].append(value)
+    for label, approved in carried.items():
+        if len(names[label]) != 1 or (lines[label] and lines[label] != [approved]):
+            raise InputNeeded([label], f'请核对“{label}”，任务说明与来源档案不一致或有多条记录。')
+        lines[label] = [approved]
     return {f['key']:lines[f['label']][0] for f in fields
             if len(names[f['label']])==1 and len(lines[f['label']])==1}
 
@@ -79,23 +85,31 @@ def _observed(observations, supplement):
     return out, conflicts
 
 
-def _form_report(db, app, row, business, step, work):
+def _form_report(db, app, row, business, step, work, parent):
     form = business.get('sheet')
     if not form or form['code']=='smoke':
         return {}, ''
     fields = form['fields'][business['steps'].index(step)]
     existing = work.supplied.get('answers')
+    sheet = db.scalar(_query(row))
+    carried = {}
+    if parent and parent['answers'] and existing is None:
+        if not sheet or sheet.parent_id != parent['id']:
+            raise InputNeeded(['来源核验意见'], '请核对关联任务与来源档案。')
+        # inherited() restricts each parent/child pair to its signed transferable facts.
+        carried = {f['label']:parent['answers'][f['key']] for f in fields if parent['answers'].get(f['key'])}
     answers = existing if existing is not None else _facts(
-        row.description, fields, [f for group in form['fields'] for f in group])
+        row.description, fields, [f for group in form['fields'] for f in group], carried)
     missing = [f['label'] for f in fields if f.get('required') and not answers.get(f['key'])]
     if (form['code'] == 'pest' and submitted(row).get('approval') == '同意防治'
             and existing is None):
         missing.extend(f['label'] for f in fields if f['key'] in ('work', 'recheck')
                        and not answers.get(f['key']))
     if missing:
+        if parent and parent.get('source_plan') and not (answers.get('plan_ref') and answers.get('scope')):
+            raise InputNeeded(missing, '请对照造林批复，核对批准计划编号和作业范围。')
         raise InputNeeded(missing)
     try:
-        sheet = db.scalar(_query(row))
         if not sheet:
             raise HTTPException(409, '业务表单不可用。')
         clean, suggestion = recommendation(db, app, row, answers, sheet=sheet)
@@ -103,6 +117,8 @@ def _form_report(db, app, row, business, step, work):
         if exc.status_code == 422 or (exc.status_code == 409 and '设备' in exc.detail):
             raise InputNeeded([f['label'] for f in fields], str(exc.detail)) from None
         raise
+    if carried:
+        suggestion = '沿用灾损复核记录。' + suggestion
     return {'answers':clean, 'suggestion':suggestion}, suggestion
 
 
@@ -116,9 +132,14 @@ def execute(db, p, app, row, work):
         raise HTTPException(409, '任务已变化。')
     started = now()
     supplied = {k:v for k,v in work.supplied.items() if k not in ('previous', 'origin_token')}
-    from .industry_objects import verify_origin
+    from .industry_objects import inherited, verify_origin
+    business = _business(app, row.business_key)
+    code = (business.get('sheet') or {}).get('code')
+    first = not row.history and step == steps[0] and code in ('tending', 'planting')
     try:
-        verify_origin(db, p, app, row, work.supplied.get('origin_token'), worker=True)
+        # A revised opinion may change the meaning of the original assignment.
+        # Require a fresh operator acknowledgement before reusing that first step.
+        verify_origin(db, p, app, row, work.supplied.get('origin_token'), worker=not first)
     except HTTPException as exc:
         raise InputNeeded(['来源核验意见'], str(exc.detail)) from None
     choice = supplied.get('condition_met')
@@ -128,8 +149,8 @@ def execute(db, p, app, row, work):
     destination = edges[step['id'],choice]
     if destination and any(item['step_id']==destination for item in row.history):
         raise HTTPException(409,'流程存在重复步骤。')
-    business = _business(app, row.business_key)
-    report, suggestion = _form_report(db, app, row, business, step, work)
+    origin = inherited(db, p, app, row)
+    report, suggestion = _form_report(db, app, row, business, step, work, origin if first else None)
     smoke = is_smoke(app, row.business_key)
     views = incident_readings(db, p, app, row) if smoke else read_observations(db, p, app, row)
     coord = _record(db,row)
@@ -162,8 +183,6 @@ def execute(db, p, app, row, work):
         raise InputNeeded([step['output']], '请补充办理依据')
     if not records and row.description:
         records = [dict(note=row.description)]
-    from .industry_objects import inherited
-    origin = inherited(db, p, app, row)
     prior = []
     if origin:
         prior = [{k: origin[k] for k in ('id', 'date', 'note')}]

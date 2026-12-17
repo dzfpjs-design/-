@@ -41,13 +41,23 @@ function Summary({data,save,busy}){
   </>;
 }
 
+function usage(data,row){
+  const flows=data.businesses||[];
+  const options=flows.filter(b=>row.metric==='anomaly'?b.anomaly:b.smoke);
+  const fixed=options.length===1&&(flows.length===1||row.metric!=='anomaly');
+  const selected=options.filter(b=>fixed||row.business_keys?.includes(b.key));
+  return {options,selected,fixed};
+}
+
 function GrantEditor({row,data,busy,save,cancel}){
-  const [draft,setDraft]=useState(row);
+  const [draft,setDraft]=useState(()=>row.version||!data.businesses||data.businesses.some(b=>b.smoke)?
+    row:{...row,metric:'anomaly'});
   const patch=next=>setDraft({...draft,...next});
   const numeric=numbered(draft.metric),probability=draft.metric==='smoke_probability';
   const seconds=Number(draft.max_age_seconds),threshold=Number(draft.threshold);
   const duplicate=!row.version&&data.grants.some(other=>dimensions.every(([,key])=>other[key]===draft[key]));
-  const valid=!duplicate&&dimensions.every(([rows,key])=>data[rows].some(r=>r.id===draft[key]))&&
+  const {options,selected,fixed}=usage(data,draft);
+  const valid=(!data.businesses||selected.length>0)&&!duplicate&&dimensions.every(([rows,key])=>data[rows].some(r=>r.id===draft[key]))&&
     Number.isInteger(seconds)&&seconds>=60&&seconds<=86400&&
     (!numeric||draft.threshold!==''&&draft.threshold!=null&&Number.isFinite(threshold)&&threshold>0&&(!probability||threshold<=1));
   return <fieldset disabled={busy}>
@@ -60,8 +70,9 @@ function GrantEditor({row,data,busy,save,cancel}){
       <label>来源类型<select aria-label="来源类型" value={draft.source} onChange={e=>patch({source:e.target.value})}>
         {Object.entries(kinds).map(([value,label])=><option key={value} value={value}>{label}</option>)}
       </select></label>
-      <label>监测指标<select aria-label="监测指标" value={draft.metric} onChange={e=>patch({metric:e.target.value,threshold:''})}>
-        {Object.entries(metrics).map(([value,label])=><option key={value} value={value}>{label}</option>)}
+      <label>监测指标<select aria-label="监测指标" value={draft.metric} onChange={e=>patch({metric:e.target.value,threshold:'',...(data.businesses?{business_keys:[]}:{})})}>
+        {Object.entries(metrics).map(([value,label])=><option key={value} value={value}
+          disabled={!!data.businesses&&!usage(data,{metric:value}).options.length}>{label}</option>)}
       </select></label>
       {numeric&&<label>告警阈值{probability?'（大于 0，至多 1）':''}
         <input type="number" aria-label="告警阈值" min={0} max={probability?1:undefined} step="any"
@@ -71,12 +82,21 @@ function GrantEditor({row,data,busy,save,cancel}){
         value={draft.max_age_seconds} onChange={e=>patch({max_age_seconds:e.target.value})}/></label>
     </div>
     {(!Number.isInteger(seconds)||seconds<60||seconds>86400)&&<small>有效期需为 60 至 86400 秒的整数</small>}
+    {data.businesses&&(fixed?<p className="ia-route">用于{selected[0].name}</p>:
+      <fieldset className="ia-targets"><legend>用于哪些业务</legend>
+        {!options.length&&<small>当前指标没有适用业务，请更换指标。</small>}
+        {options.map(b=><label key={b.key} className="ia-check">
+          <input type="checkbox" checked={selected.includes(b)} onChange={e=>patch({business_keys:
+            options.filter(v=>v===b?e.target.checked:selected.includes(v)).map(v=>v.key)})}/>
+          {b.name}</label>)}
+      </fieldset>)}
     {draft.metric==='anomaly'&&<small>一般异常不触发火情告警</small>}
     {duplicate&&<small>此来源已绑定，请返回列表修改</small>}
     <div className="ia-actions">
       <button onClick={cancel}>取消</button>
       <button className="ia-primary" disabled={!valid} onClick={()=>save({...draft,
-        threshold:numeric?threshold:null,max_age_seconds:seconds,bound:true})}>{row.bound?'保存来源':'保存并启用'}</button>
+        threshold:numeric?threshold:null,max_age_seconds:seconds,bound:true,
+        ...(data.businesses?{business_keys:selected.map(b=>b.key)}:{})})}>{row.bound?'保存来源':'保存并启用'}</button>
     </div>
   </fieldset>;
 }
@@ -92,15 +112,18 @@ function Monitoring({data,busy,save,resources}){
     {!data.grants.length&&!missing.length&&<p className="ia-empty">暂未设置监测来源</p>}
     {data.grants.map((item,i)=>{
       const {subject,available,...row}=item;
+      const {options,selected}=usage(data,row);
+      const unassigned=!!data.businesses&&!selected.length;
       const unavailable=dimensions.some(([rows,key])=>!data[rows].some(r=>r.id===row[key]));
       return <div className="ia-bar ia-grant" key={i}>
         <div><strong>{subject||sourceName(data.entities,row.entity_id)} · {sourceName(data.sources,row.source_id)}</strong>
           <small>{sourceName(data.extractors,row.extractor_id)} · {metrics[row.metric]}{numbered(row.metric)&&' ≥ '+row.threshold}</small>
-          <small>{!row.bound?'已停用':available===false?'来源不可用':'已启用'} · 数据有效期 {row.max_age_seconds} 秒</small>
+          {data.businesses&&<small>{!options.length?'请修改监测指标':unassigned?'请修改并选择适用业务':'用于'+selected.map(b=>b.name).join('、')}</small>}
+          <small>{!row.bound?'已停用':unassigned?'待配置':available===false?'来源不可用':'已启用'} · 数据有效期 {row.max_age_seconds} 秒</small>
         </div>
         <div className="ia-actions">
           <button disabled={busy||unavailable} onClick={()=>edit(row)}>修改</button>
-          <button disabled={busy||(!row.bound&&unavailable)} onClick={()=>save({...row,bound:!row.bound})}>{row.bound?'停用':'启用'}</button>
+          <button disabled={busy||(!row.bound&&(unavailable||unassigned))} onClick={()=>save({...row,bound:!row.bound})}>{row.bound?'停用':'启用'}</button>
         </div>
       </div>;
     })}
@@ -136,12 +159,14 @@ function Panel({base,requestJSON,onSaved,onClose,open,onApps,onResources}){
     setBusy(true);warn('');say('');
     let written=false;
     try{
-      await requestJSON(url,{method:sources?'PUT':'POST',body:JSON.stringify(body)});
+      const payload=sources&&data.release_id?{...body,release_id:data.release_id}:body;
+      await requestJSON(url,{method:sources?'PUT':'POST',body:JSON.stringify(payload)});
       written=true;
       const latest=await load();
       const expectedModel='reasoning_model_id' in body?body.reasoning_model_id:data.reasoning_model_id;
-      if(sources?!latest.grants.some(item=>Object.entries(body).every(([key,value])=>
-        key==='version'?item.version>value:item[key]===value)):
+      if(sources?latest.release_id!==data.release_id||!latest.grants.some(item=>Object.entries(body).every(([key,value])=>
+        key==='version'?item.version===value+1:key==='business_keys'?
+          JSON.stringify(item[key])===JSON.stringify(value):item[key]===value)):
         latest.enabled!==body.enabled||(latest.reasoning_model_id??null)!==(expectedModel??null)){
         throw Error();
       }

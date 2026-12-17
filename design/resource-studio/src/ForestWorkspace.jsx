@@ -91,9 +91,14 @@ export function Entry({biz,task,step,base,requestJSON,draft,patch,locked}){
     }catch(e){if(n===seq.current)warn(e.message||'暂时无法核对，请重试。');}
     finally{if(n===seq.current)setWaiting(false);}
   }
+  const plan=fields.some(f=>f.key==='plan_ref')&&task.object_record?.source_plan;
   const inherited=task.object_record?.suggested||{};
   const fill=Object.fromEntries(fields.filter(f=>!answers[f.key]&&inherited[f.key]).map(f=>[f.key,inherited[f.key]]));
   return <div className="fw-entry">
+    {plan&&<aside className="fx-reminder"><b>上游经营计划 · {plan.title}</b>
+      {plan.revised?<p>原意见已更正，请查看最新核验记录。</p>:<p>{plan.assignment}</p>}
+      <small>请按造林批复填写批准计划编号和作业范围。</small>
+    </aside>}
     {!!Object.keys(fill).length&&<button className="io-apply" disabled={locked||waiting} type="button"
       onClick={()=>{seq.current++;setText('');patch({answers:{...answers,...fill}});}}>带入已核验资料</button>}
     <div className="fw-fields">{fields.map(f=><FormField key={f.key} field={f} value={answers[f.key]} update={v=>change(f.key,v)}/>)}</div>

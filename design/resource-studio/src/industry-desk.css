@@ -187,3 +187,7 @@
 @media(min-width:811px) and (max-height:760px){
  .ia-detail .ia-work .ia-confirm-return .ia-actions{background:#fff5e9}
 }
+.ia-control fieldset.ia-targets{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:4px 10px;padding:7px 12px;margin:12px 0;border:1px solid #cfdfed;border-radius:8px;max-height:260px;overflow:auto}
+.ia-control .ia-targets .ia-check{margin:0;padding:5px 0;line-height:1.4;font-size:14px;cursor:pointer}
+.ia-targets .ia-check input{flex:none}
+.ia-targets legend{padding:0 6px;font-weight:600}

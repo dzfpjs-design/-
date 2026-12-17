@@ -481,6 +481,36 @@ test('the operator sees the stored model and state only after saving and rereadi
   assert.equal(h.find('dialog input[type=checkbox]').checked,false);
   assert.equal(h.find('[aria-label="业务研判"]').value,'selected-model');
 });
+test('monitoring restricts smoke to fire and saves explicit anomaly audiences for this release',async t=>{
+  const data={sources:[{id:'src',name:'监测站'}],extractors:[{id:'det',name:'识别服务'}],
+    entities:[{id:'obj',name:'山口'}],grants:[],release_id:'release2',businesses:[
+      {key:'fire',name:'火情核查',smoke:true},{key:'patrol',name:'巡护',anomaly:true},
+      {key:'wildlife',name:'生物多样性',anomaly:true}]};
+  const h=await management(t,(url,method,body)=>{
+    if(url===base+'/automation')return summary;
+    if(url!==base+'/observation-grants')return;
+    if(method==='PUT'){
+      const {release_id,...command}=JSON.parse(body);
+      assert.equal(release_id,data.release_id);
+      assert.deepEqual(command.business_keys,['patrol','wildlife']);
+      data.grants=[{...command,available:true,subject:'山口',version:command.version+1}];
+      return data.grants[0];
+    }
+    return data;
+  });
+  await h.click('监测来源');
+  await h.click('添加监测来源');
+  for(const [label,value] of [['监测设备','src'],['识别能力','det'],['监测对象','obj']])
+    await h.change('[aria-label="'+label+'"]',value);
+  assert.match(h.find('.ia-route').textContent,/用于火情核查/);
+  await h.change('[aria-label="监测指标"]','anomaly');
+  assert.ok(h.button('保存来源').disabled);
+  assert.doesNotMatch(h.find('.ia-targets').textContent,/火情核查/);
+  await h.click(h.find('.ia-targets label:last-child input'));
+  await h.click(h.find('.ia-targets input'));
+  await h.click('保存来源');
+  assert.match(h.find('.ia-grant').textContent,/用于巡护、生物多样性/);
+});
 test('monitoring refuses invalid probability thresholds, confirms configuration, and can disable and restore it',async t=>{
   const data={sources:[{id:'src',name:'林区摄像头'}],extractors:[{id:'det',name:'烟雾检测'}],
     entities:[{id:'obj',name:'山口'}],grants:[]};

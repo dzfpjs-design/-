@@ -187,8 +187,6 @@ def _carry(code, target, row, latest):
         # Handover instructions are evidence, not a silvicultural goal.
         facts = [row.title, a.get('survey_ref'), damage, a.get('repair_owner'), latest['note']]
         return {'history': ' · '.join(v for v in facts if v)[:600]}
-    if (code, target) == ('tending', 'planting'):
-        return {'plan_ref': row.title, 'scope': a.get('assignment', '')[:600]}
     if (code, target) == ('pest', 'pest'):
         return {'stand': a.get('stand', '')}
     return {}
@@ -221,8 +219,14 @@ def inherited(db, p, app, row):
         return None
     code = code_of(original, source.business_key)
     target = code_of(app, row.business_key)
+    # A parent title and work assignment are context. Neither establishes
+    # the approval identifier or its surveyed boundary.
+    plan = None
+    if (code, target) == ('tending', 'planting'):
+        plan = dict(title=source.title, assignment=_answers(source).get('assignment', '')[:600],
+                    revised=len(rec.revisions)>1)
     return dict(id=source.id, note=last['note'], date=last['at'][:10], token=_digest(rec),
-                answers=_carry(code, target, source, last))
+                answers=_carry(code, target, source, last), source_plan=plan)
 
 
 
@@ -257,7 +261,8 @@ def attach(db, p, app, row, result):
     result['object_record'] = dict(
         editable=_editable(row, p), current=current, valid=_valid(current), facts=_facts(row, business),
         revisions=record.revisions if record else [], related=cards, follow=follow,
-        suggested=(basis or {}).get('answers', {}), origin_token=(basis or {}).get('token'))
+        suggested=(basis or {}).get('answers', {}), origin_token=(basis or {}).get('token'),
+        **({'source_plan': basis['source_plan']} if basis and basis.get('source_plan') else {}))
 
 
 class Lookup(Contract):

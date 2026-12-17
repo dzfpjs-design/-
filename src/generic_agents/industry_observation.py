@@ -52,6 +52,8 @@ class Binding(Contract):
     source_id: UUID
     extractor_id: UUID
     source: Literal['camera', 'sensor', 'satellite', 'field', 'other']
+    business_keys: list[str] | None = Field(default=None, max_length=256)
+    release_id: UUID | None = None
     metric: Literal['smoke_detected', 'smoke_concentration', 'smoke_probability', 'anomaly']
     threshold: float | None = Field(default=None, strict=True, gt=0, allow_inf_nan=False)
     max_age_seconds: int = Field(strict=True, ge=60, le=86400)
@@ -132,9 +134,32 @@ def _valid(db, p, grant):
         return False
 
 
+def _targets(app, metric):
+    # A smoke measurement has a specific meaning in the forestry workflow.
+    # Custom applications without a dedicated fire process can designate their own.
+    businesses = app['businesses']
+    fire = [b['key'] for b in businesses if (b.get('sheet') or {}).get('code') == 'smoke']
+    if metric == 'anomaly':
+        return [b['key'] for b in businesses if b['key'] not in fire]
+    return fire or [b['key'] for b in businesses if not b.get('sheet')]
+
+
+def _recipients(app, data):
+    targets = _targets(app, data['metric'])
+    selected = data.get('business_keys')
+    if selected is not None:
+        return [key for key in targets if key in selected] if isinstance(selected, list) else []
+    # Keep unambiguous historical bindings functional. Never infer permission
+    # for several workflows merely because they use the same parcel.
+    if len(app['businesses']) == 1 or (data['metric'] != 'anomaly' and len(targets) == 1):
+        return targets
+    return []
+
+
 def _view(grant, available):
     return dict(entity_id=grant.entity_id, source_id=grant.source_id, extractor_id=grant.extractor_id,
                 bound=grant.bound, version=grant.version, available=available,
+                **({'business_keys': grant.data['business_keys']} if 'business_keys' in grant.data else {}),
                 **{k: grant.data[k] for k in ('source', 'metric', 'threshold', 'max_age_seconds', 'subject')})
 
 
@@ -150,7 +175,12 @@ def choices(app_id: UUID, p: P, db: DB, response: Response):
     response.headers['Cache-Control'] = 'no-store'
     app = load_app(db, p, str(app_id))
     _active(app)
-    result = {'sources': [], 'extractors': [], 'entities': [], 'grants': []}
+    fire = _targets(app, 'smoke_detected')
+    other = _targets(app, 'anomaly')
+    result = {'sources': [], 'extractors': [], 'entities': [], 'grants': [],
+              'release_id': app['release_id'],
+              'businesses': [dict(key=b['key'], name=b['name'], smoke=b['key'] in fire, anomaly=b['key'] in other)
+                             for b in app['businesses']]}
     for cap in db.scalars(select(Capability).where(
             Capability.workspace_id == p.workspace_id, Capability.status == 'published',
             Capability.kind.in_(('source', 'specialist_model', 'tool'))).order_by(Capability.created_at)):
@@ -167,7 +197,7 @@ def choices(app_id: UUID, p: P, db: DB, response: Response):
         except CHECK_ERRORS:
             continue
     for grant in db.scalars(_grants(p, app).order_by(IndustryObservationGrant.created_at)):
-        result['grants'].append(_view(grant, _valid(db, p, grant)))
+        result['grants'].append(_view(grant, _valid(db, p, grant) and bool(_recipients(app, grant.data))))
     return result
 
 
@@ -183,7 +213,18 @@ def authorize(app_id: UUID, body: Binding, p: P, db: DB):
     grant = db.scalar(_grants(p, app).filter_by(**key).with_for_update())
     if (grant.version if grant else 0) != body.version or (not body.bound and not (grant and grant.bound)):
         raise HTTPException(409, _CHANGED)
+    if body.release_id and str(body.release_id) != app['release_id']:
+        raise HTTPException(409, _CHANGED)
     if body.bound:
+        targets = _targets(app, body.metric)
+        selected = body.business_keys
+        if selected is not None:
+            if not body.release_id:
+                raise HTTPException(409, _CHANGED)
+            if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(targets):
+                raise HTTPException(422, '请选择与监测指标相符的业务。')
+        elif (body.release_id or len(app['businesses']) > 1) and not _recipients(app, {'metric': body.metric}):
+            raise HTTPException(422, '请先指定使用这项观测的业务。')
         subject, pin = _pins(db, p, **key, source_kind=body.source)
         for other in db.scalars(_grants(p, app).filter_by(bound=True)):
             if other.entity_id != key['entity_id'] and other.data['subject'] == subject:
@@ -192,14 +233,24 @@ def authorize(app_id: UUID, body: Binding, p: P, db: DB):
             grant = IndustryObservationGrant(workspace_id=p.workspace_id, app_id=app['id'],
                                              release_id=app['release_id'], **key)
             db.add(grant)
-        grant.data = dict(subject=subject, pin=pin, source=body.source, metric=body.metric,
-                          threshold=body.threshold, max_age_seconds=body.max_age_seconds)
+        previous = grant.data or {}
+        policy = dict(subject=subject, pin=pin, source=body.source, metric=body.metric,
+                      threshold=body.threshold, max_age_seconds=body.max_age_seconds)
+        if selected is not None:
+            policy['business_keys'] = selected
         grant.enabled_at = now()
+        # Re-enabling the same rule may restore a case's original alert. Changing
+        # the meaning of a reading must never reinterpret that receipt.
+        if previous and any(previous.get(k) != policy[k] for k in ('subject', 'pin', 'source', 'metric', 'threshold')):
+            policy['rule_since'] = grant.enabled_at.isoformat()
+        elif 'rule_since' in previous:
+            policy['rule_since'] = previous['rule_since']
+        grant.data = policy
     grant.actor_id = p.user_id
     grant.version = body.version + 1
     grant.bound = body.bound
     db.flush()
-    result = _view(grant, body.bound)
+    result = _view(grant, body.bound and bool(_recipients(app, grant.data)))
     audit(db, p, 'industry.observation.grant', grant.id,
           {'app_id': app['id'], 'release_id': app['release_id'], 'binding': result})
     db.commit()
@@ -319,6 +370,15 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     for grant in db.scalars(grants.execution_options(populate_existing=True)):
         if smoke and grant.data['metric'] == 'anomaly':
             continue
+        if not checking:
+            permitted = _recipients(current, grant.data)
+            if not permitted or (not alarms_only and business_key not in permitted):
+                continue
+            if app['release_id'] != current['release_id']:
+                # A key may be reused in a new version. Retain only the
+                # dedicated smoke lineage used to settle an active incident.
+                if not smoke or business_key not in _targets(app, grant.data['metric']):
+                    continue
         if not _valid(db, p, grant):
             continue
         start = until - timedelta(seconds=grant.data['max_age_seconds'])
@@ -338,10 +398,12 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 IndustryAlarm.release_id == incident.release_id,
                 IndustryAlarm.task_id == incident.id,
                 IndustryAlarm.signal_id == Observation.id).exists()
+            if grant.data.get('rule_since'):
+                records = records.where(Observation.created_at >= datetime.fromisoformat(grant.data['rule_since']))
             records = records.where((Observation.created_at >= grant.enabled_at) | own_alert)
-        if checking:
-            # Liveness starts with receipt under the current authorization.
-            # A previously consumed alarm can still prove the source is active.
+        if checking or incident is None:
+            # Changing workflows or the metric cannot reclassify previous
+            # receipts. Only a fire case can retain its own original alarm.
             records = records.where(Observation.created_at >= grant.enabled_at)
         if recorded is not None:
             # Archived decisions use the exact records signed at decision time.

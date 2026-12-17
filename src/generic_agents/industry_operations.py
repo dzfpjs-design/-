@@ -7,7 +7,7 @@ from sqlalchemy import and_, case, func, select
 
 from .industry_automation import IndustryWork, settings_for
 from .industry_incidents import ACK_WINDOW, _started, _waiting, is_smoke
-from .industry_observation import _active, _grants, _read, _valid
+from .industry_observation import _active, _grants, _read, _recipients, _valid
 from .industry_preview import load_app, _validate_source
 from .industry_reasoning import reasoning_models
 from .industry_task_models import IndustryIncident, IndustryTask
@@ -45,9 +45,11 @@ def _monitoring(db, p, app, enabled):
     for grant in grants:
         available = _valid(db, p, grant)
         reading = readings.get(grant.id) if available else None
-        state = ('invalid' if not available else 'paused' if not enabled else
+        keys = _recipients(app, grant.data) if available else []
+        targets = [b['name'] for b in app['businesses'] if b['key'] in keys]
+        state = ('invalid' if not available else 'unassigned' if not targets else 'paused' if not enabled else
                  'missing' if not reading else 'current' if reading['metric_ok'] else 'invalid_metric')
-        result.append(dict(state=state, source=grant.data['source'],
+        result.append(dict(state=state, source=grant.data['source'], businesses=targets,
                            subject=grant.data['subject'] if available else None,
                            observed_at=reading['observed_at'] if reading else None,
                            smoke=grant.data['metric'] != 'anomaly'))

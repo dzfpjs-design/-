@@ -108,8 +108,10 @@ def _complete(client, staff, release, code, subject, *, parent_id=None, object_r
                 assert '倒伏15株' in inherited['history'] and '冲毁0.35公顷' in inherited['history']
                 assert 'goal' not in inherited and RESPONSE['storm']['repair_owner'] in inherited['history']
             if code == 'planting':
-                assert inherited['plan_ref'] == row['parent']['title']
-                assert inherited['scope'] == EXAMPLES['tending'][-1]['assignment']
+                assert not {'plan_ref', 'scope'}.intersection(inherited)
+                plan = row['object_record']['source_plan']
+                assert plan['title'] == row['parent']['title']
+                assert plan['assignment'] == EXAMPLES['tending'][-1]['assignment']
             expected[i] = {**expected[i], **inherited}
         data = expected[i]
         if automatic:
