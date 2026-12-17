@@ -92,6 +92,7 @@ def test_gate_image_duplicate_and_stop(client,station):
     assert client.get(photo).content==sample()[0][1]
     task=_ok(client.get(url+'/tasks'))['items'][0]
     detail=_ok(client.get(url+'/tasks/'+task['id']))
+    assert [x['frame'] for x in detail['incident_evidence']['items'] if x.get('origin')]==[signal]
     assert any(x.get('assessment')=='云雾干扰待核实' for x in detail['incident_evidence']['items'])
     _ok(change('check'))
     assert worker.watch_once(wid) and current()['latest']['duplicate']

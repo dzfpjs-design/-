@@ -180,6 +180,9 @@ def attach_evidence(db, p, app, row, result):
         IndustryAlarm.task_id == row.id)))
     from .industry_camera_reports import references
     frames = references(db, p, row, readings)
+    origin = db.scalar(select(Audit.data['signal_id'].as_string()).where(
+        Audit.workspace_id==p.workspace_id, Audit.object_id==row.id,
+        Audit.action=='industry.alert.created').limit(1)) if frames else None
     items = []
     for value in readings:
         key = value['observation_id']
@@ -187,6 +190,7 @@ def attach_evidence(db, p, app, row, result):
         use={'weather':'气象参考','thermal':'热源线索' if value.get('context_alert') else '卫星参考',
              'gap':'需补充观测'}.get(context)
         items.append(dict(**({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
+                               **({'origin': True} if key == origin and key in alarm_ids else {}),
                                **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
                              if key in frames else {}), source={'weather':'火场气象','thermal':'卫星热红外','gap':'卫星热红外'}.get(
                                  context,_KINDS[value['source']]), summary=value['summary'].split('：', 1)[-1],
@@ -213,6 +217,13 @@ def attach_evidence(db, p, app, row, result):
                         '观测或现场反馈不一致，请比对时间、位置和覆盖范围。')
     result['incident_evidence'] = dict(items=items, total=len(items), conflict=conflict, changed=changed,
                                        token=basis['token'], message=''.join(messages))
+    from .fire_notice import history
+    delayed=history(db,p,app,row)
+    if delayed:
+        allowed=references(db,p,row,delayed)
+        result['incident_evidence']['late_frames']=[dict(frame=v['observation_id'],
+            observed_at=v['observed_at'],delayed=True,summary='请立即重新核查现场。')
+            for v in delayed if v['observation_id'] in allowed]
     from .fire_fusion import combine
     if not closed and (fusion := combine(readings,reasoning_records(db,row),basis['links'].get('aircraft'),
                                          has_location=bool(basis['links'].get('location')))):

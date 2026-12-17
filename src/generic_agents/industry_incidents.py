@@ -59,7 +59,8 @@ def correlate(db, p, app, key, subject, *, observed_at=None, origin=None):
     if not is_smoke(app, key):
         return None
     at = now()
-    query = select(IndustryTask).where(
+    from .fire_notice import live_case
+    query = select(IndustryTask).where(live_case(IndustryTask),
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
         IndustryTask.business_key == key, IndustryTask.status != 'completed',
         IndustryTask.subject == subject.strip(), IndustryTask.created_at >= at - MERGE_WINDOW)
@@ -158,6 +159,8 @@ def _camera_history(db, p, row, sign):
 
 def match_alarm(db, p, app, key, sign):
     """The place name alone cannot resume a broken camera track, even in minute one."""
+    if sign.get('delayed'):
+        return continuing_video(db, p, app, key, sign), 'delayed'
     match = correlate(db, p, app, key, sign['subject'], observed_at=sign['observed_at'])
     if (sign['source'] != 'camera' or sign['startup_mode'] != 'automatic'
             or sign['metric'] != 'smoke_probability' or not is_smoke(app, key)):
@@ -221,11 +224,15 @@ def continuing_video(db, p, app, key, sign, *, within=None):
             or sign['metric'] != 'smoke_probability' or not is_smoke(app, key)):
         return None
     # Never jump over a newer (even completed) case to find an older match.
+    from .fire_notice import live_case
+    delayed = bool(sign.get('delayed'))
+    live = live_case(IndustryTask)
     row = db.scalar(select(IndustryTask).filter_by(workspace_id=p.workspace_id, app_id=app['id'],
-        business_key=key, subject=sign['subject'].strip())
+        business_key=key, subject=sign['subject'].strip()).where(~live if delayed else live)
         .order_by(IndustryTask.created_at.desc(), IndustryTask.id).limit(1).with_for_update())
     if (not row or (within and row.id != within[0].id)
-            or (not within and row.created_at >= now()-MERGE_WINDOW) or row.release_id != app['release_id']
+            or (not delayed and not within and row.created_at >= now()-MERGE_WINDOW) or row.release_id != app['release_id']
+            or (delayed and (row.status != 'pending' or row.history or row.accepted_by))
             or row.status not in ('pending', 'in_progress') or (not within and row.created_by != p.user_id)
             or any(item.get('findings', {}).get('field') == 'clear'
                    or item.get('fire_action') == 'exclude' for item in row.history)):
@@ -244,6 +251,12 @@ def continuing_video(db, p, app, key, sign, *, within=None):
         if db.scalar(history.limit(1)) != previous or not first:
             return None
         origin_here = db.scalar(history.where(IndustryAlarm.signal_id == first).limit(1)) == first
+        if delayed:
+            # Combine only adjacent, authenticated frames of the very same
+            # unacknowledged historical track. Never borrow a live dispatch.
+            from .fire_notice import history as delayed_frames
+            if not origin_here or not delayed_frames(db,p,app,row,previous):
+                return None
         if not within or not origin_here:
             creation = _frame_audit(db, p, row.id, 'industry.alert.created')
             if creation['app_id'] != app['id']:
@@ -277,7 +290,8 @@ def continuing_video(db, p, app, key, sign, *, within=None):
         proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
         if digest(proof) != watch.data['proof']:
             return None
-        b = _live_frame(db, p, watch, grant, signal, proof, first)
+        b = _live_frame(db, p, watch, grant, signal, proof, first,
+                        successor=datetime.fromisoformat(sign['observed_at']) if delayed else None)
         if not b:
             return None
         a = _live_frame(db, p, watch, grant, previous, proof, first, successor=b[0])

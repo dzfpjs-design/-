@@ -336,7 +336,8 @@ def _incident_filter(db, row):
     from .industry_automation import IndustryAlarm
     from .industry_incidents import MERGE_WINDOW
     from .industry_task_models import IndustryTask
-    same = (IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
+    from .fire_notice import live_case
+    same = (live_case(IndustryTask), IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
             IndustryTask.subject == row.subject, IndustryTask.business_key == row.business_key)
     previous = db.scalar(select(func.max(func.least(
         IndustryTask.completed_at, IndustryTask.created_at + MERGE_WINDOW))).where(
@@ -416,6 +417,11 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
             Observation.source_id == grant.source_id, Observation.status == 'processed',
             Observation.data['extractor_id'].as_string() == grant.extractor_id,
             Observation.observed_at <= until).order_by(Observation.observed_at.desc(), Observation.id.desc())
+        if not alarms_only and grant.data['source'] == 'camera':
+            # A clock correction or longer age limit must not turn an expired
+            # notification back into a current reading.
+            from .fire_notice import was_delayed
+            records = records.where(~was_delayed(p.workspace_id,Observation.id))
         if incident is not None:
             # A re-enabled grant can resume its original alert, never import
             # unrelated data from the interval without authorization. The
@@ -436,6 +442,11 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
             # Archived decisions use the exact records signed at decision time.
             # Current permissions and all receipt checks still apply.
             records = records.where(Observation.id.in_(recorded))
+        elif alarms_only and grant.data['source']=='camera' and grant.data['metric']=='smoke_probability':
+            from .fire_notice import tagged
+            # Delivery can be delayed by the job queue. This exception is confined
+            # to notification discovery and never relaxes the evidence time window.
+            records = records.where((Observation.observed_at >= start) | tagged(p.workspace_id,grant))
         else:
             records = records.where(Observation.observed_at >= start)
         if case_filter is not None:
@@ -463,6 +474,11 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
         for obs in db.scalars(records.execution_options(populate_existing=True)):
             try:
                 item = _reading(db, p, grant, obs, checking=checking or sight is not None)
+                if alarms_only and obs.observed_at < start:
+                    from .fire_notice import authenticated
+                    if not item or not authenticated(db,p,app,grant,obs,item):
+                        continue
+                    item['delayed']=True
             except CHECK_ERRORS + (OverflowError, AttributeError):
                 continue
             if item and (not alarms_only or item['verdict'] == 'alarm'):

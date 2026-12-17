@@ -112,15 +112,18 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',renderActio
   </div>;
 }
 function CameraFrames({incident,base,requestFile}){
-  const frames=(incident.evidence?.items||[]).filter(item=>item.frame&&uuid.test(item.frame))
-    .sort((a,b)=>Number(b.coverage==='inside')-Number(a.coverage==='inside'));
+  const frames=[...(incident.evidence?.items||[]),...(incident.evidence?.late_frames||[])].filter(item=>item.frame&&uuid.test(item.frame))
+    .sort((a,b)=>Number(!!b.origin)-Number(!!a.origin)
+      ||Number(!!b.triggered)-Number(!!a.triggered)
+      ||Number(!!b.delayed)-Number(!!a.delayed)
+      ||Number(b.coverage==='inside')-Number(a.coverage==='inside'));
   const [target,select]=useState('');
   if(!requestFile||!frames.length||incident.stale||incident.error)return null;
   const index=Math.max(0,frames.findIndex(r=>r.frame===target));
   const current=frames[index];
   return <div className="ia-camera-frame">
     <Photo key={current.frame} url={base+'/frames/'+current.frame} requestFile={requestFile} label="摄像头画面"/>
-    <div><b>{current.triggered?'报警画面':'摄像头画面'}</b>
+    <div><b>{current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':current.triggered?'报警画面':'摄像头画面'}</b>
       <small>{stamp(current.observed_at)}</small>
       <span>{current.summary}</span>
       {current.assessment&&<small>{current.assessment}</small>}

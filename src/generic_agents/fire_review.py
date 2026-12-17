@@ -72,10 +72,11 @@ def _revisit(db,row,grant,stamp,result):
         return None
     from types import SimpleNamespace
     from .industry_camera import coverage, task_point
+    from .fire_notice import live_case
     f,a,t=FireFrame,IndustryAlarm,IndustryTask
     tasks=db.scalars(select(t).join(a,a.task_id==t.id).join(f,f.signal==a.signal_id)
         .where(t.workspace_id==row.workspace_id,t.app_id==grant.app_id,t.release_id==grant.release_id,
-            t.status.in_(['pending','in_progress']),t.subject==grant.data['subject'],t.urgent.is_(True),
+            live_case(t),t.status.in_(['pending','in_progress']),t.subject==grant.data['subject'],t.urgent.is_(True),
             a.workspace_id==row.workspace_id,a.release_id==grant.release_id,
             f.workspace_id==row.workspace_id,f.scope==_scope(row),
             f.observed.between(stamp-timedelta(minutes=15),stamp)).distinct().limit(2)).all()
@@ -161,10 +162,14 @@ def _closed(p, grant, row):
     # Explicitly supplemented frames belong to the requested task, even when
     # that same frame also carries an alarm in a later verification.
     from sqlalchemy import func
+    # A supplementary frame can belong to a different task. Exclude the
+    # actual delayed signal, irrespective of which task was archived first.
+    from .fire_notice import was_delayed
+    delayed=was_delayed(p.workspace_id,f.signal)
     return (select(f,t).select_from(f).join(o,o.id==f.signal)
         .outerjoin(a,(a.signal_id==f.signal)&(a.workspace_id==p.workspace_id)&(a.release_id==grant.release_id))
         .join(t,t.id==func.coalesce(f.task_id,a.task_id))
-        .where(f.scope==_scope(row),f.workspace_id==p.workspace_id,o.workspace_id==p.workspace_id,
+        .where(~delayed,f.scope==_scope(row),f.workspace_id==p.workspace_id,o.workspace_id==p.workspace_id,
             o.entity_id==grant.entity_id,o.source_id==grant.source_id,o.status=='processed',
             t.workspace_id==p.workspace_id,t.app_id==grant.app_id,t.release_id==grant.release_id,
             t.subject==grant.data['subject'],t.status=='completed'))

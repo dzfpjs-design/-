@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .db import engine
-from .industry_automation import IndustryAlarm, IndustryAutomation, IndustryWork, enqueue
+from .industry_automation import IndustryAlarm, IndustryAutomation, IndustryWork, enqueue, work_for
 from .industry_incidents import ACK_WINDOW, match_alarm, escalate
 from .industry_coordination import _create_coordination
 from .industry_execution import InputNeeded, ModelPending, execute, _observed
@@ -61,13 +61,14 @@ def _alarms(db, p, app):
             IndustryAlarm.signal_id.in_([s['signal_id'] for s in pending]))))
     created = 0
     # Handle earlier camera receipts before their successors during catch-up.
-    for sign in sorted(pending, key=lambda item: (item['observed_at'], item['signal_id'])):
+    for sign in sorted(pending, key=lambda item: (bool(item.get('delayed')), item['observed_at'], item['signal_id'])):
         key = sign['signal_id']
         if key in old:
             continue
         subject = sign['subject']
         # Multiple authorized devices can observe the same incident. Preserve
         # every signal but do not open parallel, competing dispatches.
+        delayed=sign.get('delayed',False)
         match, association = match_alarm(db, p, app, business['key'], sign)
         new = match is None
         if match:
@@ -76,15 +77,23 @@ def _alarms(db, p, app):
         if new:
             row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
                 business_key=business['key'],created_by=p.user_id,
-                title=(('再次报警 · ' if association=='separate' else '')+'疑似烟雾 · '+subject)[:300],subject=subject,
-                description=sign['summary']+' · '+sign['observed_at'],urgent=True,
+                title=(('烟雾警报延迟 · ' if delayed else
+                        ('再次报警 · ' if association=='separate' else '')+'疑似烟雾 · ')+subject)[:300],subject=subject,
+                description=('报警画面已超出有效期，请立即重新核查现场。' if delayed else
+                             sign['summary']+' · '+sign['observed_at']),urgent=True,
                 current_step_id=business['steps'][0]['id'])
             db.add(row)
             db.flush()
             create_sheet(db,p,app,row,None)
             _create_coordination(db,app,row)
             enqueue(db,app,row)
+            if delayed and (work := work_for(db,row)):
+                work.state = 'needs_input'
+                work.waiting = {'message':'报警画面已过期，请补充最新现场情况。'}
         db.add(IndustryAlarm(workspace_id=p.workspace_id,release_id=row.release_id,signal_id=key,task_id=row.id))
+        if delayed:
+            audit(db,p,'industry.alert.delayed',row.id,
+                  dict(signal_id=key,observed_at=sign['observed_at'],app_id=app['id']))
         audit(db,p,'industry.alert.created' if new else 'industry.alert.linked',row.id,
               dict(app_id=app['id'],signal_id=key,association=association))
         old.add(key)
@@ -231,9 +240,18 @@ def cycle(workspace_id, *, daily=False, once=False):
     from .worker import process_once
     from .workspace_observation_intake import workspace, reconcile_daily, deliver_pending
     workspace_id = workspace(workspace_id)
-    processed = process_once(workspace_id=workspace_id, kinds=['process_observation',
-        'process_local_observation', 'process_reported_observation'], deliver=False)
+    from .fire_notice import pending_job
+    urgent=pending_job(workspace_id)
+    processed=bool(urgent and process_once(job_id=urgent,workspace_id=workspace_id,
+                                            kinds=['process_observation'],deliver=False))
+    if not processed:
+        processed = process_once(workspace_id=workspace_id, kinds=['process_observation',
+            'process_local_observation', 'process_reported_observation'], deliver=False)
     count = process_workspace(workspace_id)
+    if urgent and processed:
+        # Ensure that a busy camera cannot starve regular data intake.
+        process_once(workspace_id=workspace_id,kinds=['process_observation',
+            'process_local_observation','process_reported_observation'],deliver=False)
     if daily:
         reconcile_daily(workspace_id)
     if processed or daily:

@@ -52,7 +52,7 @@ async function mount(t,request,{actor='first',direct=true,file,application=app,r
       const method=init.method||'GET';
       calls.push({url,method,body:init.body});
       if(url===base&&method==='GET')return application;
-      const reply=await request(url,method,init.body);
+      const reply=await request(url,method,init.body,init.signal);
       if(reply===undefined){unexpected.push([method,url]);throw Error('未预期的请求');}
       return structuredClone(reply);
     },
@@ -1178,4 +1178,205 @@ test('distinguish corroborating heat and weather from independent smoke alarms',
   assert.match(info,/气象参考/);
   assert.match(info,/热源线索/);
   assert.doesNotMatch(info,/无法核实/);
+});
+
+const bellFocus=()=>act(async()=>window.dispatchEvent(new window.Event('focus')));
+const dispatchNotice={...fire,alert:{...due,started_at:at}};
+const noticeList=item=>({items:[item],total:1,recent:item});
+
+test('a hung alert read times out, retries independently and ignores a late reply without replacing the draft',async t=>{
+  const schedule=window.setTimeout,clear=window.clearTimeout;
+  const pending=new Map();
+  let next=-1;
+  window.setTimeout=(fn,ms,...args)=>{
+    if(ms!==8000&&ms!==3000)return schedule(fn,ms,...args);
+    const key=next--;
+    pending.set(key,{ms,fn});
+    return key;
+  };
+  window.clearTimeout=k=>{if(!pending.delete(k))clear(k);};
+  t.after(()=>{window.setTimeout=schedule;window.clearTimeout=clear;});
+  const advance=async ms=>{
+    const [key,timer]=[...pending].find(([,v])=>v.ms===ms);
+    pending.delete(key);await act(async()=>{timer.fn();});
+  };
+  let stall=false,late,controller;
+  const h=await mount(t,(url,method,body,signal)=>{
+    if(url.startsWith(base+'/tasks?'))return {items:[]};
+    if(url===alertsPath){
+      if(!stall)return emptyAlerts;
+      if(late)return noticeList(dispatchNotice);
+      controller=signal;
+      return new Promise(resolve=>{late=resolve;});
+    }
+  },{application:emergencyApp,direct:false});
+  await h.click('发起任务');
+  await h.change('.ia-new textarea','林缘有异常');
+  stall=true;await bellFocus();
+  assert.equal(controller.aborted,false);
+  await advance(8000);
+  assert.equal(controller.aborted,true);
+  await h.click('告警连接中断');
+  assert.match(h.find('.ia-inbox').textContent,/正在重试/);
+  await h.click(h.find('[aria-label="收起紧急告警"]'));
+  await advance(3000);
+  assert.match(h.find('.ia-arrival').textContent,/一号林班/);
+  await act(async()=>late(emptyAlerts));
+  assert.match(h.find('.ia-alert-toggle').textContent,/待签收 1/);
+  assert.equal(h.find('.ia-new textarea').value,'林缘有异常');
+  assert.equal(pending.size,0);
+});
+
+function soundDevice(t){
+  const before=window.AudioContext;
+  t.after(()=>{window.AudioContext=before;});
+  const instances=[],notes=[];
+  window.AudioContext=class{
+    state='suspended';currentTime=0;destination={};
+    constructor(){instances.push(this);}
+    async resume(){this.state='running';}
+    async close(){this.state='closed';}
+    createOscillator(){
+      const sequence=[];
+      return {frequency:{setValueAtTime:pitch=>sequence.push(pitch)},connect(){},disconnect(){},
+        start(){notes.push(sequence);},stop(){this.onended();}};
+    }
+    createGain(){
+      return {connect(){},disconnect(){},gain:{setValueAtTime(){},linearRampToValueAtTime(){},
+        exponentialRampToValueAtTime(){}}};
+    }
+  };
+  return {instances,notes};
+}
+
+test('only opt-in rings, one cue per new arrival or escalation, and no replay on page changes or exit',async t=>{
+  const {instances,notes}=soundDevice(t);
+  const existing=Array.from({length:20},(_,i)=>({...dispatchNotice,id:'older-'+i}));
+  let latest=existing[19],extra=[];
+  const h=await mount(t,url=>{
+    if(url.startsWith(base+'/tasks?'))return {items:[]};
+    if(url.startsWith(alertsPath)){
+      const tail=url.endsWith('offset=20');
+      return {items:tail?extra:existing,total:existing.length+extra.length,
+        offset:tail?20:0,recent:latest,more:!tail&&!!extra.length};
+    }
+  },{application:emergencyApp,direct:false});
+  assert.equal(instances.length,0);
+  await h.click('开启并试响');
+  assert.equal(notes.length,1);
+  await bellFocus();
+  assert.equal(notes.length,1);
+  latest={...dispatchNotice,alert:{...dispatchNotice.alert,started_at:'2026-01-01T00:01:00Z'}};
+  extra=[latest];
+  await bellFocus();await bellFocus();
+  assert.equal(notes.length,2);
+  await h.click('下一页');await h.click('上一页');
+  assert.equal(notes.length,2);
+  latest={...latest,alert:{...latest.alert,escalated:true,escalated_at:'2026-01-01T00:03:00Z'}};
+  extra=[latest];
+  await bellFocus();await bellFocus();
+  assert.equal(notes.length,3);
+  assert.notDeepEqual(notes[1],notes[2]);
+  extra=[];latest=existing[19];
+  await bellFocus();
+  assert.equal(notes.length,3);
+  await h.click('试响');
+  await h.click('关闭提示音');
+  assert.equal(instances[0].state,'closed');
+  latest={...dispatchNotice,id:'quiet',alert:{...due,started_at:'2026-01-01T00:04:00Z'}};
+  extra=[latest];await bellFocus();
+  assert.equal(notes.length,4);
+  await h.click('开启并试响');
+  await h.remount();
+  assert.equal(instances[1].state,'closed');
+  assert.ok(h.button('开启并试响'));
+  assert.equal(notes.length,5);
+});
+
+test('a denied or interrupted audio context never suppresses alerts or claims it is enabled',async t=>{
+  const {instances,notes}=soundDevice(t);
+  const Device=window.AudioContext;
+  window.AudioContext=class extends Device{async resume(){throw Error('blocked');}};
+  let data=emptyAlerts;
+  const h=await mount(t,url=>url===alertsPath?data:url.startsWith(base+'/tasks?')?{items:[]}:undefined,
+    {application:emergencyApp,direct:false});
+  await h.click('告警提醒');
+  await h.click('开启并试响');
+  assert.equal(instances[0].state,'closed');
+  assert.equal(notes.length,0);
+  data=noticeList(dispatchNotice);await bellFocus();
+  assert.match(h.find('.ia-alert-toggle').textContent,/待签收 1.*提示音不可用/);
+  window.AudioContext=Device;
+  await h.click('重新试响并开启');
+  assert.equal(notes.length,1);
+  await act(async()=>{instances[1].state='interrupted';instances[1].onstatechange();});
+  assert.equal(instances[1].state,'closed');
+  await h.click('重新试响并开启');
+  instances[2].state='suspended';
+  await bellFocus();
+  assert.equal(instances[2].state,'closed');
+  assert.equal(h.find('[aria-label="提示音已开启"]'),null);
+  await h.click('重新试响并开启');
+  await act(async()=>window.dispatchEvent(new window.Event('pagehide')));
+  assert.equal(instances[3].state,'closed');
+  assert.ok(h.button('开启并试响'));
+});
+
+test('the full-screen map displays arrivals without forcing a context switch',async t=>{
+  const modal=window.HTMLDialogElement.prototype,show=modal.showModal,close=modal.close;
+  modal.showModal=function(){this.open=true;};modal.close=function(){this.open=false;};
+  t.after(()=>{modal.showModal=show;modal.close=close;});
+  let data=emptyAlerts;
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return data;
+    if(url.startsWith(base+'/tasks?'))return {items:[]};
+    if(url.startsWith(base+'/situation?'))return {items:[],maps:[]};
+  },{application:emergencyApp,direct:false});
+  await h.click('态势地图');await h.click('全屏');
+  data=noticeList(dispatchNotice);await bellFocus();
+  assert.match(h.find('.fx-large .ia-scene-alert').textContent,/一号林班/);
+  await h.click('收起提醒');await bellFocus();
+  assert.equal(h.find('.ia-scene-alert'),null);
+  data=noticeList({...dispatchNotice,alert:{...dispatchNotice.alert,escalated:true}});
+  await bellFocus();
+  assert.match(h.find('.fx-large .ia-scene-alert').textContent,/告警升级/);
+  await h.click('关闭');
+  assert.match(h.find('.ia-alert-toggle').textContent,/已升级/);
+});
+
+test('pin the newly arrived notice once and open its alarm image ahead of other cameras',async t=>{
+  const older={...fire,id:crypto.randomUUID(),title:'已升级的旧告警'};
+  const alarm=crypto.randomUUID(),other=crypto.randomUUID(),second=crypto.randomUUID();
+  const materials={...evidence,total:3,items:[
+    {...observation,frame:other,coverage:'inside',triggered:false,verdict:'clear'},
+    {...observation,frame:second,coverage:'inside'},
+    {...observation,frame:alarm,origin:true}]};
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return {items:[older,fire],recent:fire,total:2};
+    if(url.startsWith(base+'/tasks?'))return {items:[older,fire],more:false};
+    if(url===path)return {...fire,incident_evidence:materials};
+  },{application:emergencyApp,direct:false});
+  assert.equal(h.container.querySelectorAll('.ia-alert-item').length,2);
+  assert.match(h.find('.ia-alert-item').textContent,/一号林班/);
+  await h.click(h.find('.ia-alert-item'));
+  assert.match(h.find('.ia-camera-frame').textContent,/首次报警画面/);
+  assert.equal(h.photos[0],path+'/frames/'+alarm);
+  await h.click(h.find('[aria-label="下一张观测画面"]'));
+  assert.equal(h.photos.at(-1),path+'/frames/'+second);
+  await h.click(h.find('[aria-label="下一张观测画面"]'));
+  assert.equal(h.photos.at(-1),path+'/frames/'+other);
+});
+
+test('late evidence is viewable without becoming a live reading',async t=>{
+  const frame=crypto.randomUUID();
+  const historical={...evidence,items:[],total:0,conflict:false,late_frames:[{frame,delayed:true,observed_at:at}]};
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return {items:[fire],total:1};
+    if(url.startsWith(base+'/tasks?'))return {items:[fire],more:false};
+    if(url===path)return {...fire,incident_evidence:historical};
+  },{application:emergencyApp,direct:false});
+  await h.click(h.find('.ia-alert-item'));
+  assert.match(h.find('.ia-camera-frame').textContent,/历史画面/);
+  assert.equal(h.photos[0],path+'/frames/'+frame);
+  assert.doesNotMatch(h.find('.ia-case').textContent,/烟雾分值 0.93/);
 });

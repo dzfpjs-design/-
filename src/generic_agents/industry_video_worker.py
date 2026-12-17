@@ -237,7 +237,9 @@ def _post(db, p, row, grant, app, batch, results, extra):
                 plume.setdefault('first', signal)
                 continuity = dict(first=plume['first'], previous=plume.get('last'), version=row.version)
                 plume['last'] = signal
+            from .fire_notice import marker
             audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+                **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
                 continuity=continuity,
                 category=result['category'], models=data['models'], receipt=data['receipt'],
                 secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))

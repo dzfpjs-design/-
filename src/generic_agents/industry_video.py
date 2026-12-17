@@ -176,7 +176,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
             row = IndustryVideoWatch(workspace_id=p.workspace_id, grant_id=grant.id, version=0)
             db.add(row)
         row.actor_id, row.channel_id, row.enabled = p.user_id, device.id, True
-        row.data = dict(grant=grant.version, automation=opt.revision, proof=digest(proof),
+        row.data = dict(grant=grant.version, activation=row.version+1, automation=opt.revision, proof=digest(proof),
                         endpoint=proof['source_key'], models=pins, monitoring_consent=body.monitoring_consent)
     elif not row or not row.enabled:
         raise HTTPException(409, '当前没有值守任务。')

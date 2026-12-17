@@ -1,4 +1,5 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useRef,useState} from 'react';
+import {createPortal} from 'react-dom';
 import './industry-incident.css';
 
 const displayTime=value=>value?new Date(value).toLocaleString('zh-CN',{
@@ -32,40 +33,174 @@ export function AckStatus({alert}){
 const alertTime=item=>item.alert.escalated_at||item.alert.started_at;
 const alertKey=item=>item&&[item.id,item.alert.stage,item.alert.escalated,alertTime(item)].join(':');
 
+// Only a user gesture may create or resume the audio context. Never persist
+// consent, play the current backlog on enable, or keep sound alive after exit.
+function releaseSound(ctx){
+  if(!ctx)return;
+  ctx.onstatechange=null;
+  if(ctx.state!=='closed')ctx.close()?.catch(()=>{});
+}
+
+function chime(ctx,urgent=false){
+  if(ctx.state!=='running')throw Error();
+  const wave=ctx.createOscillator(),gain=ctx.createGain(),at=ctx.currentTime;
+  wave.frequency.setValueAtTime(urgent?1040:740,at);
+  wave.frequency.setValueAtTime(urgent?1320:940,at+.13);
+  gain.gain.setValueAtTime(0,at);
+  gain.gain.linearRampToValueAtTime(.12,at+.015);
+  gain.gain.exponentialRampToValueAtTime(.001,at+.39);
+  wave.connect(gain);gain.connect(ctx.destination);
+  wave.onended=()=>{wave.disconnect();gain.disconnect();};
+  wave.start(at);wave.stop(at+.4);
+}
+
+function useAlertSound(path){
+  const audio=useRef(null),arming=useRef(null);
+  const [state,setState]=useState('off');
+  const stop=useCallback((next='off')=>{
+    window.clearTimeout(arming.current);
+    const ctx=audio.current;
+    audio.current=null;
+    releaseSound(ctx);
+    setState(next);
+  },[]);
+  useEffect(()=>{
+    setState('off');
+    const exit=()=>stop();
+    const verify=()=>{
+      if(audio.current&&arming.current===null&&audio.current.state!=='running')stop('failed');
+    };
+    window.addEventListener('pagehide',exit);
+    window.addEventListener('focus',verify);
+    document.addEventListener('visibilitychange',verify);
+    return ()=>{
+      window.removeEventListener('pagehide',exit);
+      window.removeEventListener('focus',verify);
+      document.removeEventListener('visibilitychange',verify);
+      window.clearTimeout(arming.current);
+      releaseSound(audio.current);
+      audio.current=null;
+    };
+  },[path,stop]);
+  const play=useCallback(urgent=>{
+    if(audio.current&&arming.current===null)try{chime(audio.current,urgent);}catch{stop('failed');}
+  },[stop]);
+  async function enable(){
+    if(audio.current)return;
+    let ctx;
+    try{
+      const Audio=window.AudioContext||window.webkitAudioContext;
+      ctx=new Audio();
+      audio.current=ctx;
+      setState('arming');
+      arming.current=window.setTimeout(()=>{if(audio.current===ctx)stop('failed');},3000);
+      if(ctx.state!=='running')await ctx.resume();
+      if(audio.current!==ctx)return;
+      window.clearTimeout(arming.current);
+      arming.current=null;
+      chime(ctx);
+      ctx.onstatechange=()=>{
+        if(audio.current===ctx&&ctx.state!=='running')stop('failed');
+      };
+      setState('on');
+    }catch{if(!ctx||audio.current===ctx)stop('failed');}
+  }
+  const controls=<div className="ia-sound">
+    {state==='on'?<><span>本页提示音已开启</span>
+      <button type="button" onClick={()=>play(false)}>试响</button>
+      <button type="button" onClick={()=>stop()}>关闭提示音</button></>:<>
+      <span>{state==='failed'?'提示音不可用':'本页提示音'}</span>
+      <button type="button" disabled={state==='arming'} onClick={enable}>
+        {state==='arming'?'正在开启…':state==='failed'?'重新试响并开启':'开启并试响'}</button></>}
+  </div>;
+  return {state,play,controls};
+}
+
+// A real modal sits above every stacking context. Keep an unobtrusive cue
+// inside the open map/assistant without closing it or replacing a draft.
+function useScene(root){
+  const [scene,change]=useState(null);
+  useEffect(()=>{
+    const desk=root.current?.closest('.ia-desk');
+    if(!desk)return;
+    const find=()=>change(desk.querySelector(':scope > dialog.fx-scene'));
+    const observer=new window.MutationObserver(find);
+    observer.observe(desk,{childList:true});
+    find();
+    return ()=>observer.disconnect();
+  },[root]);
+  return scene;
+}
+
+// Include the latest alert outside the displayed page. Keep a high-water
+// mark when items leave the queue so going back a page cannot replay them.
+function arrivals(tracker,items,latest){
+  const keys=new Map();
+  for(const item of [...items,latest])if(item)keys.set(alertKey(item),item);
+  const seen=tracker.seen;
+  const fresh=[];
+  for(const [key,item] of keys){
+    const time=Date.parse(alertTime(item));
+    if(tracker.ready&&!seen.has(key)&&(!Number.isFinite(time)||time>=tracker.time))fresh.push(item);
+    seen.add(key);
+  }
+  const time=latest&&Date.parse(alertTime(latest));
+  if(Number.isFinite(time))tracker.time=Math.max(tracker.time,time);
+  tracker.ready=true;
+  while(seen.size>512)seen.delete(seen.values().next().value);
+  return fresh;
+}
+
 export function IncidentBell({path,requestJSON,currentId,version,locked,open,quiet,deny}){
   const [feed,setFeed]=useState(null),[failed,fail]=useState(false);
   const [expanded,expand]=useState(false),[reload,retry]=useState(0);
   const [offset,page]=useState(0),[arrival,notify]=useState(null);
-  const previous=useRef(null),root=useRef(null);
+  const root=useRef(null);
+  const {state,play,controls}=useAlertSound(path);
+  const scene=useScene(root);
+  const [hidden,hide]=useState(null);
+  const tracker=useRef({ready:false,time:0,seen:new Set()});
   useEffect(()=>{if(quiet)expand(false);},[quiet,currentId]);
   useEffect(()=>{
-    const control=new AbortController();
-    let timer,loading=false;
+    let disposed=false,timer,deadline,active;
     async function poll(){
-      if(control.signal.aborted||loading)return;
+      if(disposed||active)return;
       window.clearTimeout(timer);
-      loading=true;
+      const request=new AbortController();
+      active=request;
+      let delay=10000;
       try{
-        const data=await requestJSON(path+'/alerts'+(offset?'?offset='+offset:''),{cache:'no-store',signal:control.signal});
-        if(control.signal.aborted)return;
+        // Some clients keep awaiting a stalled response after abort. Race the
+        // entire JSON read and ignore any late response from an older attempt.
+        const timeout=new Promise((_,reject)=>{
+          deadline=window.setTimeout(()=>{
+            reject(Error('告警读取超时'));request.abort();
+          },8000);
+        });
+        const data=await Promise.race([timeout,requestJSON(path+'/alerts'+(offset?'?offset='+offset:''),
+          {cache:'no-store',signal:request.signal})]);
+        if(disposed)return;
         if(!Array.isArray(data?.items)||!Number.isInteger(data.total))throw Error();
-        const latest=data.recent||data.items[0],last=previous.current;
-        const fresh=latest&&alertKey(latest)!==last?.key&&
-          (!last?.time||!alertTime(latest)||Date.parse(alertTime(latest))>=last.time);
+        const latest=data.recent||data.items[0],last=tracker.current.ready;
+        const incoming=arrivals(tracker.current,data.items,latest);
+        // One short cue per delivery, even if the same incident is also
+        // present in "recent". An escalation is a distinct delivery.
+        if(incoming.length)play(incoming.some(item=>item.alert.escalated));
+        const fresh=latest&&(!last||incoming.some(item=>alertKey(item)===alertKey(latest)));
         if(fresh&&!quiet)expand(true);
         notify(old=>quiet&&latest&&latest.id!==currentId&&
           ((last&&fresh)||old===alertKey(latest))?alertKey(latest):null);
-        if(!data.items.length)expand(false);
-        previous.current={key:alertKey(latest),time:latest?Date.parse(alertTime(latest)):0};
         if(data.offset!=null&&data.offset!==offset)page(data.offset);
         setFeed(data);fail(false);
       }catch(e){
-        if(control.signal.aborted)return;
-        if([401,403].includes(e.status)){deny();return;}
+        if(disposed)return;
+        if([401,403].includes(e?.status)){disposed=true;deny();return;}
+        delay=3000;
         fail(true);
       }finally{
-        loading=false;
-        if(!control.signal.aborted)timer=window.setTimeout(poll,10000);
+        window.clearTimeout(deadline);
+        active=null;
+        if(!disposed)timer=window.setTimeout(poll,delay);
       }
     }
     const focus=()=>{if(document.visibilityState!=='hidden')poll();};
@@ -73,11 +208,12 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
     window.addEventListener('focus',focus);
     document.addEventListener('visibilitychange',focus);
     return ()=>{
-      control.abort();window.clearTimeout(timer);
+      disposed=true;active?.abort();
+      window.clearTimeout(timer);window.clearTimeout(deadline);
       window.removeEventListener('focus',focus);
       document.removeEventListener('visibilitychange',focus);
     };
-  },[path,currentId,version,quiet,reload,requestJSON,deny,offset]);
+  },[path,currentId,version,quiet,reload,requestJSON,deny,offset,play]);
   useEffect(()=>{
     if(!expanded)return;
     const outside=e=>{if(!root.current?.contains(e.target))expand(false);};
@@ -86,9 +222,11 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
     document.addEventListener('keydown',escape);
     return ()=>{document.removeEventListener('pointerdown',outside);document.removeEventListener('keydown',escape);};
   },[expanded]);
-  if(!feed?.total&&!failed)return null;
   const escalated=feed?.has_escalated??feed?.items.some(item=>item.alert.escalated);
   const latest=feed?.recent||feed?.items[0],start=feed?.offset||0;
+  const pinned=latest&&(!feed.items.some(item=>item.id===latest.id)
+    ||(!start&&feed.items.length>1&&feed.items[0].id!==latest.id));
+  const sceneKey=failed?'failed':alertKey(latest)||state;
   function view(item){
     expand(false);notify(null);
     if(currentId!==item.id)open(item.id);
@@ -100,10 +238,21 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
   </button>;
   return <div ref={root} className="ia-alerts">
     <button type="button" className="ia-alert-toggle" aria-expanded={expanded} aria-live="polite"
+      data-notice={!!feed?.total||failed||state==='failed'}
       onClick={()=>{notify(null);expand(!expanded);}}>
-      {feed?.total?(escalated?'已升级 · ':'紧急 · ')+'待签收 '+feed.total: '告警更新失败'}{failed&&feed?.total?' · 待刷新':''}
+      {failed?'告警连接中断'+(feed?.total?' · 待签收 '+feed.total:''):feed?.total?(escalated?'已升级 · ':'紧急 · ')+'待签收 '+feed.total:'告警提醒'}
+      {state==='on'&&<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+        strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" role="img" aria-label="提示音已开启">
+        <path d="M2 7h3l5-4v14l-5-4H2z M13 7q3 3 0 6 M16 4q5 6 0 12"/></svg>}
+      {state==='failed'&&' · 提示音不可用'}
     </button>
-    {!expanded&&arrival&&latest&&<section className="ia-inbox ia-arrival" role="alert">
+    {scene&&(failed||latest||state==='failed')&&hidden!==sceneKey&&createPortal(
+      <div className="ia-scene-alert" role="alert">
+        <span>{failed?'告警连接中断，正在重试':latest?
+          (latest.alert.escalated?'告警升级':'待签收')+' · '+latest.title:'提示音不可用'}</span>
+        <button type="button" onClick={()=>hide(sceneKey)}>收起提醒</button>
+      </div>,scene)}
+    {!expanded&&!failed&&arrival&&latest&&<section className="ia-inbox ia-arrival" role="alert">
       <b>{latest.alert.escalated?'告警升级':'新告警'} · {displayTime(alertTime(latest))}</b>
       <p>{latest.title}{latest.subject&&!latest.title.includes(latest.subject)&&' · '+latest.subject}</p>
       <div><button type="button" onClick={()=>notify(null)}>稍后</button>
@@ -114,14 +263,17 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
         <b>紧急告警</b>
         <button type="button" aria-label="收起紧急告警" onClick={()=>expand(false)}>×</button>
       </div>
-      {failed&&<div role="alert">暂时未能更新告警<button type="button" onClick={()=>retry(v=>v+1)}>重试</button></div>}
+      {controls}
+      {failed?<div role="alert">连接中断，正在重试{feed?.total?' · 上次记录':''}
+        <button type="button" onClick={()=>retry(v=>v+1)}>立即重试</button></div>:
+        !feed?<p>正在连接…</p>:!feed.total&&<p>暂无待签收告警</p>}
       {feed?.total>20&&<div className="ia-alert-pages">
         <button type="button" disabled={!start} onClick={()=>page(start-20)}>上一页</button>
         <small>{start+1}–{start+feed.items.length} / {feed.total}</small>
         <button type="button" disabled={!feed.more} onClick={()=>page(start+20)}>下一页</button>
       </div>}
-      {latest&&!feed.items.some(item=>item.id===latest.id)&&<div className="ia-latest">最新告警{entry(latest)}</div>}
-      {feed?.items.map(entry)}
+      {pinned&&<div className="ia-latest">最新告警{entry(latest)}</div>}
+      {feed?.items.filter(item=>!pinned||item.id!==latest.id).map(entry)}
     </section>}
   </div>;
 }
