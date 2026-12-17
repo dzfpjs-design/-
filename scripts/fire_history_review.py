@@ -20,7 +20,33 @@ def url(root, folder, name, pin):
     return quote(file.relative_to(root).as_posix())
 
 
-def review(folder, camera, source):
+def incident_cases(root, camera, frames, archive):
+    if not archive:
+        return []
+    cases = []
+    pin = '39c89d60fec1aec5508f111573b81e459ba131217504c8aa75425fc09ac514b7'
+    for entry in json.loads(checked(archive/'review.json', pin)):
+        window = []
+        for item in entry['images']:
+            key = 'incident-'+item['key']
+            if key in frames:
+                raise ValueError('Duplicated incident frame')
+            frames[key] = dict(src=url(root,camera,item['name'],item['key']),
+                boxes=[], t=item['t'], time=item['stamp'], base=item['box'], temporal=item['temporal'])
+            window.append(key)
+        stamp = entry['date']
+        title = stamp[:4]+'-'+stamp[4:6]+'-'+stamp[6:]
+        scored = [v for v in entry['images'] if 0<=v['t']<=600]
+        first = next((v for v in scored if v['responded']),None)
+        state = 'silent' if not first else 'early' if first['t']<=60 else 'late'
+        initial = entry['images'].index(first or scored[0])
+        cases.append(dict(title=title, view=entry['name'], window=window, start=initial,
+            distance=entry['distance'], offset=round(entry['seconds']/60), rivals=entry['others'],
+            result=state))
+    return cases
+
+
+def review(folder, camera, source, incidents=None):
     root = folder.resolve().parent
     data = records(folder, source)
     previous = json.loads(checked(folder/'preflight.json', OUTPUT_SHA256))
@@ -73,7 +99,8 @@ def review(folder, camera, source):
               pair(views['views'], 'located','positive_groups'),
               pair(views['views'], 'early','early_groups'),
               pair(views['views'], 'prior_frames','background')]
-    content = dict(east=east, west=west, frames=frames, totals=totals)
+    cases = incident_cases(root, camera, frames, incidents)
+    content = dict(east=east, west=west, frames=frames, totals=totals, cases=cases)
     template = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
     encoded = json.dumps(content, ensure_ascii=False, separators=(',',':')).replace('<', '\\u003c')
     target = root/'外部烟羽与历史复测.html'
@@ -91,4 +118,5 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('folder', 'camera', 'source'):
         p.add_argument(name, type=Path)
+    p.add_argument('--incidents',type=Path)
     review(**vars(p.parse_args()))
