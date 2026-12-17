@@ -1,8 +1,10 @@
 import React,{useEffect,useRef,useState} from 'react';
 
+import Operations from './IndustryOperations';
+
 const metrics={smoke_detected:'检测到烟雾',smoke_probability:'烟雾概率',smoke_concentration:'烟雾浓度',anomaly:'一般异常'};
 const kinds={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像',field:'现场核查',other:'其他'};
-const totals={queued:'等待办理',processed:'已办理步骤',waiting:'待补资料',failed:'办理失败',learned:'经验复用',automatic_alerts:'自动告警'};
+const totals={queued:'等待办理',processed:'已办理步骤',waiting:'待补资料',failed:'办理失败',learned:'关联历史的步骤',automatic_alerts:'自动告警'};
 const modelName=name=>name.replace(/^deepseek-v(\d+)-(pro|flash)(?= · |$)/i,
   (_,version,edition)=>'DeepSeek V'+version+' '+(edition.toLowerCase()==='pro'?'Pro':'Flash'));
 const dimensions=[['sources','source_id','监测设备'],['extractors','extractor_id','识别能力'],['entities','entity_id','监测对象']];
@@ -77,12 +79,13 @@ function GrantEditor({row,data,busy,save,cancel}){
   </fieldset>;
 }
 
-function Monitoring({data,busy,save}){
+function Monitoring({data,busy,save,resources}){
   const [editing,edit]=useState(null);
   const missing=dimensions.filter(([rows])=>!data[rows].length).map(entry=>entry[2]);
   if(editing)return <GrantEditor row={editing} {...{data,busy,save}} cancel={()=>edit(null)}/>;
   return <>
-    {missing.length>0?<p className="ia-route">暂无可用的{missing.join('、')}</p>:
+    {missing.length>0?<div className="ia-route">暂无可用的{missing.join('、')}
+        {resources&&<div className="ia-actions"><button type="button" disabled={busy} onClick={resources}>前往资源与能力</button></div>}</div>:
       <div className="ia-actions"><button className="ia-primary" onClick={()=>edit(newGrant())}>添加监测来源</button></div>}
     {!data.grants.length&&!missing.length&&<p className="ia-empty">暂未设置监测来源</p>}
     {data.grants.map((item,i)=>{
@@ -102,13 +105,14 @@ function Monitoring({data,busy,save}){
   </>;
 }
 
-function Panel({base,requestJSON,onSaved,onClose}){
+function Panel({base,requestJSON,onSaved,onClose,open,onApps,onResources}){
   const modal=useRef(null);
-  const [sources,showSources]=useState(false),[attempt,refresh]=useState(0);
+  const [tab,setTab]=useState(0),[attempt,refresh]=useState(0);
+  const sources=tab===1;
   const [saved,reset]=useState(0);
   const [data,setData]=useState(null),[busy,setBusy]=useState(false);
   const [error,warn]=useState(''),[notice,say]=useState('');
-  const url=base+(sources?'/observation-grants':'/automation');
+  const url=base+['/automation','/observation-grants','/operations'][tab];
   const load=()=>requestJSON(url,{cache:'no-store'});
   useEffect(()=>{
     const dialog=modal.current;
@@ -122,7 +126,7 @@ function Panel({base,requestJSON,onSaved,onClose}){
     return ()=>controller.abort();
   },[url,attempt,requestJSON]);
   function read(next){
-    setData(null);warn('');say('');showSources(next);refresh(n=>n+1);
+    setData(null);warn('');say('');setTab(next);refresh(n=>n+1);
   }
   async function save(body){
     if(busy)return;
@@ -146,14 +150,16 @@ function Panel({base,requestJSON,onSaved,onClose}){
   }
   return <dialog className="ia-control" ref={modal} aria-label="智能体管理" onCancel={e=>{e.preventDefault();if(!busy)onClose();}}>
     <div className="ia-bar"><h2>智能体管理</h2><button disabled={busy} onClick={onClose}>关闭</button></div>
-    <div className="ia-filters" aria-label="管理内容">{['办理设置','监测来源'].map((label,i)=>
-      <button key={label} disabled={busy} aria-pressed={sources===!!i}
-        onClick={()=>{if(sources!==!!i)read(!!i);}}>{label}</button>)}</div>
-    {error&&<div role="alert">{error}<button disabled={busy} onClick={()=>read(sources)}>重新读取</button></div>}
+    <div className="ia-filters" aria-label="管理内容">{['办理设置','监测来源','运行检查'].map((label,i)=>
+      <button key={label} disabled={busy} aria-pressed={tab===i}
+        onClick={()=>{if(tab!==i)read(i);}}>{label}</button>)}</div>
+    {error&&<div role="alert">{error}<button disabled={busy} onClick={()=>read(tab)}>重新读取</button></div>}
     {busy&&<p role="status">正在保存…</p>}
     {notice&&<p className="ia-notice" role="status">{notice}</p>}
     {!data&&!error&&<p role="status">正在读取…</p>}
-    {data&&(sources?<Monitoring key={saved} {...{data,busy,save}}/>:
+    {data&&(tab===2?<Operations data={data} refresh={()=>read(2)} settings={()=>read(0)} sources={()=>read(1)}
+      roles={onApps&&(()=>{onClose();onApps();})} open={id=>{onClose();open(id);}}/>:
+      sources?<Monitoring key={saved} {...{data,busy,save}} resources={onResources&&(()=>{onClose();onResources();})}/>:
       <Summary key={data.revision} {...{data,busy,save}}/>)}
   </dialog>;
 }

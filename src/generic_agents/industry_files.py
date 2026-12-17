@@ -4,7 +4,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, File, HTTPException, Response, UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from .evidence import inspect_content
 from .industry_preview import load_task_app
@@ -14,6 +14,7 @@ from .setup_api import DB, P
 
 router = APIRouter(prefix='/api/industry-apps/{app_id}/tasks/{task_id}/photos')
 MAX_BYTES = 5 * 1024 * 1024
+MAX_UNATTACHED = 16
 
 
 def _task(db, p, app_id, task_id, *, write):
@@ -49,6 +50,32 @@ def validate_attachments(db, p, app_id, task_id, step_id, attachment_ids):
         _verify(photo)
 
 
+def _make_room(db, p, task, scope):
+    """Bound temporary uploads, never signed evidence. The task row is locked."""
+    from .industry_automation import IndustryWork
+
+    photos = db.scalars(select(IndustryPhoto).where(*scope).order_by(
+        IndustryPhoto.created_at, IndustryPhoto.id)).all()
+    if len(photos) < MAX_UNATTACHED:
+        return
+    protected = set(task.attachment_ids)
+    for item in task.history:
+        protected.update(item.get('attachment_ids', []))
+    # A supplement may be returned for additional facts before the agent
+    # completes the step. These signed submissions are not in task.history yet.
+    supplied = db.scalar(select(IndustryWork.supplied).filter_by(
+        workspace_id=p.workspace_id, app_id=task.app_id, task_id=task.id,
+        release_id=task.release_id, step_id=task.current_step_id))
+    if supplied:
+        for item in [supplied, *supplied.get('previous', [])]:
+            protected.update(item.get('attachment_ids', []))
+    pending = [photo for photo in photos if photo.id not in protected]
+    # Reserve one slot for the incoming photo in the same transaction.
+    for photo in pending[:max(0, len(pending) + 1 - MAX_UNATTACHED)]:
+        audit(db, p, 'industry.photo.expired', photo.id, {'task_id': task.id, 'step_id': photo.step_id})
+        db.delete(photo)
+
+
 @router.post('')
 def add_photo(app_id: str, task_id: str, step_id: str, version: int,
               file: Annotated[UploadFile, File()], db: DB, p: P):
@@ -68,9 +95,7 @@ def add_photo(app_id: str, task_id: str, step_id: str, version: int,
     if previous:
         _verify(previous)
         return {'id': previous.id}
-    # Bound abandoned/replaced uploads, including those before a draft is saved.
-    if db.scalar(select(func.count(IndustryPhoto.id)).where(*scope)) >= 16:
-        raise HTTPException(409, '此步骤的照片存储已满，请联系管理员。')
+    _make_room(db, p, task, scope)
     photo = IndustryPhoto(workspace_id=p.workspace_id, actor_id=p.user_id, app_id=app_id,
                           task_id=task_id, step_id=step_id, content=content, sha256=fingerprint,
                           media_type=file.content_type)

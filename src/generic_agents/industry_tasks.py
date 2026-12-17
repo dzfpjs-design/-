@@ -14,7 +14,7 @@ from .industry_incidents import (alert_view, correlate, is_smoke, linked_report,
 from .industry_preview import load_app, load_task_app
 from . import industry_objects as objects
 from .industry_automation import IndustryWork, describe_work, enqueue, gate, is_agent
-from .industry_sheets import _query, Answers, create_sheet, record_answers, sheet_view, submitted
+from .industry_sheets import _query, Answers, prepare_sheet, record_answers, sheet_view, store_sheet, submitted
 from .industry_coordination import _create_coordination, _record, classify, coordinated_view
 from .industry_task_models import IndustryIncident, IndustryTask, IndustryTaskRequest
 from .models import now
@@ -44,6 +44,7 @@ class NewIndustryTask(Contract):
 
 class IndustryStep(Contract):
     continue_field: bool = Field(default=False, strict=True)
+    comparison_revision: int | None = Field(default=None, strict=True, ge=1)
     origin_token: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     evidence_token: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     answers: Answers = Field(default_factory=dict, max_length=16)
@@ -186,7 +187,10 @@ def _advance(db, p, app, row, body):
             row.note, row.condition_met = prior['note'], prior['condition_met']
             row.attachment_ids = list(prior['attachment_ids'])
             if prior.get('answers'):
-                db.scalar(_query(row)).draft = dict(prior['answers'])
+                draft = dict(prior['answers'])
+                if prior.get('origin_token'):
+                    draft['_basis'] = {'origin_token': prior['origin_token']}
+                db.scalar(_query(row)).draft = draft
             if prior.get('findings'):
                 _record(db,row).draft = dict(prior['findings'])
         return
@@ -233,6 +237,11 @@ def _advance(db, p, app, row, body):
         raise HTTPException(422, '当前步骤无需选择分支。')
     report = classify(db, p, app, row, body)
     report.update(record_answers(db, app, row, body))
+    if body.action == 'advance' and objects.code_of(app, row.business_key) == 'patrol' and step == steps[2]:
+        from .industry_permits import verify_comparison
+        verify_comparison(db, p, app, row, body.comparison_revision, report.get('answers'))
+        if body.comparison_revision is not None:
+            report['comparison_revision'] = body.comparison_revision
     if body.action == 'save':
         row.note, row.condition_met, row.attachment_ids = note, choice, files
         return
@@ -302,18 +311,21 @@ def _write(db, p, app_id, body, task_id=None):
         steps = _business(app, body.business_key)['steps']
         objects.guard(app, p, body.business_key)
         _edges(steps)
-        match = None if body.parent_id or body.object_ref else correlate(db, p, app, body.business_key, body.subject)
+        row = IndustryTask(workspace_id=p.workspace_id, app_id=app_id, release_id=app['release_id'],
+                           business_key=body.business_key, created_by=p.user_id, title=body.title.strip(),
+                           subject=body.subject.strip(), description=body.description, urgent=body.urgent,
+                           current_step_id=steps[0]['id'])
+        # A referral must be authorized even if this becomes a supplementary report.
+        prepared = prepare_sheet(db, p, app, row, body.parent_id, reference=body.object_ref)
+        match = correlate(db, p, app, body.business_key, body.subject,
+                          origin=body.parent_id or body.object_ref)
         if match:
             row, app = match
             action = 'report_linked'
         else:
-            row = IndustryTask(workspace_id=p.workspace_id, app_id=app_id, release_id=app['release_id'],
-                               business_key=body.business_key, created_by=p.user_id, title=body.title.strip(),
-                               subject=body.subject.strip(), description=body.description, urgent=body.urgent,
-                               current_step_id=steps[0]['id'])
             db.add(row)
             db.flush()
-            create_sheet(db, p, app, row, body.parent_id, reference=body.object_ref)
+            store_sheet(db, row, prepared)
             if body.coordinated or (app.get('execution')=='agents' and body.business_key in app['coordination']):
                 _create_coordination(db, app, row)
             action = 'create'

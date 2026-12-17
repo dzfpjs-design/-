@@ -192,3 +192,40 @@ def test_admin_must_decline_after_original_dispatch_authority_expires(client, sc
     assert _ok(client.get(route))['records'][0]['state']=='requested'
     _ok(client.post(route, json=_command(request,'decline')))
     assert _ok(client.get(route))['records'][0]['state']=='declined'
+
+
+def test_admin_applicant_cannot_approve_own_request_even_after_role_change(client, scheduling, account):
+    from generic_agents.models import Membership
+
+    base, route, operator, period, _ = scheduling
+    Work(client, base).advance().advance()
+    Work(client, base, 'planting', **period).advance().advance().advance()
+    requester = _ok(operator.get('/api/me'))['user_id']
+    manager = _ok(client.get('/api/me'))['user_id']
+
+    def set_role(user, role):
+        with Session(engine()) as db, db.begin():
+            db.scalar(select(Membership).filter_by(workspace_id=account[2], user_id=user)).role = role
+
+    set_role(requester, 'admin')
+    set_role(manager, 'operator')
+    assert not _ok(operator.get(route))['has_approver']
+    inbox = base.removesuffix('/tasks') + '/dispatch-inbox'
+    _ok(operator.post(route, json=_allocation(operator, route, period, 'BOOK-01', 'request')))
+    record, = _ok(operator.get(route))['records']
+    assert not record['can_approve'] and record['can_withdraw']
+    assert not _ok(operator.get(inbox))
+    denied = operator.post(route, json=_command(record, 'approve'))
+    assert denied.status_code == 403 and '本人' in denied.json()['detail']
+    assert _ok(operator.get(route))['records'][0]['state'] == 'requested'
+    _ok(operator.post(route, json=_command(record, 'withdraw')))
+    _ok(operator.post(route, json=_allocation(operator, route, period, 'BOOK-01', 'request')))
+    set_role(manager, 'admin')
+    assert _ok(operator.get(route))['has_approver']
+    assert not _ok(operator.get(inbox))
+    pending, = _ok(client.get(inbox))
+    current, = [r for r in _ok(client.get(route))['records'] if r['state'] == 'requested']
+    assert pending['id'] == current['id'] and current['can_approve'] and current['can_decline']
+    assert operator.post(route, json=_command(current, 'approve')).status_code == 403
+    _ok(client.post(route, json=_command(current, 'approve')))
+    assert any(r['state'] == 'reserved' for r in _ok(operator.get(route))['records'])

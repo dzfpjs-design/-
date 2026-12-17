@@ -129,6 +129,7 @@ def test_queued_agent_rechecks_upstream_and_returns_supplied_facts_for_new_signa
             reopened = _post(client, path, blocked, 'accept')
             draft = read()
             assert draft['answers'] == fields and draft['note'] == '保留现场记录'
+            assert draft['draft_basis']['origin_token'] == old
             stale = _command(reopened, 'advance', origin_token=old)
             assert client.post(path, json=stale).status_code == 409
             if withdraw:

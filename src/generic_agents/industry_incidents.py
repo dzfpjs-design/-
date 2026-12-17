@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from .industry_preview import load_app
-from .industry_task_models import IndustryIncident, IndustryTask
+from .industry_task_models import IndustryIncident, IndustryObjectRecord, IndustryTask
 from .models import Membership, User, now
 from .services import audit
 
@@ -29,7 +29,31 @@ def is_smoke(app, key):
                     for b in app['businesses']))
 
 
-def correlate(db, p, app, key, subject, *, observed_at=None):
+def explicit_roots(db, workspace_id, app_id, task_ids):
+    """Take account of origins on later referrals as well as the original sheet."""
+    roots = {key: set() for key in task_ids}
+    if not roots:
+        return roots
+    links = {}
+    for key, reports in db.execute(select(IndustryIncident.task_id, IndustryIncident.reports).where(
+            IndustryIncident.workspace_id == workspace_id, IndustryIncident.task_id.in_(task_ids))):
+        links[key] = {r[field] for r in reports for field in ('parent_id', 'object_ref')
+                      if r.get(field) and r[field] != key}
+    record_ids = set(task_ids).union(*links.values())
+    records = db.scalars(select(IndustryObjectRecord).where(
+        IndustryObjectRecord.workspace_id == workspace_id, IndustryObjectRecord.app_id == app_id,
+        IndustryObjectRecord.task_id.in_(record_ids)))
+    by_task = {}
+    for record in records:
+        by_task[record.task_id] = record.root_id
+        if record.task_id in roots and record.origin_id:
+            roots[record.task_id].add(record.root_id)
+    for key, refs in links.items():
+        roots[key].update(by_task.get(ref, ref) for ref in refs)
+    return roots
+
+
+def correlate(db, p, app, key, subject, *, observed_at=None, origin=None):
     """Only an exact object within an open, permitted application lineage."""
     if not is_smoke(app, key):
         return None
@@ -44,7 +68,17 @@ def correlate(db, p, app, key, subject, *, observed_at=None):
     if observed_at:
         stamp = datetime.fromisoformat(observed_at)
         query = query.where(IndustryTask.created_at.between(stamp - MERGE_WINDOW, stamp + MERGE_WINDOW))
-    for row in db.scalars(query.order_by(IndustryTask.created_at.desc(), IndustryTask.id).with_for_update()):
+    rows = list(db.scalars(query.order_by(IndustryTask.created_at.desc(), IndustryTask.id).with_for_update()))
+    if origin and rows:
+        root = db.scalar(select(IndustryObjectRecord.root_id).where(
+            IndustryObjectRecord.workspace_id == p.workspace_id, IndustryObjectRecord.app_id == app['id'],
+            IndustryObjectRecord.task_id == str(origin))) or str(origin)
+        roots = explicit_roots(db, p.workspace_id, app['id'], [r.id for r in rows])
+        # Prefer a positive match over a newer unnamed referral. Different
+        # explicit dossiers may share a place name but never share a dispatch.
+        rows = sorted((r for r in rows if not roots[r.id] or roots[r.id] == {root}),
+                      key=lambda r: not roots[r.id])
+    for row in rows:
         # Once the field team has reported all clear, renewed smoke needs
         # a fresh intake/acknowledgement, even while review is still open.
         if any(item.get('findings', {}).get('field') == 'clear' for item in row.history):
@@ -78,9 +112,13 @@ def _record(db, row):
 
 def record_report(db, p, row, body, *, linked):
     entry = _record(db, row)
+    # Keep every referral on its own report without replacing the original
+    # incident's dossier. Source identifiers never enter the public projection.
+    origins = {key: str(value) for key, value in (('parent_id', body.parent_id),
+               ('object_ref', body.object_ref)) if value}
     entry.reports = [*entry.reports, dict(at=_iso(now()), actor_id=p.user_id,
                     title=body.title.strip(), note=body.description.strip(),
-                    linked=linked, request_id=str(body.request_id))]
+                    linked=linked, request_id=str(body.request_id), **origins)]
     row.urgent = True
 
 

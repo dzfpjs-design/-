@@ -54,8 +54,8 @@ def _query(row):
                                        IndustrySheet.app_id == row.app_id, IndustrySheet.task_id == row.id)
 
 
-def create_sheet(db, p, app, row, parent_id, *, reference=None):
-    from .industry_objects import bind
+def prepare_sheet(db, p, app, row, parent_id, *, reference=None):
+    from .industry_objects import resolve_binding
     parent = None
     form = _form(app, row)
     if not form and not parent_id and not reference:
@@ -73,9 +73,21 @@ def create_sheet(db, p, app, row, parent_id, *, reference=None):
             raise HTTPException(422, '请从已有办理记录的关联业务发起。')
         if parent.status != 'completed' and parent.accepted_by != p.user_id:
             raise HTTPException(403, '办理中的事项请由当前签收人发起关联任务。')
-    bind(db, p, app, row, parent, reference)
+    return parent.id if parent else None, resolve_binding(db, p, app, row, parent, reference)
+
+
+def store_sheet(db, row, prepared):
+    from .industry_objects import bind
+    if prepared is None:
+        return
+    parent_id, binding = prepared
+    bind(db, row, binding)
     db.add(IndustrySheet(workspace_id=row.workspace_id, app_id=row.app_id, task_id=row.id,
-                         parent_id=str(parent_id) if parent_id else None))
+                         parent_id=parent_id))
+
+
+def create_sheet(db, p, app, row, parent_id, *, reference=None):
+    store_sheet(db, row, prepare_sheet(db, p, app, row, parent_id, reference=reference))
 
 
 def submitted(row):
@@ -96,11 +108,15 @@ def sheet_view(db, app, p, row, result):
     if sheet is None:
         raise HTTPException(409, '未找到已保存的业务表单，请重新读取任务。')
     if result['can_handle'] and row.accepted_by == p.user_id:
-        result['answers'] = sheet.draft
-        if sheet.draft and row.note and _form(app, row)['code'] != 'smoke':
+        answers = dict(sheet.draft)
+        basis = answers.pop('_basis', None)
+        if basis is not None:
+            result['draft_basis'] = basis
+        result['answers'] = answers
+        if answers and row.note and _form(app, row)['code'] != 'smoke':
             # Recover an untouched suggestion without booking equipment on a read.
             try:
-                _, text, *_ = _evaluate(app, row, sheet.draft, final=True)
+                _, text, *_ = _evaluate(app, row, answers, final=True)
             except HTTPException:
                 pass  # Partial drafts remain editable.
             else:
@@ -286,8 +302,10 @@ def _check_occupancy(records, row, shared, start, end):
 
 def _book(db, row, data, sheet, *, app, code, index):
     if index == 2 and code in _PRODUCTION | {'equipment'}:
-        from .industry_dispatch import check_booking
+        from .industry_dispatch import check_booking, check_crew_booking
         check_booking(db, row, data)
+        if not data.get('equipment_id'):
+            check_crew_booking(db, app, row, data)
     if not data.get('equipment_id') or code not in _PRODUCTION | {'equipment'}:
         return
     # Never re-authorize an old booking while signing a return, reporting a
@@ -319,6 +337,7 @@ def _book(db, row, data, sheet, *, app, code, index):
         raise HTTPException(409, '业务表单不可用，请重新读取。')
     shared = _shared_slot(db, app, row, owner, records, data, start, end)
     _check_occupancy(records, row, shared, start, end)
+    check_crew_booking(db, app, row, data, shared)
     if sheet is not None:
         sheet.equipment_id, sheet.start_at, sheet.end_at = number, start, end
 
@@ -361,10 +380,23 @@ def record_answers(db, app, row, body):
     sheet = db.scalar(_query(row).with_for_update())
     if not sheet:
         raise HTTPException(409, '业务表单不可用，请重新读取。')
-    answers = body.answers if 'answers' in body.model_fields_set else sheet.draft
+    saved = dict(sheet.draft)
+    previous_basis = saved.pop('_basis', {})
+    answers = body.answers if 'answers' in body.model_fields_set else saved
     saving = body.action=='save'
+    if not saving and previous_basis and 'answers' not in body.model_fields_set:
+        if any(previous_basis.get(key) != getattr(body, key)
+               for key in ('origin_token', 'comparison_revision')):
+            raise HTTPException(409, '依据已更新，请重新核对草稿再提交。')
     clean, advice = recommendation(db, app, row, answers, final=not saving, sheet=sheet)
-    sheet.draft = clean if saving else {}
+    # A receipt belongs to the signed step. Keep an unfinished draft pinned
+    # to what its author actually saw, outside the business answers.
+    sheet.draft = dict(clean) if saving else {}
+    if saving:
+        basis = {k: getattr(body, k) if k in body.model_fields_set else previous_basis.get(k)
+                 for k in ('origin_token', 'comparison_revision')}
+        if any(basis.values()) or previous_basis or 'origin_token' in body.model_fields_set:
+            sheet.draft = {**clean, '_basis': basis}
     return {} if saving else dict(answers=clean, suggestion=advice)
 
 

@@ -70,7 +70,7 @@ export default function IndustryPermits({task,base,...props}){
   return <PermitPanel key={base} task={task} url={base+'/permits'} {...props}/>;
 }
 
-function PermitPanel({task,url,requestJSON,locked,open,apply,basis}){
+function PermitPanel({task,url,requestJSON,locked,open,apply,basis,revision}){
   const [data,setData]=useState(null),[edit,setEdit]=useState(null),[busy,setBusy]=useState(false);
   const [error,setError]=useState(''),[hint,setHint]=useState('');
   const active=useRef(null),pending=useRef(null),draft=useRef();
@@ -98,10 +98,16 @@ function PermitPanel({task,url,requestJSON,locked,open,apply,basis}){
            !top?.basis||top.permit?.current===false){
           setError('资料有变化，请重新核对。');return;
         }
-        const present=draft.current.basis||'';
+        if(adopt==='confirm'){
+          draft.current.apply({},result.revision);setHint('已核对比对结果');return;
+        }
+        const prior=new Set(result.history.slice(1).map(r=>r.basis).filter(Boolean));
+        prior.delete(top.basis);
+        const present=[...prior].sort((a,b)=>b.length-a.length)
+          .reduce((text,old)=>text.replaceAll(old,''),draft.current.basis||'').trim();
         const combined=present.includes(top.basis)?present:[present,top.basis].filter(Boolean).join('\n');
         if(combined.length>600){setError('追加后超过 600 字，请先精简原依据。');return;}
-        draft.current.apply({basis:combined});setHint('已填入依据，请核对并选择比对结果。');
+        draft.current.apply({basis:combined},result.revision);setHint('已填入依据，请核对并选择比对结果。');
       }
     }catch(e){
       if(!controller.signal.aborted){
@@ -157,7 +163,10 @@ function PermitPanel({task,url,requestJSON,locked,open,apply,basis}){
           {latest?.action==='register'&&<button type="button" disabled={disabled} onClick={()=>start('withdraw')}>撤销登记</button>}</>:
           <><button type="button" disabled={disabled} onClick={()=>start('compare')}>比对变化</button>
           {data.can_apply&&latest?.basis&&latest.permit?.current!==false&&apply&&
-            <button type="button" disabled={disabled} onClick={()=>load(null,true)}>{basis?'追加比对依据':'填入比对依据'}</button>}</>}
+            <><button type="button" disabled={disabled} onClick={()=>load(null,true)}>
+              {basis&&data.history.slice(1).some(r=>r.basis&&basis.includes(r.basis))?'更新比对依据':basis?'追加比对依据':'填入比对依据'}</button>
+            {basis&&data.revision!==revision&&!data.history.slice(1).some(r=>r.basis&&basis.includes(r.basis))&&
+              <button type="button" disabled={disabled} onClick={()=>load(null,'confirm')}>已核对，保留手填依据</button>}</>}</>}
       </div>}
       {data.history.length>1&&<details><summary>历史记录 · {data.history.length-1} 条</summary>
         {data.history.slice(1).map(item=><div key={item.revision}><small>{when(item.at)}</small>

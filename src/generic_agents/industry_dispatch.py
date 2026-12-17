@@ -17,7 +17,7 @@ from .industry_sheets import (IndustrySheet, _PRODUCTION, _booking_code, _equipm
                               _form, _unresolved, submitted)
 from .industry_task_models import IndustryTask, IndustryTaskRequest
 from .industry_tasks import _current, _one
-from .models import Base, DomainInstance, Row, Scoped, now
+from .models import Base, DomainInstance, Membership, Row, Scoped, User, now
 from .services import audit, scoped
 from .setup_api import DB, P
 
@@ -112,6 +112,45 @@ def _crew_key(name):
     return unicodedata.normalize('NFKC', name or '').strip().casefold()
 
 
+def _occupied(task, slot, code, facts, start, end):
+    # Manual work may have a signed time window but no machine index.
+    begin = slot.start_at or facts.get('start_at')
+    finish = slot.end_at or facts.get('end_at')
+    if task.status == 'completed' or facts.get('movement') == '未出库' or not begin or not finish:
+        return None
+    free = facts.get('returned_at') or finish
+    issued = code == 'equipment' and not facts.get('returned_at')
+    if begin >= end or (free <= start and not (issued and free <= _local().isoformat(timespec='minutes'))):
+        return None
+    return begin, free, issued
+
+
+def check_crew_booking(db, app, row, data, shared=None):
+    start, end = data.get('start_at'), data.get('end_at')
+    crew = _crew_key(data.get('operator_name'))
+    if not crew or not start or not end or data.get('movement') == '未出库':
+        return
+    # The release can change while a crew is still assigned. Match only signed
+    # work, serialized by the same application lock as the machine booking.
+    codes = {}
+    records = db.execute(select(IndustryTask, IndustrySheet).join(
+        IndustrySheet, IndustrySheet.task_id == IndustryTask.id).where(
+        IndustrySheet.workspace_id == row.workspace_id, IndustrySheet.app_id == row.app_id,
+        IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
+        IndustryTask.status != 'completed', IndustryTask.id != row.id,
+        IndustryTask.history[2]['answers']['operator_name'].astext.is_not(None)))
+    for task, slot in records:
+        if task.id == shared:
+            continue
+        facts = submitted(task)
+        if _crew_key(facts.get('operator_name')) != crew:
+            continue
+        code = _booking_code(db, app, task, codes)
+        if code in _PRODUCTION | {'equipment'} and _occupied(task, slot, code, facts, start, end):
+            title = task.title if task.release_id == row.release_id else '其他版本的作业'
+            raise HTTPException(422, f'该时段人员或班组已安排给“{title}”，请更换人员或调整时段。')
+
+
 def _inventory(db, p, app, row, start, end):
     """Derive availability from signed forms, not the latest draft or a label."""
     versions, codes = {app['release_id']: app}, {}
@@ -144,15 +183,10 @@ def _inventory(db, p, app, row, start, end):
                             facts.get('availability') == '可用' and not facts.get('result'))
                     item.update(store=facts.get('store'), capability=facts.get('capability'),
                                 checked_at=timestamp, checked=good, check_id=task.id)
-        # Manual work has a signed crew and time window but no machine index.
-        begin = slot.start_at or facts.get('start_at')
-        finish = slot.end_at or facts.get('end_at')
-        if task.status == 'completed' or facts.get('movement') == '未出库' or not begin or not finish:
+        window = _occupied(task, slot, code, facts, start, end)
+        if not window:
             continue
-        free = facts.get('returned_at') or finish
-        issued = code == 'equipment' and not facts.get('returned_at')
-        if begin >= end or (free <= start and not (issued and free <= _local().isoformat(timespec='minutes'))):
-            continue
+        begin, free, issued = window
         adjustable = bool(visible and code in _PRODUCTION and len(task.history) == 3 and
                           begin > _local().isoformat(timespec='minutes'))
         busy.append(dict(task_id=task.id, number=number, title=task.title if visible else '',
@@ -232,7 +266,9 @@ def _record_view(db, p, app, row, rec, versions):
     return dict(id=rec.id, state=rec.state, task_id=rec.task_id, title=owner.title, equipment_id=rec.equipment_id,
                 crew=rec.crew, start_at=rec.start_at, end_at=rec.end_at, reason=rec.data['reason'],
                 affected=affected, affected_here=row.id != owner.id, can_ack=row.id in inbox,
-                can_approve=manager and rec.state == 'requested', can_withdraw=mine and rec.state == 'requested',
+                can_approve=manager and not mine and rec.state == 'requested',
+                can_decline=manager and rec.state == 'requested',
+                can_withdraw=mine and rec.state == 'requested',
                 can_release=(manager or mine) and rec.state == 'reserved',
                 resolved_at=rec.data.get('resolved_at'))
 
@@ -245,11 +281,11 @@ def inbox(app_id: str, p: P, db: DB, response: Response):
     versions = {app['release_id']: app}
     waiting = IndustryDispatch.data['inbox'].op('?')(p.user_id)
     if p.role == 'admin':
-        waiting = waiting | (IndustryDispatch.state == 'requested')
+        waiting = waiting | ((IndustryDispatch.state == 'requested') & (IndustryDispatch.actor_id != p.user_id))
     for rec in db.scalars(select(IndustryDispatch).where(
             IndustryDispatch.workspace_id == p.workspace_id, IndustryDispatch.app_id == app_id, waiting
     ).order_by(IndustryDispatch.created_at.desc())):
-        pending = p.role == 'admin' and rec.state == 'requested'
+        pending = p.role == 'admin' and rec.state == 'requested' and rec.actor_id != p.user_id
         targets = [rec.task_id] if pending else _targets(rec, p.user_id)
         for target in targets:
             row = db.get(IndustryTask, target)
@@ -291,8 +327,16 @@ def _schedule(app_id, task_id, p, db, response, start, end, crew):
         if item:
             records.append(item)
     can_request = _can_request(app, row, p.user_id)
+    # Inform the applicant before they commit. A pending request can still be
+    # withdrawn or approved after a second active administrator is assigned.
+    availability = {}
+    if can_request or any(i['can_withdraw'] for i in records):
+        admin = db.scalar(select(User.id).join(Membership, Membership.user_id == User.id).where(
+            Membership.workspace_id == p.workspace_id, Membership.role == 'admin',
+            User.id != p.user_id, User.active.is_(True)).limit(1))
+        availability['has_approver'] = admin is not None
     if not can_request:
-        return dict(records=records, can_request=False)
+        return dict(records=records, can_request=False, **availability)
     local = _local()
     start = start or local.isoformat(timespec='minutes')
     end = end or (local + timedelta(hours=1)).isoformat(timespec='minutes')
@@ -301,7 +345,7 @@ def _schedule(app_id, task_id, p, db, response, start, end, crew):
     machines, busy = _inventory(db, p, app, row, start, end)
     choices = [_option(item, start, end, crew.strip(), busy) for item in machines.values()]
     choices.sort(key=lambda i: (bool(i['blocked']), bool(i['conflicts']), i['equipment_id']))
-    return dict(records=records, can_request=True, start_at=start, end_at=end, choices=choices)
+    return dict(records=records, can_request=True, start_at=start, end_at=end, choices=choices, **availability)
 
 
 def _plan(db, p, app, row, machine, crew, start, end, token):
@@ -383,6 +427,8 @@ def _change(db, p, app, row, body):
     if rec.state != ('reserved' if action == 'release' else 'requested'):
         raise HTTPException(409, '资源安排已变化，请刷新核对。')
     if action == 'approve':
+        if mine:
+            raise HTTPException(403, '不能批准本人提交的调度申请，请由另一名管理员审批。')
         if (not _can_request(app, row, rec.actor_id)
                 or rec.data.get('step_id') != row.current_step_id
                 or rec.data.get('accepted_at') != row.accepted_at.isoformat()):

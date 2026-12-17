@@ -224,7 +224,7 @@ def _evaluate(data, attributes):
             f'{_METRICS[metric]} {value:g}，阈值 {threshold:g}')
 
 
-def _reading(db, p, grant, obs):
+def _reading(db, p, grant, obs, *, checking=False):
     original = obs.data.get('original_request')
     if (not original or original.get('startup_mode') not in ('automatic', 'manual')
             or not original.get('observed_at') or obs.data.get('original_acquisition_reception_only')
@@ -240,11 +240,13 @@ def _reading(db, p, grant, obs):
         return None
     processing_anchor(db, p, obs)
     verdict, result = _evaluate(grant.data, report['attributes'])
+    metric_ok = verdict != 'unknown'
     source = grant.data['source']
     if source == 'camera' and grant.data['metric'] == 'smoke_probability' and verdict == 'clear':
         # A detector below its alert threshold is not evidence of absence.
         verdict, result = 'unknown', result + '，未达告警线'
-    return dict(source=source, verdict=verdict, summary=f'{_KINDS[source]}：{result}',
+    return dict(**({'metric_ok': metric_ok} if checking else {}),
+                source=source, verdict=verdict, summary=f'{_KINDS[source]}：{result}',
                 metric=grant.data['metric'], entity_id=obs.entity_id, subject=grant.data['subject'],
                 signal_id=obs.id, observation_id=obs.id,
                 observed_at=obs.observed_at.astimezone(timezone.utc).isoformat(),
@@ -283,7 +285,7 @@ def _incident_filter(db, row):
 
 
 def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False,
-          incident=None, recorded=None):
+          incident=None, recorded=None, checking=False):
     if app.get('execution') != 'agents':
         return []
     current = load_app(db, p, app['id'])
@@ -337,6 +339,10 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 IndustryAlarm.task_id == incident.id,
                 IndustryAlarm.signal_id == Observation.id).exists()
             records = records.where((Observation.created_at >= grant.enabled_at) | own_alert)
+        if checking:
+            # Liveness starts with receipt under the current authorization.
+            # A previously consumed alarm can still prove the source is active.
+            records = records.where(Observation.created_at >= grant.enabled_at)
         if recorded is not None:
             # Archived decisions use the exact records signed at decision time.
             # Current permissions and all receipt checks still apply.
@@ -364,7 +370,7 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                                         reading >= func.to_jsonb(grant.data['threshold']))
         for obs in db.scalars(records.execution_options(populate_existing=True)):
             try:
-                item = _reading(db, p, grant, obs)
+                item = _reading(db, p, grant, obs, checking=checking)
             except CHECK_ERRORS + (OverflowError, AttributeError):
                 continue
             if item and (not alarms_only or item['verdict'] == 'alarm'):

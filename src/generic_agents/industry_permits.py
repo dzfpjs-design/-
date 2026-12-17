@@ -224,6 +224,26 @@ def _approvals(db, p, app, task):
     return permits
 
 
+def verify_comparison(db, p, app, task, revision, answers):
+    # The task and permit writers hold the same instance lock. Never infer that
+    # the signer saw a later comparison just because the task did not change.
+    latest = db.scalar(_records(p, app, task).limit(1))
+    if not latest and revision is None:
+        return  # The patrol was documented manually.
+    _require(latest and latest.action == 'compare' and latest.revision == revision,
+             '请核对最新的图斑比对结果，再提交。', 409)
+    basis = (answers or {}).get('basis', '')
+    if basis and latest.revision > 1:
+        for prior in db.scalars(_records(p, app, task).where(IndustryPermitRecord.revision < latest.revision)):
+            previous = prior.data.get('basis')
+            _require(not previous or previous == latest.data['basis'] or previous not in basis,
+                     '依据仍含旧比对结果，请更新后再提交。', 409)
+    original = latest.data.get('permit_id')
+    if original:
+        current = _approvals(db, p, app, task).get(original)
+        _require(current and current['current'], '原批文已变更或撤销，请重新比对。', 409)
+
+
 def _comparison(body, permit):
     day = _day(body.observed) if body.observed else None
     change = _ring(body.boundary)

@@ -192,3 +192,34 @@ def test_unreturned_overdue_equipment_cannot_be_rebooked_after_the_planned_end(c
     another.rejection('逾期未归还')
     loan.advance(returned_at='2026-12-22T12:10')
     another.advance()
+
+
+def test_same_crew_across_manual_and_machine_work_and_touching_times(client, make_trial):
+    base = make_trial()
+    manual = Work(client, base, 'planting', equipment_id='', operator_name='东区Ａ班')
+    manual.advance().advance().advance()
+    harvest = Work(client, base, 'harvest', operator_name='东区a班', equipment_id='B').advance().advance()
+    harvest.rejection('人员或班组')
+    assert harvest.suggest().status_code == 422
+    harvest.advance(start_at='2026-12-22T12:00', end_at='2026-12-22T14:00')
+    other = Work(client, base, 'planting', operator_name='东区Ａ班', equipment_id='C',
+                 start_at='2026-12-22T13:59', end_at='2026-12-22T15:00').advance().advance()
+    other.rejection('人员或班组')
+    other.rejection('人员或班组', equipment_id='')
+    other.advance(operator_name='另一个班')
+
+
+def test_same_crew_parallel_work_and_one_linked_issue(client, make_trial):
+    base = make_trial()
+    jobs = [Work(client, base, 'planting', operator_name='甲班', equipment_id=m).advance().advance()
+            for m in ['A', 'B']]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(lambda job: job.send(), jobs))
+    assert sorted(r.status_code for r in replies) == [200, 422]
+    winner = jobs[0] if replies[0].status_code == 200 else jobs[1]
+    winner.row = _post(client, winner.url, _ok(client.get(winner.url)), 'accept')
+    same = Work(client, base, parent=winner, equipment_id=winner.values['equipment_id'], operator_name='甲班')
+    same.advance().advance().advance()
+    another = Work(client, base, equipment_id='C', operator_name='甲班').advance().advance()
+    another.rejection('人员或班组')
+    another.advance(movement='未出库', start_at=None, end_at=None)

@@ -229,19 +229,21 @@ function Timeline({task,biz,base,requestFile}){
 
 function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,send,uploading,back,open,create,changed,setDirty,setError,deny,recheck}){
   const biz=getBusiness(app,task),step=getStep(app,task);
-  const initial=emptyDraft(task);
+  const currentOrigin=task.object_record?.origin_token||null;
+  const initial={...emptyDraft(task),...(task.draft_basis||(
+    currentOrigin?{origin_token:currentOrigin}:{}))};
   const incident=useIncident({task,base,requestJSON,locked,deny,recheck});
   const [continuing,setContinue]=useState(false);
   const parallel=app.execution==='agents'&&task.coordination?.stage==='dispatch'&&!task.automation;
   const field=parallel&&biz.steps.find(s=>app.coordination?.[biz.key]?.[s.id]==='field');
   const key=[scope,task.id,task.current_step_id,task.version].join(':');
   const [draft,setDraft]=useState(()=>task.can_handle&&task.status==='in_progress'?readLocal(key)||initial:initial);
+  const changedOrigin=(draft.origin_token||null)!==currentOrigin;
   const dirty=JSON.stringify(initial)!==JSON.stringify(draft);
   useEffect(()=>{setDirty(dirty);},[dirty,setDirty]);
   const act=(action,body=draft)=>send({step_id:step.id,version:task.version,action,
     ...(action==='accept'?{}:body),
     ...(action==='advance'&&continuing?{continue_field:true}:{}),
-    ...(action==='advance'&&task.object_record?.origin_token?{origin_token:task.object_record.origin_token}:{}),
     ...(action==='advance'&&incident.token?{evidence_token:incident.token}:{})
   },key);
   const patch=changes=>{
@@ -335,6 +337,11 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
                   onClick={()=>{setReturning(false);act('return',{note:draft.note});}}>确认退回</button>
               </div>
             </div>:<>
+            {changedOrigin&&<div className="ia-warn" role="alert">
+              来源档案已变化，请核对最新意见和原草稿。
+              <button type="button" onClick={()=>patch({origin_token:currentOrigin})}>
+                {currentOrigin?'已核对最新意见':'不再沿用原意见'}</button>
+            </div>}
             <Entry {...{biz,task,step,base,requestJSON,draft,patch,locked}}/>
             <FindingEditor coord={task.coordination} {...{draft,patch}}/>
             <label>{supplement?'补充说明'+(needsNote?'':'（选填）'):correction?'补证说明':step.output||'处理结果'}
@@ -360,7 +367,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
               <small>{dirty?'草稿未保存':task.note||task.attachment_ids.length||Object.keys(task.answers||{}).length?'草稿已保存':''}</small>
               <button disabled={!dirty||locked} onClick={()=>act('save')}>保存草稿</button>
               {sendBack&&<button disabled={locked} className="ia-return-button" onClick={()=>setReturning(true)}>退回补证</button>}
-              <button disabled={locked||!!wrongBranch||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||(aircraftPending&&!continuing)||incident.block||!readyToSubmit(task.coordination,draft)} className="ia-primary"
+              <button disabled={locked||changedOrigin||!!wrongBranch||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||(aircraftPending&&!continuing)||incident.block||!readyToSubmit(task.coordination,draft)} className="ia-primary"
                 onClick={()=>act('advance')}>{continuing?'确认派人核查':supplement?'提交补充资料':correction?'交回审核':dest||unanswered?'提交并交接':'提交并归档'}</button>
             </div>
             </>}
@@ -373,7 +380,8 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
         run={action=>send({version:task.version,step_id:step.id,action},key,null,true)}/>
         {app.execution==='agents'&&['patrol','harvest'].includes(biz.sheet?.code)&&
           <IndustryPermits {...{task,base,requestJSON,locked,open}} basis={draft.answers?.basis}
-            apply={answers=>patch({answers:{...draft.answers,...answers}})}/>}
+            revision={draft.comparison_revision}
+            apply={(answers,revision)=>patch({answers:{...draft.answers,...answers},comparison_revision:revision})}/>}
         {app.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='equipment')&&
           ['planting','harvest','fruit','equipment','smoke','response'].includes(biz.sheet?.code)&&
           <IndustryDispatch {...{task,base,requestJSON,locked,open}}/>}
@@ -388,7 +396,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   </>;
 }
 
-export default function IndustryDesk({appId,account,requestJSON,requestFile,onRegisterGuard,onBack,onApps,onLogout}){
+export default function IndustryDesk({appId,account,requestJSON,requestFile,onRegisterGuard,onBack,onApps,onLogout,onResources}){
   const scope=['ia',account.workspace_id,account.user_id,appId].join(':');
   const path='/industry-apps/'+appId, pendingKey=scope+':request';
   const [app,setApp]=useState(null),[task,setTask]=useState(null),[creating,setCreating]=useState(false);
@@ -603,7 +611,8 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
           <DispatchInbox base={path} {...{requestJSON,locked}} open={id=>leave(()=>read(id))}/>}
         <CaseList {...{app,account,...filter,...list}} loading={locked}
         management={account.role==='admin'&&app.execution==='agents'&&
-          <AgentManagement base={path} {...{requestJSON,locked}} onSaved={()=>read()}/>}
+          <AgentManagement base={path} {...{requestJSON,locked}} onSaved={()=>read()}
+            onApps={()=>leave(onApps)} onResources={onResources&&(()=>leave(onResources))} open={id=>read(id)}/>}
         change={next=>read('',{...filter,offset:0,...next})} open={id=>read(id)}/></Directory>)}
   </main>;
 }

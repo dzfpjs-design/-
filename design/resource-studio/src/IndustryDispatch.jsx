@@ -123,9 +123,12 @@ function DispatchForm({task,base,requestJSON,locked,open}){
       <p>{item.reason}</p>
       {item.affected_here&&<button disabled={disabled} onClick={()=>open(item.task_id)}>应急任务 · {item.title} ›</button>}
       {!item.affected_here&&item.affected.map(r=><button disabled={disabled} key={r.task_id} onClick={()=>open(r.task_id)}>原工单 · {r.title} ›</button>)}
+      {item.can_withdraw&&!item.affected_here&&<small>{data.has_approver===false?
+        '暂无其他管理员审批。可撤回申请，改选空闲机具、人员或时段。':'等待另一名管理员审批。'}</small>}
       {item.state==='reserved'&&item.affected.length>0&&<small>应急期间暂停原工单的重叠安排，归还后恢复。</small>}
       <div className="ia-actions">
-        {Object.keys(actions).filter(a=>item['can_'+(a==='decline'?'approve':a)]&&(!item.affected_here||a==='ack')).map(a=>
+        {Object.keys(actions).filter(a=>item['can_'+a]&&(!item.affected_here||a==='ack')&&
+          !(a==='decline'&&item.can_withdraw)).map(a=>
           <button key={a} disabled={disabled} onClick={()=>act(item,a)}>{actions[a]}</button>)}
       </div>
       {confirmation?.dispatch_id===item.id&&<div className="ia-resource-confirm">
@@ -149,6 +152,8 @@ function DispatchForm({task,base,requestJSON,locked,open}){
       </div>)}
       {valid&&data.choices.some(i=>i.blocked||i.conflicts.length>0)&&<small>可改选空闲机具、人员或时段。已出库的机具需先归还。</small>}
       {selected&&<>
+        {selected.conflicts.length>0&&<small role="status">{data.has_approver===false?
+          '暂无其他管理员审批。可改选空闲安排，或提交后等待管理员到位。':'调整须由另一名管理员审批。'}</small>}
         <label>调度原因<textarea value={reason} maxLength={300} rows={2} onChange={e=>purpose(e.target.value)}/></label>
         <button className="ia-primary" disabled={!reason.trim()} onClick={()=>send({action:selected.conflicts.length?'request':'reserve',
           equipment_id:selected.equipment_id,crew:crew.trim(),start_at:start,end_at:end,plan:selected.plan,

@@ -194,7 +194,12 @@ def _snapshot(db, p, body):
 
 def _validate_source(db, p, pin):
     material = scoped(db, SetupMaterial, pin['id'], p, True)
-    _need(not material.archived and _source(material) == pin, '引用的资料已变化，请重新核对。')
+    # A note or category edit advances SetupMaterial.version without changing
+    # the signed source. New publications still require the exact approved
+    # draft/material revision in _scope. Never rewrite an existing release.
+    _need(not material.archived and material.version >= pin['version']
+          and _source(material) == {**pin, 'version': material.version},
+          '引用的资料已变化，请重新核对。')
     evidence, _ = evidence_bytes(db, p, material.evidence_id)
     _need(evidence.sha256 == pin['hash'])
 

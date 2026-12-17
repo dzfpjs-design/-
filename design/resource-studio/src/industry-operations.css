@@ -1,0 +1,15 @@
+.ia-ops{font-size:14px;line-height:1.55}
+.ia-ops .ia-bar,.ia-op-section span{color:#516882;font-size:13px}
+.ia-op-line{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:9px;align-items:start;padding:14px 0;border-bottom:1px solid #e6edf3}
+.ia-op-line>span{height:21px;border-radius:50%;text-align:center;background:#def6ee;color:#057254;font-weight:700}
+.ia-op-line.attention>span{background:#fff0ce;color:#904600}
+.ia-op-line p{color:#854309;font-size:13px;margin-top:3px}
+.ia-ops small{display:block;color:#516882;font-size:13px;overflow-wrap:anywhere;margin-top:3px}
+.ia-ops summary{font-size:13px;color:#1756a5;cursor:pointer}
+.ia-op-section,.ia-op-stats,.ia-ops .ia-op-task{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.ia-op-section{margin-top:14px}
+.ia-op-stats{background:#f1f6fb;padding:10px 12px;border-radius:8px;margin-top:8px;font-size:13px}
+.ia-ops .ia-op-task{width:100%;margin-top:7px;text-align:left;color:#195291;line-height:1.5;padding:9px 12px}
+.ia-op-task span{min-width:0;overflow-wrap:anywhere;flex:1}
+.ia-op-danger{color:#ad2924}
+@media(max-width:520px){.ia-op-line{grid-template-columns:20px minmax(0,1fr)}.ia-op-line button{grid-column:2;justify-self:start}.ia-control .ia-filters button{padding:6px 9px}}

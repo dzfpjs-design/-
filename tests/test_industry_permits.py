@@ -165,9 +165,44 @@ def test_selected_dossier_isolates_same_name_and_keeps_evidence_at_archive(clien
         if i == 2:
             assert _ok(client.get(patrol))['can_apply']
             fields = dict(fields, basis=saved['history'][0]['basis'])
-        row = _post(client, path, row, 'advance', answers=fields, note='现场核实后保留核查依据')
+        revision = {'comparison_revision': saved['revision']} if i == 2 else {}
+        row = _post(client, path, row, 'advance', answers=fields, note='现场核实后保留核查依据', **revision)
     engine().dispose()
     assert row['status'] == 'completed' and '已过期' in row['history'][2]['answers']['basis']
     review = _ok(client.get(patrol))
     assert not review['can_write'] and review['history'] == saved['history']
     assert client.post(patrol, json=_check(row, linked[0]['id'], revision=1)).status_code == 403
+
+
+def test_compare_again_after_draft_before_submission(client, flows):
+    from tests.test_forest_ecology import EXAMPLES
+    from tests.test_industry_tasks import _command
+
+    base = flows()
+    job = _job(client, base)
+    _ok(client.post(job.url+'/permits', json=_register(job)))
+    patrol, row = _patrol(client, base)
+    path = patrol.removesuffix('/permits')
+    for fields in EXAMPLES['patrol'][:2]:
+        row = _post(client, path, row, 'advance', answers=fields, note='已核查')
+        row = _post(client, path, row, 'accept')
+    permit = _ok(client.get(patrol))['candidates'][0]['id']
+    first = _ok(client.post(patrol, json=_check(row, permit)))['history'][0]
+    fields = dict(EXAMPLES['patrol'][2], basis=first['basis'])
+    row = _post(client, path, row, 'save', answers=fields, comparison_revision=1, note='现场核对中')
+    engine().dispose()
+    snapshot = _ok(client.get(path))
+    assert snapshot['draft_basis']['comparison_revision'] == 1 and snapshot['answers'] == fields
+    _ok(client.post(job.url+'/permits', json=_register(job, revision=1, number='更新后', reason='日期核正')))
+    assert client.post(path, json=_command(row, 'advance', comparison_revision=1)).status_code == 409
+    newer = _ok(client.get(patrol))['candidates'][0]['id']
+    second = _ok(client.post(patrol, json=_check(row, newer, revision=1)))['history'][0]
+    for options in ({}, {'comparison_revision': 1}):
+        assert client.post(path, json=_command(row, 'advance', **options)).status_code == 409
+    assert client.post(path, json=_command(row, 'advance', comparison_revision=2)).status_code == 409
+    stale = dict(fields, basis=first['basis']+'现场备注'+second['basis'])
+    assert client.post(path, json=_command(row, 'advance', comparison_revision=2, answers=stale)).status_code == 409
+    assert _ok(client.get(path))['answers'] == fields
+    refreshed = _post(client, path, row, 'advance', comparison_revision=2,
+                      answers=dict(fields, basis=second['basis']))
+    assert '更新后' in refreshed['history'][-1]['answers']['basis']

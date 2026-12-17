@@ -9,7 +9,7 @@ from generic_agents.workspace_observation_intake import deliver_pending, reconci
 from tests.test_industry_automation import smoke_app
 from tests.test_industry_observation import _ingest, _sources
 from tests.test_industry_preview import URL
-from tests.test_industry_tasks import _command, _post
+from tests.test_industry_tasks import _command, _create, _post
 from tests.test_setup_trial import _ok
 
 
@@ -122,3 +122,28 @@ def test_disagreement_already_known_at_assessment_requires_operator_review(clien
     assert client.post(path, json=blind).status_code == 409
     reviewed = _command(row, 'advance', note='已核对现场与传感器记录', evidence_token=evidence['token'])
     assert _ok(client.post(path, json=reviewed))['status'] == 'completed'
+
+
+def test_new_manual_report_after_field_clear_requires_a_fresh_decision(client):
+    _, _, _, path, _, tick = _incident(client)
+    first = _decision(client, path, tick, field='clear')
+    original = first['incident_evidence']
+    queue = path.rsplit('/', 1)[0]
+    body = _create(first['business_key'], subject=first['subject'], title='山腰又见烟带',
+                   description='东侧山腰新增烟点，请另行核查。')
+    second = _ok(client.post(queue, json=body))
+    assert second['id'] != first['id'] and second['alert']['stage'] == 'intake'
+    engine().dispose()
+    current = _ok(client.get(path))
+    evidence = current['incident_evidence']
+    assert evidence['changed'] and '同一地点再次报警' in evidence['message']
+    assert evidence['token'] != original['token'] and evidence['items'] == original['items']
+    assert current['alert']['reports'] == first['alert']['reports']
+    assert '待复核' in current['coordination']['advice']
+    stale = _command(first, 'advance', note='已排除', evidence_token=original['token'])
+    assert client.post(path, json=stale).status_code == 409
+    # A replay is not a second report and cannot invalidate the fresh review.
+    assert _ok(client.post(queue, json=body))['id'] == second['id']
+    checked = _command(first, 'advance', note='本次已核对，另案跟进', evidence_token=evidence['token'])
+    assert _ok(client.post(path, json=checked))['status'] == 'completed'
+    assert _ok(client.get(queue + '/' + second['id']))['status'] == 'pending'

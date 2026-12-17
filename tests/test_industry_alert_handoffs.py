@@ -9,7 +9,9 @@ from sqlalchemy.orm import Session
 from generic_agents import industry_incidents, industry_worker
 from generic_agents.api import app
 from generic_agents.db import engine
+from generic_agents.industry_task_models import IndustryIncident
 from generic_agents.models import Audit
+from tests.test_forest_agent_journeys import _complete, _publish
 from tests.test_industry_automation import smoke_app
 from tests.test_industry_preview import URL
 from tests.test_industry_task_versions import _update
@@ -20,6 +22,54 @@ from tests.test_setup_trial import _ok
 def _report(release, subject='北区', note='山腰有白烟'):
     return _create(release['businesses'][0]['key'], title='疑似烟雾', subject=subject,
                    description=note, release_id=release['release_id'])
+
+
+def test_related_smoke_keeps_each_authorized_origin_without_dispatching_twice(client, account):
+    with TestClient(app) as staff:
+        operator, _, _ = _operator(staff, account[2])
+        release = _publish(client, operator)
+        risk = _complete(client, staff, release, 'risk', '东岭')
+        base = URL + '/' + release['id'] + '/tasks'
+        smoke = next(b for b in release['businesses'] if b['sheet']['code'] == 'smoke')
+
+        def report(text, **kw):
+            return _create(smoke['key'], subject='东岭', title='东岭烟雾', description=text,
+                           release_id=release['release_id'], **kw)
+
+        row = _ok(client.post(base, json=report('巡护员首先发现烟点')))
+        # An existing match cannot bypass parent access, handoff or dossier validity.
+        assert client.post(base, json=report('无关联资格', parent_id=row['id'])).status_code == 422
+        assert client.post(base, json=report('未审核的档案', object_ref=row['id'])).status_code == 409
+        for key in ('parent_id', 'object_ref'):
+            body = report('补充火险预判记录', **{key: risk['id']})
+            for _ in range(2):
+                linked = _ok(client.post(base, json=body))
+                assert linked['id'] == row['id'] and linked['report_added']
+        engine().dispose()
+        alerts = _ok(client.get(base.removesuffix('/tasks') + '/alerts'))
+        assert alerts['total'] == 1 and alerts['items'][0]['id'] == row['id']
+        saved = _ok(client.get(base + '/' + row['id']))
+        assert len(saved['alert']['reports']) == 3 and risk['id'] not in str(saved['alert']['reports'])
+        with Session(engine()) as db:
+            reports = db.scalar(select(IndustryIncident.reports).where(IndustryIncident.task_id == row['id']))
+            assert reports[1]['parent_id'] == reports[2]['object_ref'] == risk['id']
+
+        # Same printed place, separate dossiers. The first incident acquired
+        # its origin through a later referral, not at initial report time.
+        other = _complete(client, staff, release, 'risk', '东岭')
+        second = _ok(client.post(base, json=report('同名地块另有烟点', object_ref=other['id'])))
+        assert second['id'] != row['id'] and second['alert']['stage'] == 'intake'
+        third = _complete(client, staff, release, 'risk', '东岭')
+        third_case = _ok(client.post(base, json=report('第三块地有烟点', parent_id=third['id'])))
+        assert third_case['id'] not in (row['id'], second['id'])
+        engine().dispose()
+        for key, origin, case in (('object_ref', risk, row), ('parent_id', other, second),
+                                  ('object_ref', third, third_case)):
+            same = _ok(client.post(base, json=report('补报烟点', **{key: origin['id']})))
+            assert same['id'] == case['id'] and same['report_added']
+        plain = _ok(client.post(base, json=report('无档案补报')))
+        assert plain['report_added']
+        assert _ok(client.get(base.removesuffix('/tasks') + '/alerts'))['total'] == 3
 
 
 def test_concurrent_reports_merge_once_per_request_and_stay_local(client, monkeypatch):

@@ -1,14 +1,14 @@
 """Case-scoped, re-authorized measurements and the evidence accepted at decision time."""
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import array
 
 from .contracts import digest
 from .industry_automation import IndustryAlarm, IndustryWork
-from .industry_incidents import is_smoke, reports_for
+from .industry_incidents import explicit_roots, is_smoke, reports_for
 from .industry_observation import _KINDS, incident_readings
 from .industry_reasoning import _summary
-from .industry_task_models import IndustryTask
+from .industry_task_models import IndustryIncident, IndustryTask
 from .models import Audit, Event
 from .observation_integrity import CHECK_ERRORS
 from .services import audit
@@ -44,14 +44,27 @@ def _renewed_alerts(db, app, row):
     # the supervisor; do not make the second incident's evidence our own.
     if not any(r.get('findings', {}).get('field') == 'clear' for r in row.history):
         return []
-    return list(db.scalars(select(IndustryAlarm.signal_id).join(
-        IndustryTask, IndustryTask.id == IndustryAlarm.task_id).where(
-        IndustryAlarm.workspace_id == row.workspace_id, IndustryTask.workspace_id == row.workspace_id,
-        IndustryTask.app_id == row.app_id, IndustryTask.business_key == row.business_key,
+    later = (
+        IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
+        IndustryTask.business_key == row.business_key,
         IndustryTask.subject == row.subject, IndustryTask.created_at > row.created_at,
-        IndustryAlarm.release_id == IndustryTask.release_id,
         IndustryTask.release_id.in_([row.release_id, app.get('active_release_id') or row.release_id]))
-        .order_by(IndustryAlarm.signal_id)))
+    signals = db.execute(select(IndustryAlarm.task_id, IndustryAlarm.signal_id).join(
+        IndustryTask, IndustryTask.id == IndustryAlarm.task_id).where(
+        *later, IndustryAlarm.workspace_id == row.workspace_id, IndustryAlarm.release_id == IndustryTask.release_id)
+        .order_by(IndustryAlarm.signal_id)).all()
+    # Manual reports are append-only. Their count identifies a new revision
+    # without borrowing a person's words, observations or votes from another case.
+    count = func.jsonb_array_length(IndustryIncident.reports)
+    reports = db.execute(select(IndustryIncident.task_id, count).join(
+        IndustryTask, IndustryTask.id == IndustryIncident.task_id).where(
+        *later, IndustryIncident.workspace_id == row.workspace_id, count > 0).order_by(IndustryIncident.task_id)).all()
+    if not signals and not reports:
+        return []
+    roots = explicit_roots(db, row.workspace_id, row.app_id, {row.id, *(key for key, _ in signals + reports)})
+    same = {key for key, ids in roots.items() if not roots[row.id] or not ids or ids & roots[row.id]}
+    return ([signal for key, signal in signals if key in same]
+            + [f'reports:{key}:{size}' for key, size in reports if key in same])
 
 
 def evidence_basis(db, app, row, readings, *, renewed=None):

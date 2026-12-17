@@ -69,8 +69,8 @@ def _pair_allowed(parent, code, target):
     return parent.status == 'completed' and _answers(parent).get(rule[0]) == rule[1]
 
 
-def bind(db, p, app, row, parent=None, reference=None):
-    """Create one row per task. Equal subject names alone never establish kinship."""
+def resolve_binding(db, p, app, row, parent=None, reference=None):
+    """Validate an explicit origin before deciding whether a new task is needed."""
     code = code_of(app, row.business_key)
     if not code or app.get('execution') != 'agents':
         if reference:
@@ -79,8 +79,7 @@ def bind(db, p, app, row, parent=None, reference=None):
     if reference and parent:
         raise HTTPException(422, '关联任务沿用原档案，请勿另选。')
     if not parent and not reference:
-        _new(db, row)
-        return
+        return {}
     from .industry_tasks import _one
     source_id = parent.id if parent else str(reference)
     pinned = load_task_app(db, p, app['id'], source_id)
@@ -98,8 +97,7 @@ def bind(db, p, app, row, parent=None, reference=None):
         if reference or pair in _HANDOFF or (source_code == 'pest' and code == 'pest'):
             raise HTTPException(422, '对象与原档案不符，请核对涉及对象或地点。')
         # A machine issued against a stand operation is a different object.
-        _new(db, row)
-        return
+        return {}
     if reference and (not linked or source.status != 'completed' or not _valid(_last(linked))):
         raise HTTPException(409, '档案意见已变化，请重新选择。')
     if parent and pair in _HANDOFF:
@@ -109,7 +107,12 @@ def bind(db, p, app, row, parent=None, reference=None):
                    IndustryTask.status != 'completed').limit(1))
         if duplicate:
             raise HTTPException(409, '已有进行中的后续任务，请返回原任务查看。')
-    _new(db, row, source_id, linked.root_id if linked else source_id)
+    return dict(origin=source_id, root=linked.root_id if linked else source_id)
+
+
+def bind(db, row, binding):
+    if binding is not None:
+        _new(db, row, **binding)
 
 
 def archive(db, app, row):

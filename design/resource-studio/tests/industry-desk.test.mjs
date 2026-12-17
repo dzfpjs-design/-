@@ -968,3 +968,32 @@ test('failed aircraft request can be checked after transport failure and stale r
   assert.equal(h.find('.ia-work h3').textContent,'复核归档');
   assert.equal(h.calls.filter(c=>c.url===path+'/aircraft'&&c.method==='POST').length,1);
 });
+
+test('operation checks separate receipt freshness from automatic processing and open the pending task',async t=>{
+  let unavailable=true;
+  const h=await management(t,url=>{
+    if(url===base+'/automation')return summary;
+    if(url===path)return queued;
+    if(url===base+'/operations'){
+      if(unavailable)throw Error('连接中断');
+      return {release:2,checked_at:at,worker:'late',heartbeat_at:at,model:'local',source_valid:true,
+        feeds:[{subject:'东岭',state:'missing',source:'sensor',smoke:true}],
+        staff:{roles:3,people:1,owner_valid:true,admins:1,dispatch:true,independent:0,inactive:[]},
+        activity:{created:1,closed:0,open_count:1,smoke_count:1,received:0,escalated:0,median_seconds:null,
+          items:[{id,title:'东岭烟点',step:'现场核查',status:'overdue',role:'巡护员',since:at}]}};
+    }
+  });
+  await h.click('运行检查');
+  assert.match(h.find('dialog').textContent,/读取失败/);
+  unavailable=false;
+  await h.click('重新读取');
+  const text=h.find('dialog').textContent;
+  assert.doesNotMatch(text,/授权失效/);
+  for(const expected of ['3 分钟未响应','有效期内无可用数据','另一名管理员','签收超时','签收耗时中位数 —']){
+    assert.ok(text.includes(expected),expected);
+  }
+  assert.ok(!text.includes(id));
+  await h.click(h.find('.ia-op-task'));
+  assert.equal(h.find('dialog'),null);
+  assert.ok(h.find('.ia-work'));
+});
