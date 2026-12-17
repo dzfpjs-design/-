@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟羽提示复核</title>
+<style>
+*{box-sizing:border-box}body{font:14px/1.5 system-ui,sans-serif;margin:0;background:#f2f5f4;color:#163833}
+main{margin:auto;max-width:1520px;padding:16px 2vw}
+header,nav,.line,.group,footer{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.line,header,footer{justify-content:space-between}
+a,summary{color:#126659}h1{font-size:21px;margin:0}small,summary{font-size:13px;color:#536b66}
+button,select{cursor:pointer;background:#fff;font:inherit;color:inherit;border:1px solid #c6d5d2;padding:6px 11px;border-radius:7px}
+button:hover{border-color:#11665a}button[aria-pressed=true]{background:#0b685b;color:white;border-color:#0b685b}
+button:disabled{cursor:auto;opacity:.45}button:focus-visible,select:focus-visible{outline:3px solid #eaad49}
+#metrics,section{display:grid;gap:12px;margin:13px auto}
+#metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
+article,section{border-radius:12px;background:white;border:1px solid #d9e3e0;padding:13px}
+article{color:#42645e}article b{display:block;color:#0d6256;font-size:21px}article:last-child b{color:#934018}
+section{grid-template-columns:254px minmax(0,1fr);gap:16px}
+aside,#viewer{display:flex;flex-direction:column;gap:10px;min-height:0}
+#wrap{position:relative;flex:1}#list{position:absolute;inset:0;overflow:auto;padding-right:4px;scrollbar-width:thin}
+#list button{width:100%;display:block;text-align:left;border-color:transparent;border-bottom-color:#edf1f0;padding:8px}
+#list button[aria-pressed=true]{color:#124c45;background:#e7f3ed;border-color:#68b59f}
+#list strong{font-size:14px}#list small{display:block}#list span{float:right;font-size:12px;color:#9c4b1d;margin-top:2px}
+#list span.good{color:#11665a}
+#viewer{background:white;min-width:0}
+#viewer:fullscreen,#viewer.expanded{position:fixed;inset:0;padding:13px;z-index:4}
+#scene{position:relative;overflow:hidden;border-radius:7px;background:#112826;height:clamp(248px,calc(100dvh - 455px),745px)}
+#viewer:fullscreen #scene,#viewer.expanded #scene{flex:1}
+#frame{position:absolute}#frame img{display:block;width:100%;height:100%}
+#frame div{position:absolute;border:2px solid;box-shadow:0 0 0 1px #0009,inset 0 0 0 1px #0009}
+#text{position:absolute;left:0;right:0;top:45%;text-align:center;color:white}
+#result{font-weight:600;color:#9a4819}
+#status{font-weight:500;color:#126659}
+i{display:inline-block;border-radius:2px;width:10px;height:10px;vertical-align:1px;margin-right:4px}
+summary{cursor:pointer}details{margin:6px 0}#hint{color:#496b64}
+@media(max-width:800px){
+body{font-size:13px}header small{display:none}header button{font-size:12px;padding:5px 6px}main{padding:8px}h1{font-size:18px}header,nav,.line,footer,.group{gap:5px}
+#metrics,section{gap:6px;margin:8px auto}#metrics{grid-template-columns:repeat(2,1fr)}
+article{font-size:12px;padding:4px 9px}article b{font-size:19px}
+section{grid-template-columns:minmax(0,1fr);padding:8px}
+aside,#viewer{gap:6px}#wrap{flex:auto;height:63px}#list{display:flex;gap:5px;padding:0}#list button{min-width:214px;padding:6px}
+#scene{height:clamp(187px,calc(100dvh - 570px),465px)}
+button,select{padding:5px 8px}small{font-size:12px}
+}
+</style>
+<main>
+<header><div class="group"><h1>烟羽提示复核</h1><small>历史影像</small></div>
+<nav><button id="source">同源复测</button><button id="queue">查看顺序</button><button id="minute">首分钟</button></nav></header>
+<div id="metrics"></div>
+<div class="line"><nav id="options"></nav><small id="note"></small></div>
+<section>
+<aside>
+<div class="line"><select id="filter" aria-label="按复核结果筛选"></select><small id="count"></small></div>
+<div id="wrap"><div id="list"></div></div>
+</aside>
+<div id="viewer">
+<div class="line"><b id="title"></b><div class="group"><button id="zoom">放大目标</button><button id="full">全屏</button></div></div>
+<div id="scene"><div id="frame"><img id="photo" alt="摄像头原图"></div><div id="text" role="status"></div></div>
+<div class="line"><div class="group"><span><i style="background:#32ef97"></i>烟羽标注</span><span><i style="background:#ffbf42"></i>模型提示</span><button id="marks">隐藏标记</button></div>
+<div class="group"><button id="prev">上一张</button><button id="next">下一张</button></div></div>
+<div class="line"><span id="result"></span><span id="status"></span></div>
+<small id="hint"></small></div></section>
+<footer><details><summary>样本及判读口径</summary>
+<p>同源复测的 428 张法国 Pyro-SDIS 影像排除了前两批的所有日期。397 张有烟、31 张无烟。对照图按镜头编号及方向码配对，未逐一证实实际视角。此次复测没有证实排序可稳定改善，查看顺序页保留了先前的回顾性结果。</p>
+<p>法国 PyroNear 和 Pyro-SDIS 历史图像。两种顺序包含同样的提示，均保留到最后一项。每次留出一个站点，排除该站拍摄日期及前后一天的训练样本。前半部分按整批排序计算，筛选后保留原名次。不同日期和视角可能涉及同一火场。</p>
+<p>加州 HPWREN FIgLib 按每个机位的资料零点计时。每张图只展示一个最高分位置，交并比达到 0.5 才判定位吻合。时序模型输出较大的网格，单独统计最高分网格是否覆盖标注中心。没有配对的图像不判作无烟。</p>
+</details><a href="外部烟羽与历史复测.html">查看历史画面与事故档案</a></footer>
+</main>
+<script>
+'use strict';
+const data=/*PAYLOAD*/;
+const $=s=>document.getElementById(s);
+const frame=$('frame'),photo=$('photo'),scene=$('scene'),viewer=$('viewer'),list=$('list');
+let independent=false,early=false,sort='score',method='dual',rows=[],at=0,focus=null,marked=true,zoom=false,ready=false;
+const names={dual:'原方案',fine:'双帧参照',vision:'单帧识别',sage:'时序网格'};
+function make(el,tag,name){const x=document.createElement(tag);x.textContent=name;el.append(x);return x}
+function press(b,v){b.setAttribute('aria-pressed',v)}
+function exhibit(label,value){make(make($('metrics'),'article',label),'b',value)}
+function setup(mode){
+ independent=mode==='fresh';const e=independent||mode===true;
+ if(e)method='dual';press($('source'),independent);
+ early=e;press($('queue'),!e);press($('minute'),e&&!independent);$('metrics').replaceChildren();$('options').replaceChildren();
+ const a=data.raw,b=data.score,m=data.early;
+ if(independent){
+  const c=data.comparison;
+  exhibit('有烟图收到提示',c.base.alert+' → '+c.added.alert);
+  exhibit('位置吻合',c.base.localized+' → '+c.added.localized);
+  exhibit('无烟图收到提示',c.base.false+' → '+c.added.false);
+  exhibit('补查后仍未提示',397-c.added.alert)
+ }else if(e){
+  exhibit('首分钟有标注的机位',m.groups);
+  exhibit('原方案定位',m.dual.hit+' / '+m.groups);
+  exhibit('加单帧补查后定位',m.augmented.hit+' / '+m.groups);
+  exhibit('时序首选网格覆盖中心',m.sage.covered+' / '+m.groups)
+ }else{
+  exhibit('现有提示中的有烟图',a.positive+' / '+a.n);
+  exhibit('前 '+a.top_half_n+' 张中有烟',a.top_half+' → '+b.top_half);
+  exhibit('前 '+a.top_half_n+' 张中位置吻合',a.top_half_located+' → '+b.top_half_located);
+  exhibit('后半部分仍有烟',b.positive-b.top_half)
+ }
+ $('note').textContent=independent?'原方案 → 增加补查　·　397 张有烟，31 张无烟':e?'按机位计数，列表按画面展示':'原分数 → 跨站复核排序';
+ $('filter').replaceChildren();
+ const options=independent?{all:'全部画面',silent:'有烟未提示',wrong:'有烟但位置偏差',hit:'定位吻合',false:'无烟却提示',clear:'无烟未提示',pair:'同镜头配对图'}:e?{all:'全部画面',hit:'定位吻合',miss:'未准确定位'}:
+ {all:'全部提示',first:'排在前半部分',late:'后半部分有烟',smoke:'有烟',empty:'无烟干扰'};
+ for(const [k,v] of Object.entries(options))make($('filter'),'option',v).value=k;
+ for(const [key,label] of Object.entries(independent?{dual:'原方案',vision:'单帧识别',combined:'原方案加补查'}:e?names:{score:'复核排序',raw:'原分数排序'})){
+  const b=make($('options'),'button',label);b.dataset.method=key;
+  b.onclick=()=>{const old=rows[at];if(e)method=key;else sort=key;filter(e?old:null)}
+ }
+ filter()
+}
+function box(r){return r.boxes[early?method:'dual']}
+function iou(r){
+ const a=box(r);
+ if(!a||!r.truth.length)return 0;
+ return Math.max(...r.truth.map(b=>{
+ const k=Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]));
+ return k/((a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-k)}))
+}
+function hit(r){
+ if(early&&method==='sage'){
+ const a=box(r);return a&&r.truth.some(([l,t,u,b])=>a[0]<=(l+u)/2&&a[2]>=(l+u)/2&&a[1]<=(t+b)/2&&a[3]>=(t+b)/2)
+ }
+ return iou(r)>=.5
+}
+function outcome(r){
+ if(!r.smoke)return box(r)?'无烟干扰':'无烟未提示';
+ if(early&&method==='sage'&&!r.eligible)return '缺参考图';
+ if(!box(r))return '未提示';
+ if(early&&method==='sage')return hit(r)?'覆盖中心':'未覆盖中心';
+ return hit(r)?'定位吻合':'位置偏差'
+}
+function filter(previous=null){
+ for(const b of $('options').children)press(b,b.dataset.method===(early?method:sort));
+ const cut=data.raw.top_half_n,mode=$('filter').value;
+ if(early&&!independent){$('filter').options[1].textContent=method==='sage'?'覆盖中心':'定位吻合';$('filter').options[2].textContent=method==='sage'?'未覆盖或无参考':'未准确定位'}
+ if(independent){
+  rows=data.external.filter(r=>mode==='all'||(mode==='pair'?r.paired:mode==='silent'?r.smoke&&!box(r):
+     mode==='wrong'?r.smoke&&box(r)&&!hit(r):mode==='hit'?hit(r):mode==='false'?!r.smoke&&box(r):!r.smoke&&!box(r)));
+ }else rows=data.rows.filter(r=>r.early===early).filter(r=>mode==='all'||(early?(mode==='hit'?hit(r):!hit(r)):
+ mode==='first'?r.rank[sort]<=cut:mode==='late'?r.smoke&&r.rank[sort]>cut:mode==='smoke'?r.smoke:!r.smoke));
+ if(!early)rows.sort((a,b)=>a.rank[sort]-b.rank[sort]);
+ list.replaceChildren();
+ rows.forEach((r,i)=>{
+ const b=make(list,'button',''),state=make(b,'span',outcome(r));state.classList.toggle('good',!!hit(r));
+ make(b,'strong',(early?'':r.rank[sort]+'　')+r.title);make(b,'small',r.station);
+ b.onclick=()=>choose(i)
+ });
+ if(!rows.length){
+  $('count').textContent='0 张';make(list,'small','本组暂无符合条件的画面');
+  ready=false;frame.style.visibility='hidden';$('text').textContent='暂无画面';
+  for(const id of ['status','result','title','hint'])$(id).textContent='';
+  for(const id of ['zoom','marks','next','prev'])$(id).disabled=true;return
+ }
+ choose(Math.max(0,rows.indexOf(previous)))
+}
+function choose(i){
+ at=i;zoom=false;ready=false;
+ const r=rows[i];$('count').textContent=(i+1)+' / '+rows.length;
+ [...list.children].forEach((b,n)=>press(b,i===n));
+ const active=list.children[i];
+ if(active.offsetTop<list.scrollTop||active.offsetTop+active.offsetHeight>list.scrollTop+list.clientHeight)list.scrollTop=active.offsetTop;
+ if(active.offsetLeft<list.scrollLeft||active.offsetLeft+active.offsetWidth>list.scrollLeft+list.clientWidth)list.scrollLeft=active.offsetLeft;
+ $('title').textContent=r.title+'　'+r.station;
+ $('result').textContent=outcome(r);
+ $('status').textContent=early?(names[method]||'原方案加补查'):'原第 '+r.rank.raw+' 位　→　复核第 '+r.rank.score+' 位';
+ $('hint').textContent=independent?(r.smoke?'资料标有烟羽。':'资料已确认无烟。')+(r.boxes.dual?'原方案已提示。':r.boxes.vision?'补查给出提示。':'两种方法均未提示。'):early?(method==='sage'?'显示分值最高的一个网格。':'取该画面中分值最高的一个提示。'):
+ (r.smoke?'原始资料标有烟羽。':'资料方确认该图无烟。')+'　两种排序均保留全部提示。';
+ $('prev').disabled=i===0;$('next').disabled=i===rows.length-1;
+ $('marks').disabled=false;$('zoom').disabled=false;
+ focus=r.truth[0]||box(r);$('zoom').disabled=!focus;$('marks').disabled=!focus;frame.style.visibility='hidden';$('text').textContent='正在载入原图…';
+ photo.src=r.source
+}
+function draw(){
+ $('marks').textContent=marked?'隐藏标记':'显示标记';$('zoom').textContent=zoom?'恢复全图':'放大目标';
+ if(!ready)return;
+ const W=scene.clientWidth,H=scene.clientHeight,w=photo.naturalWidth,h=photo.naturalHeight;
+ let ratio=Math.min(W/w,H/h),x=.5,y=.5;
+ if(zoom&&focus){const [l,t,r,b]=focus;x=(l+r)/2;y=(t+b)/2;ratio=Math.max(ratio,Math.min(10*ratio,W/(2*w*(r-l)),H/(2*h*(b-t))))}
+ const u=ratio*w,v=ratio*h;
+ const pos=(size,img,c)=>img<=size?(size-img)/2:Math.min(0,Math.max(size-img,size/2-img*c));
+ Object.assign(frame.style,{width:u+'px',height:v+'px',left:pos(W,u,x)+'px',top:pos(H,v,y)+'px',visibility:'visible'});
+ frame.querySelectorAll('div').forEach(b=>b.remove());
+ function paint([l,t,r,b],color){const el=make(frame,'div','');
+ Object.assign(el.style,{borderColor:color,left:100*l+'%',top:100*t+'%',width:100*(r-l)+'%',height:100*(b-t)+'%'})}
+ if(marked){const row=rows[at];row.truth.forEach(b=>paint(b,'#32ef97'));if(box(row))paint(box(row),'#ffbf42')}
+}
+photo.onload=()=>{if(!rows.length)return;ready=true;$('text').textContent='';draw()};
+photo.onerror=()=>{$('text').textContent='无法读取本地原图。';make($('text'),'button','重试').onclick=()=>choose(at)};
+$('filter').onchange=()=>filter();$('prev').onclick=()=>choose(at-1);$('next').onclick=()=>choose(at+1);
+$('zoom').onclick=()=>{zoom=!zoom;draw()};$('marks').onclick=()=>{marked=!marked;draw()};
+$('source').onclick=()=>setup('fresh');$('queue').onclick=()=>setup(false);$('minute').onclick=()=>setup(true);
+function fullscreen(){$('full').textContent=(document.fullscreenElement||viewer.classList.contains('expanded'))?'退出全屏':'全屏'}
+$('full').onclick=async()=>{if(document.fullscreenElement)await document.exitFullscreen();
+ else if(viewer.classList.contains('expanded'))viewer.classList.remove('expanded');
+ else try{await viewer.requestFullscreen()}catch{viewer.classList.add('expanded')}fullscreen()};
+document.addEventListener('fullscreenchange',fullscreen);
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){viewer.classList.remove('expanded');fullscreen()}
+ if(e.target.tagName==='SELECT')return;
+ if(e.key==='ArrowLeft')$('prev').click();if(e.key==='ArrowRight')$('next').click()
+});
+new ResizeObserver(draw).observe(scene);setup('fresh')
+</script></html>
