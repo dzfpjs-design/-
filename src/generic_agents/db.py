@@ -63,6 +63,9 @@ def migrate():
     from .industry_flight import IndustryFlight
     from .industry_permits import IndustryPermitRecord
     from .industry_dispatch import IndustryDispatch
+    from .industry_aircraft_gateway import IndustryAircraftLink, IndustryAircraftOrder
+    from .industry_desk import IndustryDeskRecord
+    from .industry_improvement import IndustryImprovement
     from .industry_sheets import IndustrySheet
     from .industry_automation import IndustryAutomation, IndustryWork, IndustryAlarm
     from .industry_observation import IndustryObservationGrant

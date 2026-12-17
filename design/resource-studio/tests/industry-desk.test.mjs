@@ -997,3 +997,85 @@ test('operation checks separate receipt freshness from automatic processing and 
   assert.equal(h.find('dialog'),null);
   assert.ok(h.find('.ia-work'));
 });
+
+test('role handover confirms the scope, reuses a lost receipt and survives reopening',async t=>{
+  const duty={role:'巡护员',name:'hidden_user',versions:[1,2],token:'f'.repeat(64),open:2,accepted:1,
+    tasks:['东岭巡查','南湖巡查']};
+  let payload={duties:[duty],members:[{id:'new',name:'陈松',role:'operator'}],actor:'admin',
+    blockers:['监测来源'],recent:[]};
+  const requests=[];
+  const h=await management(t,(url,method,data)=>{
+    if(url===base+'/automation')return summary;
+    if(url!==base+'/handovers')return;
+    if(method!=='POST')return payload;
+    const body=JSON.parse(data);
+    requests.push(body);
+    payload={duties:[],members:[],blockers:[],recent:[{...body,before:duty.name,after:'陈松',at,approver:'陈莉'}]};
+    if(requests.length===1)throw Error('连接中断');
+    return {saved:true,reopened:1};
+  });
+  await h.click('岗位交接');
+  assert.match(h.find('dialog').textContent,/请先停用监测来源/);
+  assert.equal(h.button('核对交接'),undefined);
+  payload.blockers=[];
+  await h.click(h.find('dialog .ia-grant').previousElementSibling.querySelector('button'));
+  assert.match(h.find('dialog').textContent,/需重新签收 1 件/);
+  assert.doesNotMatch(h.find('dialog').textContent,/hidden_user/);
+  await h.change('[aria-label=接手人]','new');
+  await h.change('dialog textarea','原巡护员已调岗');
+  await h.click('核对交接');
+  await h.click('返回修改');
+  assert.equal(h.find('dialog textarea').value,'原巡护员已调岗');
+  assert.equal(requests.length,0);
+  await h.click('核对交接');
+  await h.click('确认交接');
+  assert.match(h.find('dialog').textContent,/暂时无法核对交接结果/);
+  await h.click('确认交接');
+  assert.deepEqual(requests[0],requests[1]);
+  assert.equal(requests[0].token,duty.token);
+  assert.equal(requests[0].to,'new');
+  assert.match(h.find('dialog').textContent,/巡护员已交给陈松/);
+  await h.click('关闭');await h.click('智能体管理');await h.click('岗位交接');
+  assert.match(h.find('dialog [aria-label=最近交接]').textContent,/原巡护员已调岗/);
+  assert.doesNotMatch(h.find('dialog').textContent,/hidden_user/);
+});
+
+test('event location, assistant thread and work record follow the same task',async t=>{
+  const other={...task,id:crypto.randomUUID(),title:'东岸复测',subject:'二号站点',urgent:false};
+  const items=[task,other].map((row,i)=>({...row,current_step_name:'核对来源',boundary:[],
+    point:i?{lon:117.3,lat:25,revision:1,reason:'实地测量'}:null}));
+  const modal=window.HTMLDialogElement.prototype,show=modal.showModal,close=modal.close;
+  modal.showModal=function(){this.open=true;};modal.close=function(){this.open=false;};
+  t.after(()=>{modal.showModal=show;modal.close=close;});
+  const log=[],selected=base+'/tasks/'+other.id;
+  const h=await mount(t,(url,method,body)=>{
+    if(url.startsWith(base+'/tasks?'))return {items};
+    if(url.startsWith(base+'/situation?'))return {items,maps:[]};
+    if(url===path+'/conversation')return [];
+    if(url===selected)return other;
+    if(url!==selected+'/conversation')return;
+    if(method==='POST'){
+      const q=JSON.parse(body);
+      log.push({...q,at,id:q.request_id,answer:{state:'待签收',lines:['核对水位读数。'],version:1}});
+      throw Error('未收到答复');
+    }
+    return log;
+  },{application:{...app,execution:'agents'},direct:false});
+  await h.click('态势地图');
+  assert.equal(h.find('.fx-map [aria-label="定位核对变动"]'),null);
+  await act(async()=>h.find('[aria-label="定位东岸复测"]').dispatchEvent(new window.MouseEvent('click',{bubbles:true})));
+  assert.match(h.find('.fx-info').textContent,/实地测量/);
+  await h.click(h.find('.fx-bar button:nth-child(2)'));
+  await h.click('下一步怎么做');
+  assert.match(h.find('.fx-chat').textContent,/未收到答复/);
+  await h.click('关闭');
+  await h.click('业务助手');
+  assert.doesNotMatch(h.find('.fx-chat').textContent,/核对水位读数/);
+  await h.change('.fx-list select',other.id);
+  assert.match(h.find('.fx-chat').textContent,/核对水位读数/);
+  await h.click('全屏');
+  assert.ok(h.find('.fx-scene.fx-large'));
+  await h.click('还原');
+  await h.click(h.find('.fx-open'));
+  assert.match(h.find('.ia-case h2').textContent,/东岸复测/);
+});

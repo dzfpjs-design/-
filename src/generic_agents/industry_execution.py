@@ -205,6 +205,10 @@ def execute(db, p, app, row, work):
     item = dict(step_id=step['id'], role=step['agent'], agent=step['agent'], method=result['method'],
                 note=result['note'], condition_met=choice, attachment_ids=supplied.get('attachment_ids',[]),
                 accepted_at=_stamp(started), completed_at=_stamp(completed), **report)
+    from .industry_improvement import reminder
+    trial = reminder(db, p, app, row, step['agent'])
+    if trial:
+        item['improvement'], receipt['improvement'] = trial
     if supplied.get('note') and supplied['note'] not in item['note']:
         item['note'] += '\n补充资料：'+supplied['note']
     row.history = [*row.history, item]

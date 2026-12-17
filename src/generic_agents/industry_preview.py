@@ -224,8 +224,12 @@ def _app(instance, release, p):
     _need(isinstance(frozen, dict) and frozen.get('schema') == schema
           and frozen.get('workspace_id') == p.workspace_id and frozen.get('actor_id') == release.actor_id
           and digest(frozen) == release.configuration_hash == pin.get('basis_hash'))
+    # Reassign the duty only. Release content and completed signatures stay pinned.
+    delegated = instance.data.get('role_transfers', {}).get(release.id, {}) if active else {}
+    _need(isinstance(delegated, dict) and delegated.keys() <= frozen['roles'].keys())
+    roles = {**frozen['roles'], **delegated}
     _need(p.role == 'admin' or (p.user_id in instance.data['members'] and
-          any(r['user_id'] == p.user_id for r in frozen['roles'].values())),
+          any(r['user_id'] == p.user_id for r in roles.values())),
           _MISSING, 404)
     from .industry_coordination import profile
     modes = {b['key']: plan for b in frozen['businesses'] if (plan := profile(b['steps']))}
@@ -234,11 +238,28 @@ def _app(instance, release, p):
                 'active_release_id': head, 'release_number': release.release_number,
                 'has_history': bool(history)} if active else {}),
             'id': instance.id, 'release_id': release.id, 'created_at': instance.created_at.astimezone(timezone.utc).isoformat(),
-            **{k: frozen[k] for k in ('name', 'domain', 'roles', 'businesses', 'source')}}
+            'roles': roles,
+            **{k: frozen[k] for k in ('name', 'domain', 'businesses', 'source')}}
 
 
-def load_app(db, p, identity, *, for_write=False, release_id=None):
-    """Historical reads depend on membership. Advancing also checks all pins."""
+def _task_roles(app, key, actor):
+    # Narrow only human task writes. Include every branch, human reviewer
+    # and automated step's support role, not just the signer at this step.
+    roles = app['roles']
+    if key is None or app.get('execution') != 'agents':
+        return roles
+    business = next((b for b in app['businesses'] if b['key'] == key), None)
+    _need(business and business['steps'], '当前应用中找不到这项业务，请重新选择。')
+    required = {step.get('support_role', step['role']) for step in business['steps']}
+    if '' in required:  # A fully automatic workflow depends on its supervisor.
+        return roles
+    _need(required <= roles.keys())
+    return {name: person for name, person in roles.items()
+            if name in required or person['user_id'] == actor}
+
+
+def load_app(db, p, identity, *, for_write=False, release_id=None, task_business=None):
+    """Historical reads depend on membership. Advancing also checks all relevant pins."""
     require(p, 'admin', 'operator')
     instance = scoped(db, DomainInstance, identity, p, for_write)
     _need(instance.status in ('trial', _ACTIVE) and instance.data.get('release_id'), _MISSING, 404)
@@ -248,25 +269,27 @@ def load_app(db, p, identity, *, for_write=False, release_id=None):
     app = _app(instance, release, p)
     if for_write:
         _validate_source(db, p, app['source'])
-        names = _member_names(db, p, {r['user_id'] for r in app['roles'].values()}, lock=True)
-        _need(all(names[role['user_id']] == role['username'] for role in app['roles'].values()),
+        roles = _task_roles(app, task_business, p.user_id)
+        names = _member_names(db, p, {r['user_id'] for r in roles.values()}, lock=True)
+        _need(all(names[role['user_id']] == role['username'] for role in roles.values()),
               '岗位账号已变化，请重新核对。')
     else:
         _member_names(db, p, set(), lock=False)
     return app
 
 
-def load_task_app(db, p, app_id, task_id, *, for_write=False):
+def load_task_app(db, p, app_id, task_id, *, for_write=False, task_only=False):
     from .industry_task_models import IndustryTask
 
     require(p, 'admin', 'operator')
     if for_write:
         scoped(db, DomainInstance, app_id, p, True)
-    pinned = db.scalar(select(IndustryTask.release_id).where(
+    pinned = db.execute(select(IndustryTask.release_id, IndustryTask.business_key).where(
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app_id,
-        IndustryTask.id == task_id))
+        IndustryTask.id == task_id)).one_or_none()
     _need(pinned, '当前应用没有这项任务。', 404)
-    return load_app(db, p, app_id, for_write=for_write, release_id=pinned)
+    return load_app(db, p, app_id, for_write=for_write, release_id=pinned.release_id,
+                    task_business=pinned.business_key if task_only else None)
 
 
 @router.get('')

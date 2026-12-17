@@ -47,7 +47,7 @@ export default function Operations({data,refresh,settings,sources,roles,open}){
       </details>}
     </Check>
     <Check title={'岗位分工 · '+s.roles+' 个岗位，'+s.people+' 个有效账号'} warn={rolesNeed||approval}
-      action={roles} label="查看应用">
+      action={roles} label={s.inactive.length?'办理交接':'查看应用'}>
       {!!s.inactive.length&&<p>账号失效，需核对岗位分配。{s.inactive.join('、')}</p>}
       <small>{s.independent?'独立审核 '+s.independent+' 步':'未设置独立审核步骤'}</small>
       {approval&&<p>只有一名管理员。本人申请的调度调整须由另一名管理员审批。</p>}

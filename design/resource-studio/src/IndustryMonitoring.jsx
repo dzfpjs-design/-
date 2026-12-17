@@ -1,6 +1,8 @@
 import React,{useEffect,useRef,useState} from 'react';
 
 import Operations from './IndustryOperations';
+import IndustryHandover from './IndustryHandover';
+import IndustryAircraftGateway from './IndustryAircraftGateway';
 
 const metrics={smoke_detected:'检测到烟雾',smoke_probability:'烟雾概率',smoke_concentration:'烟雾浓度',anomaly:'一般异常'};
 const kinds={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像',field:'现场核查',other:'其他'};
@@ -112,13 +114,14 @@ function Panel({base,requestJSON,onSaved,onClose,open,onApps,onResources}){
   const [saved,reset]=useState(0);
   const [data,setData]=useState(null),[busy,setBusy]=useState(false);
   const [error,warn]=useState(''),[notice,say]=useState('');
-  const url=base+['/automation','/observation-grants','/operations'][tab];
+  const url=tab===4?null:base+['/automation','/observation-grants','/operations','/handovers'][tab];
   const load=()=>requestJSON(url,{cache:'no-store'});
   useEffect(()=>{
     const dialog=modal.current;
     dialog.showModal();return ()=>dialog.close();
   },[]);
   useEffect(()=>{
+    if(!url)return;
     const controller=new AbortController();
     requestJSON(url,{cache:'no-store',signal:controller.signal}).then(status=>{
       if(!controller.signal.aborted)setData(status);
@@ -150,15 +153,18 @@ function Panel({base,requestJSON,onSaved,onClose,open,onApps,onResources}){
   }
   return <dialog className="ia-control" ref={modal} aria-label="智能体管理" onCancel={e=>{e.preventDefault();if(!busy)onClose();}}>
     <div className="ia-bar"><h2>智能体管理</h2><button disabled={busy} onClick={onClose}>关闭</button></div>
-    <div className="ia-filters" aria-label="管理内容">{['办理设置','监测来源','运行检查'].map((label,i)=>
+    <div className="ia-filters" aria-label="管理内容">{['办理设置','监测来源','运行检查','岗位交接','飞行服务'].map((label,i)=>
       <button key={label} disabled={busy} aria-pressed={tab===i}
         onClick={()=>{if(tab!==i)read(i);}}>{label}</button>)}</div>
     {error&&<div role="alert">{error}<button disabled={busy} onClick={()=>read(tab)}>重新读取</button></div>}
     {busy&&<p role="status">正在保存…</p>}
     {notice&&<p className="ia-notice" role="status">{notice}</p>}
-    {!data&&!error&&<p role="status">正在读取…</p>}
-    {data&&(tab===2?<Operations data={data} refresh={()=>read(2)} settings={()=>read(0)} sources={()=>read(1)}
-      roles={onApps&&(()=>{onClose();onApps();})} open={id=>{onClose();open(id);}}/>:
+    {url&&!data&&!error&&<p role="status">正在读取…</p>}
+    {tab===4&&<IndustryAircraftGateway {...{base,requestJSON}} locked={busy} onBusy={setBusy}/>}
+    {tab===3&&data&&<IndustryHandover {...{url,data,busy,requestJSON,setBusy}} refresh={()=>read(3)}
+      onVerified={(latest,msg)=>{setData(latest);say(msg);reset(n=>n+1);onSaved();}} key={saved}/>}
+    {data&&tab<3&&(tab===2?<Operations data={data} refresh={()=>read(2)} settings={()=>read(0)} sources={()=>read(1)}
+      roles={data.staff.inactive.length?()=>read(3):onApps&&(()=>{onClose();onApps();})} open={id=>{onClose();open(id);}}/>:
       sources?<Monitoring key={saved} {...{data,busy,save}} resources={onResources&&(()=>{onClose();onResources();})}/>:
       <Summary key={data.revision} {...{data,busy,save}}/>)}
   </dialog>;

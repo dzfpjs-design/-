@@ -19,7 +19,7 @@ MAX_UNATTACHED = 16
 
 def _task(db, p, app_id, task_id, *, write):
     from .industry_task_models import IndustryTask
-    app = load_task_app(db, p, app_id, task_id, for_write=write)
+    app = load_task_app(db, p, app_id, task_id, for_write=write, task_only=True)
     row = scoped(db, IndustryTask, task_id, p, write)
     if row.app_id != app_id or row.release_id != app['release_id']:
         raise HTTPException(404, '未找到这项任务。')
@@ -38,12 +38,16 @@ def _verify(photo):
         raise HTTPException(409, '照片暂时无法核对，请重新上传。')
 
 
-def validate_attachments(db, p, app_id, task_id, step_id, attachment_ids):
+def validate_attachments(db, p, app_id, task, step_id, attachment_ids):
     if not attachment_ids:
         return
     ids = {str(i) for i in attachment_ids}
     photos = db.scalars(select(IndustryPhoto).where(
-        *_own(p, app_id, task_id, step_id), IndustryPhoto.id.in_(ids))).all()
+        IndustryPhoto.workspace_id == p.workspace_id, IndustryPhoto.app_id == app_id,
+        IndustryPhoto.task_id == task.id, IndustryPhoto.step_id == step_id,
+        IndustryPhoto.id.in_(ids),
+        # Only attachments already pinned to this exact saved draft follow a handover.
+        (IndustryPhoto.actor_id == p.user_id) | IndustryPhoto.id.in_(task.attachment_ids))).all()
     if len(ids) != len(attachment_ids) or len(ids) > 4 or len(photos) != len(ids):
         raise HTTPException(422, '请使用自己在当前步骤上传的照片，最多四张。')
     for photo in photos:
@@ -111,7 +115,8 @@ def read_photo(app_id: str, task_id: str, photo_id: UUID, db: DB, p: P):
     task = _task(db, p, app_id, task_id, write=False)
     photo = scoped(db, IndustryPhoto, str(photo_id), p)
     draft_owner = (task.status == 'in_progress' and task.current_step_id == photo.step_id
-                   and task.accepted_by == photo.actor_id == p.user_id)
+                   and task.accepted_by == p.user_id
+                   and (photo.actor_id == p.user_id or photo.id in task.attachment_ids))
     submitted = any(item['step_id'] == photo.step_id and photo.id in item['attachment_ids']
                     for item in task.history)
     if photo.task_id != task_id or photo.app_id != app_id or not (draft_owner or submitted):

@@ -140,7 +140,7 @@ def exercise(app_id: str, task_id: str, body: FlightCommand, p: P, db: DB, respo
     if body.version != row.version or body.step_id != step['id'] or flight and flight.step_id != step['id']:
         raise HTTPException(409, '任务进度已更新，请刷新后重试。')
     require_flight(db, app, row)
-    if not flight and (_provider(app, p) is not None or _last_aircraft_intent(db, row)):
+    if not flight and (_provider(app, p, db) is not None or _last_aircraft_intent(db, row)):
         raise HTTPException(409, '当前任务已绑定设备服务。')
     if (body.action == 'plan') != (body.scenario is not None):
         raise HTTPException(422, '请仅在创建计划时选择演练情形。')
@@ -241,18 +241,19 @@ def register_aircraft_provider(workspace_id, app_id, release_id, provider: Aircr
     _PROVIDERS[binding] = provider
 
 
-def ensure_can_publish(db, p, app):
+def ensure_can_publish(db, p, app, *, handover=False):
     # A live binding cannot change while dispatch owns an action, or while an
     # independent field investigation waits for a matched terminal receipt.
-    pending = select(IndustryTask.id).join(Audit, Audit.object_id == IndustryTask.id).where(
+    pending = select(IndustryTask).join(Audit, Audit.object_id == IndustryTask.id).where(
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
         IndustryTask.release_id == app['release_id'], IndustryTask.status == 'in_progress',
         Audit.workspace_id == p.workspace_id, Audit.action.in_(_AIRCRAFT_ACTIONS),
         Audit.data['app_id'].astext == IndustryTask.app_id,
         Audit.data['release_id'].astext == IndustryTask.release_id,
-        Audit.data['step_id'].astext == IndustryTask.current_step_id).limit(1)
-    if db.scalar(pending):
-        raise HTTPException(409, '仍有飞行调度未办结，请先确认飞行结束并提交调度结果。')
+        Audit.data['step_id'].astext == IndustryTask.current_step_id)
+    for row in db.scalars(pending).unique():
+        if not handover or not _ended_order(db, p, app, row, _last_aircraft_intent(db, row)):
+            raise HTTPException(409, '仍有飞行调度未办结，请先核对设备结束回执。')
     detached = select(IndustryTask).where(
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
         IndustryTask.release_id == app['release_id'], IndustryTask.status != 'completed',
@@ -261,11 +262,15 @@ def ensure_can_publish(db, p, app):
         require_receipt(db, p, app, row)
 
 
-def _provider(app, p):
+def _provider(app, p, db=None):
     # Never issue new commands using a superseded device binding.
     if app.get('active_release_id') and app['active_release_id'] != app['release_id']:
         return None
-    return _PROVIDERS.get((p.workspace_id, app['id'], app['release_id']))
+    provider = _PROVIDERS.get((p.workspace_id, app['id'], app['release_id']))
+    if provider is None and db is not None and app.get('execution') == 'agents':
+        from .industry_aircraft_gateway import durable_provider
+        return durable_provider(db, p, app)
+    return provider
 
 
 def _intents(row):
@@ -321,13 +326,31 @@ def _scope_for(row, p):
                          task_id=row.id, step_id=row.current_step_id, user_id=p.user_id)
 
 
+def _ended_order(db, p, app, row, previous):
+    # A successor must never inherit a live command channel. Only the pinned,
+    # disabled gateway's matching terminal receipt may survive a duty change.
+    from .industry_aircraft_gateway import SiteProvider
+    provider = _provider(app, p, db)
+    if (not previous or previous.data.get('step_id') != row.current_step_id
+            or not isinstance(provider, SiteProvider) or provider.link.enabled):
+        return None
+    original = _scope_for(row, p).model_copy(update={'user_id':previous.actor_id})
+    state = _read_aircraft(db, provider, original, previous)
+    if state and state.status == 'ended' and not state.actions:
+        return state
+    return None
+
+
 def dispatch_receipt(db, p, app, row, *, continue_field):
     if continue_field and app.get('execution') != 'agents':
         raise HTTPException(409, '当前应用不支持并行核查。')
     result = {'continue_field': True} if continue_field else {}
     previous = _last_aircraft_intent(db, row)
     if previous:
-        state = _read_aircraft(db, _provider(app, p), _scope_for(row, p), previous)
+        state = (_read_aircraft(db, _provider(app, p, db), _scope_for(row, p), previous)
+                 if previous.actor_id == p.user_id else _ended_order(db, p, app, row, previous))
+        if previous.actor_id != p.user_id and not state:
+            raise HTTPException(409, '请管理员核对原调度的结束回执。')
         if not state or state.status != 'ended':
             if not continue_field:
                 raise HTTPException(409, '尚未确认飞行任务结束，请核实设备状态或先派人员核查。')
@@ -387,7 +410,11 @@ class ReconcileReceipt(Contract):
 def reconcile_aircraft(app_id: str, task_id: str, body: ReconcileReceipt, p: P, db: DB, response: Response):
     require(p, 'admin')
     response.headers['Cache-Control'] = 'no-store'
-    app = load_task_app(db, p, app_id, task_id, for_write=True)
+    # Reconciliation is an administrator recording a verified receipt. It
+    # must still work when a departed employee can no longer sign a task.
+    from .industry_handover import _scope
+    _scope(db, p, app_id, lock=True)
+    app = load_task_app(db, p, app_id, task_id)
     row = _one(db, app, p, task_id, lock=True)
     entry = next((s for s in row.history if s.get('aircraft_pending')), None)
     if not entry:
@@ -399,7 +426,7 @@ def reconcile_aircraft(app_id: str, task_id: str, body: ReconcileReceipt, p: P, 
     # the current reviewer, field assignee or the admin performing the check.
     scope = AircraftScope(workspace_id=row.workspace_id, app_id=row.app_id, release_id=row.release_id,
                           task_id=row.id, step_id=entry['step_id'], user_id=entry['user_id'])
-    state = _read_aircraft(db, _provider(app, p), scope, previous)
+    state = _read_aircraft(db, _provider(app, p, db), scope, previous)
     if not state:
         raise HTTPException(503, '尚未收到匹配的设备回执，请核实设备服务后重试。')
     if state.status != 'ended':
@@ -425,10 +452,12 @@ def _authorized_aircraft(db, p, app, row):
     except HTTPException as error:
         raise HTTPException(error.status_code, '仅可在协同核查的调度步骤办理。') from None
     scope = _scope_for(row, p)
-    provider = _provider(app, p)
+    provider = _provider(app, p, db)
     if provider is None or _find(db, p, app, row):
         return None, scope, None
     previous = _last_aircraft_intent(db, row)
+    if previous and previous.actor_id != p.user_id:
+        return None, scope, _ended_order(db, p, app, row, previous)
     state = _read_aircraft(db, provider, scope, previous)
     if previous and state and state.actions:
         state = state.model_copy(update={'actions': _remaining_actions(db, row, state)})

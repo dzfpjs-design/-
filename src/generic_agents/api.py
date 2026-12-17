@@ -213,6 +213,14 @@ app.include_router(industry_permits_router)
 app.include_router(industry_dispatch_router)
 app.include_router(industry_objects_router)
 app.include_router(industry_operations_router)
+from .industry_desk import router as industry_desk_router
+from .industry_handover import router as industry_handover_router
+from .industry_improvement import router as industry_improvement_router
+from .industry_aircraft_gateway import router as industry_aircraft_gateway_router
+app.include_router(industry_aircraft_gateway_router)
+app.include_router(industry_desk_router)
+app.include_router(industry_handover_router)
+app.include_router(industry_improvement_router)
 from .public_observations import router as public_observations_router
 app.include_router(public_observations_router)
 from .instance_observation_catalog import router as instance_observation_catalog_router

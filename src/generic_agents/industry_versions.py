@@ -108,7 +108,7 @@ def _append(db, p, target, frozen, revision, restored=None):
     opt, groups = _live_access(db, p, instance, current, frozen)
     context = record_context(db, p.workspace_id, opt, *groups)
     original = prior.data['snapshot']
-    if (_content(original) == frozen and
+    if ({**_content(original), 'roles': current['roles']} == frozen and
             original.get('publication', {}).get('context') == context):
         return instance, prior
     number = prior.release_number + 1
@@ -151,7 +151,7 @@ def _create(db, p, body, frozen):
     if pair:
         _need(len(pair) == 1, '有多个相同配置的应用，请从列表选择。')
         instance, release = pair[0]
-        _need(_content(release.data['snapshot']) == frozen)
+        _need({**_content(release.data['snapshot']), 'roles': _app(instance, release, p)['roles']} == frozen)
         return instance, release
 
     pinned = {**frozen, 'publication': {'context': record_context(db, p.workspace_id)}} if active else frozen
@@ -254,6 +254,6 @@ def restore(identity: str, body: Restore, p: P, db: DB, response: Response):
     _need(_unchanged_assignments(source['roles'], target[2]['roles']),
           '原岗位授权已变更，请核对当前人员后重新发布。')
     old = scoped(db, InstanceRelease, source_id, p)
-    frozen = {**_content(old.data['snapshot']), 'actor_id': p.user_id}
+    frozen = {**_content(old.data['snapshot']), 'roles': source['roles'], 'actor_id': p.user_id}
     result = _append(db, p, target, frozen, old.data['configuration_revision'], source['release_number'])
     return _finish(db, p, body.request_id, request_hash, *result)

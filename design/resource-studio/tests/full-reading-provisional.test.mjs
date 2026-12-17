@@ -93,7 +93,9 @@ test('保存成功但丢响应后刷新，原编号只读找回且不重复提�
 test('没有本地记录的新浏览器可按批发现并读取已保存候选',async()=>withDOM(async({render,click,waitFor})=>{
  const s=fakeServer();const body={revision:5,request_id:'00000000-0000-5000-8000-000000000005',source_hash:source,raw_hash:raw,view_hash:preview().view_hash,algorithm_version:algorithm};
  await s.request('x',{method:'POST',body:JSON.stringify(body)});s.posts.length=0;
- await render(props({request:s.request,preview:null}));await click('查找已保存机器候选');assert.match(document.body.textContent,/已找到服务器保存的机器候选/);
+ await render(props({request:s.request,preview:null}));await click('查找已保存机器候选');
+ await waitFor(()=>document.body.textContent.includes('已找到服务器保存的机器候选'));
+ assert.match(document.body.textContent,/已找到服务器保存的机器候选/);
  await click('查看已保存候选');await waitFor(()=>document.body.textContent.includes('合成对象'));assert.match(document.body.textContent,/合成对象/);assert.equal(s.posts.length,0);
 }));
 

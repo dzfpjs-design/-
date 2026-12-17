@@ -104,7 +104,9 @@ def _return_target(app, row, step):
         return None
     previous = next((s for s in business['steps'] if s['id'] == signed['step_id']), None)
     if (not previous or is_agent(app, previous) or previous.get('independent_review')
-            or _responsible(app, previous)['user_id'] != signed['user_id']
+            # A replacement signs under the original role, never as the previous signer.
+            or previous['role'] != signed.get('role')
+            or _responsible(app, previous)['user_id'] == row.accepted_by
             or _edges(business['steps']).get((previous['id'], signed.get('condition_met'))) != step['id']):
         return None
     return previous
@@ -230,7 +232,7 @@ def _advance(db, p, app, row, body):
         raise HTTPException(422, '请勿重复添加同一附件。')
     if files:
         from .industry_files import validate_attachments
-        validate_attachments(db, p, app['id'], row.id, step['id'], files)
+        validate_attachments(db, p, app['id'], row, step['id'], files)
     edges = _edges(steps)
     key = (step['id'], choice)
     if choice is not None and key not in edges:
@@ -286,8 +288,10 @@ def _advance(db, p, app, row, body):
 def _write(db, p, app_id, body, task_id=None):
     # load_app locks the instance before validating the frozen version, original
     # material and members. Every command in this app takes that lock first.
-    app = (load_task_app(db, p, app_id, task_id, for_write=True) if task_id is not None
-           else load_app(db, p, app_id, for_write=True))
+    if task_id is not None:
+        app = load_task_app(db, p, app_id, task_id, for_write=True, task_only=body.action != 'retry')
+    else:
+        app = load_app(db, p, app_id, for_write=True, task_business=body.business_key)
     request_id = str(body.request_id)
     signature = digest({'task_id': task_id, 'body': body.model_dump(mode='json', exclude_unset=True)})
     receipt = db.scalar(select(IndustryTaskRequest).where(
@@ -426,6 +430,8 @@ def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
     result = coordinated_view(db, p, app, row, _view(db, app, p, row))
     if app.get('has_history'):
         result['task_app'] = app
+    if app.get('execution') == 'agents' and result['can_handle'] and row.accepted_by == p.user_id and row.status == 'in_progress':
+        result['draft_cache'] = True
     from .industry_incident_evidence import attach_evidence
     result = sheet_view(db, app, p, row, result)
     objects.attach(db, p, app, row, result)

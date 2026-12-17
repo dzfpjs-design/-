@@ -9,6 +9,9 @@ import {ObjectChoice, ObjectPanel} from './IndustryObject';
 import References from './IndustryReferences';
 import AgentManagement from './IndustryMonitoring';
 import './industry-desk.css';
+import IndustryScene from './IndustryScene.jsx';
+import IndustryImprovement from './IndustryImprovement.jsx';
+import {useLocalDraft,discardDraft} from './IndustryLocalDraft.jsx';
 import {Directory, Due, Entry, RecordFields, Related} from './ForestWorkspace';
 
 const stamp = str => str ? new Date(str).toLocaleString('zh-CN', {
@@ -218,6 +221,7 @@ function Timeline({task,biz,base,requestFile}){
         <b>{s?.name}</b>{r.returned_to&&<strong className="ia-returned">退回补证{to?' · '+to.name:''}</strong>}
         <small>{r.agent&&r.agent!=='人工确认'?r.agent:
           [r.role,safePerson(r.display_name||r.username),r.accepted_at&&stamp(r.accepted_at)+' 签收'].filter(Boolean).join(' · ')} · {stamp(r.completed_at)} {r.returned_to?'退回':'完成'}</small>
+        {r.improvement?.advice&&<p className="fx-reminder">核对提醒 · {r.improvement.advice}</p>}
         <Findings values={r.findings}/><ReviewNote record={r}/><RecordFields biz={biz} item={r}/>
         {s?.condition&&r.condition_met!=null&&<p>{s.condition} · {r.condition_met?'满足':'不满足'}</p>}
         <Photos ids={r.attachment_ids} {...{base,requestFile}}/>
@@ -238,8 +242,14 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   const field=parallel&&biz.steps.find(s=>app.coordination?.[biz.key]?.[s.id]==='field');
   const key=[scope,task.id,task.current_step_id,task.version].join(':');
   const [draft,setDraft]=useState(()=>task.can_handle&&task.status==='in_progress'?readLocal(key)||initial:initial);
+  const local=useLocalDraft({task,id:key,base,requestJSON,draft,setDraft});
+  const reminders=[];
+  for(const receipt of [...task.history].reverse()){
+    if(!receipt.agent||receipt.agent==='人工确认')break;
+    if(receipt.improvement?.advice)reminders.unshift(receipt.improvement.advice);
+  }
   const changedOrigin=(draft.origin_token||null)!==currentOrigin;
-  const dirty=JSON.stringify(initial)!==JSON.stringify(draft);
+  const dirty=!!local.photo||JSON.stringify(initial)!==JSON.stringify(draft);
   useEffect(()=>{setDirty(dirty);},[dirty,setDirty]);
   const act=(action,body=draft)=>send({step_id:step.id,version:task.version,action,
     ...(action==='accept'?{}:body),
@@ -248,7 +258,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   },key);
   const patch=changes=>{
     const next={...draft,...changes};setDraft(next);changed();
-    try{persist(key,next);}catch{setError('无法暂存编辑，请点击“保存草稿”后再离开。');}
+    try{if(task.draft_cache)local.save(next);else persist(key,next);}catch{setError('无法暂存编辑，请点击“保存草稿”后再离开。');}
     return next;
   };
   async function upload(file){
@@ -264,9 +274,14 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
       if(!result||!uuid.test(result.id))throw Error('照片没有保存成功，请重试。');
       if(!draft.attachment_ids.includes(result.id)){
         const next=patch({attachment_ids:[...draft.attachment_ids,result.id]});
+        if(local.photo)local.keep(null,next);
         await act('save',next);
-      }
-    }catch(e){setError(e.message);}finally{uploading(false);}
+      }else if(local.photo)local.keep(null);
+    }catch(e){
+      if(task.draft_cache&&(!e.status||e.status>=500)){
+        local.keep(file);setError('照片上传未确认，请在网络恢复后补交。');
+      }else setError(e.message);
+    }finally{uploading(false);}
   }
   const [aircraftPending,hold]=useState(false);
   const [returning,setReturning]=useState(false);
@@ -322,7 +337,9 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
           {operation&&!supplement?null:!task.can_handle?<div className="ia-route">{supplement?'资料补充':waiting?'等待签收':'正在办理'} · {owner(app,step,supplement)}
             {task.accepted_at&&<small>{stamp(task.accepted_at)} 已签收</small>}</div>:
           waiting?<>{!supplement&&<p>需提交　{step.output}</p>}{!urgentAccept&&acceptButton}</>:
-          <fieldset disabled={locked}>
+          <fieldset disabled={locked||local.loading}>
+            {reminders.map((text,i)=><p key={i} className="fx-reminder">核对提醒 · {text}</p>)}
+            {local.info(locked,upload)}
             {returning&&sendBack?<div className="ia-confirm-return" role="group" aria-label="退回补证" onKeyDown={e=>{if(e.key==='Escape'&&!locked)setReturning(false);}}>
               <h3>退回给{sendBack.role}补证</h3>
               <p>{sendBack.name}</p>
@@ -351,7 +368,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
               onRemove={id=>patch({attachment_ids:draft.attachment_ids.filter(x=>x!==id)})}/>
             <label className="ia-upload">添加照片{step.photo_required?'（必填）':''} · {draft.attachment_ids.length}/4
               <input type="file" accept="image/jpeg,image/png" aria-label="添加现场照片"
-                disabled={locked||draft.attachment_ids.length>=4} onChange={e=>{const file=e.target.files[0];e.target.value='';upload(file);}}/></label></div>
+                disabled={locked||!!local.photo||draft.attachment_ids.length>=4} onChange={e=>{const file=e.target.files[0];e.target.value='';upload(file);}}/></label></div>
             {step.condition&&<label>{step.condition}<select aria-label="判断分支条件" value={draft.condition_met==null?'':String(draft.condition_met)}
               onChange={e=>patch({condition_met:e.target.value===''?null:e.target.value==='true'})}>
               <option value="">请选择</option><option value="true">满足</option><option value="false">不满足</option>
@@ -365,9 +382,9 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
               <div className="ia-route">{dest?'下一步 · '+dest.name+'　交给 '+owner(app,dest):'提交后归档'}</div>)}
             <div className="ia-actions">
               <small>{dirty?'草稿未保存':task.note||task.attachment_ids.length||Object.keys(task.answers||{}).length?'草稿已保存':''}</small>
-              <button disabled={!dirty||locked} onClick={()=>act('save')}>保存草稿</button>
-              {sendBack&&<button disabled={locked} className="ia-return-button" onClick={()=>setReturning(true)}>退回补证</button>}
-              <button disabled={locked||changedOrigin||!!wrongBranch||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||(aircraftPending&&!continuing)||incident.block||!readyToSubmit(task.coordination,draft)} className="ia-primary"
+              <button disabled={!dirty||locked||!!local.photo} onClick={()=>act('save')}>保存草稿</button>
+              {sendBack&&<button disabled={locked||!!local.photo} className="ia-return-button" onClick={()=>setReturning(true)}>退回补证</button>}
+              <button disabled={locked||!!local.photo||changedOrigin||!!wrongBranch||(step.photo_required&&!draft.attachment_ids.length)||(needsNote&&!draft.note.trim())||unanswered||(aircraftPending&&!continuing)||incident.block||!readyToSubmit(task.coordination,draft)} className="ia-primary"
                 onClick={()=>act('advance')}>{continuing?'确认派人核查':supplement?'提交补充资料':correction?'交回审核':dest||unanswered?'提交并交接':'提交并归档'}</button>
             </div>
             </>}
@@ -404,10 +421,12 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
   const [busy,setBusy]=useState(false),[dirty,setDirty]=useState(false),[upload,setUpload]=useState(false);
   const [error,setError]=useState(''),[notice,message]=useState('');
   const [pending,setPending]=useState(()=>readLocal(pendingKey));
+  const [more,expandMenu]=useState(false);
+  const [panel,setPanel]=useState('');
   const [askLeave,setAskLeave]=useState(null);
   const [recheck,refreshEvidence]=useState(0);
   const deny=useCallback(()=>{
-    ++seq.current;
+    ++seq.current;setPanel('');
     setBusy(false);setApp(null);setTask(null);setList(null);setError('当前账号无法读取业务，请重新登录或核对权限。');
   },[]);
   useEffect(()=>{
@@ -554,6 +573,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       const confirmed=await requestJSON(path+'/tasks/'+result.id,{cache:'no-store'});
       if(!mounted.current)return;
       if(confirmed.id!==result.id||confirmed.version<result.version)throw Error('还未读到刚保存的结果，请重新核对。');
+      if(saved.taskId)discardDraft(saved.clearKey);
       persist(saved.clearKey,null);persist(pendingKey,null);setPending(null);showTask(confirmed);
       message(result.report_added?'上报内容已补入当前事件。':confirmed.status==='completed'?'已归档':confirmed.version>result.version?'已读取最新进度':
         saved.aircraft||saved.flight?'已提交，请查看飞行任务进度':saved.body.action==='save'?'草稿已保存':saved.body.action==='accept'?'已签收':
@@ -586,6 +606,14 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
         {app?.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke'&&app.coordination?.[b.key])&&
           <IncidentBell key={scope} {...{path,requestJSON,locked,deny}} quiet={!!(task||creating)} currentId={task?.id}
             version={task?.version} open={id=>leave(()=>read(id))}/>}
+        {app?.execution==='agents'&&!creating&&<>
+          <button disabled={locked} onClick={()=>setPanel('map')}>态势地图</button>
+          <button disabled={locked} onClick={()=>setPanel('chat')}>业务助手</button>
+        </>}
+        <button className="fx-more" aria-expanded={more} onClick={()=>expandMenu(!more)}>{more?'收起':'更多'}</button>
+        <div className={'fx-extra'+(more?' fx-shown':'')}>
+        {app?.execution==='agents'&&!creating&&
+          <button disabled={locked} onClick={()=>setPanel('improve')}>改进建议</button>}
         {app&&!creating&&<References {...{app,account,requestJSON,requestFile,locked}}/>}
         {!creating&&<button disabled={locked} onClick={()=>leave(()=>read(task?.id))}>刷新</button>}
         <button disabled={locked} onClick={()=>leave(onApps)}>切换应用</button>
@@ -593,6 +621,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
         {onLogout&&<details className="ia-account"><summary>{safePerson(account.display_name)||roleName(account.role)}</summary>
           <button disabled={locked} onClick={()=>leave(onLogout)}>退出登录</button>
         </details>}
+        </div>
         {app&&!task&&!creating&&<button className="ia-primary" disabled={locked} onClick={()=>{setCreating(true);message('');setError('');}}>发起任务</button>}
       </div>
     </div>
@@ -603,6 +632,10 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <button disabled={locked} onClick={()=>setAskLeave(null)}>继续填写</button>
       <button disabled={locked} onClick={()=>{const go=askLeave;releaseGuard();setDirty(false);setAskLeave(null);go();}}>暂存在本页并离开</button></div>}
 
+    {app&&panel&&(panel==='improve'?
+      <IndustryImprovement {...{path,requestJSON}} onClose={()=>setPanel('')} open={id=>leave(()=>read(id))}/>:
+      <IndustryScene {...{task,path,requestJSON,requestFile}} mode={panel} onClose={()=>setPanel('')}
+        open={id=>{if(task?.id!==id)leave(()=>read(id));}}/>)}
     {app&&(creating?<StartTask {...{app,scope,locked,path,requestJSON}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>setCreating(false)}/>:
       task?<CaseDetail key={task.id+':'+task.version+':'+flightRead} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError,deny,recheck}}
         refresh={()=>read(task.id)} create={start} open={id=>leave(()=>read(id))} changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
