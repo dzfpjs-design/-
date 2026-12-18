@@ -66,8 +66,7 @@ def _alarms(db, p, app):
         if key in old:
             continue
         subject = sign['subject']
-        # Multiple authorized devices can observe the same incident. Preserve
-        # every signal but do not open parallel, competing dispatches.
+        # Keep every signal. A conflicting camera view needs its own intake.
         delayed=sign.get('delayed',False)
         match, association = match_alarm(db, p, app, business['key'], sign)
         new = match is None
@@ -75,10 +74,11 @@ def _alarms(db, p, app):
             row, _ = match
             row.urgent = True
         if new:
+            prefix = {'outside_view': '单独核查 · ', 'blocked_view': '单独核查 · ',
+                      'separate': '再次报警 · '}.get(association, '')
             row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
                 business_key=business['key'],created_by=p.user_id,
-                title=(('烟雾警报延迟 · ' if delayed else
-                        ('再次报警 · ' if association=='separate' else '')+'疑似烟雾 · ')+subject)[:300],subject=subject,
+                title=(('烟雾警报延迟 · ' if delayed else prefix+'疑似烟雾 · ')+subject)[:300],subject=subject,
                 description=('报警画面已超出有效期，请立即重新核查现场。' if delayed else
                              sign['summary']+' · '+sign['observed_at']),urgent=True,
                 current_step_id=business['steps'][0]['id'])

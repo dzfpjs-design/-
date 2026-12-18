@@ -143,3 +143,61 @@ def test_original_source_is_not_a_second_view_even_when_geometry_changes(client,
     assert plan['camera']=='东侧摄像头' and not plan['evidence'][0]['origin']
     assert '报告异常' not in plan['reason'] and '未达告警线' in plan['evidence'][0]['text']
     assert not _requests_for(task.rsplit('/', 1)[1])
+
+
+@pytest.mark.parametrize('metric,mode,view,reason', [
+    ('smoke_probability','automatic',{**VIEW,'heading':180},'超出视野'),
+    ('smoke_detected','automatic',{**VIEW,'range_m':20},'超出视野'),
+    ('smoke_detected','manual',{**VIEW,'obstruction':'blocked'},'有遮挡'),
+    ('smoke_probability','automatic',VIEW,None),
+    ('smoke_probability','automatic',None,None),
+])
+def test_first_camera_cannot_absorb_an_unrelated_fire(client, account, monkeypatch, metric, mode, view, reason):
+    from generic_agents.industry_automation import IndustryAlarm
+    _, api, camera, task = _dispatch(client, account, monkeypatch)
+    place(client, task)
+    base, origin = task.rsplit('/',1)
+    change = dict(camera, metric=metric, camera_view=view, version=1)
+    if metric == 'smoke_detected':
+        change['threshold'] = None
+    _ok(client.put(api, json=change))
+    signal = _ingest(client, change, {metric: True if metric == 'smoke_detected' else .98},
+                     age=0, mode=mode, scoped=True)
+    engine().dispose()
+    cases = _ok(client.get(base))['items']
+    with Session(engine()) as db:
+        links = list(db.scalars(select(IndustryAlarm.task_id).filter_by(signal_id=signal)))
+    assert len(links) == 1
+    if reason:
+        assert len(cases) == 2 and links[0] != origin
+        fresh = _ok(client.get(base+'/'+links[0]))
+        notice = fresh['incident_evidence']['location_notice']
+        assert fresh['urgent'] and reason in notice
+        assert '115.314' not in notice
+        assert _ok(client.get(task))['coordination']['stage'] == 'dispatch'
+    else:
+        assert len(cases) == 1 and links == [origin]
+
+
+def test_two_cameras_keep_distinct_intakes_after_first_dispatch(client, account, monkeypatch):
+    from generic_agents.industry_automation import IndustryAlarm
+    _, api, camera, task = _dispatch(client,account,monkeypatch,camera_first=True)
+    place(client, task)
+    source = publish(client, manifest('source',name='south_facing',description='南向机位',
+        allowed_agent_roles=['perception'],execution={'adapter':'upload'},
+        specification={'source_type':'camera','timezone':'UTC'}))
+    other = dict(camera, source_id=source['id'], camera_view={**VIEW,'heading':180})
+    _ok(client.put(api,json=other))
+    second = _ingest(client,other,{'smoke_probability':.98},age=0,scoped=True)
+    base, first = task.rsplit('/',1)
+    rows = _ok(client.get(base))['items']
+    new, = [r for r in rows if r['id'] != first]
+    with Session(engine()) as db:
+        links = list(db.execute(select(IndustryAlarm.task_id, IndustryAlarm.signal_id).where(
+            IndustryAlarm.task_id.in_([first,new['id']]))))
+    assert len(links)==2 and (new['id'],second) in links
+    for path in (task,base+'/'+new['id']):
+        items = _ok(client.get(path))['incident_evidence']['items']
+        assert len([s for s in items if s['triggered']])==1
+    assert 'location_notice' not in _ok(client.get(task))['incident_evidence']
+    assert '超出视野' in _ok(client.get(base+'/'+new['id']))['incident_evidence']['location_notice']

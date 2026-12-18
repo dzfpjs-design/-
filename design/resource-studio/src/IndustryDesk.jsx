@@ -232,7 +232,8 @@ function CaseList({app,account,items,more,offset,bucket,businessKey,loading,chan
 function OriginNote({task}){
   const text=task.description||'';
   if(!text)return null;
-  const match=task.urgent&&task.title===('疑似烟雾 · '+task.subject).slice(0,300)&&
+  const match=task.urgent&&['','单独核查 · ','再次报警 · '].some(
+    prefix=>task.title===(prefix+'疑似烟雾 · '+task.subject).slice(0,300))&&
     /^((?:摄像头|传感器|遥感影像|现场|观测点)：[^\n]+) · (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))$/.exec(text);
   if(!match||!Number.isFinite(Date.parse(match[2])))return <p>{text}</p>;
   const observed=new Date(match[2]).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'long',timeStyle:'medium',hour12:false});
@@ -363,6 +364,8 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
           <p>{task.history.at(-1)?.note}</p><small>{stamp(task.history.at(-1)?.completed_at)} · 已完成 {completedStepIds(task.history).size} 个步骤</small></>:<>
           <small>当前步骤 · {owner(app,step)}</small>
           {urgentAccept?<div className="ia-bar"><h3>{step.name}</h3>{acceptButton}</div>:<h3>{step.name}</h3>}
+          {task.incident_evidence?.location_notice&&['intake','dispatch'].includes(task.coordination?.stage)&&
+            <div className="ia-warn">{task.incident_evidence.location_notice}</div>}
           {step.purpose&&step.purpose!==step.name&&<p>{step.purpose}</p>}
           {fire&&<div className="ia-fire-note">
             <div><b>{fire.title}</b><p>{fire.reason}</p></div>

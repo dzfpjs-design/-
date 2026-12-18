@@ -180,9 +180,10 @@ def attach_evidence(db, p, app, row, result):
         IndustryAlarm.task_id == row.id)))
     from .industry_camera_reports import references
     frames = references(db, p, row, readings)
-    origin = db.scalar(select(Audit.data['signal_id'].as_string()).where(
+    opening = db.scalar(select(Audit.data).where(
         Audit.workspace_id==p.workspace_id, Audit.object_id==row.id,
-        Audit.action=='industry.alert.created').limit(1)) if frames else None
+        Audit.action=='industry.alert.created').limit(1)) if alarm_ids else None
+    origin = (opening or {}).get('signal_id')
     items = []
     for value in readings:
         key = value['observation_id']
@@ -221,6 +222,13 @@ def attach_evidence(db, p, app, row, result):
                         '观测或现场反馈不一致，请比对时间、位置和覆盖范围。')
     result['incident_evidence'] = dict(items=items, total=len(items), conflict=conflict, changed=changed,
                                        token=basis['token'], message=''.join(messages))
+    if opening and origin in alarm_ids and opening.get('app_id') == row.app_id:
+        notice = {
+            'outside_view': '已有事件的位置超出视野，请单独核查这次警报。',
+            'blocked_view': '该机位的监测方向有遮挡，请从其他机位或现场核查。',
+        }.get(opening.get('association'))
+        if notice:
+            result['incident_evidence']['location_notice'] = notice
     from .fire_notice import history
     delayed=history(db,p,app,row)
     if delayed:

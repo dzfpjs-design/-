@@ -160,6 +160,26 @@ def _camera_history(db, p, row, sign):
             .order_by(Observation.observed_at.desc(), IndustryAlarm.created_at.desc()))
 
 
+def _view_conflict(db, p, app, row, sign):
+    """A new camera cannot corroborate a point outside its registered view."""
+    from .contracts import digest
+    from .industry_camera import coverage, task_point
+    from .industry_observation import IndustryObservationGrant as Grant, _grants
+
+    place = task_point(db, p, row)
+    if not place:
+        return None
+    grant = db.scalar(_grants(p, app).where(
+        Grant.id == sign['grant_id'], Grant.version == sign['grant_version'],
+        Grant.entity_id == sign['entity_id'], Grant.source_id == sign['source_id'],
+        Grant.bound.is_(True)))
+    if not grant or digest(grant.data) != sign['binding']:
+        # A changed binding cannot justify attaching an alert to another case.
+        return 'separate'
+    state, _ = coverage(grant.data.get('camera_view'), place)
+    return {'outside':'outside_view', 'blocked':'blocked_view'}.get(state)
+
+
 def match_alarm(db, p, app, key, sign):
     """The place name alone cannot resume a broken camera track, even in minute one."""
     if sign.get('signal_missing'):
@@ -178,12 +198,19 @@ def match_alarm(db, p, app, key, sign):
             Audit.data['signal_missing'].as_boolean().is_(True))
         if db.scalar(missing.limit(1)):
             return None, 'separate'
-    if (sign['source'] != 'camera' or sign['startup_mode'] != 'automatic'
-            or sign['metric'] != 'smoke_probability' or not is_smoke(app, key)):
+    if sign['source'] != 'camera' or not is_smoke(app, key):
         return match, None
+    previous = None
     if match:
         row, _ = match
         previous = db.scalar(_camera_history(db, p, row, sign).limit(1))
+        if not previous:
+            conflict = _view_conflict(db, p, app, row, sign)
+            if conflict:
+                return None, conflict
+    if sign['startup_mode'] != 'automatic' or sign['metric'] != 'smoke_probability':
+        return match, None
+    if match:
         if previous:
             from .fire_repeat import pending_repeat
             if pending_repeat(db,p,app,row,sign,previous):
