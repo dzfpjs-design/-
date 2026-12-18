@@ -1,0 +1,225 @@
+"""Real account, API and worker in the isolated test database. No remote satellite traffic."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+
+
+def exercise():
+    from playwright.sync_api import sync_playwright, expect
+    url, user, password, phase, directory = json.load(sys.stdin)
+    errors = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context(viewport=dict(width=390 if phase else 1240, height=840),
+                                      locale='zh-CN', service_workers='block')
+        def local(route):
+            addr = urlsplit(route.request.url)
+            if addr.scheme == 'http' and addr.netloc == urlsplit(url).netloc:
+                route.continue_()
+            else:
+                route.abort()
+        context.route('**/*',local)
+        def enter():
+            page = context.new_page()
+            page.set_default_timeout(8000)
+            page.on('pageerror',lambda e: errors.append(type(e).__name__))
+            page.goto(url)
+            page.locator('input[autocomplete=username]').fill(user)
+            page.locator('input[type=password]').fill(password)
+            page.locator('form button').first.click()
+            return page
+        page = enter()
+        def box(target):
+            return target.get_by_role('region',name='卫星热异常')
+        def button(target,label):
+            return box(target).get_by_role('button',name=label,exact=True)
+        def expand(target):
+            box(target).locator('.ih-summary').click()
+            lines=box(target).get_by_role('table',name='最近三次卫星观测').locator('tbody tr')
+            expect(lines).to_have_count(3)
+            expect(box(target).locator('.ih-summary')).to_contain_text(lines.last.locator('td').first.text_content())
+            expect(box(target)).to_contain_text('北京时间')
+            if '格兰屏' in box(target).inner_text():
+                expect(lines.last).to_contain_text('2024/12/26')
+            assert target.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        expand(page)
+        dest = Path(directory)
+        if phase == 0:
+            expect(box(page)).to_contain_text('1 处待复核')
+            expect(button(page,'保存意见')).to_be_disabled()
+            button(page,'需现场核查').click()
+            page.screenshot(path=dest/'review-wide.png')
+            # A parallel operator must not overwrite a more recent judgement.
+            other=context.new_page()
+            other.goto(url)
+            if not box(other).is_visible() and other.locator('input[autocomplete=username]').count():
+                other.close()
+                other=enter()
+            expand(other)
+            button(other,'已知热源').click()
+            button(page,'保存意见').click()
+            expect(box(page)).to_contain_text('复核意见已保存')
+            button(other,'保存意见').click()
+            expect(box(other)).to_contain_text('观测或复核意见已变化')
+            button(other,'查看最新记录').click()
+            expect(box(other)).to_contain_text('上次意见　需现场核查')
+            page.reload()
+            expand(page)
+            expect(box(page)).to_contain_text('上次意见　需现场核查')
+        else:
+            expect(box(page)).to_contain_text('上次意见　需现场核查')
+            box(page).locator('summary').click()
+            expect(box(page).get_by_role('table',name='上次复核依据').locator('tbody tr')).to_have_count(3)
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            page.screenshot(path=dest/'review-mobile.png')
+            button(page,'暂无法判断').click()
+            button(page,'保存意见').click()
+            expect(box(page)).to_contain_text('复核意见已保存')
+            expect(box(page).locator('summary')).to_have_count(0)
+            page.route('**/himawari/reviews', lambda route: route.abort(), times=1)
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
+            page.get_by_text('卫星观测暂未更新',exact=False).first.wait_for()
+            page.locator('.ih-error button').click()
+            expand(page)
+            expect(box(page)).to_contain_text('上次意见　暂无法判断')
+        assert not errors
+        browser.close()
+
+
+if __name__ == '__main__':
+    exercise()
+else:
+    import pytest
+    import uvicorn
+    from generic_agents.api import app as service
+    from generic_agents.config import settings
+    from tests.test_fire_himawari_reviews import inbox, engine
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'),reason='Needs the real browser and built workbench')
+    def test_satellite_review_after_relogin_and_fresh_scan(inbox, account, monkeypatch, tmp_path):
+        app, _, _, _, _, _, scan, read, _ = inbox
+        for i in range(3):
+            scan(i)
+        assert read()['pending']==1
+        browser_rounds(app,account,monkeypatch,tmp_path,read,lambda:scan(3))
+
+    @pytest.mark.skipif(not (os.getenv('GA_PLAYWRIGHT_PYTHON') and os.getenv('GA_H09_ARCHIVE')),
+                        reason='Needs archived H09 Grampians infrared bands and the browser')
+    @pytest.mark.parametrize('case,pin',[
+        ('grampians','448042649e5f74347fc65b87feb82e3c0f1f87841f6dd2c9ddad5bde1afc881c'),
+        ('nannup','b8c7875ec6a1a1a46b3a5b9861835193f8559906ea0d61b7b2e68c9e6ddd4ecb'),
+        ('nannup-nearby','80794fc491d27e3ad1503b2f3f6226307bd3fe202366224ad8210c7a43a5762e')],ids=['east','west','nearby'])
+    def test_himawari_original_pairs(client,account,monkeypatch,tmp_path,case,pin):
+        from base64 import b64encode
+        from email.utils import parsedate_to_datetime
+        from zlib import crc32
+        from datetime import datetime, timedelta
+        from hashlib import sha256
+        from sqlalchemy import select
+        from sqlalchemy.orm import Session
+        from generic_agents import industry_himawari_reviews as reviews
+        from tests import test_fire_himawari as origin
+        from tests.test_setup_trial import _ok
+
+        # Only the isolated database fixture may replay these captures. The deployed
+        # transport and its checksum policy are unchanged. All pixel processing,
+        # receipt verification, decisions and the two browser sessions run normally.
+        folder=Path(os.environ['GA_H09_ARCHIVE'])
+        content=(folder/(case+'.json')).read_bytes()
+        assert sha256(content).hexdigest()==pin
+        manifest=json.loads(content)
+        point={k:manifest[k] for k in ('latitude','longitude')}
+        app=origin.smoke_app(client)
+        ws=account[2]
+        url=origin.URL+'/'+app['id']+'/observation-grants'
+        subject='澳大利亚 · 格兰屏国家公园' if case=='grampians' else '西澳大利亚监测点'
+        site=_ok(client.post(url+'/monitoring-objects',json={'name':subject}))
+        pair=_ok(client.post(url+'/himawari'))
+        _ok(client.put(url,json=dict(pair,entity_id=site['id'],source='satellite',metric='thermal_anomaly',
+                                    max_age_seconds=1800,bound=True,version=0,himawari=point)))
+        clock=[None]
+        for module in (origin.worker,reviews):
+            monkeypatch.setattr(module,'now',lambda:clock[0])
+        def read():
+            return _ok(client.get(url+'/himawari/reviews'))
+        def scan(i):
+            pair=manifest['scans'][i]
+            slot=datetime.fromisoformat(pair['slot'])
+            clock[0]=slot+timedelta(minutes=20 if case=='grampians' else 15)
+            def archive(at,segment,band):
+                assert (at,segment)==(slot,9)
+                ref=pair[f'b{band:02d}']
+                data=(folder/ref['file']).read_bytes()
+                assert sha256(data).hexdigest()==ref['sha256']
+                assert parsedate_to_datetime(ref['modified'])<=clock[0]
+                if case!='grampians':
+                    assert b64encode(crc32(data).to_bytes(4,'big')).decode('ascii')==ref['crc32']
+                return data
+            monkeypatch.setattr(origin.worker,'fetch',archive)
+            origin.due(ws)
+            assert origin.worker.watch_once(ws)
+            with Session(engine()) as db:
+                receipt=db.scalar(select(origin.Receipt).filter_by(workspace_id=ws,slot=slot))
+                assert receipt and receipt.data['segment']==9 and receipt.data['pixel']==manifest['pixel']
+                obs=db.get(origin.Observation,receipt.observation_id)
+                fields=obs.data['attributes']
+                for key in ('observed_at','bt07_k','bt13_k','delta_k','quality','persistent','anomaly'):
+                    assert fields[key]==pair[key]
+                job=db.scalar(select(origin.Job.id).filter_by(workspace_id=ws,idempotency_key='extract:'+obs.id))
+            assert origin.process_once(job,workspace_id=ws,deliver=False)
+            engine().dispose()
+            data=read()
+            if case=='nannup-nearby':
+                assert fields['quality']=='usable' and fields['anomaly'] is False
+                assert data==dict(pending=0,items=[])
+            elif i<2:
+                assert data==dict(pending=0,items=[])
+            else:
+                item,=data['items']
+                assert [s['observed_at'] for s in item['scans']]==[
+                    s['observed_at'] for s in manifest['scans'][i-2:i+1]]
+                assert data['pending']==int(i==2)
+        for i in range(3):
+            scan(i)
+        def more():
+            for i in range(3,len(manifest['scans'])):
+                scan(i)
+        if case=='nannup-nearby':
+            more()
+        else:
+            browser_rounds(app,account,monkeypatch,tmp_path,read,more)
+        assert not origin.process_app(ws,app['id'])
+        assert _ok(client.get(origin.URL+'/'+app['id']+'/tasks'))['items']==[]
+
+    def browser_rounds(app,account,monkeypatch,tmp_path,read,more):
+        for phase,decision in enumerate(('verify','uncertain')):
+            if phase:
+                more()
+            server=uvicorn.Server(uvicorn.Config(service,host='127.0.0.1',port=0,log_level='warning',
+                                                  lifespan='off',access_log=False))
+            thread=threading.Thread(target=server.run,daemon=True)
+            thread.start()
+            try:
+                for _ in range(120):
+                    if server.started:
+                        break
+                    time.sleep(.05)
+                assert server.started
+                host='http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
+                monkeypatch.setattr(settings(),'allowed_origins',host)
+                url=f"{host}/setup/?view=industry&instance={app['id']}&workspace={account[2]}"
+                payload=[url,account[0],account[1],phase,str(tmp_path)]
+                subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'],__file__],input=json.dumps(payload),
+                               text=True,check=True,timeout=70)
+            finally:
+                server.should_exit=True
+                thread.join(5)
+            engine().dispose()
+            assert read()['pending']==0
+            record,=read()['items']
+            assert record['decision']==decision and record['reviewed_scans']==record['scans']

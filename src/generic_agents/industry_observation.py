@@ -220,13 +220,32 @@ def choices(app_id: UUID, p: P, db: DB, response: Response):
     return result
 
 
-def _fire_admin(app_id, p, db):
+def _fire_admin(app_id, p, db, *, write=True):
     require(p, 'admin')
-    app = load_app(db, p, str(app_id), for_write=True)
+    app = load_app(db, p, str(app_id), for_write=write)
     ensure_current_principal(db, p)
     _active(app)
     if not any((b.get('sheet') or {}).get('code') == 'smoke' for b in app['businesses']):
         raise HTTPException(409, '请先配置森林防火业务。')
+    return app
+
+
+@router.get('/himawari/reviews')
+def heat_reviews(app_id: UUID, p: P, db: DB, response: Response):
+    from .industry_himawari_reviews import reviews
+    response.headers['Cache-Control'] = 'no-store'
+    return reviews(db, p, _fire_admin(app_id, p, db, write=False))
+
+
+@router.post('/himawari/reviews/{episode}')
+def review_heat(app_id: UUID, episode: UUID, body: ahi.HeatReview, p: P, db: DB):
+    from .industry_himawari_reviews import reviews
+    app = _fire_admin(app_id, p, db)
+    _lock_actor(db, p)
+    ensure_current_principal(db, p)
+    result = reviews(db, p, app, str(episode), body)
+    db.commit()
+    return result
 
 
 @router.post('/monitoring-objects', status_code=201)

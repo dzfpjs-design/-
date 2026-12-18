@@ -101,8 +101,9 @@ def _post(db, workspace, ticket, sample, segment, hashes):
     result, = assess_series([sample], fixed_sources=fixed)
     pixel = list(sample.pixel)
     # A processed/reviewable triad, not three consecutive downloads.
+    support = []
     if result.get('anomaly') is True:
-        count = prior_run(db, p, grant, slot, pixel, stamp)
+        count = prior_run(db, p, grant, slot, pixel, stamp, support=support)
         advance(result, stamp, None, count)
     zone = ZoneInfo(published(db, p, grant.source_id, 'source').data['specification'].get('timezone','UTC'))
     body = ObservationCreate(source_id=grant.source_id, entity_id=grant.entity_id,
@@ -114,6 +115,12 @@ def _post(db, workspace, ticket, sample, segment, hashes):
                  observed13_at=sample.observed13_at.isoformat(), input_hash=record['data']['input_hash'],
                  b07_sha256=hashes[0], b13_sha256=hashes[1], segment=segment, pixel=pixel,
                  satellite=sample.satellite, product='AHI-L1b-FLDK', algorithm='ahi-thermal-1')
+    if result.get('persistent'):
+        # A continuous run shares a review key. A gap, changed grant, pixel
+        # or failed predecessor starts over. Bind this key to the receipt.
+        previous, obs = support[0]
+        proof['episode'] = previous.data.get('episode') or (
+            obs.id if obs.data['attributes'].get('persistent') else record['id'])
     db.add(Receipt(workspace_id=workspace, observation_id=record['id'], slot=slot,
                    grant_id=grant.id, grant_version=grant.version, data=proof))
     row.data = dict(row.data, last=record['id'], state='pending', lease=None, slot=slot.isoformat(), attempts=0)

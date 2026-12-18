@@ -1,5 +1,6 @@
 """Opt-in JMA Himawari-9 context, bound to a specific released fire workflow."""
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 from fastapi import HTTPException
 from pydantic import Field, model_validator
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, UniqueConstraint, select
@@ -170,7 +171,12 @@ def proof(db, grant, obs):
     return dict(receipt.data, slot=receipt.slot) if audit == expected else None
 
 
-def prior_run(db, p, grant, slot, pixel, stamp):
+class HeatReview(Contract):
+    version: int = Field(strict=True, ge=0)
+    decision: Literal['verify', 'known', 'uncertain']
+
+
+def prior_run(db, p, grant, slot, pixel, stamp, *, support=None, lock=False):
     """At most two independently verified predecessors, never a cached vote."""
     from .industry_observation import _reading
     from .observation_integrity import CHECK_ERRORS
@@ -182,6 +188,8 @@ def prior_run(db, p, grant, slot, pixel, stamp):
         HimawariReceipt.slot.in_([slot-interval, slot-2*interval]),
         Observation.status == 'processed', Observation.workspace_id == p.workspace_id
     ).order_by(HimawariReceipt.slot.desc())
+    if lock:
+        query = query.with_for_update()
     count = 0
     for receipt, previous in db.execute(query):
         if (receipt.slot != slot-interval or receipt.data.get('pixel') != pixel
@@ -194,6 +202,8 @@ def prior_run(db, p, grant, slot, pixel, stamp):
         if not reading or reading.get('context', {}).get('anomaly') is not True:
             break
         count += 1
+        if support is not None:
+            support.append((receipt, previous))
         slot, stamp = receipt.slot, previous.observed_at
     return count
 

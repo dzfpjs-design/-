@@ -4,6 +4,7 @@ import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
 import {IncidentBell, AckStatus, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
+import HeatReview from './IndustryHeatReview';
 import IndustryPermits from './IndustryPermits';
 import {ObjectChoice, ObjectPanel} from './IndustryObject';
 import References from './IndustryReferences';
@@ -698,13 +699,16 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
     {app&&(creating?<StartTask {...{app,scope,locked,path,requestJSON,setDirty}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>leave(()=>setCreating(false))}/>:
       task?<CaseDetail key={task.id+':'+task.version+':'+flightRead} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError,deny,recheck}}
         refresh={()=>read(task.id)} create={start} open={id=>leave(()=>read(id))} changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
-      list&&<Directory {...{app,locked,start}} businessKey={filter.businessKey} select={businessKey=>read('',{...filter,offset:0,businessKey})}>
+      list&&<>
+        {account.role==='admin'&&app.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke')&&
+          <HeatReview key={scope} base={path} {...{requestJSON,locked}}/>}
+        <Directory {...{app,locked,start}} businessKey={filter.businessKey} select={businessKey=>read('',{...filter,offset:0,businessKey})}>
         {app.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='equipment')&&
           <DispatchInbox base={path} {...{requestJSON,locked}} open={id=>leave(()=>read(id))}/>}
         <CaseList {...{app,account,...filter,...list}} loading={locked}
         management={account.role==='admin'&&app.execution==='agents'&&
           <AgentManagement Photo={Photo} requestFile={requestFile} smoke={app.businesses.some(b=>b.sheet?.code==='smoke')} base={path} {...{requestJSON,locked}} onSaved={()=>read()}
             onApps={()=>leave(onApps)} onResources={onResources&&(()=>leave(onResources))} open={id=>read(id)}/>}
-        change={next=>read('',{...filter,offset:0,...next})} open={id=>read(id)}/></Directory>)}
+        change={next=>read('',{...filter,offset:0,...next})} open={id=>read(id)}/></Directory></>)}
   </main>;
 }

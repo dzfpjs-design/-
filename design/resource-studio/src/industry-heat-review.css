@@ -1,0 +1,33 @@
+.ia-desk .ih-review{background:#fff;border:1px solid #d4e0ed;border-radius:12px;overflow:hidden;margin:0 0 12px}
+.ia-desk .ih-summary{display:flex;align-items:center;gap:12px;flex-wrap:wrap;text-align:left;border:0;border-radius:0;padding:10px 15px;width:100%;color:#244d72;background:#eff6fb}
+.ia-desk .ih-summary span{font-size:14px}
+.ia-desk .ih-summary b{margin-left:auto;font-size:14px;color:#125ba8}
+.ia-desk .ih-summary.ih-pending{color:#7b400a;background:#fff3df}
+.ia-desk .ih-summary span:first-of-type{background:white;padding:2px 8px;border-radius:5px;font-weight:600}
+.ia-desk .ih-summary:hover{box-shadow:inset 0 0 0 2px #91b9df}
+.ia-desk .ih-review p,.ih-review.ih-error,.ih-changed{display:flex;align-items:center;justify-content:space-between;gap:10px;color:#256050;padding:10px 16px}
+.ih-review.ih-error,.ih-changed{font-size:14px;color:#774b0f}
+.ih-evidence{padding:14px 16px;display:grid;gap:12px}
+.ih-evidence>*{min-width:0}
+.ih-place,.ih-meta,.ih-choices{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ih-place span,.ih-meta{color:#49617b;font-size:14px}
+.ih-meta strong{color:#236651;margin-left:auto}
+.ih-choices button.ia-primary{margin-left:auto}
+.ih-choices button[aria-pressed=true]{color:#0757aa;background:#e8f2ff;border-color:#2165af}
+.ih-evidence summary{cursor:pointer;color:#155fa7}
+.ih-review table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums;text-align:right}
+.ih-review th,.ih-review td{padding:6px 10px;border-bottom:1px solid #dee7f2}
+.ih-review th{background:#f3f7fb;font-weight:500}
+.ih-review td:first-child,.ih-review th:first-child{text-align:left}
+.ih-evidence legend{font-weight:600;margin-bottom:6px}
+@media(max-width:670px){
+ .ih-evidence{padding:10px;gap:10px}
+ .ia-desk .ih-summary{gap:6px;padding:9px 10px}
+ .ia-desk .ih-summary span:nth-of-type(2){width:100%;order:2}
+ .ih-place span,.ih-meta,.ih-review table{font-size:13px}
+ .ih-review td,.ih-review th{padding:6px 3px}
+ .ih-review td:first-child,.ih-review th:first-child{width:28%}
+ .ih-meta strong{margin-left:0}
+ .ih-choices{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+ .ih-choices button.ia-primary{margin-left:0}
+}
