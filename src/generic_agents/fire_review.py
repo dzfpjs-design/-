@@ -107,7 +107,7 @@ def register(db, row, grant, signal, stamp, photo, result, extra, *, temporal=No
                   model_revision=result.get('model_revision')))
     if temporal:
         frame.data['temporal']=temporal
-    hints.mark(frame,row,result,extra)
+    hints.mark(frame,row,result,extra,grant=grant)
     db.add(frame)
 
 
@@ -238,7 +238,7 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
     counts=dict(db.execute(query.with_only_columns(FireFrame.label.is_(None),func.count(FireFrame.id))
                            .group_by(FireFrame.label.is_(None))).all())
     extra=samples.listing(db,row,grant,view,offset)
-    extra.update(hints.listing(db,row,grant,view,offset))
+    extra.update(hints.listing(db,row,grant,view,offset,p=p))
     if 'frames' not in extra:
         entries=db.execute(query.where(FireFrame.label.is_(None) if view=='pending' else FireFrame.label.is_not(None))
                        .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20)).all()

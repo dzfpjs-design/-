@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 
 from .contracts import digest
-from . import fire_sampling
+from . import fire_hint_pair, fire_sampling
 from .industry_automation import IndustryAlarm
 from .industry_camera_reports import _photo
 from .models import Observation
@@ -22,10 +22,12 @@ def _integrity(frame):
         fields.append({'focus':frame.data['focus']})
     if 'review_cue' in frame.data:
         fields.append({'review_cue':frame.data['review_cue']})
+    if 'pair_source' in frame.data:
+        fields.append({'pair_source':frame.data['pair_source']})
     return digest(fields)
 
 
-def mark(frame, row, result, extra):
+def mark(frame, row, result, extra, *, grant=None):
     # Only new autonomous follow-ups with an explicit origin. A manually
     # requested view, a task supplement and an alarm have their own review paths.
     if (not extra and not row.data.get('requested') and frame.task_id is None and
@@ -43,6 +45,7 @@ def mark(frame, row, result, extra):
                 cue = review_cue(frame.data['features'])
                 if cue:
                     frame.data['review_cue'] = dict(box=cue, watch=digest([row.id,row.data['activation']]))
+        fire_hint_pair.bind(frame,row,grant,result)
         frame.data = {**frame.data, 'hint': _integrity(frame)}
 
 
@@ -99,7 +102,7 @@ def pending_counts(db, workspace, scopes):
     return dict(db.execute(query.with_only_columns(f.scope, func.count(f.id)).group_by(f.scope)).all())
 
 
-def listing(db, row, grant, view, offset):
+def listing(db, row, grant, view, offset, *, p=None):
     from .fire_review import FireFrame as f
     query = _frames(row, grant)
     counts = dict(db.execute(query.with_only_columns(f.label, func.count(f.id)).group_by(f.label)).all())
@@ -124,7 +127,9 @@ def listing(db, row, grant, view, offset):
                 item['area'] = frame.data['temporal']['box']
                 if 'media_interval_us' in frame.data['temporal']:
                     item['interval_ms'] = round(frame.data['temporal']['media_interval_us']/1000)
-            if (view=='hints' and 'focus' in frame.data and i+1<len(rows)
+                if view=='hints':
+                    fire_hint_pair.decorate(db,p,row,grant,frame,item)
+            elif (view=='hints' and 'focus' in frame.data and i+1<len(rows)
                     and 'focus' in rows[i+1].data):
                 prior=rows[i+1]
                 try:

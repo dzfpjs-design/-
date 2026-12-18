@@ -27,7 +27,7 @@ from .industry_video import (SECONDS, CONTINUOUS_SECONDS, IndustryVideoWatch as 
 from .industry_video_inference import capture, infer
 from .industry_video_segment import read_segment
 from .industry_worker import _Authority, _authorized
-from . import media_monitor
+from . import fire_stream_recheck as recheck, media_monitor
 from .models import (Audit, Capability, DomainInstance, MediaChannel, MediaGateway,
                      Observation, now, uid)
 from .services import audit, scoped
@@ -219,7 +219,7 @@ def _claim(workspace, node=None):
             opened = bool(row.data.get('stream_until'))
             audit(db, _Authority(workspace,row.actor_id), 'industry.video.reclaimed', row.id,
                   dict(stage='reading' if opened else 'opening', receipt=row.data.get('receipt') if opened else None))
-            row.data = break_track(row.data)
+            row.data = recheck.fail(break_track(row.data))
         row.data = {**row.data, 'lease': token, 'stream_until': None,
                     'reader_lock':node.lock if node else None}
         row.data.pop('yielded_to', None)
@@ -321,6 +321,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
     from .fire_review import boost, register
+    checking = False
+    if sequence is not None and recheck.pending(row.data):
+        row.data, checking = recheck.due(row.data,batch,media_monitor.clock(db))
     manual = bool(extra or row.data.get('requested'))
     boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not r.get('view_changed')])
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'))
@@ -402,6 +405,15 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         publish = True
     if missing and not alarm:
         publish = False
+    # Retain one new non-alarm batch, outside autonomous learning and spot
+    # sampling. Leave alarms, alarm context and task supplements unchanged.
+    # A gap before a new segment breaks plume continuity, but the first
+    # independently usable image is still a valid answer to a fresh request.
+    available = not (view_break or any(r.get('signal_missing') for r in results)
+                     or result.get('observation_issue') in ('stale','frozen','low_detail','auxiliary_unavailable'))
+    if checking and available and not alarm and not extra:
+        publish = True
+        row.data = {**row.data, 'requested':True}
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
         score=result['smoke_probability'], category=result['category'],
         degraded=any(entry['secondary_score'] is None for entry in results))
@@ -550,6 +562,15 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             data['window_full'] = False
             data['window_error'] = True
     data['latest'] = item
+    if checking:
+        # An optional operator receipt must not roll back an alarm.
+        try:
+            with db.begin_nested():
+                reviewed = recheck.finish(db,p,row,grant,data,item,available,result.get('observation_issue'))
+            data = reviewed
+        except Exception as exc:
+            logger.warning('Camera recheck receipt failed (%s)',type(exc).__name__)
+            data = recheck.fail(data,'复查结果未保存，请重新复查。')
     data['plume'] = plume
     # A replayed frame after a reconnect must not silence the first new photo.
     if gap_after:
@@ -579,7 +600,7 @@ def _blocked(p, identity, lease, stage, exc):
         else:
             issue = {'permissions':'请核对值守权限、监测来源及设备限制', 'capture':'未取到稳定画面，请检查通道',
                      'detect':'识别服务暂不可用', 'save':'未能保存本次结果，请检查监测设置'}[stage]
-        row.data = {**break_track(row.data), 'lease': None, 'stream_until':None,
+        row.data = {**recheck.fail(break_track(row.data)), 'lease': None, 'stream_until':None,
                     'requested': False, 'issue': issue, 'attempts': attempts}
         audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__,
               **(dict(capture=row.data['capture']) if row.data.get('capture') and stage!='permissions' else {})))

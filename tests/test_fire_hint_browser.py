@@ -14,7 +14,7 @@ import time
 def _browser():
     from playwright.sync_api import expect, sync_playwright
 
-    url, user, password, digests, reason, destination, secondary_box, batch_size, verify_label = json.load(sys.stdin)
+    url, user, password, digests, reason, destination, secondary_box, batch_size, verify_label, interval = json.load(sys.stdin)
     count = len(digests)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
@@ -95,6 +95,51 @@ def _browser():
         button('智能体管理').click()
         button('视频值守').click()
         card = page.locator('.iv-camera').first
+        if sys.argv[1:] == ['--stream']:
+            card.get_by_role('button',name=re.compile('^画面复核与抽查')).click()
+            review = card.locator('.ivr-review')
+            review.get_by_role('button',name=re.compile('^补查线索')).click()
+            button('有烟 1',review).click()
+            result = review.locator('[aria-label="复查结果"]')
+            disconnect = True
+            def interrupt(route):
+                nonlocal disconnect
+                if route.request.method == 'PUT' and disconnect:
+                    disconnect = False
+                    route.abort()
+                else:
+                    route.continue_()
+            page.route('**/video-watch',interrupt)
+            button('复查当前画面',review).click()
+            expect(result).to_have_attribute('data-state','failed')
+            page.unroute('**/video-watch',interrupt)
+            with page.expect_response(lambda r:r.request.method=='PUT' and r.url.endswith('/video-watch')) as reply:
+                button('重试复查',result).click()
+            assert reply.value.ok and reply.value.request.post_data_json['action']=='check'
+            expect(result).to_have_attribute('data-state','pending')
+            expect(button('复查已安排',card)).to_be_disabled()
+            (Path(destination)/'waiting').touch()
+            expect(result).to_have_attribute('data-state','ready',timeout=18000)
+            button('查看复查画面',result).click()
+            check_image(result.locator('.ia-thumb img'), digests[0])
+            page.screenshot(path=str(Path(destination)/'recheck.png'))
+            button('放大查看复查原图',result).click()
+            check_image(result.locator('dialog[open] img'), digests[0])
+            button('关闭大图',result).click()
+            button('收起复查画面',result).click()
+            page.reload()
+            button('智能体管理').click()
+            button('视频值守').click()
+            button('查看复查画面',result).click()
+            check_image(result.locator('.ia-thumb img'), digests[0])
+            page.route('**/video-watch', lambda r:r.fulfill(status=403,json={'detail':'权限已变更'}))
+            button('刷新状态', page.locator('.iv-watch')).click()
+            expect(page.locator('.iv-watch')).to_contain_text('值守权限或机位已变化')
+            expect(card).to_have_count(0)
+            expect(page.locator('.iv-watch img')).to_have_count(0)
+            assert not errors
+            browser.close()
+            return
         latest = card.locator('.iv-result')
         expect(latest.locator('strong')).to_contain_text('疑点')
         expect(latest).to_contain_text(reason)
@@ -105,7 +150,7 @@ def _browser():
         opener = card.get_by_role('button', name=re.compile('^画面复核与抽查'))
         expect(opener).to_contain_text(f'待核对 {count} 张')
         card.screenshot(path=str(Path(destination)/f'hint-{count}-card.png'))
-        if secondary_box is not None:
+        if secondary_box is not None and not interval:
             inspect_focus(latest)
         opener.click()
         review = card.locator('.ivr-review')
@@ -113,6 +158,8 @@ def _browser():
         expect(review.get_by_role('button', name=re.compile('^补查线索'))).to_have_attribute(
             'aria-pressed', 'true')
         frame = review.locator('.ivr-frame')
+        if interval:
+            expect(frame).to_contain_text(f'画面右侧 · {round(interval/1000)} 秒前同一位置也有疑点')
         if secondary_box and count==2:
             view = frame.get_by_role('dialog', name='前后画面对比')
             # Withhold one image once. A partial pair must not be displayed.
@@ -139,7 +186,7 @@ def _browser():
             expect(button('待核对 2',review)).to_be_visible()
         else:
             expect(button('前后对比',frame)).to_have_count(0)
-        for index, digest in enumerate(digests):
+        for index, digest in enumerate(digests[:1] if verify_label else digests):
             if index:
                 previous = frame.locator('time').get_attribute('datetime')
                 button('下一张', review).click()
@@ -173,7 +220,12 @@ def _browser():
                 button('视频值守').click()
                 opener.click()
                 review.get_by_role('button', name=re.compile('^补查线索')).click()
+                if interval:
+                    button('待核对 1', review).click()
+                    check_image(frame.locator('.ia-thumb img'), digests[1])
+                    expect(button('前后对比',frame)).to_have_count(0)
                 button('有烟 1', review).click()
+                expect(button('前后对比',frame)).to_have_count(0)
                 button('放大查看补查画面', frame).click()
                 expect(button('放大疑点', dialog)).to_have_count(0)
                 expect(button('有烟', dialog)).to_have_attribute('aria-pressed', 'true')
@@ -189,6 +241,7 @@ def _browser():
 if __name__ == '__main__':
     _browser()
 else:
+    from contextlib import contextmanager
     import pytest
     import uvicorn
     from generic_agents.api import app
@@ -281,7 +334,8 @@ else:
                        env={**os.environ, 'GA_STORAGE_DIR':str(settings().storage_dir)},
                        input=json.dumps([account, path, identity, box, digest]), text=True, check=True, timeout=35)
 
-    def _check(client, active, account, monkeypatch, tmp_path, polls, *, check_focus=False, verify_label=False):
+    @contextmanager
+    def _workbench(active, monkeypatch):
         wid, url, current, _, _ = active
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
                                                lifespan='off', access_log=False))
@@ -295,7 +349,14 @@ else:
             assert server.started
             site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
             monkeypatch.setattr(settings(), 'allowed_origins', site)
-            desk = f"{site}/setup/?view=industry&instance={url.split('/')[-1]}&workspace={wid}"
+            yield f"{site}/setup/?view=industry&instance={url.split('/')[-1]}&workspace={wid}"
+        finally:
+            server.should_exit = True
+            thread.join(5)
+
+    def _check(client, active, account, monkeypatch, tmp_path, polls, *, check_focus=False, verify_label=False):
+        wid, url, current, _, _ = active
+        with _workbench(active, monkeypatch) as desk:
             digests = []
             for batch, expected in polls:
                 if digests:
@@ -341,10 +402,128 @@ else:
                             from tests.test_fire_review import _endpoint
                             _reopen_review(account, _endpoint(url,current), original.id, secondary_box, digests[0])
                 payload = [desk, account[0], account[1], digests, latest['reason'], str(tmp_path),
-                           secondary_box, len(batch), verify_label]
+                           secondary_box, len(batch), verify_label, None]
                 subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__],
                                text=True, input=json.dumps(payload), check=True, timeout=60)
             assert current()['pending_hints'] == (0 if verify_label else len(polls))
-        finally:
-            server.should_exit = True
-            thread.join(5)
+
+    def _timed_photos():
+        """Validate original capture times and the exact archived JPEGs, never replay scores."""
+        from scripts.fire_timed_review import MANIFEST, checked, sample_times
+        root = Path(os.environ['GA_FIRE_TEMPORAL'])
+        archive = root/'FIRESENSE'
+        entry, = (e for e in json.loads(checked(archive/'manifest.json', MANIFEST))
+                  if e['file'] == 'pos/testpos05.821.avi')
+        checked(archive/entry['file'], entry['sha256'])
+        pts = json.loads(checked(archive/entry['pts_file'], entry['pts_sha256']))
+        times = dict(sample_times(pts, entry['time_base']))
+        checksum = '023f3f2bd92642725626c53d4ca515a032cd7439106dca11fbff6eac1189eef0'
+        records = json.loads(checked(root/'跨批复核二'/(entry['sha256']+'.json'), checksum))
+        images = root/'网关逐帧复核/pos05/source'
+        photos = {}
+        for row in records['rows']:
+            n = row['frame']
+            if 14 <= n <= 28 or n==34:
+                assert times[n] == row['at']
+                photos[n] = checked(images/f'{n:06d}.jpg', row['sha'])
+        return times, photos
+
+    @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_TEMPORAL','GA_PLAYWRIGHT_PYTHON',
+                                                       'GA_SMOKE_PYTHON')),
+                        reason='Needs private recording, browser, models and built workbench')
+    def test_timed_smoke_comparison_and_decision(client, account, monkeypatch, tmp_path):
+        """Isolated replay at the recording cadence. Only replace the camera transport."""
+        from generic_agents.fire_media_clock import Capture
+        from tests.test_fire_continuous_watch import start
+        from tests.test_fire_review import _endpoint
+        times, photos = _timed_photos()
+        groups = [(14,16,18), (20,22,24,26,28)]
+
+        def stream(gateway, channel, duration, validate, submit):
+            origin, begin = now(), time.monotonic()
+            for group in groups:
+                batch = Capture()
+                for n in group:
+                    delta = times[n]-times[14]
+                    time.sleep(max(0, begin+delta-time.monotonic()))
+                    validate()
+                    batch.append((origin+timedelta(seconds=delta), photos[n]))
+                    batch.media.append((round(times[n]*1e6), n+1))
+                submit(batch)
+
+        monkeypatch.setattr(worker, 'read_segment', stream)
+        monkeypatch.setattr(worker, '_blocked', _raise_blocked)
+        for active in _station(client,account):
+            wid, current, change = start(client,active)
+            url = active[1]
+            path = _endpoint(url,current)
+            assert worker.watch_once(wid)
+            for _ in groups:
+                process(wid)
+            engine().dispose()
+            row = current()
+            assert not row['issue'] and not row['latest']['alarm'] and row['pending_hints']==2
+            assert _ok(client.get(url+'/alerts'))['total']==0
+            item, prior = _ok(client.get(path+'?view=hints'))['frames']
+            assert datetime.fromisoformat(item['earlier'])==datetime.fromisoformat(prior['at'])
+            assert item['interval_ms']==2985
+            digests = []
+            links = []
+            for n,frame in ((28,item),(14,prior)):
+                link = path+'/hint/'+frame['id']
+                assert client.get(link).content == photos[n]
+                assert current.staff.get(link).status_code==403
+                digests.append(sha256(photos[n]).hexdigest())
+                links.append(link)
+            assert item['comparison']==dict(at=prior['at'],id=prior['id'],
+                                            box=prior['review_cue'],current=item['area'])
+            assert item['review_cue']==item['area']
+            with _workbench(active,monkeypatch) as desk:
+                payload = [desk, account[0], account[1], digests, row['latest']['reason'],
+                           str(tmp_path), item['area'], len(groups[-1]), True, item['interval_ms']]
+                subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__],
+                               text=True, input=json.dumps(payload), check=True, timeout=60)
+            engine().dispose()
+            _reopen_review(account, path, item['id'], None, digests[0])
+            assert current()['pending_hints']==1
+            # On the next authorised read the operator can request a new
+            # image while the decoder is already open, without another lease.
+            def recheck(gateway, channel, duration, validate, submit):
+                assert current()['streaming']
+                with _workbench(active,monkeypatch) as desk:
+                    payload = [desk, account[0], account[1], [sha256(photos[34]).hexdigest()],
+                               None, str(tmp_path), None, None, False, None]
+                    with subprocess.Popen([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__, '--stream'],
+                                          stdin=subprocess.PIPE,text=True) as browser:
+                        try:
+                            browser.stdin.write(json.dumps(payload))
+                            browser.stdin.close()
+                            for _ in range(180):
+                                assert browser.poll() is None
+                                if (tmp_path/'waiting').is_file():
+                                    break
+                                time.sleep(.1)
+                            assert current()['requested']
+                            validate()
+                            part = Capture()
+                            part.append((validate.stamp(), photos[34]))
+                            part.media.append((round(times[34]*1e6),35))
+                            submit(part)
+                            assert current()['recheck']['state']=='ready'
+                            assert browser.wait(timeout=30)==0
+                        finally:
+                            if browser.poll() is None:
+                                browser.kill()
+            monkeypatch.setattr(worker,'read_segment',recheck)
+            assert worker.watch_once(wid)
+            process(wid)
+            engine().dispose()
+            result = current()['recheck']
+            links.append(url+'/video-watch/'+row['grant_id']+'/frame/'+result['signal'])
+            assert client.get(links[-1]).content == photos[34]
+            assert current.staff.get(links[-1]).status_code==403
+            assert current()['pending_hints']==1
+            assert _ok(client.get(url+'/alerts'))['total']==0
+            _ok(change('stop'))
+            for link in links:
+                assert client.get(link).status_code in (403,404,409)

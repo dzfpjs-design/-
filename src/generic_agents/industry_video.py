@@ -13,7 +13,7 @@ from .industry_automation import settings_for
 from .industry_observation import IndustryObservationGrant, _excluded, _grants, _recipients, _valid
 from .industry_preview import load_app
 from .industry_video_inference import runtime, _PINS
-from . import media_monitor
+from . import fire_stream_recheck as recheck, media_monitor
 from .models import (Base, Capability, MediaChannel, MediaGateway, Payload, Row, Scoped)
 from .services import audit, published, require, scoped
 from .setup_api import DB, P
@@ -155,6 +155,7 @@ def overview(app_id: str, p: P, db: DB, response: Response):
         due = row.due if current else None
         if lost:
             due = datetime.fromtimestamp(data.get('stream_until') or at.timestamp(),tz=at.tzinfo)
+        review = recheck.status(data,at,lost)
         rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
             subject=grant.data['subject'], name=scoped(db, Capability, grant.source_id, p).data['description'][:120],
             channels=choices, channel_id=row.channel_id if row else None, active=active, current=current,
@@ -166,7 +167,8 @@ def overview(app_id: str, p: P, db: DB, response: Response):
             streaming=bool(current and not lost and data.get('continuous') and data.get('lease')
                            and data.get('stream_until') and data['stream_until'] > at.timestamp()),
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
-            review_scope=scopes.get(grant.id),requested=bool(data.get('requested')),
+            review_scope=scopes.get(grant.id),requested=review['state']=='pending' if review else bool(data.get('requested')),
+            recheck=review,
             latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'),
             issue='视频中断，等待重新连接' if lost else data.get('issue'),
             due=due, overdue=bool(current and at-due>timedelta(seconds=60)),
@@ -195,6 +197,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
         raise HTTPException(409, '值守安排已变化，请刷新。')
     if (body.continuous and body.action != 'start') or (body.retain_before and not body.continuous):
         raise HTTPException(409, '请重新选择值守方式。')
+    live_check = False
     if body.action == 'start':
         opt = settings_for(db, app, p.workspace_id)
         pins = models()
@@ -231,18 +234,34 @@ def change(app_id: str, body: Command, p: P, db: DB):
         stop_learning(db,row)
         stop_read(db,row)
         row.enabled = False
-        row.data = {**row.data, 'lease': None, 'sampling': None, 'stream_until': None}
+        row.data = {**row.data, 'lease': None, 'sampling': None, 'stream_until': None,
+                    'requested':False, 'recheck':None}
     else:
         at = media_monitor.clock(db)
-        if row.data.get('lease') and (row.due > at or (row.data.get('stream_until') or 0) > at.timestamp()):
+        data = row.data
+        streaming = (data.get('stream_until') or 0) > at.timestamp()
+        live_check = bool(data.get('continuous') and data.get('lease') and streaming
+                          and row.due > at and data.get('receipt'))
+        if data.get('lease') and (row.due > at or streaming) and not live_check:
             raise HTTPException(409, '正在读取画面，请稍候。')
-        if row.data.get('requested') or (row.data.get('checked') and
-                at-datetime.fromisoformat(row.data['checked']) < timedelta(seconds=10)):
+        pending = recheck.status(data,at)
+        if ((pending['state']=='pending' if pending else data.get('requested'))
+                or (data.get('checked') and at-datetime.fromisoformat(data['checked']) < timedelta(seconds=10))):
             raise HTTPException(409, '已安排复查，请稍候。')
-        row.data = {**row.data, 'requested': True, 'lease': None, 'checked': at.isoformat()}
-    row.version += 1
-    with db.no_autoflush:
-        row.due = media_monitor.clock(db)
+        if data.get('continuous'):
+            channel = scoped(db, MediaChannel, row.channel_id, p)
+            proof = permission(db,p,app,grant,channel,scoped(db, MediaGateway, channel.gateway_id, p))
+            if (not _bound(row,grant,settings_for(db,app,p.workspace_id),models())
+                    or not eligible(db,p,app,grant) or not consent_matches(row,grant,proof)
+                    or (live_check and data.get('reader_lock') and data['reader_lock'] not in live_readers(db))):
+                raise HTTPException(409, '值守已变化，请刷新后重试。')
+            row.data = recheck.begin(data,at)
+        if not live_check:
+            row.data = {**row.data, 'requested': True, 'lease': None, 'checked': at.isoformat()}
+    if not live_check:
+        row.version += 1
+        with db.no_autoflush:
+            row.due = media_monitor.clock(db)
     db.flush()
     audit(db, p, 'industry.video.'+body.action, row.id, dict(channel=row.channel_id, grant=grant.id,
                                                             revision=row.version,consent=body.monitoring_consent,
@@ -270,7 +289,8 @@ def preview(app_id: str, grant_id: str, signal_id: str, p: P, db: DB):
         row = _row(db, p, grant)
         opt = settings_for(db, app, p.workspace_id)
         if (_bound(row, grant, opt, models()) and row.enabled
-                and (_display_frame(row.data) or {}).get('signal') == signal_id):
+                and ((_display_frame(row.data) or {}).get('signal') == signal_id
+                     or recheck.retained(db,row,grant,signal_id))):
             channel = scoped(db, MediaChannel, row.channel_id, p)
             proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
             obs = scoped(db, Observation, signal_id, p)

@@ -6,13 +6,28 @@ import {WatchFocus} from './IndustrySmokeFocus';
 const time=s=>new Date(s).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
 const pct=n=>Math.round(n*1000)/10+'%';
 
-function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy}){
+function saveProblem(action,error){
+  const task={check:'复查',start:'开启值守',stop:'停止值守'}[action];
+  if(error?.status===401)return '登录已过期，请重新登录。';
+  if(error?.status===403)return '没有操作权限，请核对机位授权。';
+  if(error?.status===404)return '找不到此机位，请刷新状态。';
+  if(error?.status===409){
+    if(action==='check'&&['已安排复查，请稍候。','正在读取画面，请稍候。'].includes(error.message))return error.message;
+    return '值守状态已变化，请核对后重试。';
+  }
+  if(error?.status===422)return '机位设置不完整，请核对视频通道与授权。';
+  return task+'请求未能确认，请核对状态后重试。';
+}
+
+function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,checkError}){
   const [chosen,select]=useState(null),[pending,ask]=useState(null);
   const [streamChannel,stream]=useState(null);
   const [keepFor,keep]=useState(null);
   const {active,current,latest,frame,supplement}=row;
   const selected=row.channels.find(c=>c.id===(active?row.channel_id:chosen??row.channel_id));
   const continuous=active?row.continuous:!!selected&&selected.id===streamChannel;
+  const checking=row.requested||row.recheck?.state==='pending';
+  const reading=checking||(row.reading&&!row.streaming);
   const seconds=Math.min(60,(active?row:selected)?.continuous_seconds??60);
   const canStream=!!selected?.continuous_consent&&seconds>0;
   const retainBefore=!!(continuous&&selected?.history_consent&&keepFor===selected.history_consent);
@@ -112,45 +127,81 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
         <button className="ia-primary" disabled={busy||(!active&&!canStart)} onClick={()=>act(active?'stop':'start')}>
           {active?'确认停止':'确认开启'}</button></>:active?
         <><button disabled={busy} onClick={()=>ask(confirmation)}>停止值守</button>
-          {current&&<button disabled={busy||row.reading||row.streaming||row.requested} onClick={()=>act('check')}>
-            {row.requested?'复查已安排':'立即复查'}</button>}</>:
+          {current&&<button disabled={busy||reading} onClick={()=>act('check')}>
+            {checking?'复查已安排':'立即复查'}</button>}</>:
         <button disabled={busy||!canStart} className="ia-primary" onClick={()=>ask(confirmation)}>开启值守</button>}
     </div>
-    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy}}
-      check={()=>act('check')} reading={row.reading||row.streaming||row.requested}/>}
+    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading,checkError}}
+      check={()=>act('check')}/>}
   </article>;
 }
 
 export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,setBusy,sources,settings}){
   const [info,set]=useState(null),[error,warn]=useState(''),[retry,refresh]=useState(0),[note,say]=useState('');
+  const [failure,fail]=useState(null);
   const generation=useRef(0),url=base+'/video-watch';
   useEffect(()=>{
     const n=++generation.current;
     let timer;
     const read=async()=>{
+      if(n!==generation.current)return;
       try{
         const result=await requestJSON(url,{cache:'no-store'});
         if(n===generation.current){
           set(result);warn('');
+          fail(previous=>{
+            if(!previous)return null;
+            const row=result.rows.find(item=>item.grant_id===previous.id);
+            if(previous.action==='check'){
+              return row?.current&&!row.requested&&row.recheck?.at===previous.at?previous:null;
+            }
+            return row&&row.active===(previous.action==='start')?null:previous;
+          });
           if(result.rows.some(r=>r.active))timer=setTimeout(read,5000);
         }
-      }catch{if(n===generation.current)warn('读取失败，请刷新后重试。');}
+      }catch(e){
+        if(n===generation.current){
+          if([401,403,404,409].includes(e?.status)){
+            set(null);fail(null);say('');
+            warn(e.status===401?'登录已过期，请重新登录。':'值守权限或机位已变化，请刷新状态。');
+            return;
+          }
+          warn('暂时无法读取值守状态，正在重试。');
+          timer=setTimeout(read,5000);
+        }
+      }
     };
     read();
     return ()=>{generation.current++;clearTimeout(timer);};
   },[url,requestJSON,retry]);
   async function save(body){
-    generation.current++;setBusy(true);warn('');say('');
+    generation.current++;setBusy(true);warn('');say('');fail(null);
     try{
       await requestJSON(url,{method:'PUT',body:JSON.stringify(body)});
-      say(({check:'已安排复查',start:'已开启值守',stop:'已停止值守'})[body.action]);
-      refresh(v=>v+1);return true;
-    }catch(e){warn(e?.message||'保存失败，请刷新后重试。');return false;}
-    finally{setBusy(false);}
+      if(body.action==='check'){
+        set(prev=>({...prev,rows:prev.rows.map(row=>row.grant_id===body.grant_id?
+          {...row,requested:true,recheck:null}:row)}));
+      }else{
+        if(body.action==='stop'){
+          set(prev=>({...prev,rows:prev.rows.filter(row=>row.grant_id!==body.grant_id)}));
+        }
+        say(body.action==='start'?'已开启值守':'已停止值守');
+      }
+      return true;
+    }catch(e){
+      if([401,403,404].includes(e?.status)){
+        set(null);warn(saveProblem(body.action,e));
+        return false;
+      }
+      const row=info.rows.find(item=>item.grant_id===body.grant_id);
+      fail({id:body.grant_id,action:body.action,at:row?.recheck?.at,text:saveProblem(body.action,e)});
+      return false;
+    }finally{refresh(v=>v+1);setBusy(false);}
   }
   return <section className="iv-watch">
     <div className="ia-bar"><h3>烟雾监测</h3><button disabled={busy} onClick={()=>{say('');refresh(v=>v+1);}}>刷新状态</button></div>
     {error&&<p role="alert">{error}</p>}
+    {failure&&failure.action!=='check'&&<p role="alert">{failure.text}</p>}
     {note&&<small role="status">{note}</small>}
     {!info&&!error&&<p role="status">正在读取机位…</p>}
     {info&&(!info.rows.length?<div className="ia-empty">
@@ -159,6 +210,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
       {!info.enabled&&<button disabled={busy} onClick={settings}>去开启智能体办理</button>}
       {!info.ready&&<p className="ia-warn">本地烟雾识别服务未就绪</p>}
       {info.rows.map(row=><Camera key={row.grant_id+':'+(row.review_scope||row.version)} ready={info.ready&&info.enabled}
+        checkError={failure?.action==='check'&&failure.id===row.grant_id?failure.text:''}
         {...{row,busy,save,url,Photo,requestFile,requestJSON,setBusy}}/>)}
     </>)}
   </section>;
