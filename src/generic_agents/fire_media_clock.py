@@ -4,14 +4,32 @@ The source clock is relative. It cannot establish a wall-clock fire onset.
 Only completed batches belong in the persisted progress record.
 """
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
 from struct import Struct
+import time
+from typing import Callable
 
 HEADER = Struct('>qI')
 UNKNOWN = -(1<<63)
 MAX_INTERVAL = timedelta(seconds=2)
 MAX_INTERVAL_US = MAX_INTERVAL // timedelta(microseconds=1)
+
+
+@dataclass(frozen=True)
+class ReadPermit:
+    """Map both reader and child decoder ticks to this reservation's DB clock."""
+    validate: Callable
+    deadline: float
+    at: datetime
+    tick: float
+
+    def __call__(self):
+        self.validate()
+
+    def stamp(self, tick=None):
+        return self.at+timedelta(seconds=(time.monotonic() if tick is None else tick)-self.tick)
 
 
 def arrival_breaks(data, batch):

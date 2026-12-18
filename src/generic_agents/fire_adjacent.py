@@ -15,7 +15,8 @@ _FLAG = 1 << 31
 
 class CameraPipe:
     """Consume one bounded chunk per readiness signal so partial frames cannot block a flush."""
-    def __init__(self, adjacent=False):
+    def __init__(self, adjacent=False, timestamp=None):
+        self.timestamp = timestamp
         self.enabled = adjacent
         self.buf = bytearray()
         self.target = HEADER.size
@@ -59,10 +60,11 @@ class CameraPipe:
         if prior:
             if self.skipped:
                 raise ValueError('Two preceding frames for a single sample')
-            stamp = datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(microseconds=epoch)
+            stamp = (self.timestamp(epoch/1_000_000) if self.timestamp else
+                     datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(microseconds=epoch))
             self.skipped = stamp, raw, pts, number
             return None
-        received = datetime.now().astimezone()
+        received = self.timestamp() if self.timestamp else datetime.now().astimezone()
         earlier, self.skipped = self.skipped, None
         if earlier and not self._continuous(earlier, received, raw, pts, number):
             earlier = None

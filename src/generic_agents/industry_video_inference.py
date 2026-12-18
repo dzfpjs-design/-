@@ -1,5 +1,4 @@
 """Local only. Neither decoder nor inference process inherits service credentials."""
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -88,24 +87,29 @@ def _infer(batch, context, pins, validate):
     return rows
 
 
-def capture(gateway, channel, validate, seconds):
+def capture(gateway, channel, permit, seconds):
     from .media import source_state, stream_url
     from .instance_live_video import _read_frame, _stop
     _, decoder, _ = runtime()
+    end = min(permit.deadline,time.monotonic() + seconds)
     first = source_state(gateway, channel)['source_id']
-    validate()
-    end = time.monotonic() + seconds
+    permit()
+    if time.monotonic() >= end:
+        raise TimeoutError('camera read expired')
     frames = []
     proc = subprocess.Popen([str(decoder), '-u', str(Path(__file__).with_name('instance_live_video_runner.py'))],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True,
         env={'PATH': os.defpath, 'LANG': 'C.UTF-8'})
     try:
-        proc.stdin.write(json.dumps(dict(url=stream_url(gateway, channel), parent_pid=os.getpid(), watch=True)).encode()+b'\n')
+        proc.stdin.write(json.dumps(dict(url=stream_url(gateway, channel), parent_pid=os.getpid(),
+                                        watch=True, deadline=end)).encode()+b'\n')
         proc.stdin.close()
         for _ in range(5):
             jpeg = _read_frame(proc, end)
-            stamp = datetime.now().astimezone()
-            validate()
+            stamp = permit.stamp()
+            if time.monotonic() >= end:
+                raise TimeoutError('camera read expired')
+            permit()
             frames.append((stamp, jpeg))
     finally:
         _stop(proc)

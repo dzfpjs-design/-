@@ -13,10 +13,12 @@ from .industry_automation import settings_for
 from .industry_observation import IndustryObservationGrant, _excluded, _grants, _recipients, _valid
 from .industry_preview import load_app
 from .industry_video_inference import runtime, _PINS
-from .models import (Base, Capability, MediaChannel, MediaGateway, Payload, Row, Scoped, now)
+from . import media_monitor
+from .models import (Base, Capability, MediaChannel, MediaGateway, Payload, Row, Scoped)
 from .services import audit, published, require, scoped
 from .setup_api import DB, P
-from .video_read_boundary import authority
+from .video_read_boundary import authority, stop_read
+from .video_reader_lease import live_readers
 
 router = APIRouter(prefix='/api/industry-apps/{app_id}/video-watch')
 SECONDS = 12
@@ -118,6 +120,8 @@ def overview(app_id: str, p: P, db: DB, response: Response):
     app = load_app(db, p, app_id)
     opt = settings_for(db, app, p.workspace_id)
     pins = models()
+    at = media_monitor.clock(db)
+    readers = live_readers(db)
     devices = list(db.execute(select(MediaChannel, MediaGateway).join(
         MediaGateway, MediaGateway.id == MediaChannel.gateway_id).where(
         MediaChannel.workspace_id == p.workspace_id, MediaGateway.workspace_id == p.workspace_id,
@@ -147,6 +151,10 @@ def overview(app_id: str, p: P, db: DB, response: Response):
         if current:
             scopes[grant.id] = _scope(row)
         data = row.data if current else {}
+        lost = bool(data.get('lease') and data.get('reader_lock') and data['reader_lock'] not in readers)
+        due = row.due if current else None
+        if lost:
+            due = datetime.fromtimestamp(data.get('stream_until') or at.timestamp(),tz=at.tzinfo)
         rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
             subject=grant.data['subject'], name=scoped(db, Capability, grant.source_id, p).data['description'][:120],
             channels=choices, channel_id=row.channel_id if row else None, active=active, current=current,
@@ -155,13 +163,14 @@ def overview(app_id: str, p: P, db: DB, response: Response):
             window_error=bool(current and data.get('window_error')),
             window_full=bool(current and data.get('window_full')),
             continuous_seconds=row.data.get('continuous_seconds') if active else None,
-            streaming=bool(current and data.get('continuous') and data.get('lease')
-                           and data.get('stream_until') and data['stream_until'] > now().timestamp()),
+            streaming=bool(current and not lost and data.get('continuous') and data.get('lease')
+                           and data.get('stream_until') and data['stream_until'] > at.timestamp()),
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
             review_scope=scopes.get(grant.id),requested=bool(data.get('requested')),
-            latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'), issue=data.get('issue'),
-            due=row.due if current else None, overdue=bool(current and now()-row.due>timedelta(seconds=60)),
-            reading=bool(current and data.get('lease') and row.due>now())))
+            latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'),
+            issue='视频中断，等待重新连接' if lost else data.get('issue'),
+            due=due, overdue=bool(current and at-due>timedelta(seconds=60)),
+            reading=bool(current and not lost and data.get('lease') and row.due>at)))
     pending=pending_counts(db,p.workspace_id,scopes.values())
     leads=fire_hints.pending_counts(db,p.workspace_id,scopes.values())
     for item in rows:
@@ -220,17 +229,20 @@ def change(app_id: str, body: Command, p: P, db: DB):
         if row.data.get('retain_before'):
             expire(db,p.workspace_id,stop=row.id)
         stop_learning(db,row)
+        stop_read(db,row)
         row.enabled = False
         row.data = {**row.data, 'lease': None, 'sampling': None, 'stream_until': None}
     else:
-        if row.data.get('lease') and row.due > now():
+        at = media_monitor.clock(db)
+        if row.data.get('lease') and (row.due > at or (row.data.get('stream_until') or 0) > at.timestamp()):
             raise HTTPException(409, '正在读取画面，请稍候。')
         if row.data.get('requested') or (row.data.get('checked') and
-                now()-datetime.fromisoformat(row.data['checked']) < timedelta(seconds=10)):
+                at-datetime.fromisoformat(row.data['checked']) < timedelta(seconds=10)):
             raise HTTPException(409, '已安排复查，请稍候。')
-        row.data = {**row.data, 'requested': True, 'lease': None, 'checked': now().isoformat()}
+        row.data = {**row.data, 'requested': True, 'lease': None, 'checked': at.isoformat()}
     row.version += 1
-    row.due = now()
+    with db.no_autoflush:
+        row.due = media_monitor.clock(db)
     db.flush()
     audit(db, p, 'industry.video.'+body.action, row.id, dict(channel=row.channel_id, grant=grant.id,
                                                             revision=row.version,consent=body.monitoring_consent,

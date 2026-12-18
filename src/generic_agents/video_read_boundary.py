@@ -167,10 +167,29 @@ def checked(row):
     return row
 
 
+def stop_read(db, watch):
+    # Stopping fences every subsequent write immediately. The previous decoder
+    # can still be shutting down when a different watch binds this same feed.
+    data = watch.data
+    if not (data.get('lease') and data.get('stream_until')):
+        return
+    ticket = db.scalar(select(VideoReadReservation).filter_by(workspace_id=watch.workspace_id,
+        request_key='watch:'+data['lease']).with_for_update())
+    if ticket and isinstance(ticket.data, dict):
+        ticket.data = {**ticket.data, 'closing_watch': True}
+
+
+def read_closed(db, p, lease):
+    ticket = db.scalar(select(VideoReadReservation).filter_by(workspace_id=p.workspace_id,
+        request_key='watch:'+lease, actor_id=p.user_id).with_for_update())
+    if ticket and ticket.data.get('closing_watch'):
+        ticket.data = {key:value for key,value in ticket.data.items() if key != 'closing_watch'}
+
+
 def _watch_open(db, key, current):
     # The claim precedes reserve. Only a committed read has a deadline.
     # A physical source may have aliases in several workspaces.
-    from .industry_video import IndustryVideoWatch as Watch
+    from .industry_video import IndustryVideoWatch as Watch, CONTINUOUS_SECONDS
     leases = db.scalars(select(Watch.data['stream_until']).where(
         Watch.enabled.is_(True), Watch.data['endpoint'].as_string() == key,
         Watch.data['lease'].as_string().is_not(None),
@@ -179,6 +198,16 @@ def _watch_open(db, key, current):
         if type(until) not in (int, float) or not math.isfinite(until):
             raise HTTPException(409, '值守读取时限无效，请先停止原值守。')
         if until > current.timestamp():
+            return True
+    # A crashed reader cannot acknowledge closure. Its original capture
+    # deadline remains the upper bound, including across workspace aliases.
+    r = VideoReadReservation
+    closing = select(r).where(r.source_key == key,
+        r.created_at >= current-timedelta(seconds=CONTINUOUS_SECONDS),
+        r.data['closing_watch'].as_boolean().is_(True))
+    for ticket in db.scalars(closing):
+        duration = checked(ticket).data['receipt']['request']['seconds']
+        if ticket.created_at + timedelta(seconds=duration) > current:
             return True
     return False
 

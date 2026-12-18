@@ -14,12 +14,12 @@ from .industry_video_inference import runtime
 _MAX_BATCH_WAIT = 1.5
 
 
-def batches(proc, deadline, submit, *, clocked=False, adjacent=False):
+def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=None):
     """Watch the authority even while the camera stalls. Never silently skip a batch."""
     from .instance_live_video import _read_frame
     from .fire_media_clock import Capture
     from .fire_adjacent import CameraPipe
-    reader = CameraPipe(adjacent) if clocked else None
+    reader = CameraPipe(adjacent,timestamp) if clocked else None
     pending, batch = [], Capture() if clocked else []
     flush_at = deadline
     expiry = time.monotonic()+8
@@ -91,12 +91,13 @@ def batches(proc, deadline, submit, *, clocked=False, adjacent=False):
                 submit(batch)
 
 
-def read_segment(gateway,channel,deadline,validate,submit):
+def read_segment(gateway,channel,deadline,permit,submit):
     from .config import settings
     from .media import stream_url
     from .instance_live_video import _stop
     _,decoder,_ = runtime()
-    validate()
+    permit()
+    deadline = min(deadline,permit.deadline)
     if time.monotonic() >= deadline:
         raise TimeoutError('No read time remaining')
     proc = subprocess.Popen([str(decoder),'-u',str(Path(__file__).with_name('instance_live_video_runner.py'))],
@@ -116,7 +117,7 @@ def read_segment(gateway,channel,deadline,validate,submit):
             if time.monotonic() >= deadline:
                 return
             try:
-                validate()
+                permit()
             except Exception:
                 close()
                 raise
@@ -127,9 +128,10 @@ def read_segment(gateway,channel,deadline,validate,submit):
             try:
                 adjacent = settings().video_watch_adjacent
                 proc.stdin.write(json.dumps(dict(url=stream_url(gateway,channel),adjacent=adjacent,
-                                              parent_pid=os.getpid(),watch=True,segmented=True,media_clock=True)).encode()+b'\n')
+                                              parent_pid=os.getpid(),watch=True,deadline=deadline,
+                                              segmented=True,media_clock=True)).encode()+b'\n')
                 proc.stdin.close()
-                batches(proc,deadline,submit,clocked=True,adjacent=adjacent)
+                batches(proc,deadline,submit,clocked=True,adjacent=adjacent,timestamp=permit.stamp)
             finally:
                 stopped.set()
                 guard_task.result()

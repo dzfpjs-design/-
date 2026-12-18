@@ -13,7 +13,7 @@ from .contracts import digest
 from .config import settings
 from .db import engine
 from .fire_visibility import visibility_status
-from .fire_media_clock import arrival_breaks
+from .fire_media_clock import ReadPermit, arrival_breaks
 from .fire_watch_focus import location as watch_location
 from .fire_signal import interrupted as break_track, update as signal_update
 from .industry_automation import IndustryAlarm, IndustryAutomation
@@ -27,10 +27,12 @@ from .industry_video import (SECONDS, CONTINUOUS_SECONDS, IndustryVideoWatch as 
 from .industry_video_inference import capture, infer
 from .industry_video_segment import read_segment
 from .industry_worker import _Authority, _authorized
+from . import media_monitor
 from .models import (Audit, Capability, DomainInstance, MediaChannel, MediaGateway,
                      Observation, now, uid)
 from .services import audit, scoped
-from .video_read_boundary import guard, reserve, ReadBudgetWait
+from .video_read_boundary import guard, read_closed, reserve, ReadBudgetWait
+from .video_reader_lease import live_readers
 
 logger = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -38,6 +40,7 @@ _running = {}
 _handoffs = {}
 _LONG_SEGMENT_LIMIT = 4
 _MAX_TURNS = 8
+_CLAIM_SECONDS = 10
 
 
 def handoff_due(workspace):
@@ -93,7 +96,7 @@ def _supplement(db, p, grant, data):
     return None
 
 
-def _authorized_read(db, p, identity, lease, receipt=None):
+def _authorized_read(db, p, identity, lease, receipt=None, node=None):
     row = scoped(db, Watch, identity, p)
     grant = scoped(db, IndustryObservationGrant, row.grant_id, p)
     instance = scoped(db, DomainInstance, grant.app_id, p, True)
@@ -103,13 +106,15 @@ def _authorized_read(db, p, identity, lease, receipt=None):
     db.refresh(row, with_for_update=True)
     if (not opt or instance.status != _ACTIVE or instance.active_release_id != grant.release_id
             or not row.enabled or row.data.get('lease') != lease or row.actor_id != p.user_id
-            or row.due <= now() or not _bound(row, grant, opt, models())):
+            or row.due <= media_monitor.clock(db) or not _bound(row, grant, opt, models())):
         raise HTTPException(409)
     app = _authorized(db, p, instance, opt)
     if not eligible(db, p, app, grant):
         raise HTTPException(409)
     channel = scoped(db, MediaChannel, row.channel_id, p, True)
     gateway = scoped(db, MediaGateway, channel.gateway_id, p, True)
+    if node:
+        node.guard(db, row, gateway)
     proof = permission(db, p, app, grant, channel, gateway)
     if not consent_matches(row, grant, proof):
         raise HTTPException(409)
@@ -158,11 +163,24 @@ def _urgent_camera(db, workspace, ready, head):
     return None, None
 
 
-def _claim(workspace):
+def _due(db):
+    # A live reader gets time to finish scoring. If its session disappeared,
+    # skip only that grace period. The original capture deadline still holds.
+    current = media_monitor.clock(db)
+    unowned = Watch.data['lease'].as_string().is_(None)
+    lock = Watch.data['reader_lock'].as_integer()
+    dead = ~unowned & lock.is_not(None) & lock.not_in(live_readers(db))
+    end = Watch.data['stream_until']
+    return ((Watch.due <= current) | dead) & (
+        unowned | end.as_string().is_(None) | (end.as_float() <= current.timestamp()))
+
+
+def _claim(workspace, node=None):
     with Session(engine()) as db, db.begin():
-        current = now()
         ready = select(Watch).where(Watch.workspace_id == workspace, Watch.enabled.is_(True))
-        due = ready.where(Watch.due <= current)
+        if node:
+            ready = node.filter(db, workspace, ready)
+        due = ready.where(_due(db))
         head = db.scalar(due.order_by(Watch.due, Watch.id).limit(1).with_for_update(skip_locked=True))
         # Each ordinary head may yield once per priority class, across worker
         # restarts. Its original due time and monitoring consent stay intact.
@@ -192,11 +210,20 @@ def _claim(workspace):
             head.data = {**head.data, 'yielded_to': sorted(yielded)}
         token = uid()
         if row.data.get('lease'):
+            # Another node may have started after the scheduler's lock snapshot.
+            # Check again with the camera row locked before displacing its owner.
+            if row.due > media_monitor.clock(db) and row.data.get('reader_lock') in live_readers(db):
+                return None
             # A worker died before committing this sample. Its outcome is unknown.
+            opened = bool(row.data.get('stream_until'))
+            audit(db, _Authority(workspace,row.actor_id), 'industry.video.reclaimed', row.id,
+                  dict(stage='reading' if opened else 'opening', receipt=row.data.get('receipt') if opened else None))
             row.data = break_track(row.data)
-        row.data = {**row.data, 'lease': token, 'stream_until': None}
+        row.data = {**row.data, 'lease': token, 'stream_until': None,
+                    'reader_lock':node.lock if node else None}
         row.data.pop('yielded_to', None)
-        row.due = now() + timedelta(seconds=CONTINUOUS_SECONDS+30 if row.data.get('continuous') else 60)
+        # No decoder can start before a second, fenced reservation transaction.
+        row.due = media_monitor.clock(db) + timedelta(seconds=_CLAIM_SECONDS)
         return _Authority(workspace, row.actor_id), row.id, token, extra
 
 
@@ -535,15 +562,16 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     row.data = {**data,'stream_until':None}
     # A confirmed local review pattern may shorten the next wait. Budget
     # and grant checks still run independently for every capture.
-    row.due = now()+timedelta(seconds=5 if result.get('learned') else 10 if needs else 30)
+    row.due = media_monitor.clock(db)+timedelta(seconds=5 if result.get('learned') else 10 if needs else 30)
 
 def _blocked(p, identity, lease, stage, exc):
     with Session(engine()) as db, db.begin():
         row = scoped(db, Watch, identity, p, True)
         if not row.enabled or row.data.get('lease') != lease:
+            read_closed(db, p, lease)
             return
         attempts = min(row.data.get('attempts', 0)+1, 6)
-        row.due = now()+timedelta(seconds=min(300, 5*2**attempts))
+        row.due = media_monitor.clock(db)+timedelta(seconds=min(300, 5*2**attempts))
         if isinstance(exc, ReadBudgetWait):
             issue = '等待读取间隔或可用次数'
             row.due = exc.retry_at
@@ -570,34 +598,43 @@ def _duration(db,row):
     return SECONDS if len(fleet)>_LONG_SEGMENT_LIMIT else cap
 
 
-def watch_once(workspace, *, yield_at=None):
-    claim = _claim(workspace)
+def watch_once(workspace, *, yield_at=None, node=None):
+    claim = _claim(workspace, node) if node else _claim(workspace)
     if not claim:
         return False
     p, identity, lease, extra = claim
     stage = 'permissions'
     try:
         with Session(engine(), expire_on_commit=False) as db, db.begin():
-            row, grant, app, channel, gateway = _authorized_read(db, p, identity, lease)
+            row, grant, app, channel, gateway = _authorized_read(db, p, identity, lease, node=node)
             continuous = row.data.get('continuous',False)
             seconds = _duration(db,row)
             reservation = reserve(db, p, channel, gateway, 'automatic', seconds, 'watch:'+lease)
             receipt = reservation.id
             began = reservation.created_at
             until = began+timedelta(seconds=seconds)
-            deadline = time.monotonic()+min(seconds,(until-now()).total_seconds())
+            start = time.monotonic()
+            at = media_monitor.clock(db)
+            received = time.monotonic()
+            if at >= min(row.due, until):
+                raise TimeoutError('camera claim expired')
+            deadline = start + min(seconds,(until-at).total_seconds())
+            if node:
+                reservation.data = {**reservation.data, 'reader':node.identity}
             row.data = {**row.data, 'receipt': receipt, 'stream_until':until.timestamp(),
                         'segment_batch':0,'repeat_track':None,'capture':None}
-            if continuous:
-                row.due = until+timedelta(seconds=30)
+            row.due = until+timedelta(seconds=30)
             context = dict(scope_id=workspace, source_id=channel.id, view_id=row.data['proof'],
                            threshold=grant.data['threshold'])
             pins = row.data['models']
 
         def validate():
             with Session(engine()) as db, db.begin():
-                _authorized_read(db, p, identity, lease, receipt)
+                _authorized_read(db, p, identity, lease, receipt, node)
 
+        # Bound the decoder using the start of the clock query. Anchor frame
+        # receipts to its completion so network latency never adds read time.
+        permit = ReadPermit(validate, deadline, at, received)
         stage = 'capture'
         if continuous:
             if yield_at is not None and deadline >= yield_at:
@@ -640,7 +677,7 @@ def watch_once(workspace, *, yield_at=None):
                                 counts[k] = counts.get(k, 0)+v
                 stage = 'save'
                 with Session(engine()) as db, db.begin():
-                    row,grant,app,_,_ = _authorized_read(db,p,identity,lease,receipt)
+                    row,grant,app,_,_ = _authorized_read(db,p,identity,lease,receipt,node)
                     if row.data.get('segment_batch') != serial:
                         raise HTTPException(409)
                     supplement = _supplement(db,p,grant,row.data)
@@ -655,36 +692,37 @@ def watch_once(workspace, *, yield_at=None):
                     raise HTTPException(409)
                 for section in timeline.sections(batch):
                     score_section(section)
-            read_segment(gateway,channel,deadline,validate,submit)
+            read_segment(gateway,channel,deadline,permit,submit)
             with Session(engine()) as db, db.begin():
-                row,_,_,_,_ = _authorized_read(db,p,identity,lease,receipt)
+                row,_,_,_,_ = _authorized_read(db,p,identity,lease,receipt,node)
                 if not serial:
                     raise EOFError('Empty segment')
                 if row.data.get('capture'):
                     audit(db,p,'industry.video.captured',row.id,row.data['capture'])
                 row.data = {**row.data,'lease':None,'stream_until':None,'plume':None,'repeat_track':None}
-                row.due = now()
+                row.due = media_monitor.clock(db)
             return True
         validate()
-        batch = capture(gateway, channel, validate, SECONDS)
+        batch = capture(gateway, channel, permit, deadline-time.monotonic())
         stage = 'detect'
         validate()
         results = infer(batch, context, pins, validate)
         stage = 'save'
         with Session(engine()) as db, db.begin():
-            row, grant, app, _, _ = _authorized_read(db, p, identity, lease, receipt)
+            row, grant, app, _, _ = _authorized_read(db, p, identity, lease, receipt, node)
             _post(db, p, row, grant, app, batch, results, extra)
     except Exception as exc:
         _blocked(p, identity, lease, stage, exc)
     return True
 
 
-def kick(workspace, *, once=False):
+def kick(workspace, *, once=False, node=None):
     """Keep capture independent of the job/alert loop, with finite, per-process concurrency."""
     try:
-        from .fire_onset import expire
-        with Session(engine()) as db, db.begin():
-            expire(db,workspace)
+        if not node:
+            from .fire_onset import expire
+            with Session(engine()) as db, db.begin():
+                expire(db,workspace)
     except Exception as exc:
         logger.error('Alarm photo cleanup: %s',type(exc).__name__)
 
@@ -694,8 +732,10 @@ def kick(workspace, *, once=False):
             # per camera. Yield slots periodically for another workspace.
             yield_at = time.monotonic() + CONTINUOUS_SECONDS - 5
             for i in range(1 if once else _MAX_TURNS):
+                if node and node.stopping.is_set():
+                    break
                 check_at = None if once else (0 if i+1 == _MAX_TURNS else yield_at)
-                if not watch_once(workspace, yield_at=check_at) or time.monotonic() >= yield_at:
+                if not watch_once(workspace, yield_at=check_at, **({'node':node} if node else {})) or time.monotonic() >= yield_at:
                     break
                 if i+1 < _MAX_TURNS:
                     with _lock:
@@ -712,12 +752,17 @@ def kick(workspace, *, once=False):
         # Existing leases occupy slots. Sleeping cameras do not need a thread
         # unless a located urgent task might require an early additional view.
         ready = select(Watch.id).filter_by(workspace_id=workspace, enabled=True)
-        eligible = ready.where((Watch.due <= now()) | Watch.data['lease'].as_string().is_not(None)
-                               | Watch.id.in_(_urgent_candidates(workspace,ready)))
+        if node:
+            ready = node.filter(db, workspace, ready)
+        condition = _due(db) | Watch.id.in_(_urgent_candidates(workspace,ready))
+        if not node:
+            condition |= Watch.data['lease'].as_string().is_not(None)
+        eligible = ready.where(condition)
         limit = len(db.scalars(eligible.limit(readers)).all())
     started = []
     with _lock:
-        capacity = min(limit - list(_running.values()).count(workspace), readers - len(_running))
+        demand = limit if node else limit - list(_running.values()).count(workspace)
+        capacity = min(demand, readers - len(_running))
         for _ in range(capacity):
             thread = threading.Thread(target=run, daemon=True, name='camera-watch')
             _running[thread] = workspace

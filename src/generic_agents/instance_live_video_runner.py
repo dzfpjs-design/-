@@ -1,6 +1,8 @@
 """Isolated, bounded RTSP decoder; receives URL on stdin, emits framed JPEGs."""
 import io
 import json
+import math
+import signal
 import os
 import struct
 import sys
@@ -55,12 +57,32 @@ def consecutive(prior, frame):
     return (pts, frame.width, frame.height), valid
 
 
-def main():
-    request = json.loads(sys.stdin.buffer.readline(8192))
+def guard_reader(request):
+    deadline = None
+    if request.get('watch') is True:
+        deadline = request['deadline']
+        remaining = deadline-time.monotonic()
+        if not math.isfinite(remaining) or not 0 < remaining <= 60:
+            raise TimeoutError('expired read')
+        # This timer belongs to the decoder itself, even when the service is
+        # suspended, the network blocks or the output pipe is full.
+        if hasattr(signal,'setitimer'):
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.setitimer(signal.ITIMER_REAL, remaining)
+
     def watch_parent():
-        while os.getppid() == request['parent_pid']: time.sleep(.5)
+        while os.getppid() == request['parent_pid']:
+            delay = min(.5, deadline-time.monotonic()) if deadline else .5
+            if delay <= 0:
+                break
+            time.sleep(delay)
         os._exit(70)
     threading.Thread(target=watch_parent, daemon=True).start()
+
+
+def main():
+    request = json.loads(sys.stdin.buffer.readline(8192))
+    guard_reader(request)
     from importlib.metadata import version
     if version('av') != '16.1.0': raise ValueError('unexpected decoder')
     import av
@@ -89,7 +111,7 @@ def main():
                 unbroken = unbroken and valid
             if clock - previous < interval:
                 if adjacent and unbroken:
-                    skipped = frame, clock, time.time_ns()//1000
+                    skipped = frame, clock, round(clock*1_000_000)
                 continue
             data = picture(frame)
             if clocked:
@@ -98,7 +120,7 @@ def main():
                     item = preceding(skipped, frame, clock, previous, pts, through) if unbroken else None
                     if item:
                         prior, epoch, raw = item
-                        # Top bit marks a skipped frame. Its timestamp is the local decode time.
+                        # The parent maps this monotonic decode tick onto database time.
                         sys.stdout.buffer.write(struct.pack('>qIqI', prior, (ordinal-1) | (1<<31),
                                                             epoch, len(raw)) + raw)
                     through, skipped = pts, None
