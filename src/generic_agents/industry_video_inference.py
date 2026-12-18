@@ -6,7 +6,15 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import threading
 import time
+
+from .fire_inference_worker import _MAX_CHILDREN
+
+# The decoder may be waiting on network or permission checks. Reserve scarce
+# inference workers only for the batch being processed, never for a whole read.
+_lanes = threading.BoundedSemaphore(_MAX_CHILDREN)
+_QUEUE_TIMEOUT = 5.
 
 _PINS = ('GA_SMOKE_PRIMARY_SHA256', 'GA_SMOKE_SECONDARY_SHA256')
 _MODELS = ('GA_SMOKE_PRIMARY_ONNX', 'GA_SMOKE_SECONDARY_ONNX')
@@ -46,7 +54,29 @@ def runtime():
     return python, decoder, config
 
 
+def _acquire_lane(validate):
+    if _lanes.acquire(blocking=False):
+        return False
+    end = time.monotonic() + _QUEUE_TIMEOUT
+    while (remaining := end-time.monotonic()) > 0:
+        if _lanes.acquire(timeout=min(.5,remaining)):
+            return True
+        if validate:
+            validate()
+    raise TimeoutError('Smoke inference queue full')
+
+
 def infer(batch, context, pins, validate=None):
+    waited = _acquire_lane(validate)
+    try:
+        if waited and validate:
+            validate()
+        return _infer(batch,context,pins,validate)
+    finally:
+        _lanes.release()
+
+
+def _infer(batch, context, pins, validate):
     python, _, config = runtime()
     if pins != [config[k] for k in _PINS]:
         raise ValueError('model changed')

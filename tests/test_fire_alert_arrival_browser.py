@@ -104,7 +104,7 @@ else:
     from tests.test_setup_trial import _ok
 
     @contextmanager
-    def _duty_browser(client,account,station,monkeypatch,tmp_path,*,late=None,subjects=None):
+    def _duty_browser(client,account,station,monkeypatch,tmp_path,*,late=None,subjects=None,viewer=__file__):
         wid, _, current, _, _ = station
         identity = station[1].split('/')[-1]
         owner = _ok(client.get('/api/me'))['user_id']
@@ -132,7 +132,7 @@ else:
             site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
             monkeypatch.setattr(settings(),'allowed_origins',site)
             url = f'{site}/setup/?view=industry&instance={identity}&workspace={wid}'
-            with subprocess.Popen([os.environ['GA_PLAYWRIGHT_PYTHON'],__file__],stdin=subprocess.PIPE,text=True) as proc:
+            with subprocess.Popen([os.environ['GA_PLAYWRIGHT_PYTHON'],viewer],stdin=subprocess.PIPE,text=True) as proc:
                 try:
                     proc.stdin.write(json.dumps([url,user,password,str(tmp_path),late,subjects]))
                     proc.stdin.close()

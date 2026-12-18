@@ -10,8 +10,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .contracts import digest
+from .config import settings
 from .db import engine
 from .fire_visibility import visibility_status
+from .fire_media_clock import arrival_breaks
 from .fire_watch_focus import location as watch_location
 from .fire_signal import interrupted as break_track, update as signal_update
 from .industry_automation import IndustryAlarm, IndustryAutomation
@@ -33,7 +35,7 @@ from .video_read_boundary import guard, reserve, ReadBudgetWait
 logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _running = {}
-_MAX_CAMERAS = 4
+_LONG_SEGMENT_LIMIT = 4
 
 
 def _waiting_supplements(data):
@@ -279,6 +281,11 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     manual = bool(extra or row.data.get('requested'))
     boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not r.get('view_changed')])
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'))
+    # A scheduled rotation or a clock jump can break continuity without
+    # reporting a camera failure. Keep the last photo and its byte deduplication.
+    cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
+    if any(i <= index for i in cuts):
+        row.data = break_track(row.data)
     stamp, image = batch[index]
     result = results[index]
     sha = hashlib.sha256(image).hexdigest()
@@ -288,7 +295,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     changed = bool(result.get('view_changed'))
     view_break = any(r.get('view_changed') for r in results)
     gap_before = any(r.get('signal_missing') or r.get('view_changed') for r in results[:index])
-    gap_after = any(r.get('signal_missing') or r.get('view_changed') for r in results[index:])
+    gap_after = (any(i > index for i in cuts) or
+                 any(r.get('signal_missing') or r.get('view_changed') for r in results[index:]))
     if gap_before or gap_after:
         data.pop('repeat_track', None)
         data.pop('last_temporal', None)
@@ -503,7 +511,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         data.pop('last_temporal', None)
     data['alarm_interrupted'] = gap_after or not alarm or (interrupted and 'signal' not in item)
     if sequence is not None:
-        row.data = {**data, 'lease':row.data['lease'], 'segment_batch':sequence}
+        row.data = {**data, 'lease':row.data['lease'], 'segment_batch':sequence,
+                    'received_through':batch[-1][0].isoformat()}
         return
     row.data = {**data,'stream_until':None}
     # A confirmed local review pattern may shorten the next wait. Budget
@@ -539,8 +548,8 @@ def _duration(db,row):
     if type(cap) is not int or not SECONDS <= cap <= CONTINUOUS_SECONDS:
         raise HTTPException(409)
     fleet = db.scalars(select(Watch.id).filter_by(workspace_id=row.workspace_id,enabled=True)
-                       .limit(_MAX_CAMERAS+1)).all()
-    return SECONDS if len(fleet)>_MAX_CAMERAS else cap
+                       .limit(_LONG_SEGMENT_LIMIT+1)).all()
+    return SECONDS if len(fleet)>_LONG_SEGMENT_LIMIT else cap
 
 
 def watch_once(workspace):
@@ -579,11 +588,9 @@ def watch_once(workspace):
             before=BeforeAlarm() if row.data.get('retain_before') else None
             serial = 0
             context['_segment'] = dict(segment=digest([workspace,lease,receipt,context['view_id']]),batch=0)
-            def submit(batch):
+            def score_section(batch):
                 nonlocal serial,stage
                 stage = 'detect'
-                if not batch or any(not began <= stamp < until for stamp,_ in batch):
-                    raise HTTPException(409)
                 validate()
                 context['_segment']['batch'] = serial+1
                 if isinstance(batch,Capture):
@@ -605,6 +612,11 @@ def watch_once(workspace):
                         row.data = {**row.data,'capture':dict(timeline.data,receipt=receipt)}
                 serial += 1
                 stage = 'capture'
+            def submit(batch):
+                if not batch or len(batch)>5 or any(not began <= stamp < until for stamp,_ in batch):
+                    raise HTTPException(409)
+                for section in timeline.sections(batch):
+                    score_section(section)
             read_segment(gateway,channel,deadline,validate,submit)
             with Session(engine()) as db, db.begin():
                 row,_,_,_,_ = _authorized_read(db,p,identity,lease,receipt)
@@ -652,12 +664,13 @@ def kick(workspace, *, once=False):
             with _lock:
                 _running.pop(threading.current_thread(), None)
 
+    readers = settings().video_watch_readers
     with Session(engine()) as db:
         limit = len(db.scalars(select(Watch.id).filter_by(workspace_id=workspace, enabled=True)
-                               .limit(_MAX_CAMERAS)).all())
+                               .limit(readers)).all())
     started = []
     with _lock:
-        capacity = min(limit - list(_running.values()).count(workspace), _MAX_CAMERAS - len(_running))
+        capacity = min(limit - list(_running.values()).count(workspace), readers - len(_running))
         for _ in range(capacity):
             thread = threading.Thread(target=run, daemon=True, name='camera-watch')
             _running[thread] = workspace

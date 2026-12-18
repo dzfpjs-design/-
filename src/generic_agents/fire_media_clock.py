@@ -4,11 +4,34 @@ The source clock is relative. It cannot establish a wall-clock fire onset.
 Only completed batches belong in the persisted progress record.
 """
 from collections import deque
+from datetime import datetime, timedelta
 from hashlib import sha256
 from struct import Struct
 
 HEADER = Struct('>qI')
 UNKNOWN = -(1<<63)
+MAX_INTERVAL = timedelta(seconds=2)
+MAX_INTERVAL_US = MAX_INTERVAL // timedelta(microseconds=1)
+
+
+def arrival_breaks(data, batch):
+    """Indices starting a new stretch of video. Device PTS restart with each read."""
+    cuts = set(getattr(batch, 'cuts', ()))
+    try:
+        previous = datetime.fromisoformat(data['received_through'])
+        if previous.utcoffset() is None:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
+        # Old watches do not have a reliable last frame timestamp. Their
+        # selected alarm photo may have preceded the end of a batch.
+        previous = None
+        if data.get('sent') or data.get('plume'):
+            cuts.add(0)
+    for i,(stamp,_) in enumerate(batch):
+        if previous is not None and not timedelta(0) < stamp-previous <= MAX_INTERVAL:
+            cuts.add(i)
+        previous = stamp
+    return cuts
 
 
 class Capture(list):
@@ -23,11 +46,46 @@ class Timeline:
                        max_media_ms=0, withheld=0)
         self.recent=deque(maxlen=32)
         self.previous=None
+        self.last_pts=None
+
+    def _changes(self,batch):
+        prior,known = self.previous,self.last_pts
+        changes = {}
+        for i,((stamp,_),(pts,ordinal)) in enumerate(zip(batch,batch.media,strict=True)):
+            if prior:
+                prev,_,num = prior
+                delta = pts-known if pts!=UNKNOWN and known is not None else None
+                if ordinal<=num or stamp<=prev or (delta is not None and delta<=0):
+                    changes[i] = 'resets'
+                elif stamp-prev>MAX_INTERVAL or (delta is not None and delta>MAX_INTERVAL_US):
+                    changes[i] = 'gaps'
+            if pts!=UNKNOWN:
+                known=pts
+            prior=stamp,pts,ordinal
+        return changes
+
+    def sections(self,batch):
+        """An earlier peak must not displace a later alarm across a time break."""
+        cuts = self._changes(batch) if isinstance(batch,Capture) else arrival_breaks({},batch)
+        start = 0
+        for end in sorted(i for i in cuts if i) + [len(batch)]:
+            if not start and end==len(batch):
+                yield batch
+            elif isinstance(batch,Capture):
+                part=Capture()
+                part.extend(batch[start:end])
+                part.media=batch.media[start:end]
+                yield part
+            else:
+                yield batch[start:end]
+            start=end
 
     def before(self, batch, window):
         data=self.data
         self.broken=False
-        for (stamp,_),(pts,ordinal) in zip(batch,batch.media,strict=True):
+        changes = self._changes(batch)
+        batch.cuts = set(changes)
+        for i,((stamp,_),(pts,ordinal)) in enumerate(zip(batch,batch.media,strict=True)):
             at=stamp.isoformat()
             if not data['samples']:
                 data.update(first=at,first_pts_us=None if pts==UNKNOWN else pts)
@@ -36,19 +94,17 @@ class Timeline:
             if pts==UNKNOWN:
                 data['missing']+=1
                 self.broken=True
+            else:
+                if self.last_pts is not None:
+                    data['max_media_ms']=max(data['max_media_ms'],round((pts-self.last_pts)/1000))
+                self.last_pts=pts
             if self.previous:
-                prev,old,num=self.previous
+                prev,_,_=self.previous
                 elapsed=round((stamp-prev).total_seconds()*1000000)
                 data['max_receive_ms']=max(data['max_receive_ms'],round(elapsed/1000))
-                valid=UNKNOWN not in (pts,old)
-                if valid:
-                    data['max_media_ms']=max(data['max_media_ms'],round((pts-old)/1000))
-                if ordinal<=num or elapsed<=0 or (valid and pts<=old):
+                if i in changes:
                     self.broken=True
-                    data['resets']+=1
-                elif elapsed>2000000 or (valid and pts-old>2000000):
-                    self.broken=True
-                    data['gaps']+=1
+                    data[changes[i]]+=1
             self.previous=stamp,pts,ordinal
         if self.broken:
             self.recent.clear()
