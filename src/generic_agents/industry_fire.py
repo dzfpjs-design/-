@@ -48,18 +48,22 @@ def responses(db, p, app, row):
 
 
 def revisions(db, p, app, row):
-    if not integrated(app, row):
+    if not is_smoke(app, row.business_key):
         return {}
-    from .industry_desk import _records
-    place = db.scalar(_records(row, row, 'place').limit(1))
+    # Coverage already uses this point even in a standalone verification flow.
+    # Keep its revision in the evidence receipt on every open smoke incident.
+    from .industry_camera import task_point
+    place = task_point(db,p,row)
     basis = {}
+    if place:
+        basis['location'] = place['revision']
+    if response_flow(app) is None:
+        return basis
     from .fire_fusion import aircraft
     if flight := aircraft(db,p,app,row):
         basis['aircraft'] = flight
     if row.status != 'completed' and app.get('active_release_id', row.release_id) != row.release_id:
         basis['head'] = app['active_release_id']
-    if place:
-        basis['location'] = place.data['value']['revision']
     # Pin the final result, not every draft or intermediate acknowledgement.
     children = responses(db, p, app, row)
     if children:

@@ -33,6 +33,7 @@
 .ia-incident-evidence .ia-report p{margin:0}
 .ia-desk .ia-incident-evidence .ia-incident-conflict{background:#ffeed9;border-radius:6px;color:#853b04;padding:7px 10px}
 .ia-observations{max-height:min(23dvh,212px);overflow:auto}
+.ia-observations:has(>.ia-report:last-child:nth-child(-n+2)){max-height:none}
 .ia-desk .ia-incident-evidence label{margin-top:10px;font-size:14px}
 .ia-desk .ia-receipt-ok{margin:0 0 8px;color:#176443;font-size:14px}
 

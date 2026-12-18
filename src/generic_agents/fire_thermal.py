@@ -71,6 +71,10 @@ def _utc(stamp):
 
 
 def _illumination(sample, stamp):
+    return _sun_angles(sample.latitude, sample.longitude, sample.satellite_longitude, stamp)
+
+
+def _sun_angles(latitude, longitude, satellite_longitude, stamp):
     # NOAA fractional-year approximation, evaluated in UTC at the scan line.
     hour = stamp.hour + stamp.minute/60 + stamp.second/3600
     year = 366 if isleap(stamp.year) else 365
@@ -79,8 +83,8 @@ def _illumination(sample, stamp):
                    .014615*cos(2*g) - .040849*sin(2*g))
     dec = (.006918 - .399912*cos(g) + .070257*sin(g) - .006758*cos(2*g)
            + .000907*sin(2*g) - .002697*cos(3*g) + .00148*sin(3*g))
-    ha = radians(hour*15 + eq/4 + sample.longitude - 180)
-    lat = radians(sample.latitude)
+    ha = radians(hour*15 + eq/4 + longitude - 180)
+    lat = radians(latitude)
     east = -cos(dec)*sin(ha)
     north = cos(lat)*sin(dec) - sin(lat)*cos(dec)*cos(ha)
     up = sin(lat)*sin(dec) + cos(lat)*cos(dec)*cos(ha)
@@ -88,7 +92,7 @@ def _illumination(sample, stamp):
     light = 'day' if zenith <= 80 else 'night' if zenith >= 96 else 'twilight'
     # Angle between the reflected solar vector and the view from a spherical
     # Earth to a nominal geostationary satellite. A caution flag only.
-    dl = radians(sample.satellite_longitude - sample.longitude)
+    dl = radians(satellite_longitude - longitude)
     x, y, z = sin(dl), -sin(lat)*cos(dl), cos(lat)*cos(dl)-6371/42164
     if z <= 0:
         raise ValueError('Pixel outside geostationary view')
@@ -132,6 +136,57 @@ def _background(sample, hot_limit):
     return None
 
 
+def _strong(sw, delta, sun, mid, spread, gap, gap_spread):
+    return (sw >= 310 + 25*sun and delta >= 10 + 10*sun
+            and sw-mid >= max(8., 3.5*spread) and delta-gap >= max(6., 3.5*gap_spread))
+
+
+def fixed_overlap_review(data, stamp):
+    """Recheck a fixed-source summary. No reported flag alone may trigger review."""
+    if (data.get('quality') != 'fixed_source' or data.get('source') != 'satellite'
+            or data.get('satellite') not in ('Himawari-8', 'Himawari-9')
+            or data.get('anomaly') is not None or data.get('persistent') is not False
+            or type(data.get('consecutive')) is not int or data['consecutive'] != 0
+            or data.get('needs_observation') is not True
+            or data.get('cloud_masked', False) is not False or data.get('water_masked', False) is not False):
+        return False
+    lat, lon, orbit = (data.get(k) for k in ('latitude', 'longitude', 'satellite_longitude'))
+    if not (_number(lat, -90, 90) and _number(lon, -180, 180) and _number(orbit, -180, 180)
+            and _number(data.get('uncertainty_m'), 1, 10000)):
+        return False
+    try:
+        stamp = _utc(stamp)
+        other = _utc(datetime.fromisoformat(data['observed13_at']))
+        light, zenith, glint, sun = _sun_angles(lat, lon, orbit, stamp)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    if (abs((other-stamp).total_seconds()) > _MAX_BAND_SKEW or light == 'twilight'
+            or (light == 'day' and glint <= 15) or data.get('daylight') != light
+            or data.get('solar_zenith_deg') != zenith or data.get('glint_deg') != glint):
+        return False
+    radius, count = data.get('background_radius_px'), data.get('background_count')
+    if type(radius) is not int or radius not in _WINDOW_RADII or type(count) is not int:
+        return False
+    area = (2*radius+1)**2 - 9
+    if not max(12, ceil(.2*area)) <= count <= area:
+        return False
+    sw, lw = data.get('bt07_k'), data.get('bt13_k')
+    mid, gap = data.get('background07_k'), data.get('background_delta_k')
+    spread, gap_spread = data.get('spread07_k'), data.get('spread_delta_k')
+    if not (_valid((sw, lw)) and lw > _COLD_SCREEN
+            and _number(mid, _COLD_SCREEN, 335) and _COLD_SCREEN < mid < 310 + 25*sun
+            and _number(gap, -165, 100) and _COLD_SCREEN < mid-gap <= 400
+            and _number(spread, 0, 150) and _number(gap_spread, 0, 400)):
+        return False
+    delta = sw-lw
+    # The original brightness, medians and contrasts are rounded to 0.001 K individually.
+    for key, expected in (('delta_k', delta), ('excess07_k', sw-mid), ('excess_delta_k', delta-gap)):
+        if not _number(data.get(key), expected-.002, expected+.002):
+            return False
+    return (data.get('absolute_candidate') is (sw >= 320 and delta >= 20)
+            and _strong(sw, delta, sun, mid, spread, gap, gap_spread))
+
+
 def _score(s, stamp, fixed):
     light, zenith, glint, sun = _illumination(s, stamp)
     result = dict(source='satellite', satellite=s.satellite, observed_at=stamp.isoformat(),
@@ -160,20 +215,30 @@ def _score(s, stamp, fixed):
         return flag('twilight', '晨昏交界，需结合前后时次核实。')
     if light == 'day' and glint <= 15:
         return flag('suspect', '可能受太阳反射影响，请调看其他观测。')
-    if any(distance_m(s.latitude, s.longitude, f.latitude, f.longitude) <=
-           result['uncertainty_m'] + f.radius_m for f in fixed):
-        return flag('fixed_source', '覆盖范围与登记热源重叠，请核对周边是否另有异常。')
+    overlap = any(distance_m(s.latitude, s.longitude, f.latitude, f.longitude) <=
+                  result['uncertainty_m'] + f.radius_m for f in fixed)
 
     sw_min, delta_min = 310 + 25*sun, 10 + 10*sun
     background = _background(s, sw_min)
     if not background:
+        if overlap:
+            return flag('fixed_source', '邻近固定热源，背景不足，请补充观测。')
         return flag('insufficient_background', '可用背景像元不足，请结合其他视角复核。')
     radius, count, (mid, spread), (gap, gap_spread) = background
     result.update(background_radius_px=radius, background_count=count, background07_k=round(mid, 3),
                   background_delta_k=round(gap, 3), excess07_k=round(sw-mid, 3),
                   excess_delta_k=round(delta-gap, 3))
+    strong = _strong(sw, delta, sun, mid, spread, gap, gap_spread)
+    if overlap:
+        # An overlap stays a gap even when the independent background test passes.
+        if strong:
+            result.update(observed13_at=_utc(s.observed13_at).isoformat(),
+                          satellite_longitude=s.satellite_longitude,
+                          spread07_k=spread, spread_delta_k=gap_spread)
+            return flag('fixed_source', '邻近固定热源，双波段相对周边明显升温，请补充观测。')
+        return flag('fixed_source', '覆盖范围与登记热源重叠，请核对周边是否另有异常。')
     hot = sw >= sw_min and delta >= delta_min
-    if hot and sw-mid >= max(8., 3.5*spread) and delta-gap >= max(6., 3.5*gap_spread):
+    if strong:
         result['anomaly'] = True
         return flag('usable', '双波段与周边背景相比出现热异常，需核对现场。')
     if hot or absolute:

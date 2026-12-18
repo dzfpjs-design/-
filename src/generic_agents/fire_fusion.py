@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from math import asin, cos, isfinite, radians, sin, sqrt
 
 from .contracts import digest
+from .fire_thermal import fixed_overlap_review
 from .industry_camera import task_point
 
 CONTEXT = {'thermal_anomaly': 'satellite', 'fire_weather': 'sensor'}
@@ -41,6 +42,9 @@ def project(metric, attributes, observed_at):
     quality = attributes.get('quality')
     if not isinstance(quality,str):
         return None
+    if metric == 'thermal_anomaly' and quality == 'fixed_source' and fixed_overlap_review(attributes, stamp):
+        return dict(kind='gap', fixed_review=True, text='邻近固定热源，双波段相对周边明显升温，需补充观测',
+                    lat=attributes['latitude'], lon=attributes['longitude'], radius=attributes['uncertainty_m'])
     if quality in _QUALITY:
         return dict(kind='gap',text=_QUALITY[quality]+'，需补充观测')
     if quality != 'usable':
@@ -68,7 +72,7 @@ def relate(item, point, task):
     within=abs((stamp-task.created_at).total_seconds())<=900
     if not within:
         label='与接警相隔超过 15 分钟，仅供回顾'
-    elif kind=='thermal':
+    elif kind=='thermal' or facts.get('fixed_review'):
         if not point:
             label+='，待确认现场位置'
         else:
@@ -77,7 +81,9 @@ def relate(item, point, task):
                 label='热红外像元未覆盖已确认位置'
             else:
                 label+=f"。距像元中心约 {distance:.0f} 米，足迹半径约 {facts['radius']:.0f} 米"
-                if facts['anomaly']:
+                if facts.get('fixed_review'):
+                    item['context_alert']=True
+                elif facts['anomaly']:
                     # Keep separate from the smoke threshold. This can request
                     # renewed verification, never confirm or clear a fire.
                     item['context_alert']=True
@@ -114,13 +120,16 @@ def combine(readings, records, flight, *, has_location):
     missing=False
     weather=None
     satellite=False
+    fixed_review=False
     advisory=False
     for item in readings:
         if item.get('signal_missing'):
             missing=True
             continue
         if item.get('context'):
-            if item.get('context_alert'):
+            if item.get('context_alert') and item['context'].get('fixed_review'):
+                fixed_review=True
+            elif item.get('context_alert'):
                 satellite=True
                 if item.get('persistent'):
                     sources.add('卫星热异常')
@@ -140,6 +149,8 @@ def combine(readings, records, flight, *, has_location):
         reasons.append('报警机位视野待核实')
     if satellite:
         reasons.append('现场位于热异常像元范围内，需核对热源')
+    if fixed_review:
+        reasons.append('固定热源附近出现额外升温，请核查周边是否有新火点')
     if weather:
         reasons.append('同期有低湿或较强风记录')
     if flight:
@@ -155,7 +166,7 @@ def combine(readings, records, flight, *, has_location):
         reasons.append('现场反馈'+{'alarm':'发现异常','clear':'未见异常','unknown':'暂无法判断'}[field])
     if not (readings or flight or field):
         return None
-    conflict=bool(field=='clear' and (sources or satellite or advisory or weak))
+    conflict=bool(field=='clear' and (sources or satellite or fixed_review or advisory or weak))
     if conflict:
         title='现场反馈与异常线索不一致，请复核'
     elif field=='alarm':
@@ -164,7 +175,7 @@ def combine(readings, records, flight, *, has_location):
         title='请确认位置，再核对各路观测范围'
     elif len(sources)>=2:
         title='多类观测提示异常，请优先核查'
-    elif satellite or advisory or sources or weak:
+    elif satellite or fixed_review or advisory or sources or weak:
         title='异常线索待核实，请补充独立观测'
     else:
         title='现有观测不足以排除火情'
