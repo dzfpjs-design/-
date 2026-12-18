@@ -179,6 +179,7 @@ def attach_evidence(db, p, app, row, result):
         IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == row.release_id,
         IndustryAlarm.task_id == row.id)))
     from .industry_camera_reports import references
+    from .fire_alarm_areas import display as alarm_areas
     frames = references(db, p, row, readings)
     opening = db.scalar(select(Audit.data).where(
         Audit.workspace_id==p.workspace_id, Audit.object_id==row.id,
@@ -200,6 +201,7 @@ def attach_evidence(db, p, app, row, result):
         items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
                           **({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
                                **camera_time(frames[key]),
+                               **(alarm_areas(db, p, app, value, frames[key]) if key in alarm_ids else {}),
                                **({'origin': True} if key == origin and key in alarm_ids else {}),
                                **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
                              if key in frames else {}), source={'weather':'火场气象','thermal':'卫星热红外','gap':'卫星热红外'}.get(

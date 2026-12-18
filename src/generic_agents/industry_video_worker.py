@@ -403,8 +403,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                 continuity = dict(first=plume['first'], previous=plume.get('last'), version=row.version)
                 plume['last'] = signal
             from .fire_notice import marker
+            from .fire_alarm_areas import capture as alarm_areas
             repeat = advance(data,sequence,stamp,result,signal) if sequence is not None else None
             audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+                **(alarm_areas(row, grant, signal, photo, result, stamp) if alarm and not extra else {}),
                 **(dict(signal_missing=True) if missing else {}),
                 **(dict(view_changed=True) if changed else {}),
                 **(dict(repeat_of=repeat) if repeat else {}),

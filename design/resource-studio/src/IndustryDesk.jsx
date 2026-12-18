@@ -12,6 +12,7 @@ import References from './IndustryReferences';
 import IndustryRisk from './IndustryRisk';
 import AgentManagement from './IndustryMonitoring';
 import './industry-desk.css';
+import './industry-smoke-regions.css';
 import IndustryScene from './IndustryScene.jsx';
 import IndustryImprovement from './IndustryImprovement.jsx';
 import {useLocalDraft,discardDraft} from './IndustryLocalDraft.jsx';
@@ -124,6 +125,57 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',renderPrevi
     </dialog>
   </div>;
 }
+function smokeRegions(value){
+  if(!Array.isArray(value)||!value.length||value.length>2)return [];
+  const result=[];
+  for(const kind of ['primary','secondary'].slice(0,value.length)){
+    const region=value.find(r=>r?.kind===kind);
+    const box=region?.box;
+    if(!Array.isArray(box)||box.length!==4||!box.every(Number.isFinite))return [];
+    const [l,t,r,b]=box;
+    if(!(0<=l&&l<r&&r<=1&&0<=t&&t<b&&b<=1))return [];
+    if(result.length&&box.every((x,i)=>x===result[0].box[i]))return [];
+    result.push(region);
+  }
+  return result;
+}
+
+function smokeView(region){
+  if(!region)return {scale:1,x:0,y:0};
+  const [l,t,r,b]=region.box;
+  const size=Math.max(r-l,b-t);
+  const scale=Math.min(9,(1+size)/(2*size));
+  const shift=mid=>Math.max(1-scale,Math.min(0,.5-mid*scale));
+  return {scale,x:shift((l+r)/2),y:shift((t+b)/2)};
+}
+
+function SmokePreview({src,label,regions}){
+  const [marked,mark]=useState(true);
+  const [state,setState]=useState('loading');
+  const [focus,choose]=useState(null);
+  const selected=regions.find(region=>region.kind===focus);
+  const {scale,x,y}=smokeView(selected);
+  const pct=n=>n*100+'%';
+  return <>
+    <button type="button" className="ia-smoke-toggle" aria-pressed={marked} disabled={state!=='ready'}
+      onClick={()=>mark(!marked)}>{marked?'隐藏标记':'显示标记'}</button>
+    {selected&&<button type="button" className="ia-smoke-reset" onClick={()=>choose(null)}>恢复全图</button>}
+    {state==='failed'?<p role="status">画面读取失败。 <button type="button" onClick={()=>setState('loading')}>
+      重试查看</button></p>:<div className="ia-smoke-map">
+      <img src={src} alt={label+'大图'} onLoad={()=>setState('ready')} onError={()=>setState('failed')}
+        style={selected?{transform:'translate('+pct(x)+','+pct(y)+') scale('+scale+')'}:undefined}/>
+      {state==='ready'&&marked&&regions.map(({kind,box:[l,t,r,b]})=>
+        <span className="ia-smoke-box" key={kind} data-kind={kind} aria-hidden="true"
+          style={{left:pct(x+scale*l),top:pct(y+scale*t),width:pct(scale*(r-l)),height:pct(scale*(b-t))}}/>)}
+    </div>}
+    {state==='ready'&&<div className="ia-smoke-legend">
+      {regions.map(({kind})=><button type="button" key={kind} data-kind={kind} aria-pressed={focus===kind}
+        onClick={()=>choose(focus===kind?null:kind)}>
+        {kind==='primary'?'报警位置':'另一处疑点'}</button>)}
+    </div>}
+  </>;
+}
+
 function CameraFrames({incident,base,requestFile}){
   const frames=[...(incident.evidence?.items||[]),...(incident.evidence?.late_frames||[])].filter(item=>item.frame&&uuid.test(item.frame))
     .sort((a,b)=>Number(!!b.origin)-Number(!!a.origin)
@@ -134,9 +186,13 @@ function CameraFrames({incident,base,requestFile}){
   if(!requestFile||!frames.length||incident.stale||incident.error)return null;
   const index=Math.max(0,frames.findIndex(r=>r.frame===target));
   const current=frames[index];
+  const url=base+'/frames/'+current.frame;
+  const regions=smokeRegions(current.smoke_regions);
   return <div className="ia-camera-frame">
-    <Photo key={current.frame} url={base+'/frames/'+current.frame} requestFile={requestFile} label="摄像头画面"/>
+    <Photo key={url} url={url} requestFile={requestFile} label="摄像头画面"
+      renderPreview={regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}/>:undefined}/>
     <div><b>{current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':current.triggered?'报警画面':'摄像头画面'}</b>
+      {regions.length===2&&<small className="ia-smoke-count">画面标有 2 处</small>}
       <small>{current.camera_received_at?<CameraTimes entry={current}/>:stamp(current.observed_at)}</small>
       <span>{current.summary}</span>
       {current.assessment&&<small>{current.assessment}</small>}
