@@ -13,10 +13,11 @@ from scripts.fire_onset_rank import iou
 from scripts.fire_feature_maps import store
 
 ASSESSMENT = '8a707133c1a389df98646ca2693d26cf42d33c0a4418f8354d6d96b255142786'
+NATIVE = 'e9ccaa1b5c199ab0ae57dab0ce51e13c42a12e705079912d760995614d6abfa0'
 
 
-def cases(root,folder):
-    report = read(folder/'assessment.json',ASSESSMENT)
+def cases(root,folder,*,native=False):
+    report = read(folder/'assessment.json',NATIVE if native else ASSESSMENT)
     predictions = read(folder/'predictions.json',report['predictions'])['predictions']
     events,controls = join(root)
     require(set(predictions)=={r['key'] for r in events+controls},'Changed review set')
@@ -60,11 +61,15 @@ def cases(root,folder):
     return output
 
 
-def publish(root,folder):
+def publish(root,folder,*,native=False):
     template = Path(__file__).with_suffix('.html').read_text()
-    payload = json.dumps(cases(root,folder),ensure_ascii=False,allow_nan=False).replace('<',r'\u003c')
+    title = '首分钟烟羽复查'
+    if native:
+        title = '原图微烟复查'
+        template = template.replace('首分钟烟羽复查',title).replace('联合方案补充提示','原图模型补充提示')
+    payload = json.dumps(cases(root,folder,native=native),ensure_ascii=False,allow_nan=False).replace('<',r'\u003c')
     require(template.count('__FROZEN_CASES__')==1,'Review template changed')
-    return store(folder/'首分钟烟羽复查.html',template.replace('__FROZEN_CASES__',payload).encode())
+    return store(folder/(title+'.html'),template.replace('__FROZEN_CASES__',payload).encode())
 
 
 if __name__=='__main__':
@@ -72,5 +77,6 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root',type=Path)
     parser.add_argument('folder',type=Path)
+    parser.add_argument('--native',action='store_true')
     args=parser.parse_args()
-    print(publish(args.root.resolve(),args.folder.resolve()))
+    print(publish(args.root.resolve(),args.folder.resolve(),native=args.native))

@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>无人机烟羽对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#152f3a;background:#f2f6f7;font:15px/1.55 system-ui,sans-serif}
+main{max-width:1560px;margin:auto;padding:3vh 3vw}header,.bar,nav,.line,figure footer,.swatch{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header,.line,figure footer{justify-content:space-between}header{margin-bottom:15px}
+h1{font-size:24px;margin:0}h2{font-size:18px;margin:0}h2 small{font-size:14px;font-weight:400;color:#586f76}
+button,select{font:inherit;border-radius:8px;border:1px solid #b8cdd4;background:white;color:#26404e;padding:7px 13px;cursor:pointer}
+button:disabled{cursor:default;opacity:.48}button:hover:enabled,button[aria-pressed=true]{border-color:#07765c;color:#07634f}
+input{accent-color:#07634f;width:16px;height:16px;vertical-align:middle}label{white-space:nowrap}
+#where{font-variant-numeric:tabular-nums}article{display:grid;gap:16px;grid-template-columns:minmax(0,1fr) 280px}
+figure,aside{margin:0;border:1px solid #d7e2e4;border-radius:13px;background:white;overflow:hidden}
+figure header,figure footer{margin:0;padding:12px 16px}
+#photo{position:relative;background:#1b3037;overflow:hidden}
+#photo img{width:100%;display:block}#photo [hidden]{display:none}
+#mask,#box{position:absolute;pointer-events:none}#mask{inset:0;mix-blend-mode:screen;filter:sepia(1) saturate(7) hue-rotate(90deg) brightness(.8);opacity:.55}
+#box{border:2px solid #ffdb42;outline:1px solid #24181080}
+#loading{display:block;text-align:center;color:white;padding:40px 0}
+.swatch{font-size:13px;gap:6px}.swatch:before{content:"";width:14px;height:12px;border:2px solid #dab400;border-radius:2px}
+.mint:before{background:#77dcbf;border-color:#5dbba0}a{color:#07634f;text-decoration:none}a:hover{text-decoration:underline}
+aside{padding:15px}aside h2{margin-bottom:12px}#models{display:grid;gap:7px}#models button{display:grid;gap:3px;width:100%;text-align:left;padding:9px 11px}
+#models [aria-pressed=true]{background:#ebf8f4;box-shadow:inset 3px 0 #087960}
+#models span{font-size:13px}#verdict{font-size:14px;color:#5d6d75}
+#summary{padding-top:12px;border-top:1px solid #dae5e8;margin:12px 0 0;font-size:14px;color:#394f5b}
+#summary b{display:block;color:#123633;font-size:19px;margin-bottom:2px}
+.source{color:#526970;font-size:13px;margin:18px 0}details{margin-top:5px}summary{cursor:pointer}details p{max-width:85ch}
+@media(max-width:990px){article{grid-template-columns:1fr}#models{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}main{padding-top:14px}}
+@media(max-width:580px){h1{font-size:21px}main{padding:12px}header,.bar,nav{gap:8px}body{font-size:14px}
+button,select{padding:6px 9px}figure header,figure footer,aside{padding:10px}#models button{padding:7px 8px}#models{grid-template-columns:repeat(2,minmax(0,1fr))}
+#models b{font-size:13px}article{gap:10px}#summary b{font-size:16px}h2{font-size:16px}.source{margin-top:10px}}
+</style>
+<main>
+<header>
+<h1>无人机烟羽对照</h1>
+<nav><select id="site" aria-label="拍摄地点"><option value="">全部地点</option></select>
+<button id="prev">上一张</button><b id="where" aria-live="polite"></b><button id="next">下一张</button></nav>
+</header>
+<article>
+<figure>
+<header><h2 id="place"></h2><div class="bar"><label><input type="checkbox" checked id="reference">参考烟羽</label>
+<label><input type="checkbox" checked id="predicted">提示框</label></div></header>
+<div id="photo"><span id="loading">正在读取画面</span><img hidden id="original" alt="林区航拍原图"><img hidden id="mask" alt="烟羽参考范围"><div hidden id="box"></div></div>
+<footer><div class="bar"><span class="swatch mint">烟羽参考范围</span><span class="swatch">模型提示</span></div><a target="_blank" rel="noopener" id="open">打开原图 ↗</a></footer>
+</figure>
+<aside>
+<h2>同一张图的判断</h2><div id="models"></div>
+<div id="summary"></div>
+</aside>
+</article>
+<div class="source">芬兰受控燃烧航拍 · <span id="truth"></span> · 使用 ← → 切换
+<details><summary>查看判定方法与影像来源</summary>
+<p>各模型取最高分框，分值达到 0.5 时显示。至少两个模型提示框交并比达到 0.3，才显示共同提示。中心命中表示提示框中心在参考烟羽内。范围吻合表示提示框与烟羽最小外接矩形的交并比达到 0.5。所有图片都包含烟羽，同一地点有多张图片。</p>
+<p>Julius Pesonen, Anna-Maria Raita-Hakola, Jukka Joutsalainen, Teemu Hakala, Waleed Akhtar, Väinö Karjalainen, Niko Koivumäki, Lauri Markelin, Juha Suomalainen, Raquel Alves de Oliveira, Ilkka Pölönen, Eija Honkavaara (2025).
+<a href="https://doi.org/10.23729/fd-72c6cf74-b8eb-3687-860d-bf93a1ab94c9" target="_blank" rel="noopener noreferrer">Boreal Forest Fire</a> ·
+<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a> · 原图上叠加了烟羽参考范围及模型输出。</p>
+</details></div>
+</main>
+<script>
+const data=__VIEWS__;
+const el=id=>document.getElementById(id);
+const names={primary:'主模型 · YOLO11n',secondary:'辅助模型 · YOLOv8s',raccoon:'PyroNear 8.1',quokka:'PyroNear 8.0',consensus:'共同提示'};
+let rows=data.rows,index=0,active='primary',generation=0,ready=false;
+const title=site=>site[0].toUpperCase()+site.slice(1);
+for(const site of new Set(rows.map(r=>r.site)))el('site').append(new Option(title(site),site));
+el('truth').textContent=data.channel==='manual_masks'?'人工标注范围':'人工框辅助生成的参考范围';
+for(const [id,name] of Object.entries(names)){
+ const button=document.createElement('button');button.id=id;
+ const h=document.createElement('b');h.textContent=name;
+ button.append(h,document.createElement('span'));
+ button.onclick=()=>{active=id;render()};el('models').append(button);
+}
+function render(){
+ const row=rows[index],hit=row.results[active];
+ for(const key of Object.keys(names)){
+   const b=el(key),result=row.results[key];
+   b.setAttribute('aria-pressed',String(key===active));
+   b.lastElementChild.textContent=!result.fired?'未提示':(result.center?'中心命中':'中心偏离')+' · '+(result.overlap>=.5?'范围吻合':'范围偏离');
+ }
+ el('mask').hidden=!ready||!el('reference').checked;
+ el('box').hidden=!ready||!el('predicted').checked||!hit.fired;
+ if(hit.fired){
+   const [l,t,r,b]=hit.box;
+   Object.assign(el('box').style,{left:l*100+'%',top:t*100+'%',width:(r-l)*100+'%',height:(b-t)*100+'%'});
+ }
+ const stats=rows.map(r=>r.results[active]);
+ const count=document.createElement('b');
+ count.textContent=stats.filter(r=>r.overlap>=.5).length+' / '+rows.length+' 张范围吻合';
+ el('summary').replaceChildren(count,document.createTextNode('共提示 '+stats.filter(r=>r.fired).length+' 张，中心命中 '+stats.filter(r=>r.center).length+' 张。'));
+}
+async function show(){
+ const row=rows[index],seq=++generation;
+ ready=false;el('original').hidden=true;el('loading').hidden=false;
+ el('loading').textContent='正在读取画面';el('open').href=row.image;
+ el('prev').disabled=!index;el('next').disabled=index===rows.length-1;
+ el('where').textContent=(index+1)+' / '+rows.length;el('place').textContent=title(row.site)+' · '+row.number;
+ render();
+ const photos=[el('original'),el('mask')];
+ photos[0].src=row.image;photos[1].src=row.mask;
+ try{
+   await Promise.all(photos.map(i=>i.decode()));
+   if(seq!==generation)return;
+   if(photos[0].naturalWidth!==photos[1].naturalWidth||photos[0].naturalHeight!==photos[1].naturalHeight)throw Error();
+   ready=true;el('loading').hidden=true;el('original').hidden=false;render();
+ }catch{
+   if(seq!==generation)return;
+   el('loading').textContent='无法读取配对画面。';
+   const retry=document.createElement('button');retry.textContent='重试';retry.onclick=show;el('loading').append(retry);
+ }
+}
+el('prev').onclick=()=>{if(index){index--;show()}};
+el('next').onclick=()=>{if(index+1<rows.length){index++;show()}};
+el('site').onchange=()=>{rows=data.rows.filter(r=>!el('site').value||r.site===el('site').value);index=0;show()};
+el('predicted').onchange=el('reference').onchange=render;
+window.addEventListener('keydown',e=>{if(e.target===el('site'))return;if(e.key==='ArrowLeft')el('prev').click();if(e.key==='ArrowRight')el('next').click()});
+show();
+</script></html>

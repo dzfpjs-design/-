@@ -1,8 +1,11 @@
 """Keep localization, alert timing and added workload separate."""
 import json
+from importlib.util import find_spec
 import unittest
 
-from scripts.fire_plume_metrics import evaluate
+READY = all(find_spec(k) for k in ('cv2','numpy','PIL'))
+if READY:
+    from scripts.fire_plume_metrics import evaluate
 
 
 BOX = [0, 0, .5, .5]
@@ -19,6 +22,7 @@ def guesses(rows, boxes):
     return {r['key']: {'trial': b} for r,b in zip(rows,boxes,strict=True)}
 
 
+@unittest.skipUnless(READY,'Requires the local vision runtime')
 class PlumeMetrics(unittest.TestCase):
     def test_clock_cutoff_pre_onset_and_unmarked_frames(self):
         rows = [row(1,-60), row(2,0,truth=[BOX]), row(3,60,'limit',truth=[BOX]),
