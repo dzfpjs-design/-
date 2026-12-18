@@ -153,6 +153,9 @@ def assess(frames, rows, incoming, prior, max_gap):
             state = None
         last = now
         state = _step(state, incoming.get((sha256(jpeg).hexdigest(), now)), row, now, jpeg)
+        # An unconfirmed pan cannot supply evidence of when smoke first appeared.
+        if state and state.get('ready') and not state.get('lost') and not state.get('transition'):
+            row['view_stable'] = True
         if state and state.get('lost'):
             affected.append(row)
     return state, affected

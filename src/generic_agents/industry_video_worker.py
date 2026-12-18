@@ -271,11 +271,12 @@ def _select_frame(db, p, batch, results, requested, last=None):
     return next((i for i, sha in candidates.items() if sha not in old), first)
 
 
-def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
+def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None):
     from .evidence import save_evidence
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
     from .fire_review import boost, register
+    manual = bool(extra or row.data.get('requested'))
     boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not r.get('view_changed')])
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'))
     stamp, image = batch[index]
@@ -476,6 +477,24 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
         except Exception as exc:
             logger.warning('camera spot check failed (%s)', type(exc).__name__)
             data['sample_error'] = True
+    if before is not None:
+        # Preserve the alarm even if an optional original cannot be retained.
+        try:
+            if manual or not row.data.get('retain_before'):
+                before.clear()
+            else:
+                selection = before.steps(batch,results,index)
+                if alarm and item.get('signal') and selection:
+                    from .fire_onset import retain
+                    with db.begin_nested():
+                        outcome = retain(db,p,row,grant,item['signal'],selection)
+                    data['window_full'] = outcome == 'full'
+                    data['window_error'] = False
+        except Exception as exc:
+            before.clear()
+            logger.warning('alarm image context unavailable (%s)',type(exc).__name__)
+            data['window_full'] = False
+            data['window_error'] = True
     data['latest'] = item
     data['plume'] = plume
     # A replayed frame after a reconnect must not silence the first new photo.
@@ -555,7 +574,9 @@ def watch_once(workspace):
         stage = 'capture'
         if continuous:
             from .fire_media_clock import Capture, Timeline
+            from .fire_onset import BeforeAlarm
             timeline=Timeline()
+            before=BeforeAlarm() if row.data.get('retain_before') else None
             serial = 0
             context['_segment'] = dict(segment=digest([workspace,lease,receipt,context['view_id']]),batch=0)
             def submit(batch):
@@ -567,6 +588,8 @@ def watch_once(workspace):
                 context['_segment']['batch'] = serial+1
                 if isinstance(batch,Capture):
                     timeline.before(batch,context['_segment'])
+                if before is not None and (not isinstance(batch,Capture) or timeline.broken):
+                    before.clear()
                 results = infer(batch,context,pins,validate)
                 if isinstance(batch,Capture):
                     timeline.after(batch,results,context['_segment'])
@@ -576,7 +599,8 @@ def watch_once(workspace):
                     if row.data.get('segment_batch') != serial:
                         raise HTTPException(409)
                     supplement = _supplement(db,p,grant,row.data)
-                    _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1)
+                    kwargs = {'before':before} if before is not None and isinstance(batch,Capture) and not timeline.broken else {}
+                    _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1,**kwargs)
                     if isinstance(batch,Capture):
                         row.data = {**row.data,'capture':dict(timeline.data,receipt=receipt)}
                 serial += 1
@@ -607,6 +631,13 @@ def watch_once(workspace):
 
 def kick(workspace, *, once=False):
     """Keep capture independent of the job/alert loop, with finite, per-process concurrency."""
+    try:
+        from .fire_onset import expire
+        with Session(engine()) as db, db.begin():
+            expire(db,workspace)
+    except Exception as exc:
+        logger.error('Alarm photo cleanup: %s',type(exc).__name__)
+
     def run():
         try:
             # Drain already due work without waiting a full scheduler interval

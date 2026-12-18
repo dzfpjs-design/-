@@ -240,9 +240,12 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
     extra.update(hints.listing(db,row,grant,view,offset))
     if 'frames' not in extra:
         entries=db.execute(query.where(FireFrame.label.is_(None) if view=='pending' else FireFrame.label.is_not(None))
-                       .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20))
+                       .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20)).all()
+        from .fire_onset import availability
+        available=availability(db,row,grant,entries)
         extra['frames']=[dict(id=f.id,at=f.observed,subject=t.subject,score=f.data['features']['smoke_probability'],
                               field=_field(t),label=f.label,reason=f.data['reason'],
+                              **({'onset':True} if f.signal in available else {}),
                               **({'region':f.data['region']} if f.data.get('region') else {})) for f,t in entries]
     learning=_allowed(db,book)
     data=book.data if learning else {}

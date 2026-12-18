@@ -52,6 +52,7 @@ class Background(TestCase):
         rows += self.batch(0, 9, 10) + self.batch(0, 11)
         self.assertEqual([bool(row.get('view_changed')) for row in rows],
                          [False]*2 + [True]*6 + [False])
+        self.assertEqual([bool(row.get('view_stable')) for row in rows], [False]*8+[True])
         for row in rows:
             self.assertEqual(row['visibility'], 'detail')
             self.assertTrue(row['alarm'])

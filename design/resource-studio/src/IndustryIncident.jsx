@@ -1,5 +1,6 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
+import {AlertTitle,useDisplayReceipt} from './IndustryAlertDisplay.jsx';
 import './industry-incident.css';
 
 const displayTime=value=>value?new Date(value).toLocaleString('zh-CN',{
@@ -162,6 +163,7 @@ function arrivals(tracker,items,latest){
 
 export function IncidentBell({path,requestJSON,currentId,version,locked,open,quiet,deny}){
   const [feed,setFeed]=useState(null),[failed,fail]=useState(false);
+  const show=useDisplayReceipt(path,requestJSON,failed);
   const [expanded,expand]=useState(false),[reload,retry]=useState(0);
   const [offset,page]=useState(0),[arrival,notify]=useState(null);
   const root=useRef(null);
@@ -243,7 +245,7 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
     if(currentId!==item.id)open(item.id);
   }
   const entry=item=><button key={item.id} className="ia-alert-item" disabled={locked} onClick={()=>view(item)}>
-    <b>{item.title}</b>
+    <AlertTitle as="b" item={item} show={show}>{item.title}</AlertTitle>
     <small>{displayTime(item.alert.started_at)} {item.subject} · {item.can_handle?'待我签收':item.current_step_name}</small>
     <AckStatus alert={item.alert}/>
   </button>;
@@ -259,13 +261,15 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
     </button>
     {scene&&(failed||latest||state==='failed')&&hidden!==sceneKey&&createPortal(
       <div className="ia-scene-alert" role="alert">
-        <span>{failed?'告警连接中断，正在重试':latest?
-          (latest.alert.escalated?'告警升级':'待签收')+' · '+latest.title:'提示音不可用'}</span>
+        <AlertTitle as="span" item={latest} show={show}>{failed?'告警连接中断，正在重试':latest?
+          (latest.alert.escalated?'告警升级':'待签收')+' · '+latest.title:'提示音不可用'}</AlertTitle>
         <button type="button" onClick={()=>hide(sceneKey)}>收起提醒</button>
       </div>,scene)}
     {!expanded&&!failed&&arrival&&latest&&<section className="ia-inbox ia-arrival" role="alert">
       <b>{latest.alert.escalated?'告警升级':'新告警'} · {displayTime(alertTime(latest))}</b>
-      <p>{latest.title}{latest.subject&&!latest.title.includes(latest.subject)&&' · '+latest.subject}</p>
+      <AlertTitle as="p" item={latest} show={show}>
+        {latest.title}{latest.subject&&!latest.title.includes(latest.subject)&&' · '+latest.subject}
+      </AlertTitle>
       <div><button type="button" onClick={()=>notify(null)}>稍后</button>
         <button type="button" disabled={locked} onClick={()=>view(latest)}>查看告警</button></div>
     </section>}

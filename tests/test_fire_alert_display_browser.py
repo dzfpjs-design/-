@@ -1,0 +1,104 @@
+"""Exercise the deployed duty-page bundle against the disposable test database."""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+
+def _browser():
+    from playwright.sync_api import expect, sync_playwright
+    url, username, password = json.load(sys.stdin)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page(viewport=dict(width=1280, height=840), locale='zh-CN')
+        errors, attempts = [], []
+        page.on('pageerror', lambda e: errors.append(type(e).__name__))
+
+        def transient(route):
+            attempts.append(route.request.post_data_json['task_id'])
+            if len(attempts) == 1:
+                return route.fulfill(status=503, json={})
+            route.continue_()
+
+        page.route('**/alerts/shown', transient)
+        page.goto(url)
+        page.evaluate("Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true})")
+        page.locator('input[autocomplete=username]').fill(username)
+        page.locator('input[type=password]').fill(password)
+        page.locator('form button').first.click()
+        title = page.locator('.ia-alert-item b')
+        expect(title).to_be_in_viewport()
+        page.wait_for_timeout(250)
+        assert not attempts
+
+        offscreen = page.add_style_tag(content='.ia-inbox .ia-alert-item{transform:translateY(2000px)}')
+        expect(title).not_to_be_in_viewport()
+        page.evaluate("delete document.visibilityState;document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(350)
+        assert not attempts
+        overlay = page.add_style_tag(content='body::after{content:"";position:fixed;inset:0;z-index:99999;background:white}')
+        offscreen.evaluate('e=>e.remove()')
+        expect(title).to_be_in_viewport()
+        page.wait_for_timeout(350)
+        assert not attempts
+
+        def success(response):
+            return response.url.endswith('/alerts/shown') and response.ok
+
+        with page.expect_response(success,timeout=16000):
+            overlay.evaluate('e=>e.remove()')
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+        with page.expect_response(lambda r:r.url.endswith('/alerts') and r.ok) as poll:
+            page.reload()
+        assert 'display_token' not in poll.value.json()['recent']
+        expect(title).to_be_in_viewport()
+        expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 1')
+        assert not errors and len(attempts) == 2
+        browser.close()
+
+
+if __name__ == '__main__':
+    _browser()
+else:
+    import pytest
+    import uvicorn
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from generic_agents.api import app
+    from generic_agents.config import settings
+    from generic_agents.industry_alert_display import shown_at
+    from generic_agents.industry_task_models import IndustryTask
+    from tests.test_industry_video import engine, process, station, worker
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires a built dashboard and Chromium')
+    def test_title_visibility_retry_and_restart(account, station, monkeypatch):
+        wid, url, current, _, _ = station
+        assert worker.watch_once(wid)
+        signal = current()['frame']['signal']
+        process(wid)
+        server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
+                                               lifespan='off', access_log=False))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                time.sleep(.05)
+            assert server.started
+            site = 'http://127.0.0.1:' + str(server.servers[0].sockets[0].getsockname()[1])
+            monkeypatch.setattr(settings(), 'allowed_origins', site)
+            target = f'{site}/setup/?view=industry&instance={url.split("/")[-1]}&workspace={wid}'
+            subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__], check=True, text=True, timeout=45,
+                           input=json.dumps([target,*account[:2]]))
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+        engine().dispose()
+        with Session(engine()) as db:
+            task, = db.scalars(select(IndustryTask).filter_by(workspace_id=wid))
+            assert shown_at(db,wid,task.id,signal)
+            assert task.status == 'pending' and task.accepted_at is None

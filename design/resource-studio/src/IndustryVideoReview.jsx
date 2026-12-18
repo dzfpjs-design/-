@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import './industry-video-review.css';
 import {CompareHints} from './IndustrySmokeFocus';
+import FireOnset from './IndustryFireOnset';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
 const views={pending:'待复核',reviewed:'已复核'};
@@ -186,7 +187,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose}){
   </>;
 }
 
-function Frame({frame,url,requestFile,Photo,locked,submit}){
+function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit}){
   const [ready,allow]=useState(false);
   const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
   const choose=(label,box=null)=>submit({action:frame.spot?'spot_label':frame.hint?'hint_label':'label',
@@ -216,6 +217,7 @@ function Frame({frame,url,requestFile,Photo,locked,submit}){
       {frame.hint&&frame.earlier&&<RecurringArea frame={frame}/>}
       {frame.hint&&frame.comparison&&<CompareHints {...{frame,url,requestFile,stamp,locked}}/>}
       {frame.field&&<p>现场核查　{frame.field}</p>}
+      {frame.onset&&frame.label==='smoke'&&<FireOnset {...{frame,url,requestFile,requestJSON,locked}}/>}
       {!frame.spot&&!frame.hint&&<small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>}
       {frame.spot&&frame.label==='smoke'&&<small>{frame.next_alarm?
         '同机位下一条警报 '+stamp(frame.next_alarm):frame.window_closed?'此后 10 分钟内未收到同机位警报':'此后暂未收到同机位警报'}</small>}
@@ -256,6 +258,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   const spot=['spot','checked','missed'].includes(view);
   const hints=['hints','examined','confirmed'].includes(view);
   const [flagged,flag]=useState(false);
+  const [recentSmoke,rememberSmoke]=useState(null);
   async function read(tab,requested){
     const generation=++serial.current;
     wait(true);warn('');ask('');retryWith(null);
@@ -284,19 +287,21 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   },[endpoint]);
   function navigate(tab,next){
     if(blocked)return;
-    say('');ask('');flag(false);
+    say('');ask('');flag(false);rememberSmoke(null);
     if(tab===view&&next>=offset&&next<offset+data.frames.length)position(next);
     else read(tab,next);
   }
   async function send(payload){
     if(writing.current)return;
     const generation=++serial.current;
-    writing.current=true;setBusy(true);warn('');say('');ask('');
+    writing.current=true;setBusy(true);warn('');say('');ask('');rememberSmoke(null);
     try{
       const response=await requestJSON(endpoint,{method:'POST',body:JSON.stringify(payload)});
       if(serial.current!==generation)return;
       if(!response?.ok)throw Error();
       const found=['spot_label','hint_label'].includes(payload.action)&&payload.label==='smoke';
+      if(view==='pending'&&payload.action==='label'&&payload.label==='smoke'
+        &&frame?.onset&&payload.frame_id===frame.id)rememberSmoke(frame);
       flag(found);
       say(response.restored?'已保存，已恢复原补查规则':found?'已记录未报警的烟雾画面':payload.label?'已保存 · '+labels[payload.label]:saved[payload.action]);
       await read(view,index);
@@ -332,6 +337,10 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       <button type="button" disabled={blocked} onClick={()=>{say('');read(view,index);}}>刷新</button>
     </div>}
     {notice&&<small role="status">{notice}</small>}
+    {recentSmoke&&!error&&<div className="ia-actions">
+      <small>{recentSmoke.subject} · {stamp(recentSmoke.at)}</small>
+      <FireOnset frame={recentSmoke} url={endpoint} {...{requestFile,requestJSON}} locked={blocked}/>
+    </div>}
     {check&&(spot||hints)&&(flagged||frame?.label==='smoke')&&<div className="ia-actions">
       <button disabled={blocked||reading||!!confirm} className="ia-primary"
         onClick={async()=>{if(await check()){flag(false);say('已安排复查当前画面');}}}>复查当前画面</button>
@@ -341,7 +350,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       {retry&&<button type="button" disabled={busy} onClick={()=>send(retry)}>重试保存</button>}
       <button type="button" disabled={busy} onClick={()=>read(view,index)}>重新读取</button></div>}
     {data&&!loading&&frame&&<>
-      <Frame key={frame.id} locked={blocked||!!confirm} url={endpoint} {...{frame,requestFile,Photo,submit}}/>
+      <Frame key={frame.id} locked={blocked||!!confirm} url={endpoint} {...{frame,requestFile,requestJSON,Photo,submit}}/>
       {count>1&&<div className="ia-bar">
         <button type="button" disabled={blocked||!index} onClick={()=>navigate(view,index-1)}>上一张</button>
         <small>{index+1} / {count}</small>

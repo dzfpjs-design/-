@@ -7,6 +7,8 @@
 .iv-camera select {width:100%;max-width:100%}
 .iv-setup {display:flex;align-items:flex-end;flex-wrap:wrap;gap:10px 18px}
 .iv-setup>label {flex:1 1 225px;min-width:0}
+.ia-desk .iv-setup label.iv-prior {display:flex;flex:0 1 auto;flex-direction:row;align-items:center;gap:7px;min-height:38px;cursor:pointer;font-size:.94rem}
+.ia-desk .iv-setup .iv-prior input {flex:none;width:16px;height:16px;min-height:0;margin:0;padding:0;accent-color:#1257ae}
 .iv-setup fieldset {margin:0;padding:0;border:none;min-width:0;max-width:100%}
 .iv-setup legend {padding:0;font-weight:600;margin-bottom:8px}
 .iv-modes {display:flex;flex-wrap:wrap;gap:6px}

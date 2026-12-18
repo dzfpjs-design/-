@@ -9,6 +9,7 @@ from sqlalchemy import select, tuple_
 
 from .contracts import Contract, digest
 from .db import session
+from .industry_alert_display import DisplayReceipt, offer_displays, record_display
 from .industry_camera_reports import CameraReport, frame, receive
 from .industry_incidents import (alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
@@ -435,7 +436,14 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
 @router.get('/{app_id}/alerts')
 def alerts(app_id: str, p: P, db: DB, response: Response, offset: Annotated[int, Query(ge=0)] = 0):
     response.headers['Cache-Control'] = 'no-store'
-    return pending_alerts(db, p, load_app(db, p, app_id), _responsible, offset)
+    feed = pending_alerts(db, p, load_app(db, p, app_id), _responsible, offset)
+    return offer_displays(db, p, app_id, feed)
+
+
+@router.post('/{app_id}/alerts/shown')
+def alert_shown(app_id: UUID, body: DisplayReceipt, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    return record_display(db, p, str(app_id), body, _current)
 
 
 @router.post('/{app_id}/tasks')

@@ -1,0 +1,219 @@
+"""Opt-in local FIRESENSE replay, real detector and fresh server and browser sessions.
+
+The source, closure and frame labels are controlled tests in a disposable database.
+These annotations are not a ground truth set or evidence of response times.
+"""
+from datetime import timedelta
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+
+
+def _browser():
+    from playwright.sync_api import expect, sync_playwright
+    site,wid,app,user,password,phase,pair=json.load(sys.stdin)
+    width=390 if phase=='resume' else 1280
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(headless=True)
+        page=browser.new_page(viewport=dict(width=width,height=800),locale='zh-CN')
+        page.set_default_timeout(9500)
+        errors=[]
+        page.on('pageerror',lambda error:errors.append(str(error)[:90]))
+        def press(label):
+            page.get_by_role('button',name=re.compile('^'+label)).first.click()
+        def check_photos():
+            imgs=page.locator('.ifo-pair img')
+            expect(imgs).to_have_count(2)
+            page.wait_for_function("()=>[...document.querySelectorAll('.ifo-pair img')].every(i=>i.naturalWidth>0)")
+            hashes=imgs.evaluate_all("""images=>Promise.all(images.map(async img=>{
+              const array=await (await fetch(img.src)).arrayBuffer()
+              const hash=await crypto.subtle.digest('SHA-256',array)
+              return Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('')
+            }))""")
+            assert hashes==pair
+        page.goto(f'{site}/setup/?view=industry&instance={app}&workspace={wid}')
+        page.locator('input[autocomplete=username]').fill(user)
+        page.locator('input[type=password]').fill(password)
+        if phase=='receive':
+            with page.expect_response(lambda r:r.url.endswith('/alerts/shown') and r.ok):
+                page.locator('form button').first.click()
+            expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 1')
+            assert not errors
+            browser.close()
+            return
+        page.locator('form button').first.click()
+        page.get_by_role('button',name='智能体管理',exact=True).wait_for()
+        if phase!='mark':
+            page.reload()
+        press('智能体管理')
+        press('视频值守')
+        camera=page.locator('.iv-camera')
+        if phase=='configure':
+            press('停止值守')
+            press('确认停止')
+            camera.locator('select').select_option(index=1)
+            box=camera.locator('.iv-prior input')
+            expect(box).to_have_count(0)
+            for attempt in range(2):
+                camera.locator('input[value=continuous]').check()
+                expect(box).not_to_be_checked()
+                box.check()
+                if not attempt:
+                    camera.locator('input[value=poll]').check()
+                    expect(box).to_have_count(0)
+            press('开启值守')
+            expect(camera).to_contain_text('保留 7 天')
+            press('确认开启')
+            expect(camera.locator('.iv-meta')).to_contain_text('报警前留图')
+            assert not errors
+            browser.close()
+            return
+        expect(camera.locator('.iv-meta')).to_contain_text('报警前留图')
+        press('画面复核与抽查')
+        press('归档事件')
+        if phase=='mark':
+            page.locator('.ivr-frame .ivr-vote').first.get_by_role('button',name='有烟',exact=True).click()
+            expect(page.locator('.ivr-frame')).to_have_count(0)
+        else:
+            press('已复核')
+        page.locator('.ifo-open').click()
+        dlg=page.locator('dialog.ifo-dialog[open]')
+        dlg.wait_for()
+        rail=dlg.locator('.ifo-rail button')
+        expect(rail.first).to_be_visible()
+        assert 2<=rail.count()<=8
+        check_photos()
+        last=rail.last
+        votes=dlg.locator('.ifo-votes')
+        def vote(label):
+            votes.locator('[data-label="'+label+'"]').click()
+        if phase=='mark':
+            zoom=dlg.get_by_role('button',name='2×',exact=True)
+            zoom.click()
+            expect(zoom).to_have_attribute('aria-pressed','true')
+            dlg.get_by_role('button',name='全图',exact=True).click()
+            def lose_reply(route):
+                if route.request.method=='POST':
+                    assert route.fetch().ok
+                    route.abort()
+                else:
+                    route.continue_()
+            page.route('**/onset',lose_reply,times=1)
+            vote('smoke')
+            dlg.get_by_role('button',name='重试保存').click()
+            expect(last).to_have_attribute('data-label','smoke')
+            rail.first.click()
+            vote('clear')
+            expect(rail.first).to_have_attribute('data-label','clear')
+        else:
+            expect(last).to_have_attribute('data-label','smoke')
+            expect(rail.first).to_have_attribute('data-label','clear')
+            votes.get_by_role('button',name='撤销标记').click()
+            expect(last).to_have_attribute('data-label','none')
+            vote('uncertain')
+            expect(last).to_have_attribute('data-label','uncertain')
+        expect(dlg.locator('.ifo-summary')).to_contain_text('未见烟至可见烟')
+        expect(dlg.locator('.ifo-summary')).to_contain_text('首次显示回执')
+        expect(dlg.locator('.ifo-summary')).not_to_contain_text('暂无记录')
+        for w,h in ([(width,800),(807,636)] if phase=='mark' else [(width,800),(360,670)]):
+            page.set_viewport_size(dict(width=w,height=h))
+            assert dlg.evaluate("""el=>el.scrollWidth<=el.clientWidth+1&&el.scrollHeight<=el.clientHeight+1
+                && el.getBoundingClientRect().bottom<=innerHeight+1
+                && [...el.querySelectorAll('.ifo-pair img')].every(i=>i.getBoundingClientRect().height>80)"""),(w,h)
+            if folder:=os.getenv('GA_FIRE_ONSET_SCREENSHOTS'):
+                page.screenshot(path=str(Path(folder)/f'onset-{w}.png'))
+        dlg.get_by_role('button',name='关闭',exact=True).click()
+        expect(dlg).to_have_count(0)
+        assert not errors
+        browser.close()
+
+
+if __name__=='__main__':
+    _browser()
+else:
+    import pytest
+    import uvicorn
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from generic_agents.api import app
+    from generic_agents.config import settings
+    from generic_agents.fire_media_clock import Capture
+    from generic_agents.fire_onset import FireWindow, EVENT
+    from generic_agents.models import Audit, now
+    from tests.test_fire_alarm_window import _endpoint, _close
+    from tests.test_industry_video import _station, engine, process, worker
+    from tests.test_setup_trial import _ok
+
+    @pytest.mark.skipif(not os.getenv('GA_FIRE_BACKDROP_ROOT'),reason='Needs private FIRESENSE archive')
+    def test_before_alarm_review(client,account,monkeypatch,tmp_path):
+        decoder=Path(__file__).with_name('test_fire_backdrop_browser.py')
+        decoded=subprocess.check_output([os.environ['GA_SMOKE_PYTHON'],str(decoder),str(tmp_path)],
+                                        text=True,timeout=45)
+        frames=[(i,t,(tmp_path/f'{i}.jpg').read_bytes()) for i,t in json.loads(decoded)[:10]]
+        assert len(frames)==10 and frames[0][1]==0
+        for station in _station(client,account):
+            wid,url,current,_,_=station
+            def visit(phase,pair=None):
+                engine().dispose()
+                server=uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',port=0,log_level='warning',
+                                                      lifespan='off',access_log=False))
+                thread=threading.Thread(target=server.run,daemon=True)
+                thread.start()
+                try:
+                    for _ in range(100):
+                        if server.started:
+                            break
+                        time.sleep(.05)
+                    assert server.started
+                    site='http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
+                    monkeypatch.setattr(settings(),'allowed_origins',site)
+                    payload=[site,wid,url.split('/')[-1],account[0],account[1],phase,pair]
+                    subprocess.run([os.getenv('GA_PLAYWRIGHT_PYTHON',sys.executable),__file__],
+                                   input=json.dumps(payload),text=True,check=True,timeout=65)
+                finally:
+                    server.should_exit=True
+                    thread.join(5)
+            visit('configure')
+            engine().dispose()
+            assert current()['retain_before'] and current()['continuous']
+            def replay(gateway,channel,deadline,validate,submit):
+                began=now()
+                for start in (0,5):
+                    batch=Capture()
+                    for i,t,raw in frames[start:start+5]:
+                        batch.append((began+timedelta(seconds=t),raw))
+                        batch.media.append((round(t*1e6),i+1))
+                    time.sleep(max(0,(batch[-1][0]-now()).total_seconds()))
+                    validate()
+                    submit(batch)
+                    if current()['latest'].get('signal'):
+                        process(wid)
+            monkeypatch.setattr(worker,'read_segment',replay)
+            assert worker.watch_once(wid)
+            row=current()
+            assert not row['issue'] and row['frame']['alarm'] and not row['window_error']
+            task,=_ok(client.get(url+'/tasks'))['items']
+            with Session(engine()) as db, db.begin():
+                rec=db.scalars(select(FireWindow).filter_by(workspace_id=wid)).one()
+                info=rec.data['info']
+                pair=[info['frames'][-1]['sha'],info['alarm']['sha']]
+                assert set(pair)<={sha256(raw).hexdigest() for _,_,raw in frames}
+            visit('receive')
+            _close(client,url,current,task['id'])
+            path=_endpoint(url,current)
+            frame,=_ok(client.get(path))['frames']
+            for phase in ('mark','resume'):
+                visit(phase,pair)
+            engine().dispose()
+            res=_ok(client.get(path+'/'+frame['id']+'/onset'))
+            assert res['shown_at'] and res['opening']
+            assert res['clear_at']==res['frames'][0]['at'] and res['frames'][-1]['label']=='uncertain'
+            assert res['smoke_at']==res['alarm_at']
+            with Session(engine()) as db:
+                assert len(list(db.scalars(select(Audit.id).filter_by(workspace_id=wid,action=EVENT))))==4

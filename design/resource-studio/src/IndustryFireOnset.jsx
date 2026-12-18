@@ -1,0 +1,284 @@
+import React,{useEffect,useRef,useState} from 'react';
+import {createPortal} from 'react-dom';
+import './industry-fire-onset.css';
+
+const labels={clear:'未见烟',smoke:'可见烟',uncertain:'看不清'};
+const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hourCycle:'h23',
+  hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3});
+const day=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
+const valid=at=>typeof at==='string'&&Number.isFinite(Date.parse(at));
+const date=at=>day.format(new Date(at));
+function Time({at,alarm}){
+  if(!at)return <>暂无记录</>;
+  return <time dateTime={at} title={date(at)+' '+clock.format(new Date(at))}>
+    {date(at)!==date(alarm)&&date(at).slice(5)+' '}{clock.format(new Date(at))}
+  </time>;
+}
+
+function checked(data,at){
+  if(!Number.isSafeInteger(data?.version)||!Array.isArray(data.frames)||!valid(data.alarm_at)
+    ||(at&&Date.parse(at)!==Date.parse(data.alarm_at))||!valid(data.smoke_at)
+    ||[data.clear_at,data.posted_at,data.shown_at].some(t=>t!=null&&!valid(t))
+    ||data.frames.some(f=>!Number.isSafeInteger(f.index)||f.index<0||!valid(f.at)
+      ||Date.parse(f.at)>Date.parse(data.alarm_at)||!(f.label===null||Object.hasOwn(labels,f.label)))
+    ||new Set(data.frames.map(f=>f.index)).size!==data.frames.length)throw Error();
+  return {...data,frames:[...data.frames].sort((a,b)=>Date.parse(a.at)-Date.parse(b.at)||a.index-b.index)};
+}
+
+// A stalled response must not trap the reviewer behind disabled controls.
+async function bounded(parent,run){
+  const child=new AbortController();
+  const cancel=()=>child.abort();
+  parent.signal.addEventListener('abort',cancel,{once:true});
+  let timer;
+  try{
+    const limit=new Promise((_,reject)=>{
+      timer=window.setTimeout(()=>{cancel();reject(Error());},15000);
+    });
+    return await Promise.race([limit,run(child.signal)]);
+  }finally{
+    window.clearTimeout(timer);
+    parent.signal.removeEventListener('abort',cancel);
+  }
+}
+
+// The current request, object URL and the rendered image must all agree.
+function usePhoto(path,requestFile){
+  const [state,set]=useState(null);
+  const [attempt,retry]=useState(0);
+  useEffect(()=>{
+    if(!path){set(null);return;}
+    const ctrl=new AbortController();
+    let src;
+    set(null);
+    (async()=>{
+      try{
+        const blob=await bounded(ctrl,async signal=>{
+          const response=await requestFile(path,{signal,cache:'no-store'});
+          if(!response.ok)throw Error();
+          return response.blob();
+        });
+        if(ctrl.signal.aborted)return;
+        if(!blob.size||!['image/jpeg','image/png'].includes(blob.type.split(';')[0]))throw Error();
+        src=URL.createObjectURL(blob);
+        set({path,attempt,src});
+      }catch{
+        if(!ctrl.signal.aborted)set({path,attempt,failed:true});
+      }
+    })();
+    return ()=>{ctrl.abort();if(src)URL.revokeObjectURL(src);};
+  },[path,requestFile,attempt]);
+  if(!path||state?.path!==path||state.attempt!==attempt)return {};
+  function loaded(img,failed=false){
+    if(img.src!==state.src)return;
+    const w=img.naturalWidth,h=img.naturalHeight;
+    set(old=>old?.src===state.src?{...old,ratio:!failed&&w&&h?w/h:null,failed:failed||!w||!h}:old);
+  }
+  return {...state,loaded,retry:()=>retry(n=>n+1)};
+}
+
+function viewport(k,x=.5,y=.5){
+  const clamp=v=>Math.min(1-.5/k,Math.max(.5/k,v));
+  return {k,x:clamp(x),y:clamp(y)};
+}
+
+function Photo({title,photo,at,alarm,view,move,ready}){
+  const drag=useRef(null);
+  const {k,x,y}=view;
+  function start(e){
+    if(!ready||e.button!==0||!e.isPrimary)return;
+    const el=e.currentTarget;
+    const rect=el.getBoundingClientRect();
+    if(k===1){
+      move(viewport(2,(e.clientX-rect.left)/rect.width,(e.clientY-rect.top)/rect.height));
+      return;
+    }
+    el.setPointerCapture(e.pointerId);
+    drag.current={id:e.pointerId,x,y,startX:e.clientX,startY:e.clientY,rect};
+  }
+  function pan(e){
+    const d=drag.current;
+    if(ready&&d?.id===e.pointerId){
+      move(viewport(k,d.x+(d.startX-e.clientX)/(d.rect.width*k),d.y+(d.startY-e.clientY)/(d.rect.height*k)));
+    }
+  }
+  function key(e){
+    const delta={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+    if(!delta||!ready||k===1)return;
+    e.preventDefault();
+    move(viewport(k,x+delta[0]/(5*k),y+delta[1]/(5*k)));
+  }
+  return <figure>
+    <figcaption><b>{title}</b><Time at={at} alarm={alarm}/></figcaption>
+    <div className="ifo-viewer">
+      {photo.failed?<button type="button" onClick={photo.retry}>重试加载{title}</button>:
+        <>{!photo.ratio&&<span role="status">正在加载画面…</span>}
+          {photo.src&&<div className="ifo-port" key={photo.src} tabIndex={ready&&k>1?0:-1}
+            style={{'--ratio':photo.ratio||1,visibility:photo.ratio?'visible':'hidden'}}
+            data-zoomed={k>1} onPointerDown={start} onPointerMove={pan}
+            onLostPointerCapture={()=>{drag.current=null;}} onKeyDown={key}>
+            <img alt={title} src={photo.src} draggable={false}
+              onLoad={e=>photo.loaded(e.currentTarget)} onError={e=>photo.loaded(e.currentTarget,true)}
+              style={{transform:'translate('+((.5-k*x)*100)+'%,'+((.5-k*y)*100)+'%) scale('+k+')'}}/>
+          </div>}
+        </>}
+    </div>
+  </figure>;
+}
+
+function Timeline({frames,selected,select,alarm,disabled}){
+  const rail=useRef(null);
+  const pos=frames.indexOf(selected);
+  useEffect(()=>{
+    const el=rail.current,active=el.querySelector('[aria-pressed=true]');
+    if(!active)return;
+    const center=()=>{el.scrollLeft=active.offsetLeft-(el.clientWidth-active.offsetWidth)/2;};
+    center();
+    const observer=new ResizeObserver(center);
+    observer.observe(el);
+    return ()=>observer.disconnect();
+  },[selected.index]);
+  return <div className="ifo-timeline">
+    <button type="button" aria-label="上一张报警前画面" disabled={disabled||!pos}
+      onClick={()=>select(frames[pos-1].index)}>‹</button>
+    <div className="ifo-rail" role="group" aria-label="报警前画面" ref={rail}>
+      {frames.map(f=><button type="button" key={f.index} data-index={f.index} data-label={f.label||'none'}
+        disabled={disabled} aria-pressed={f===selected} onClick={()=>select(f.index)}>
+        <Time at={f.at} alarm={alarm}/><span>{labels[f.label]||'待判断'}</span>
+      </button>)}
+    </div>
+    <button type="button" aria-label="下一张报警前画面" disabled={disabled||pos===frames.length-1}
+      onClick={()=>select(frames[pos+1].index)}>›</button>
+  </div>;
+}
+
+function Summary({data}){
+  const time=at=><Time at={at} alarm={data.alarm_at}/>;
+  return <dl className="ifo-summary">
+    <div><dt>{data.clear_at?'未见烟至可见烟':'最早可见烟画面'}</dt><dd>{data.clear_at&&<>{time(data.clear_at)} 至 </>}{time(data.smoke_at)}</dd></div>
+    <div><dt>报警画面时间</dt><dd>{time(data.alarm_at)}</dd></div>
+    <div><dt>{data.opening?'报警登记时间':'并入事件时间'}</dt><dd>{time(data.posted_at)}</dd></div>
+    {data.opening&&<div><dt>首次显示回执{data.display_role==='admin'?' · 管理员':data.display_role==='assigned'?' · 值班人':''}</dt>
+      <dd>{time(data.shown_at)}</dd></div>}
+  </dl>;
+}
+
+function Review({frame,original,requestJSON,requestFile,locked,close}){
+  const path=original+'/onset';
+  const dialog=useRef(null),request=useRef(null);
+  const [data,replace]=useState(null),[index,select]=useState(null);
+  const [view,move]=useState(()=>viewport(1));
+  const [saving,busy]=useState(false),[retry,remember]=useState(null);
+  const [error,warn]=useState(''),[status,tell]=useState('');
+  const selected=data?.frames.find(f=>f.index===index);
+  const left=usePhoto(selected?path+'/'+index:null,requestFile);
+  const right=usePhoto(selected?original:null,requestFile);
+  const mismatch=!!(left.ratio&&right.ratio&&Math.abs(left.ratio-right.ratio)>.001);
+  const ready=!!(left.ratio&&right.ratio&&!mismatch);
+  const blocked=locked||saving||!ready;
+
+  async function read(message=''){
+    if(request.current)return;
+    const ctrl=new AbortController();
+    request.current=ctrl;
+    replace(null);warn('');tell('');remember(null);
+    try{
+      const result=checked(await bounded(ctrl,signal=>requestJSON(path,{signal,cache:'no-store'})),frame.at);
+      if(ctrl.signal.aborted)return;
+      replace(result);
+      select(previous=>result.frames.some(f=>f.index===previous)?previous:result.frames.at(-1)?.index);
+      tell(message);
+    }catch(e){
+      if(!ctrl.signal.aborted)warn([401,403,404].includes(e?.status)?'当前无权查看或画面已不可用。':'暂时无法读取见烟时间。');
+    }finally{
+      if(request.current===ctrl)request.current=null;
+    }
+  }
+  useEffect(()=>{
+    const el=dialog.current;
+    el.showModal();
+    read();
+    return ()=>{
+      request.current?.abort();request.current=null;
+      if(el.open)el.close();
+    };
+  },[]);
+
+  async function save(body){
+    if(request.current||blocked||body.index!==index)return;
+    const ctrl=new AbortController();
+    request.current=ctrl;
+    busy(true);warn('');tell('');
+    try{
+      const reply=checked(await bounded(ctrl,signal=>requestJSON(path,{
+        method:'POST',body:JSON.stringify(body),signal})),frame.at);
+      if(ctrl.signal.aborted)return;
+      const saved=reply.frames.find(f=>f.index===body.index);
+      if(!saved||saved.at!==selected.at||saved.label!==body.label||reply.version<=body.version)throw Error();
+      replace(reply);remember(null);tell(body.label?'已保存 · '+labels[body.label]:'已撤销标记');
+    }catch(e){
+      if(ctrl.signal.aborted)return;
+      if([401,403,404,409,422].includes(e?.status)){
+        request.current=null;
+        await read(e.status===409?'记录已更新，请重新核对。':'标记未保存，请重新核对。');
+      }else{
+        remember(body);warn('保存结果待确认。');
+      }
+    }finally{
+      if(request.current===ctrl)request.current=null;
+      if(!ctrl.signal.aborted)busy(false);
+    }
+  }
+  const vote=label=>save({version:data.version,request_id:crypto.randomUUID(),index,label});
+  const choose=next=>{select(next);tell('');};
+  return createPortal(<dialog ref={dialog} className="ifo-dialog" data-loaded={!!selected} aria-label="核对见烟时间"
+    onCancel={e=>{e.stopPropagation();if(saving)e.preventDefault();}}
+    onClose={e=>{if(!e.currentTarget.open)close();}}>
+    <header>
+      <div><h2>核对见烟时间</h2><span>{frame.subject} · {data&&date(data.alarm_at)} 服务器收图时间（北京）</span></div>
+      <button type="button" aria-label="关闭" disabled={saving} onClick={()=>dialog.current.close()}>关闭</button>
+    </header>
+    {!data?<div className="ifo-state">{error?<><span role="alert">{error}</span>
+      <button type="button" onClick={()=>read()}>重试</button></>:<span role="status">正在读取画面…</span>}</div>:
+      !selected?<div className="ifo-state">暂无报警前画面</div>:<>
+        <Summary data={data}/>
+        <div className="ifo-tools">
+          <b>报警前画面 {data.frames.indexOf(selected)+1} / {data.frames.length}</b>
+          <div role="group" aria-label="两图同步缩放">
+            {[1,2,4,8].map(k=><button type="button" key={k} disabled={!ready}
+              aria-pressed={view.k===k} onClick={()=>move(viewport(k,view.x,view.y))}>
+              {k===1?'全图':k+'×'}
+            </button>)}
+          </div>
+        </div>
+        <div className="ifo-pair">
+          <Photo title="报警前画面" photo={left} at={selected.at} alarm={data.alarm_at} {...{view,move,ready}}/>
+          <Photo title="报警原图" photo={right} at={data.alarm_at} alarm={data.alarm_at} {...{view,move,ready}}/>
+        </div>
+        <Timeline frames={data.frames} selected={selected} select={choose} alarm={data.alarm_at} disabled={saving||!!retry}/>
+        <footer>
+          <div className="ifo-votes" role="group" aria-label="报警前画面判断">
+            {Object.entries(labels).map(([key,text])=><button key={key} type="button" data-label={key}
+              aria-pressed={selected.label===key} disabled={blocked||!!retry||selected.label===key}
+              onClick={()=>vote(key)}>{text}</button>)}
+            <button type="button" disabled={blocked||!!retry||!selected.label} onClick={()=>vote(null)}>撤销标记</button>
+          </div>
+          {mismatch?<span role="alert">两张画面比例不一致，无法标记。</span>:
+            retry&&!saving?<div className="ifo-retry"><span role="alert">{error}</span>
+              <button type="button" disabled={blocked} onClick={()=>save(retry)}>重试保存</button>
+              <button type="button" onClick={()=>read()}>刷新</button></div>:
+            <span role="status">{saving?'正在保存…':status}</span>}
+        </footer>
+      </>}
+  </dialog>,document.body);
+}
+
+export default function FireOnset({frame,url,requestJSON,requestFile,locked}){
+  const [show,setShow]=useState(false);
+  const original=url+'/'+frame.id;
+  return <>
+    <button className="ifo-open" type="button" aria-haspopup="dialog" disabled={locked}
+      onClick={()=>setShow(true)}>核对见烟时间</button>
+    {show&&<Review key={original} {...{frame,original,requestJSON,requestFile,locked}} close={()=>setShow(false)}/>}
+  </>;
+}
