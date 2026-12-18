@@ -189,6 +189,8 @@ def attach_evidence(db, p, app, row, result):
         context=(value.get('context') or {}).get('kind')
         use={'weather':'气象参考','thermal':'热源线索' if value.get('context_alert') else '卫星参考',
              'gap':'需补充观测'}.get(context)
+        if value.get('signal_missing'):
+            use = '需补充观测'
         items.append(dict(**({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
                                **({'origin': True} if key == origin and key in alarm_ids else {}),
                                **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
@@ -222,7 +224,9 @@ def attach_evidence(db, p, app, row, result):
     if delayed:
         allowed=references(db,p,row,delayed)
         result['incident_evidence']['late_frames']=[dict(frame=v['observation_id'],
-            observed_at=v['observed_at'],delayed=True,summary='请立即重新核查现场。')
+            observed_at=v['observed_at'],delayed=True,
+            summary=('报警时未收到现场画面，请立即重新核查现场。'
+                     if allowed[v['observation_id']].get('signal_missing') else '请立即重新核查现场。'))
             for v in delayed if v['observation_id'] in allowed]
     from .fire_fusion import combine
     if not closed and (fusion := combine(readings,reasoning_records(db,row),basis['links'].get('aircraft'),

@@ -31,6 +31,15 @@ def sample(*args):
 
 @pytest.fixture()
 def station(client, account, monkeypatch):
+    monkeypatch.setattr(video,'models',lambda:['a'*64,'b'*64])
+    monkeypatch.setattr(worker,'models',video.models)
+    monkeypatch.setattr(worker,'capture',sample)
+    monkeypatch.setattr(worker,'infer',lambda *a:[dict(smoke_probability=.81,secondary_score=.9,
+        alarm=True,follow_up=True,category='broad',reason='云雾干扰待核实')])
+    yield from _station(client, account)
+
+
+def _station(client, account):
     with TestClient(app) as staff:
         operator, _, _ = _operator(staff, account[2])
         release = _publish(client, operator)
@@ -43,11 +52,6 @@ def station(client, account, monkeypatch):
         url = URL+'/'+release['id']
         endpoint = url+'/video-watch'
         assert staff.get(endpoint).status_code == 403
-        monkeypatch.setattr(video,'models',lambda:['a'*64,'b'*64])
-        monkeypatch.setattr(worker,'models',video.models)
-        monkeypatch.setattr(worker,'capture',sample)
-        monkeypatch.setattr(worker,'infer',lambda *a:[dict(smoke_probability=.81,secondary_score=.9,
-            alarm=True,follow_up=True,category='broad',reason='云雾干扰待核实')])
         with Session(engine()) as db, db.begin():
             gateway = MediaGateway(workspace_id=p.workspace_id,status='ready',data={
                 'generation':1, 'name':'东站', 'rtsp_origin':'rtsp://127.0.0.1:8554'})
@@ -118,6 +122,98 @@ def test_visibility_survives_reload_and_clears_after_recovery(client,station,mon
     _ok(change('check'))
     check('detail')
     assert 'visibility' not in current()['latest']
+
+
+def test_camera_outage_recheck_and_restore(station, monkeypatch):
+    wid, _, current, change, _ = station
+    first = now()
+    def read(t, body, **extra):
+        result = dict(smoke_probability=.02, secondary_score=.03, alarm=False, follow_up=False,
+                      category='insufficient', reason='无明显烟羽', visibility='detail')
+        result.update(extra)
+        image = BytesIO()
+        Image.new('RGB', (120, 90), (0, body[0]*3, 0)).save(image,'JPEG')
+        monkeypatch.setattr(worker, 'capture', lambda *a: [(first+timedelta(seconds=t), image.getvalue())])
+        monkeypatch.setattr(worker, 'infer', lambda *a: [result])
+        if t == 3:
+            _ok(change('check'))
+        elif t:
+            with Session(engine()) as db, db.begin():
+                watch = db.scalar(select(video.IndustryVideoWatch).filter_by(workspace_id=wid))
+                watch.due = now()
+        assert worker.watch_once(wid)
+        engine().dispose()
+        return current()['latest']
+
+    for t in (0, 3):
+        lost = read(t, b'card', signal_missing=True, visibility='limited', follow_up=True)
+        assert lost['signal_status'] == 'missing' and lost['signal_since'] == first.isoformat()
+        assert not current()['frame']
+    with Session(engine()) as db:
+        assert not db.scalar(select(Observation).filter_by(workspace_id=wid))
+    for t, body, issue in ((6,b'A',None),(9,b'A',None),(12,b'B','frozen'),(15,b'C',None)):
+        assert read(t, body, observation_issue=issue)['signal_status'] == 'returning'
+    assert 'signal_status' not in read(18, b'D')
+    with Session(engine()) as db:
+        actions = db.scalars(select(worker.Audit.action).filter_by(workspace_id=wid)
+                             .where(worker.Audit.action.like('industry.video.signal.%'))).all()
+        assert sorted(actions) == ['industry.video.signal.lost','industry.video.signal.restored']
+
+
+def test_camera_signal_alarm_preserved(station, monkeypatch):
+    wid, _, current, _, _ = station
+    warning = worker.infer()[0]
+    monkeypatch.setattr(worker,'infer',lambda *a:[dict(warning,signal_missing=True,visibility='limited')])
+    assert worker.watch_once(wid)
+    row = current()
+    assert row['latest']['signal_status'] == 'missing' and row['latest']['alarm']
+    assert row['frame']['signal']
+    process(wid)
+    with Session(engine()) as db:
+        assert db.scalar(select(IndustryAlarm).filter_by(workspace_id=wid))
+    def next_batch(color, result):
+        def frame(*args):
+            jpeg = BytesIO()
+            Image.new('RGB', (120,90), color).save(jpeg,'JPEG')
+            return [(now(),jpeg.getvalue())]
+        with Session(engine()) as db, db.begin():
+            db.scalar(select(video.IndustryVideoWatch).filter_by(workspace_id=wid)).due = now()
+        monkeypatch.setattr(worker, 'capture', frame)
+        monkeypatch.setattr(worker, 'infer', lambda *args:[result])
+        assert worker.watch_once(wid)
+        return current()
+    repeat = next_batch('red',dict(warning,signal_missing=True,visibility='limited'))
+    assert repeat['latest']['alarm'] and 'signal' not in repeat['latest']
+    assert repeat['frame']['signal'] == row['frame']['signal']
+    restored = next_batch('blue',dict(warning,visibility='detail'))
+    assert restored['latest']['signal'] != row['frame']['signal']
+
+
+def test_mixed_capture_saves_real_alarm_and_restarts_after_gap(station, monkeypatch):
+    wid, _, current, _, _ = station
+    alarm = dict(worker.infer()[0], visibility='detail')
+    card = dict(alarm, signal_missing=True, visibility='limited', smoke_probability=.98)
+    def submit(times, results):
+        def capture(*args):
+            frames = []
+            for i in times:
+                jpeg = BytesIO()
+                Image.new('RGB', (120,90), (i*21, 230, 41)).save(jpeg,'JPEG')
+                frames.append((now(),jpeg.getvalue()))
+            return frames
+        monkeypatch.setattr(worker, 'capture', capture)
+        monkeypatch.setattr(worker, 'infer', lambda *args: results)
+        with Session(engine()) as db, db.begin():
+            db.scalar(select(video.IndustryVideoWatch).filter_by(workspace_id=wid)).due = now()
+        assert worker.watch_once(wid)
+        latest = current()['latest']
+        assert latest['score'] == .81
+        return latest['signal']
+    first = submit([1,2], [alarm,card])
+    assert current()['latest']['signal_status'] == 'missing'
+    second = submit([4], [alarm])
+    third = submit([6,7], [card,alarm])
+    assert len({first,second,third}) == 3
 
 
 def test_no_write_after_midflight_revoke(client,station,monkeypatch):

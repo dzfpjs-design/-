@@ -111,10 +111,14 @@ def combine(readings, records, flight, *, has_location):
     reasons=[]
     sources=set()
     weak=False
+    missing=False
     weather=None
     satellite=False
     advisory=False
     for item in readings:
+        if item.get('signal_missing'):
+            missing=True
+            continue
         if item.get('context'):
             if item.get('context_alert'):
                 satellite=True
@@ -130,6 +134,8 @@ def combine(readings, records, flight, *, has_location):
             weak=True
         elif source in _NAMES:
             sources.add(_NAMES[source])
+    if missing:
+        reasons.append('有报警机位未收到现场画面，请调看其他机位')
     if weak:
         reasons.append('报警机位视野待核实')
     if satellite:

@@ -90,7 +90,7 @@ def assemble(rows, images):
     return dict(groups=groups, hours=hours, total=total)
 
 
-def load(root, source):
+def verified_rows(root, source):
     raw = source.read_bytes()
     if sha256(raw).hexdigest() != AUDIT:
         raise ValueError('Expected sealed temporal audit')
@@ -110,7 +110,11 @@ def load(root, source):
     for r in rows:
         if any(r[k] != images[r['key']][k] for k in ('part', 'group', 'stamp')):
             raise ValueError('Mismatched capture')
-    return assemble(rows, images)
+    return rows, images
+
+
+def load(root, source):
+    return assemble(*verified_rows(root, source))
 
 
 def render(data):

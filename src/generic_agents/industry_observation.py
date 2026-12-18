@@ -494,6 +494,11 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 if not alarms_only and incident is None:
                     # Per source and object, use the latest valid receipt only.
                     break
+    from .industry_camera_reports import mark_missing
+    mark_missing(db, p, answers, alarms_only=alarms_only)
+    if checking:
+        # A loss card is neither a working monitor nor a malformed metric.
+        answers = [item for item in answers if not item.get('signal_missing')]
     return sorted(answers, key=lambda item: (item['observed_at'], item['signal_id']), reverse=True)
 
 

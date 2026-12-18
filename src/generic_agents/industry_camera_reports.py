@@ -105,6 +105,21 @@ def receive(db, p, app_id, body, *, worker_app=None):
     return {'id':obs.id}
 
 
+def mark_missing(db, p, readings, *, alarms_only):
+    """Preserve alarm delivery. A card is never a view of the scene, even after recovery."""
+    ids = {r['observation_id'] for r in readings if r['source'] == 'camera'}
+    if not ids:
+        return
+    missing = set(db.scalars(select(Audit.object_id).where(
+        Audit.workspace_id == p.workspace_id, Audit.action == 'industry.video.frame',
+        Audit.object_id.in_(ids), Audit.data['signal_missing'].as_boolean().is_(True))))
+    for item in readings:
+        if item['observation_id'] in missing:
+            item.update(signal_missing=True, summary='摄像头：报警时未收到现场画面')
+            if not alarms_only:
+                item.update(verdict='unknown', coverage='unknown', basis=None, metric_ok=False)
+
+
 def references(db, p, row, readings):
     ids = {r['observation_id']:r for r in readings if r['source']=='camera'}
     if not ids:
@@ -126,7 +141,8 @@ def references(db, p, row, readings):
         for finding in db.scalars(select(Audit).filter_by(workspace_id=p.workspace_id,
                 action='industry.video.frame').where(Audit.object_id.in_(result))):
             key = finding.object_id
-            result[key] = {**result[key], 'assessment': finding.data.get('reason')}
+            result[key] = {**result[key], 'assessment': finding.data.get('reason'),
+                           'signal_missing': finding.data.get('signal_missing') is True}
     return result
 
 

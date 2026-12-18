@@ -1,7 +1,39 @@
 """Independent visibility checks. Never replace a detector result or suppress an alert."""
 
 
-def low_structure(raw):
+def _status_card(image):
+    """Detect a flat background with an isolated high-contrast line of text."""
+    import cv2
+    import numpy as np
+
+    # The clock can advance while the video source displays a loss notice.
+    # Ignore the header, and test the layout independently of the source size.
+    body = cv2.resize(image, (80, 60), interpolation=cv2.INTER_AREA)[7:-1]
+    distance = cv2.absdiff(body, float(np.median(body)))
+    plain = distance <= 8
+    if plain.mean() < .55 or min(plain[:, :6].mean(), plain[:, -6:].mean(),
+                                  plain[-3:].mean()) < .65:
+        return False
+    ink = distance >= 80
+    # A foreground silhouette or a horizon is not a separate text line.
+    # Require blank lines on both sides, a centered span, and multiple strokes.
+    gaps = np.flatnonzero(~ink.any(axis=1))
+    for top, bottom in zip(gaps[:-1], gaps[1:]):
+        if not 3 <= bottom - top - 1 <= 12:
+            continue
+        line = ink[top+1:bottom]
+        columns = np.flatnonzero(line.any(axis=0))
+        # Separated lights near the horizon can mimic strokes, but leave
+        # large gaps between lit columns, unlike a caption.
+        span = columns[-1] - columns[0] + 1
+        if (16 <= span <= 68 and len(columns) >= .70*span
+                and abs(columns[-1] + columns[0] - 79) <= 24
+                and np.count_nonzero(np.diff(line, axis=1), axis=1).max() >= 8):
+            return True
+    return False
+
+
+def _quality(raw):
     import cv2
     import numpy as np
 
@@ -10,19 +42,27 @@ def low_structure(raw):
     image = cv2.imdecode(np.frombuffer(raw, np.uint8),
                          cv2.IMREAD_REDUCED_GRAYSCALE_4 | cv2.IMREAD_IGNORE_ORIENTATION)
     if image is None or min(image.shape) < 16:
-        return None
+        return None, False
     center = cv2.resize(image, (256, 160), interpolation=cv2.INTER_AREA)[16:144, 32:224]
     residual = cv2.absdiff(center, cv2.GaussianBlur(center, (7, 7), 1.4))
     cells = residual.reshape(8, 16, 12, 16).mean(axis=(1, 3))
     # A smooth gradient across fog may have high overall contrast even when
     # details have disappeared. Demand structure in several distinct tiles.
-    return int((cells > 1.5).sum()) < 5
+    missing = _status_card(image)
+    return int((cells > 1.5).sum()) < 5 or missing, missing
+
+
+def low_structure(raw):
+    return _quality(raw)[0]
 
 
 def inspect_frames(rows, frames):
     for row, (_, raw) in zip(rows, frames, strict=True):
+        row.pop("signal_missing", None)
         try:
-            limited = low_structure(raw)
+            limited, missing = _quality(raw)
+            if missing:
+                row["signal_missing"] = True
         except Exception:
             # A thumbnail failure is not a reason to discard a smoke alarm.
             limited = None

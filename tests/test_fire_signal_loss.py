@@ -1,0 +1,154 @@
+from hashlib import sha256
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+from unittest import TestCase, skipUnless
+
+from generic_agents import fire_visibility as visibility
+
+VISION = all(find_spec(name) for name in ('cv2', 'numpy'))
+if VISION:
+    import cv2
+    import numpy as np
+
+
+def jpeg(frame, quality=95):
+    ok, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        raise ValueError('Cannot encode frame')
+    return buffer.tobytes()
+
+
+def notice(background, ink, time):
+    image = np.full((240, 320), background, np.uint8)
+    cv2.putText(image, time, (125, 19), cv2.FONT_HERSHEY_SIMPLEX, .6, ink, 2)
+    cv2.putText(image, 'LINK LOST', (75, 144), cv2.FONT_HERSHEY_SIMPLEX, 1, ink, 3, cv2.LINE_AA)
+    return image
+
+
+@skipUnless(VISION, 'Requires OpenCV and NumPy')
+class SignalLoss(TestCase):
+    def test_alarm_survives_an_advancing_clock_and_text(self):
+        frames = [(i, jpeg(notice(250, 10, f'18:32:0{i}'))) for i in range(3)]
+        self.assertEqual(len({frame for _, frame in frames}), 3)
+        rows = [dict(alarm=True, follow_up=True, smoke_probability=.96) for _ in frames]
+        visibility.inspect_frames(rows, frames)
+        self.assertEqual(visibility.visibility_status(rows), 'limited')
+        for row in rows:
+            self.assertEqual(row, dict(alarm=True, follow_up=True, smoke_probability=.96,
+                                       visibility='limited', signal_missing=True))
+
+    def test_polarity_size_and_jpeg_quality(self):
+        for background, ink in ((15, 220), (250, 10), (160, 10)):
+            for size in ((320, 240), (640, 480), (1280, 960)):
+                with self.subTest(size=size, background=background):
+                    picture = cv2.resize(notice(background, ink, '17:23'), size)
+                    self.assertTrue(visibility.low_structure(jpeg(picture, 75)))
+
+    def test_small_static_views_and_ordinary_captions_keep_detail(self):
+        picture = np.random.default_rng(9).integers(30, 210, (240, 320), dtype=np.uint8)
+        cv2.putText(picture, 'LOOKOUT 07', (38, 130), cv2.FONT_HERSHEY_SIMPLEX, 1, 255, 3)
+        frame = jpeg(picture)
+        rows = visibility.inspect_frames([{}, {}], [(1, frame), (5, frame)])
+        self.assertEqual([r['visibility'] for r in rows], ['detail', 'detail'])
+        rows.append(visibility.inspect_frames([{}], [(6, jpeg(notice(250, 10, '17:23')))])[0])
+        self.assertEqual(visibility.visibility_status(rows), 'partial')
+
+    def test_sparse_lights_and_reused_results(self):
+        lights = np.full((240, 320), 15, np.uint8)
+        for n in range(7):
+            cv2.rectangle(lights, (80+24*n, 105+n), (87+24*n, 124+n), 255, -1)
+        row = dict(alarm=True, signal_missing=True)
+        for frame, quality in [(jpeg(lights), 'detail'), (jpeg(lights*0), 'limited'),
+                               (b'', 'unknown')]:
+            row['signal_missing'] = True
+            visibility.inspect_frames([row], [(1, frame)])
+            self.assertEqual(row, dict(alarm=True, visibility=quality))
+
+    def test_sky_above_dark_ridge_is_not_a_notice(self):
+        picture = np.full((240, 320), 245, np.uint8)
+        cv2.fillPoly(picture, [np.array([(0, 239), (0, 181), (48, 173), (154, 109),
+                                        (213, 167), (251, 134), (319, 157), (319, 239)])], 25)
+        self.assertFalse(visibility.low_structure(jpeg(picture)))
+
+
+# Optional private regression. No recording or frame data is written or sent.
+CLIPS = {
+    'Q3': 'd1b015c28aaf9e8f79581230352bcb412722657000831aa58a6c60191863eca1',
+    'Q4': '1cac989562f3d320aa2e5d5a6bf2820c46e7b703defa2f26694a3780a53b0379',
+}
+NORMAL = 'c4f332ba2c932abcc39ea6175a2a4338ed50f784faa453ac4785bb38a15cabff'
+
+
+def read_checked(file, digest):
+    raw = file.read_bytes()
+    if sha256(raw).hexdigest() != digest:
+        raise ValueError('Changed input')
+    return raw
+
+
+def baseline(raw):
+    # Visibility check from 81758ca, before adding status-card classification.
+    grey = cv2.imdecode(np.frombuffer(raw, np.uint8),
+                        cv2.IMREAD_REDUCED_GRAYSCALE_4 | cv2.IMREAD_IGNORE_ORIENTATION)
+    center = cv2.resize(grey, (256, 160), interpolation=cv2.INTER_AREA)[16:144, 32:224]
+    diff = cv2.absdiff(center, cv2.GaussianBlur(center, (7, 7), 1.4))
+    return int((diff.reshape(8, 16, 12, 16).mean(axis=(1, 3)) > 1.5).sum()) < 5
+
+
+@skipUnless(VISION and os.getenv('GA_FIRE_SIGNAL_LOSS_ROOT'), 'Requires the private offline archive')
+class SignalLossArchive(TestCase):
+    def test_mp4_and_known_views(self):
+        from scripts.fire_feature_maps import FILES, manifest
+        cv2.setNumThreads(1)
+        root = Path(os.environ['GA_FIRE_SIGNAL_LOSS_ROOT']).resolve()
+        source = root/'季节值守/固定机位'
+        for part, pin in CLIPS.items():
+            file = source/('20261124_bl-e-mobo-c_'+part)/(part+'.mp4')
+            read_checked(file, pin)
+            cap = cv2.VideoCapture(str(file), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+            seen, rows = set(), []
+            try:
+                for index in range(180):
+                    ok, frame = cap.read()
+                    self.assertTrue(ok)
+                    self.assertEqual(frame.shape[:2], (240, 320))
+                    raw = jpeg(frame)
+                    seen.add(sha256(raw).digest())
+                    self.assertFalse(baseline(raw))
+                    row = visibility.inspect_frames([dict(alarm=True, follow_up=True)], [(index, raw)])[0]
+                    self.assertEqual(row, dict(alarm=True, follow_up=True, visibility='limited', signal_missing=True))
+                    rows.append(row)
+                self.assertFalse(cap.read()[0])
+            finally:
+                cap.release()
+            self.assertEqual(visibility.visibility_status(rows), 'limited')
+            self.assertGreater(len(seen), 1)
+            print(part, len(rows), 'distinct encodings', len(seen))
+
+        def compare(name, images, count):
+            total = prior = 0
+            for raw in images:
+                expected = baseline(raw)
+                row = visibility.inspect_frames([{}], [(None, raw)])[0]
+                self.assertNotIn('signal_missing', row)
+                self.assertEqual(row['visibility'], 'limited' if expected else 'detail')
+                prior += int(expected)
+                total += 1
+            print(name, total, 'already limited', prior)
+            self.assertEqual(total, count)
+
+        records = sorted(source.glob('*/frames.json'))
+        ledger = [(p.parent.name, sha256(p.read_bytes()).hexdigest()) for p in records]
+        self.assertEqual(sha256(json.dumps(ledger, separators=(',', ':')).encode()).hexdigest(), NORMAL)
+        compare('video', (read_checked(source/r['file'], r['digest']) for path, (_, pin) in zip(records, ledger)
+                          for r in json.loads(read_checked(path, pin))['frames']), 7558)
+        compare('train', (read_checked(root/FILES['train'][0]/r['file'], r['digest'])
+                          for r in manifest(root, 'train', labels=True) if r['box']), 419)
+        audit = root/'时序特征定位/audit.json'
+        labels = json.loads(read_checked(audit, '6b7e245a077d4c82ce79083d2482d631235bf0310ae87fe7eef3842d94364463'))
+        marked = {r['key'] for r in labels['rows'] if r['truth']}
+        compare('replay', (read_checked(root/FILES[part][0]/r['file'], r['digest'])
+                           for part in ('timeline', 'fresh', 'extra')
+                           for r in manifest(root, part) if r['digest'] in marked), 450)

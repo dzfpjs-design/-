@@ -119,6 +119,8 @@ def _live_frame(db, p, watch, grant, signal, proof, first, *, successor=None, hi
     from .video_read_boundary import checked
     obs = scoped(db, Observation, signal, p)
     frame = _frame_audit(db, p, signal, 'industry.video.frame')
+    if frame.get('signal_missing'):
+        return None
     photo = _frame_audit(db, p, signal, _ACTION)
     receipt = checked(scoped(db, VideoReadReservation, frame['receipt'], p))
     request = receipt.data['receipt']['request']
@@ -160,9 +162,22 @@ def _camera_history(db, p, row, sign):
 
 def match_alarm(db, p, app, key, sign):
     """The place name alone cannot resume a broken camera track, even in minute one."""
+    if sign.get('signal_missing'):
+        return None, 'delayed' if sign.get('delayed') else None
     if sign.get('delayed'):
         return continuing_video(db, p, app, key, sign), 'delayed'
     match = correlate(db, p, app, key, sign['subject'], observed_at=sign['observed_at'])
+    if match:
+        # Also guard the reverse order: a loss notice cannot absorb the
+        # next sensor report or the first real frame after recovery.
+        from .industry_automation import IndustryAlarm
+        from .models import Audit
+        missing = select(Audit.id).join(IndustryAlarm, IndustryAlarm.signal_id == Audit.object_id).where(
+            IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.task_id == match[0].id,
+            Audit.workspace_id == p.workspace_id, Audit.action == 'industry.video.frame',
+            Audit.data['signal_missing'].as_boolean().is_(True))
+        if db.scalar(missing.limit(1)):
+            return None, 'separate'
     if (sign['source'] != 'camera' or sign['startup_mode'] != 'automatic'
             or sign['metric'] != 'smoke_probability' or not is_smoke(app, key)):
         return match, None
@@ -210,7 +225,7 @@ def _on_active_track(db, p, watch, signal, first):
             return True
         spec = _frame_audit(db, p, cursor, 'industry.video.frame')
         proof = spec['continuity']
-        if (spec['watch'] != watch.id or proof['version'] != watch.version
+        if (spec.get('signal_missing') or spec['watch'] != watch.id or proof['version'] != watch.version
                 or proof['first'] != first):
             return False
         cursor = proof['previous']

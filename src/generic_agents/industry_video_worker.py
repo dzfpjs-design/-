@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from .contracts import digest
 from .db import engine
 from .fire_visibility import visibility_status
+from .fire_signal import interrupted as break_track, update as signal_update
 from .industry_automation import IndustryAlarm, IndustryAutomation
 from .industry_camera import coverage, task_point
 from .industry_camera_reports import CameraReport, receive, _ACTION
@@ -142,7 +143,7 @@ def _claim(workspace):
             token = uid()
             if row.data.get('lease'):
                 # A worker died before committing this sample. Its outcome is unknown.
-                row.data = {**row.data, 'plume': None, 'alarm_interrupted': True}
+                row.data = break_track(row.data)
             row.data = {**row.data, 'lease': token, 'stream_until': None}
             row.due = now() + timedelta(seconds=CONTINUOUS_SECONDS+30 if row.data.get('continuous') else 60)
             return p, row.id, token, extra
@@ -198,8 +199,9 @@ def _new_location(last, result):
 
 def _select_frame(db, p, batch, results, requested, last=None):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
-    ranked = sorted(range(len(batch)), key=lambda i: (
-        results[i]['alarm'], _new_location(last,results[i]), results[i]['follow_up'],
+    usable = [i for i, r in enumerate(results) if r['alarm'] or not r.get('signal_missing')]
+    ranked = sorted(usable or range(len(batch)), key=lambda i: (
+        results[i]['alarm'], not results[i].get('signal_missing'), _new_location(last,results[i]), results[i]['follow_up'],
         not requested and _temporal(results[i]), bool(results[i].get('learned')),
         results[i]['smoke_probability'], i), reverse=True)
     first = ranked[0]
@@ -208,7 +210,7 @@ def _select_frame(db, p, batch, results, requested, last=None):
         return first
     # Never trade a replayed alarm for a non-alarm or a review for a clear.
     def tier(r):
-        return (r['alarm'], r['follow_up'], not requested and _temporal(r))
+        return (r['alarm'], bool(r.get('signal_missing')), r['follow_up'], not requested and _temporal(r))
     candidates = {i: hashlib.sha256(batch[i][1]).hexdigest() for i in ranked
                   if tier(results[i]) == tier(results[first])}
     if len(set(candidates.values())) < 2:
@@ -225,27 +227,47 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
     from .fire_review import boost, register
-    boost(db,row,grant,results)
+    boost(db,row,grant,[r for r in results if not r.get('signal_missing')])
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'))
     stamp, image = batch[index]
     result = results[index]
     sha = hashlib.sha256(image).hexdigest()
     data = {**row.data, 'lease': None, 'issue': None, 'attempts': 0, 'requested': False}
+    gap_before = any(r.get('signal_missing') for r in results[:index])
+    gap_after = any(r.get('signal_missing') for r in results[index:])
+    if gap_before or gap_after:
+        data.pop('repeat_track', None)
+        data.pop('last_temporal', None)
+    for change, details in signal_update(data,batch,results):
+        audit(db,p,'industry.video.signal.'+change,row.id,dict(grant=grant.id,**details))
+    missing = result.get('signal_missing')
+    if missing:
+        result = {**result, 'reason':'该帧未收到现场画面，请调看其他机位。'}
+    if missing and extra:
+        waiting = _waiting_supplements(data)
+        waiting[extra['key']] = (now()+timedelta(seconds=30)).isoformat()
+        data['supplement_wait'] = waiting
+        extra = None
     alarm = result['smoke_probability'] >= grant.data['threshold']
     if alarm != result['alarm']:
         raise ValueError('threshold mismatch')
     needs = alarm or result['follow_up'] or result.get('learned') or result['category'] == 'weak'
     last = data.get('sent')
-    matched = (sequence is not None and not extra and not row.data.get('requested') and _temporal(result))
+    matched = (sequence is not None and not missing and not extra and not row.data.get('requested') and _temporal(result))
     if matched:
         result = {**result, 'reason':'同一位置多次出现疑点，请核对画面。'}
-    plume = _sequence(row, stamp, results, result, extra) if alarm else None
+    plume = _sequence(row, stamp, results, result, extra) if alarm and not (gap_before or gap_after) else None
     # The last published photo can predate a quiet interval. Keep it viewable
     # without treating a later alarm as a repeat, even without a usable box.
-    interrupted = row.data.get('alarm_interrupted', bool(row.data.get('issue')) or
+    interrupted = gap_before or row.data.get('alarm_interrupted', bool(row.data.get('issue')) or
                                (row.data.get('latest') or {}).get('alarm') is False)
     new_plume = (plume or row.data.get('plume')) and not (plume or {}).get('last')
     restarted = alarm and (interrupted or new_plume or _new_location(last,result))
+    # A clock overlay changes every JPEG on some offline cameras. A further
+    # outage notice uses the normal reminder interval. A real alarm bypasses it.
+    if missing and alarm:
+        restarted = not (last and last.get('signal_missing') and
+                         last.get('since') == data.get('signal_outage', {}).get('since'))
     publish = restarted or extra or row.data.get('requested') or (needs and (
         not last or (alarm and not last['alarm']) or
         (stamp-datetime.fromisoformat(last['at'])).total_seconds() >= min(180, grant.data['max_age_seconds']*.8)))
@@ -255,6 +277,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
         prior = data.get('last_temporal')
         publish = ((not last or not last['alarm'] or publish) and
                    (not prior or (stamp-datetime.fromisoformat(prior)).total_seconds() >= 120))
+    if missing and not alarm:
+        publish = False
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
         score=result['smoke_probability'], category=result['category'],
         degraded=any(entry['secondary_score'] is None for entry in results))
@@ -284,6 +308,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
             from .fire_notice import marker
             repeat = advance(data,sequence,stamp,result,signal) if sequence is not None else None
             audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+                **(dict(signal_missing=True) if missing else {}),
                 **(dict(repeat_of=repeat) if repeat else {}),
                 **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
                 **(dict(segment_batch=sequence) if sequence is not None else {}),
@@ -291,13 +316,16 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
                 continuity=continuity,
                 category=result['category'], models=data['models'], receipt=data['receipt'],
                 secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
-            register(db,row,grant,signal,stamp,photo,result,extra,
-                     temporal=result['temporal_review'] if matched else None)
+            if not missing:
+                register(db,row,grant,signal,stamp,photo,result,extra,
+                         temporal=result['temporal_review'] if matched else None)
             item['signal'] = signal
             if matched:
                 data['last_temporal'] = stamp.isoformat()
             if not matched or not last:
                 data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
+                if missing:
+                    data['sent'].update(signal_missing=True, since=data.get('signal_outage', {}).get('since'))
                 if (location:=_alarm_box(result)):
                     data['sent']['box'] = list(location)
         if extra:
@@ -320,6 +348,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
     if visibility:
         item['visibility'] = visibility
         needs = True
+    if state := data.get('signal_outage'):
+        item['signal_since'] = state['since']
+        item['signal_status'] = 'missing' if state['missing'] else 'returning'
+        needs = True
     if result.get('learned'):
         item['review_revision']=result['model_revision']
     if result.get('compute_recovered'):
@@ -331,7 +363,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
         needs = True
     # An optional review sample must never change alert, recheck or upload
     # decisions. A savepoint contains storage errors without losing this read.
-    if data.get('sampling') and not extra and not row.data.get('requested') and not alarm:
+    if (data.get('sampling') and not extra and not row.data.get('requested') and not alarm
+            and not (gap_before or gap_after)):
         from .fire_sampling import collect
         try:
             with db.begin_nested():
@@ -343,7 +376,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
     data['latest'] = item
     data['plume'] = plume
     # A replayed frame after a reconnect must not silence the first new photo.
-    data['alarm_interrupted'] = not alarm or (interrupted and 'signal' not in item)
+    if gap_after:
+        data.pop('repeat_track', None)
+        data.pop('last_temporal', None)
+    data['alarm_interrupted'] = gap_after or not alarm or (interrupted and 'signal' not in item)
     if sequence is not None:
         row.data = {**data, 'lease':row.data['lease'], 'segment_batch':sequence}
         return
@@ -365,9 +401,8 @@ def _blocked(p, identity, lease, stage, exc):
         else:
             issue = {'permissions':'请核对值守权限、监测来源及设备限制', 'capture':'未取到稳定画面，请检查通道',
                      'detect':'识别服务暂不可用', 'save':'未能保存本次结果，请检查监测设置'}[stage]
-        row.data = {**row.data, 'lease': None, 'stream_until':None,
-                    'requested': False, 'issue': issue, 'attempts': attempts,
-                    'plume': None, 'alarm_interrupted': True}
+        row.data = {**break_track(row.data), 'lease': None, 'stream_until':None,
+                    'requested': False, 'issue': issue, 'attempts': attempts}
         audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__,
               **(dict(capture=row.data['capture']) if row.data.get('capture') and stage!='permissions' else {})))
     logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
