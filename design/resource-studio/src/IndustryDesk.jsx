@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {safePerson, roleName} from './industry-display.mjs';
 import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
-import {IncidentBell, AckStatus, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
+import {IncidentBell, AckStatus, CameraTimes, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import HeatReview from './IndustryHeatReview';
 import IndustryPermits from './IndustryPermits';
@@ -132,7 +132,7 @@ function CameraFrames({incident,base,requestFile}){
   return <div className="ia-camera-frame">
     <Photo key={current.frame} url={base+'/frames/'+current.frame} requestFile={requestFile} label="摄像头画面"/>
     <div><b>{current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':current.triggered?'报警画面':'摄像头画面'}</b>
-      <small>{stamp(current.observed_at)}</small>
+      <small>{current.camera_received_at?<CameraTimes entry={current}/>:stamp(current.observed_at)}</small>
       <span>{current.summary}</span>
       {current.assessment&&<small>{current.assessment}</small>}
       {current.basis&&<small>{current.basis}</small>}

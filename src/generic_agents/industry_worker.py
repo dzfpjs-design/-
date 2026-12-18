@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .db import engine
 from .industry_automation import IndustryAlarm, IndustryAutomation, IndustryWork, enqueue, work_for
-from .industry_incidents import ACK_WINDOW, match_alarm, escalate
+from .industry_incidents import ACK_WINDOW, has_later_alarm, match_alarm, escalate
 from .industry_coordination import _create_coordination
 from .industry_execution import InputNeeded, ModelPending, execute, _observed
 from .industry_observation import IndustryObservationGrant, list_smoke_signals, read_observations
@@ -74,7 +74,11 @@ def _alarms(db, p, app):
             row, _ = match
             row.urgent = True
         if new:
+            if association == 'separate' and sign['source'] == 'camera' and has_later_alarm(
+                    db, p, app, business['key'], sign):
+                association = 'earlier_frame'
             prefix = {'outside_view': '单独核查 · ', 'blocked_view': '单独核查 · ',
+                      'earlier_frame': '较早拍摄 · ',
                       'changed_view': '单独核查 · ', 'separate': '再次报警 · '}.get(association, '')
             row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
                 business_key=business['key'],created_by=p.user_id,

@@ -184,6 +184,10 @@ def attach_evidence(db, p, app, row, result):
         Audit.workspace_id==p.workspace_id, Audit.object_id==row.id,
         Audit.action=='industry.alert.created').limit(1)) if alarm_ids else None
     origin = (opening or {}).get('signal_id')
+    def camera_time(reference):
+        stamp = reference.get('camera_received_at')
+        return {'camera_received_at':stamp} if stamp else {}
+
     items = []
     for value in readings:
         key = value['observation_id']
@@ -195,6 +199,7 @@ def attach_evidence(db, p, app, row, result):
         origin_time = value.get('satellite_received_at')
         items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
                           **({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
+                               **camera_time(frames[key]),
                                **({'origin': True} if key == origin and key in alarm_ids else {}),
                                **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
                              if key in frames else {}), source={'weather':'火场气象','thermal':'卫星热红外','gap':'卫星热红外'}.get(
@@ -235,7 +240,7 @@ def attach_evidence(db, p, app, row, result):
     if delayed:
         allowed=references(db,p,row,delayed)
         result['incident_evidence']['late_frames']=[dict(frame=v['observation_id'],
-            observed_at=v['observed_at'],delayed=True,
+            observed_at=v['observed_at'],delayed=True, **camera_time(allowed[v['observation_id']]),
             summary=('报警时未收到现场画面，请立即重新核查现场。'
                      if allowed[v['observation_id']].get('signal_missing') else '请立即重新核查现场。'))
             for v in delayed if v['observation_id'] in allowed]

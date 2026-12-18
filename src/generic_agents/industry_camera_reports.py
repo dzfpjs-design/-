@@ -45,6 +45,46 @@ def _photo(db, p, identity, sha):
     return photo, content
 
 
+def _signature(body):
+    # The same instant may be encoded as local time on the first request
+    # and UTC on a retry after a gateway restart.
+    canonical = body.model_copy(update={'observed_at': body.observed_at.astimezone(timezone.utc)})
+    return digest(canonical.model_dump(mode='json'))
+
+
+def _gateway_marker(grant, automation, actor_id, obs, receipt):
+    """Bind an on-time submission to the exact permissions in force at intake."""
+    return digest(['camera-intake-v1', grant.workspace_id, grant.app_id, grant.release_id,
+                   grant.id, grant.version, grant.data, automation.id, automation.revision,
+                   actor_id, obs.id, obs.source_record_id, obs.data['input_hash'],
+                   obs.observed_at.astimezone(timezone.utc).isoformat(),
+                   obs.created_at.astimezone(timezone.utc).isoformat(),
+                   receipt['signature'], receipt['image'], receipt['sha']])
+
+
+def gateway_authorized(db, p, app, grant, obs, receipt):
+    """Revalidate a delayed direct upload, never confer watch or camera-control rights."""
+    from .industry_automation import settings_for
+    from .models import Membership, User
+    from .security import Principal
+    data = receipt.data
+    opt = settings_for(db, app, p.workspace_id)
+    if (not opt.enabled or data.get('gateway_upload') is not True or data.get('priority_alarm') is not True
+            or receipt.actor_id != obs.data.get('submitted_by')
+            or data.get('gateway_grant') != grant.id or data.get('app') != app['id']
+            or data.get('release') != app['release_id'] or data.get('input_hash') != obs.data['input_hash']
+            or data.get('gateway_marker') != _gateway_marker(grant, opt, receipt.actor_id, obs, data)):
+        return False
+    role = db.scalar(select(Membership.role).join(User, User.id == Membership.user_id).where(
+        User.id == receipt.actor_id, User.active.is_(True), Membership.workspace_id == p.workspace_id))
+    if role not in ('admin', 'operator'):
+        return False
+    # Do not borrow the worker's administrator rights for the original uploader.
+    actor = Principal(user_id=receipt.actor_id, workspace_id=p.workspace_id, role=role, session_id='')
+    photo, _ = _photo(db, actor, data['image'], data['sha'])
+    return photo.data.get('uploaded_by') == receipt.actor_id
+
+
 def receive(db, p, app_id, body, *, worker_app=None):
     from .api import ingest_observation_record
     require(p, 'admin', 'operator')
@@ -74,13 +114,14 @@ def receive(db, p, app_id, body, *, worker_app=None):
     lock = digest({'camera': body.sha256, 'workspace': p.workspace_id})
     db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key':int(lock[:15], 16)})
     key_id = 'frame-'+str(body.request_id)
-    signature = digest(body.model_dump(mode='json'))
+    signature = _signature(body)
     existing = db.scalar(select(Observation).filter_by(workspace_id=p.workspace_id,
         source_id=key['source_id'], source_record_id=key_id, processing_version='1.0.0'))
     if existing:
         prior = db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id, action=_ACTION, object_id=existing.id))
         if (not prior or prior.actor_id != p.user_id or prior.data['app'] != app_id or
-                prior.data['signature'] != signature or prior.data['input_hash'] != existing.data['input_hash']):
+                prior.data['signature'] not in (signature, digest(body.model_dump(mode='json')))
+                or prior.data['input_hash'] != existing.data['input_hash']):
             raise HTTPException(409, '同一次上报的内容已变化，请核对原记录。')
         return {'id':existing.id}
     # 24 hours is the longest supported observation lifetime. A byte-for-byte
@@ -90,7 +131,9 @@ def receive(db, p, app_id, body, *, worker_app=None):
         Audit.data['sha'].as_string() == body.sha256).limit(1))
     if duplicate:
         raise HTTPException(409, '该画面已上报，请按原上报记录核对。')
-    if stamp < now() - timedelta(seconds=grant.data['max_age_seconds']):
+    lifetime = timedelta(seconds=grant.data['max_age_seconds'])
+    started = now()
+    if stamp < started - lifetime:
         raise HTTPException(422, '画面已超出监测有效期。')
     tz = ZoneInfo(source.data['specification'].get('timezone','UTC'))
     command = ObservationCreate(**key, source_record_id=key_id, observed_at=stamp.isoformat(),
@@ -98,12 +141,29 @@ def receive(db, p, app_id, body, *, worker_app=None):
         attributes={'smoke_probability':body.smoke_probability})
     saved = ingest_observation_record(command, p, db, commit=False)
     obs = scoped(db, Observation, saved['id'], p)
+    if worker_app is None:
+        # A concurrent generic upload may have won the observation key. Do
+        # not add camera provenance to its record or accept a stale receipt.
+        if obs.created_at < started or obs.data.get('submitted_by') != p.user_id:
+            raise HTTPException(409, '上报编号已占用，请核对原记录。')
+        if obs.created_at - stamp > lifetime:
+            raise HTTPException(422, '画面已超出监测有效期。')
     # Schedule a fresh, authorized camera report without issuing any of the
     # watch-only receipts used for delayed delivery or continuous tracking.
     priority = worker_app is None and _evaluate(grant.data, command.attributes)[0] == 'alarm'
-    audit(db, p, _ACTION, obs.id, dict(app=app_id, release=app['release_id'], signature=signature,
-        **({'priority_alarm': True} if priority else {}),
-        input_hash=obs.data['input_hash'], image=photo.id, sha=photo.sha256))
+    receipt = dict(app=app_id, release=app['release_id'], signature=signature,
+                   input_hash=obs.data['input_hash'], image=photo.id, sha=photo.sha256)
+    if worker_app is None:
+        receipt['gateway_upload'] = True
+    if priority:
+        receipt['priority_alarm'] = True
+        if body.startup_mode == 'automatic':
+            from .industry_automation import settings_for
+            opt = settings_for(db, app, p.workspace_id)
+            if opt.enabled:
+                receipt.update(gateway_grant=grant.id,
+                               gateway_marker=_gateway_marker(grant, opt, p.user_id, obs, receipt))
+    audit(db, p, _ACTION, obs.id, receipt)
     if worker_app is None:
         db.commit()
     return {'id':obs.id}
@@ -145,12 +205,16 @@ def references(db, p, row, readings):
             return {}
         raise
     result = {}
-    for receipt in db.scalars(select(Audit).where(Audit.workspace_id==p.workspace_id,
+    for receipt, received_at in db.execute(select(Audit, Observation.created_at)
+            .join(Observation, Observation.id == Audit.object_id)
+            .where(Audit.workspace_id==p.workspace_id, Observation.workspace_id==p.workspace_id,
             Audit.action==_ACTION, Audit.object_id.in_(ids))):
         value = receipt.data
         if (value['app']==row.app_id and value['release']==row.release_id and
                 value['input_hash']==ids[receipt.object_id]['input_hash']):
-            result[receipt.object_id]=value
+            result[receipt.object_id] = dict(value)
+            if value.get('gateway_upload') is True:
+                result[receipt.object_id]['camera_received_at'] = received_at.astimezone(timezone.utc).isoformat()
     if result:
         for finding in db.scalars(select(Audit).filter_by(workspace_id=p.workspace_id,
                 action='industry.video.frame').where(Audit.object_id.in_(result))):

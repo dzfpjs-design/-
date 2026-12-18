@@ -160,6 +160,22 @@ def _camera_history(db, p, row, sign):
             .order_by(Observation.observed_at.desc(), IndustryAlarm.created_at.desc()))
 
 
+def has_later_alarm(db, p, app, key, sign):
+    """Arrival order is not capture order, including across several open cases."""
+    from .industry_automation import IndustryAlarm
+    from .fire_notice import live_case
+    from .models import Observation
+    return db.scalar(select(Observation.id)
+        .join(IndustryAlarm, IndustryAlarm.signal_id == Observation.id)
+        .join(IndustryTask, IndustryAlarm.task_id == IndustryTask.id)
+        .where(Observation.workspace_id == p.workspace_id, Observation.source_id == sign['source_id'],
+               Observation.entity_id == sign['entity_id'], Observation.observed_at > datetime.fromisoformat(sign['observed_at']),
+               IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == app['release_id'],
+               IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
+               IndustryTask.release_id == app['release_id'], IndustryTask.business_key == key,
+               IndustryTask.status != 'completed', live_case(IndustryTask)).limit(1)) is not None
+
+
 def _view_conflict(db, p, app, row, sign):
     """A new camera cannot corroborate a point outside its registered view."""
     from .contracts import digest

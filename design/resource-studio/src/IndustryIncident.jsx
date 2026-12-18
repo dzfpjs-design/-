@@ -9,6 +9,15 @@ const sourceLabels={camera:'摄像头',sensor:'环境传感器',satellite:'遥�
 const verdictLabels={alarm:'发现异常',clear:'未见异常',unknown:'无法核实'};
 const pad=value=>String(value).padStart(2,'0');
 
+const cameraClock=new Intl.DateTimeFormat('zh-CN',{
+  timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',
+  second:'2-digit',hourCycle:'h23'
+});
+export function CameraTimes({entry}){
+  return <>{[['拍摄',entry.observed_at],['接收',entry.camera_received_at]].map(([label,value],i)=>
+    <React.Fragment key={label}>{i>0&&' · '}<time dateTime={value}>{label} {cameraClock.format(new Date(value))}</time></React.Fragment>)}</>;
+}
+
 export function AckStatus({alert}){
   const [now,setClock]=useState(Date.now);
   const until=alert?.waiting&&!alert.escalated?Date.parse(alert.deadline_at):NaN;
@@ -382,11 +391,12 @@ export function IncidentEvidence({incident,locked}){
       <div className="ia-observations">
         {entries.map((entry,i)=><div className="ia-report" key={i}>
           <b>{entry.satellite_received_at?'葵花九号 · 热红外':sourceLabels[entry.source]||entry.source}</b>
-          <time>{entry.satellite_received_at?'观测 ':''}{displayTime(entry.observed_at)}</time>
+          {entry.camera_received_at?<small><CameraTimes entry={entry}/></small>:
+            <time>{entry.satellite_received_at?'观测 ':''}{displayTime(entry.observed_at)}</time>}
           <span>{entry.summary}</span>
           <small>{[entry.use||verdictLabels[entry.verdict],entry.satellite_received_at?
             '接收 '+displayTime(entry.satellite_received_at)+' · JMA / NOAA':entry.mode,entry.daily&&'已纳入每日汇总',
-            entry.triggered&&'关联告警',entry.received&&!entry.satellite_received_at&&'已接收'].filter(Boolean).join(' · ')}</small>
+            entry.triggered&&'关联告警',entry.received&&!entry.satellite_received_at&&!entry.camera_received_at&&'已接收'].filter(Boolean).join(' · ')}</small>
         </div>)}
       </div>
     </details>}

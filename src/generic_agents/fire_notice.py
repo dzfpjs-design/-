@@ -45,10 +45,15 @@ def was_delayed(workspace, signal):
 
 
 def tagged(workspace, grant):
-    """A receipt made by an armed watch at capture time, never old unbound uploads."""
+    """Candidate receipts only. Both paths still require full revalidation."""
+    from .industry_camera_reports import _ACTION
+    watch = ((Audit.action == 'industry.video.frame') &
+             (Audit.data['alarm_grant'].as_string() == grant.id) &
+             Audit.data['alarm_watch'].as_string().is_not(None))
+    gateway = ((Audit.action == _ACTION) & (Audit.data['gateway_grant'].as_string() == grant.id)
+               & Audit.data['gateway_marker'].as_string().is_not(None))
     return select(Audit.id).where(Audit.workspace_id == workspace, Audit.object_id == Observation.id,
-        Audit.action == 'industry.video.frame', Audit.data['alarm_grant'].as_string() == grant.id,
-        Audit.data['alarm_watch'].as_string().is_not(None)).exists()
+                                  watch | gateway).exists()
 
 
 def authorized_frame(watch, grant, proof, stamp, receipt, frame):
@@ -71,7 +76,7 @@ def authorized_frame(watch, grant, proof, stamp, receipt, frame):
 def authenticated(db, p, app, grant, obs, item):
     from .fire_sampling import is_admin
     from .industry_automation import settings_for
-    from .industry_camera_reports import _ACTION, _photo
+    from .industry_camera_reports import _ACTION, _photo, gateway_authorized
     from .industry_incidents import _frame_audit
     from .industry_video import _bound, _row, models, permission
     from .video_read_boundary import checked
@@ -84,6 +89,12 @@ def authenticated(db, p, app, grant, obs, item):
             or not grant.enabled_at <= obs.observed_at <= obs.created_at
             or obs.created_at - obs.observed_at > timedelta(seconds=grant.data['max_age_seconds'])):
         return False
+    receipts = list(db.scalars(select(Audit).filter_by(workspace_id=p.workspace_id,
+                          action=_ACTION, object_id=obs.id).limit(2)))
+    if len(receipts) != 1:
+        return False
+    if 'gateway_marker' in receipts[0].data:
+        return gateway_authorized(db, p, app, grant, obs, receipts[0])
     watch = _row(db, p, grant)
     if not (watch and watch.enabled and is_admin(db, p.workspace_id, watch.actor_id)
             and _bound(watch, grant, settings_for(db, app, p.workspace_id), models())):
@@ -92,7 +103,9 @@ def authenticated(db, p, app, grant, obs, item):
     proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
     actor = SimpleNamespace(workspace_id=p.workspace_id, user_id=watch.actor_id)
     frame = _frame_audit(db, actor, obs.id, 'industry.video.frame')
-    photo = _frame_audit(db, actor, obs.id, _ACTION)
+    if receipts[0].actor_id != actor.user_id:
+        return False
+    photo = receipts[0].data
     receipt = checked(scoped(db, VideoReadReservation, frame['receipt'], p))
     request = receipt.data['receipt']['request']
     if (frame['alarm_watch'] != marker(watch, grant) or frame['alarm_grant'] != grant.id
