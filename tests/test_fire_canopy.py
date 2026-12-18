@@ -10,6 +10,7 @@ if READY:
     import numpy as np
     from scripts import fire_canopy as net, fire_canopy_score as score, fire_canopy_policy as policy
     from scripts import fire_canopy_france as france, fire_canopy_review as review
+    from scripts import fire_canopy_extent as extent
     from scripts.fire_onset import read, fingerprint
 
 A=[.2,.2,.25,.25]
@@ -23,6 +24,32 @@ def sample(n,region=A,p=.7,view='A',**kw):
 
 @skipUnless(READY,'Requires the camera ONNX environment')
 class CameraReview(TestCase):
+    def test_extent_gives_each_day_one_vote(self):
+        small=[.4,.4,.6,.6]
+        large=[.3,.3,.7,.7]
+        rows=[('a',small,large)]*30+[('b',small,small),('c',small,small),('d',A,B)]
+        params=extent.fit(rows)
+        self.assertEqual(params,dict(days=3,frames=32,scale=[1.,1.]))
+        self.assertIsNone(extent.resize(None,[2,2]))
+        self.assertEqual(extent.resize([0,0,.5,.5],[2,2]),[0,0,.75,.75])
+        with self.assertRaises(ValueError):
+            extent.resize(A,[1,float('nan')])
+
+    def test_area_change_can_lose_a_correct_placement_without_changing_prompts(self):
+        small=[.4,.4,.6,.6]
+        large=[.3,.3,.7,.7]
+        results=extent.tally([(small,[small]),(small,[large]),(None,[large])],[2,2])
+        self.assertEqual(results,dict(total=3,issued=2,before=1,after=1,lost=1,added=1))
+        self.assertEqual(extent.bounds([[2,3],[4,2],[5,6]],[10,10]),[.2,.2,.5,.6])
+        with self.assertRaises(ValueError):
+            extent.bounds([[1,1],[10,0],[5,6]],[10,10])
+
+    @skipUnless(os.environ.get('GA_CANOPY_ARCHIVE'),'Private sources are not shipped')
+    def test_extent_replays_without_changing_original_results(self):
+        root=Path(os.environ['GA_CANOPY_ARCHIVE'])
+        self.assertEqual(extent.compare(root,'364f91dfe4d3f5eedfd67058c13df41a1029e4f540642d207582e8600471eecc'),
+                         'c50ec5d8b2423d0e79c077a1890fa8181cb1be6249f29a3e23235944930c9311')
+
     def test_one_location_for_overlapping_boxes(self):
         y=np.zeros((1,5,21504),np.float32)
         y[0,:,0]=[508,508,80,80,.52]
