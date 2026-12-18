@@ -14,7 +14,7 @@ import time
 def _browser():
     from playwright.sync_api import expect, sync_playwright
 
-    url, user, password, digests, reason, destination, secondary_box = json.load(sys.stdin)
+    url, user, password, digests, reason, destination, secondary_box, batch_size, verify_label = json.load(sys.stdin)
     count = len(digests)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
@@ -98,7 +98,7 @@ def _browser():
         latest = card.locator('.iv-result')
         expect(latest.locator('strong')).to_contain_text('疑点')
         expect(latest).to_contain_text(reason)
-        expect(latest).to_contain_text('2 帧' if count == 1 or secondary_box else '1 帧')
+        expect(latest).to_contain_text(f'{batch_size} 帧')
         expect(latest).not_to_contain_text(re.compile('未达告警线|已派单|已安排补查|上次留图|上次报警'))
         expect(latest.locator('.iv-alarm')).to_have_count(0)
         check_image(latest.locator('.ia-thumb img'), digests[0])
@@ -148,6 +148,36 @@ def _browser():
             button('放大查看补查画面', frame).click()
             dialog = frame.locator('dialog[open]')
             check_image(dialog.locator('img'), digest)
+            if verify_label:
+                expect(dialog.locator('.ivr-cue')).to_have_count(0)
+                button('放大疑点', dialog).click(timeout=3000)
+                mark = dialog.locator('.ivr-cue')
+                expect(mark).to_be_in_viewport(ratio=.98)
+                image, rect = dialog.locator('img').bounding_box(), mark.bounding_box()
+                for axis, dim, start, end in (('x','width',0,2),('y','height',1,3)):
+                    assert abs(rect[axis] - image[axis] - secondary_box[start]*image[dim]) < 3
+                    assert abs(rect[axis]+rect[dim] - image[axis] - secondary_box[end]*image[dim]) < 3
+                page.screenshot(path=str(Path(destination)/'review-focus.png'))
+                button('标记烟羽', dialog).click()
+                expect(mark).to_have_count(0)
+                expect(button('保存为有烟',dialog)).to_be_disabled()
+                button('取消', dialog).click()
+                with page.expect_response(lambda r: r.request.method=='POST' and r.url.endswith('/review')) as save:
+                    button('有烟', dialog).click()
+                assert save.value.ok
+                body = save.value.request.post_data_json
+                assert body['action']=='hint_label' and body['label']=='smoke' and 'region' not in body
+                expect(review).to_contain_text('已记录未报警的烟雾画面')
+                page.reload()
+                button('智能体管理').click()
+                button('视频值守').click()
+                opener.click()
+                review.get_by_role('button', name=re.compile('^补查线索')).click()
+                button('有烟 1', review).click()
+                button('放大查看补查画面', frame).click()
+                expect(button('放大疑点', dialog)).to_have_count(0)
+                expect(button('有烟', dialog)).to_have_attribute('aria-pressed', 'true')
+                check_image(dialog.locator('img'), digest)
             if not index and count > 1:
                 page.screenshot(path=str(Path(destination)/'hint-latest-open.png'))
             button('关闭大图', dialog).click()
@@ -220,7 +250,38 @@ else:
             _ok(change('stop'))
             assert client.get(link).status_code in (403,404,409)
 
-    def _check(client, active, account, monkeypatch, tmp_path, polls, *, check_focus=False):
+    @pytest.mark.skipif(not (os.getenv('GA_FIRE_AIM_ROOT') and os.getenv('GA_PLAYWRIGHT_PYTHON')),
+                        reason='Private original, released smoke models and browser')
+    def test_review_small_auxiliary_photo(client, account, monkeypatch, tmp_path):
+        from tests.test_fire_review import _endpoint
+        # Median short side of the held-out correctly located auxiliary-only
+        # examples with primary below .20. No inference or location stub.
+        digest = 'ecdebc45ba9107cd07aac7c453b07fe4401fcbf5e6b7373250ce15608d694232'
+        raw = (Path(os.environ['GA_FIRE_AIM_ROOT'])/'匿名烟框-1218/images'/(digest+'.jpg')).read_bytes()
+        assert sha256(raw).hexdigest() == digest
+        monkeypatch.setattr(worker, '_blocked', _raise_blocked)
+        for active in _station(client,account):
+            _check(client, active, account, monkeypatch, tmp_path, [((raw,), 'weak')],
+                   check_focus=True, verify_label=True)
+            _,url,current,change,_ = active
+            path = _endpoint(url,current)
+            engine().dispose()
+            done, = _ok(client.get(path+'?view=confirmed'))['frames']
+            assert done['label']=='smoke' and not {'review_cue','region','comparison'} & done.keys()
+            link = path+'/hint/'+done['id']
+            assert sha256(client.get(link).content).hexdigest() == digest
+            _reopen_review(account, path, done['id'], None, digest)
+            assert current.staff.get(link).status_code == 403
+            assert _ok(client.get(url+'/alerts'))['total'] == 0
+            _ok(change('stop'))
+            assert client.get(link).status_code in (403,404,409)
+
+    def _reopen_review(account, path, identity, box, digest):
+        subprocess.run([sys.executable, '-m', 'tests.test_fire_review_cue_browser', '--reopen'],
+                       env={**os.environ, 'GA_STORAGE_DIR':str(settings().storage_dir)},
+                       input=json.dumps([account, path, identity, box, digest]), text=True, check=True, timeout=35)
+
+    def _check(client, active, account, monkeypatch, tmp_path, polls, *, check_focus=False, verify_label=False):
         wid, url, current, _, _ = active
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
                                                lifespan='off', access_log=False))
@@ -246,6 +307,8 @@ else:
                 # timestamps test photo selection and persistence only, never time-to-detection.
                 second_pair = check_focus and bool(digests)
                 def capture(*args):
+                    if verify_label:
+                        args[2]()
                     if second_pair:
                         end = now()
                         return [(end-timedelta(seconds=2.5),batch[0]), (end,batch[1])]
@@ -271,10 +334,17 @@ else:
                         assert original.data['sha'] == digests[0]
                         secondary_box = original.data['features']['secondary_box']
                         assert secondary_box and len(secondary_box) == 4
-                payload = [desk, account[0], account[1], digests, latest['reason'], str(tmp_path), secondary_box]
+                        if verify_label:
+                            assert original.data['features']['smoke_probability'] < .20
+                            assert original.data['features']['secondary_score'] >= .50
+                            assert original.data['focus']['box'] == secondary_box
+                            from tests.test_fire_review import _endpoint
+                            _reopen_review(account, _endpoint(url,current), original.id, secondary_box, digests[0])
+                payload = [desk, account[0], account[1], digests, latest['reason'], str(tmp_path),
+                           secondary_box, len(batch), verify_label]
                 subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__],
                                text=True, input=json.dumps(payload), check=True, timeout=60)
-            assert current()['pending_hints'] == len(polls)
+            assert current()['pending_hints'] == (0 if verify_label else len(polls))
         finally:
             server.should_exit = True
             thread.join(5)

@@ -121,7 +121,7 @@ def _reopen():
     db = make_url(os.environ['GA_DATABASE_URL'])
     assert db.host == '127.0.0.1' and re.fullmatch('ga_test_[0-9a-f]{12}', db.database)
     from generic_agents.api import app
-    (user,password,wid), path, identity, box = json.load(sys.stdin)
+    (user,password,wid), path, identity, box, expected_sha = json.load(sys.stdin)
     with TestClient(app) as client:
         assert client.post('/api/login',json={'username':user,'password':password}).status_code == 200
         client.headers.update({'X-Workspace-ID':wid})
@@ -131,7 +131,7 @@ def _reopen():
         assert frame['id'] == identity and 'region' not in frame
         assert frame.get('review_cue') == box and frame['label'] == (None if box else 'smoke')
         photo = client.get(path+'/hint/'+identity)
-        assert photo.status_code == 200 and sha256(photo.content).hexdigest() == PHOTO_SHA
+        assert photo.status_code == 200 and sha256(photo.content).hexdigest() == expected_sha
 
 
 if __name__ == '__main__':
@@ -179,7 +179,7 @@ else:
             def reopen(box):
                 subprocess.run([sys.executable,'-m','tests.test_fire_review_cue_browser','--reopen'],
                     env={**os.environ,'GA_STORAGE_DIR':str(settings().storage_dir)},
-                    input=json.dumps([account,path,pending['id'],box]), text=True, check=True, timeout=35)
+                    input=json.dumps([account,path,pending['id'],box,PHOTO_SHA]), text=True, check=True, timeout=35)
             reopen(pending['review_cue'])
             server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
                                                    lifespan='off', access_log=False))

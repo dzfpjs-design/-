@@ -9,7 +9,7 @@ from . import fire_sampling
 from .industry_automation import IndustryAlarm
 from .industry_camera_reports import _photo
 from .models import Observation
-from .fire_watch_focus import comparable, location, review_cue
+from .fire_watch_focus import auxiliary, comparable, location, review_cue
 
 
 def _integrity(frame):
@@ -35,7 +35,7 @@ def mark(frame, row, result, extra):
                 and result.get('category')=='weak' and not result.get('follow_up')
                 and not result.get('learned') and row.data.get('activation')):
             box = location(result,frame.data['features']['threshold'])
-            if box:
+            if box and not result.get('view_changed') and not result.get('comparison_failed'):
                 frame.data['focus'] = dict(box=box,watch=digest([row.id,row.data['activation']]))
             elif (result.get('visibility') == 'detail'
                   and result.get('observation_issue') in (None, 'single_frame')
@@ -47,10 +47,14 @@ def mark(frame, row, result, extra):
 
 
 def _magnifier(frame, row):
-    # Never substitute for a human selection, temporal evidence or paired comparison.
-    cue = frame.data.get('review_cue')
+    # Reuse the signed camera overlay for the same original in review.
+    # The optional magnifier must never initialize a human selection.
+    focused = 'focus' in frame.data
+    if focused and 'review_cue' in frame.data:
+        return None
+    cue = frame.data.get('focus' if focused else 'review_cue')
     if (not isinstance(cue, dict) or frame.label is not None or frame.task_id is not None
-            or any(k in frame.data for k in ('focus', 'temporal', 'region'))
+            or any(k in frame.data for k in ('temporal', 'region'))
             or frame.data.get('learned') or not row.data.get('activation')
             or cue.get('watch') != digest([row.id,row.data['activation']])
             or fire_sampling.hide_suggestions(row, frame.observed)):
@@ -59,7 +63,13 @@ def _magnifier(frame, row):
         validate(frame)
     except HTTPException:
         return None
-    box = review_cue(frame.data['features'])
+    features = frame.data['features']
+    if focused:
+        if features.get('follow_up') is not False:
+            return None
+        box = auxiliary(features.get('secondary_score'), features.get('secondary_box'), features.get('threshold'))
+    else:
+        box = review_cue(features)
     return box if box and box == cue.get('box') else None
 
 

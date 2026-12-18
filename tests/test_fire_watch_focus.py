@@ -110,6 +110,32 @@ def test_new_digest_binds_both_location_and_watch():
         assert exc.value.status_code == 409
 
 
+def test_single_photo_focus_is_available_only_during_same_pending_review():
+    f = frame()
+    f.data['features'].update(secondary_score=.5, secondary_box=BOX, follow_up=False)
+    hints.mark(f, watch(), WEAK, None)
+    assert hints._magnifier(f, watch()) == BOX
+    assert hints._magnifier(f, watch(activation='other')) is None
+    assert hints._magnifier(f, watch(sampling=dict(until=(NOW+timedelta(seconds=90)).isoformat()))) is None
+    f.label = 'smoke'
+    assert hints._magnifier(f, watch()) is None
+    f.label = None
+    for key in ('review_cue','region','temporal'):
+        f.data[key] = {}
+        f.data['hint'] = hints._integrity(f)
+        assert hints._magnifier(f, watch()) is None
+        del f.data[key]
+    f.data['hint'] = hints._integrity(f)
+    f.data['focus']['box'] = OTHER
+    assert hints._magnifier(f, watch()) is None
+    f.data['hint'] = hints._integrity(f)
+    assert hints._magnifier(f, watch()) is None
+    for key in ('view_changed','comparison_failed','signal_missing'):
+        bad = frame()
+        hints.mark(bad, watch(), dict(WEAK, **{key:True}), None)
+        assert 'focus' not in bad.data
+
+
 def test_compare_only_distinct_pending_photos_within_same_watch_and_interval():
     def marked(seconds, sha='b', activation='first', box=BOX):
         f = frame(seconds, sha)
