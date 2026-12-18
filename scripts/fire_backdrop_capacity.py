@@ -16,6 +16,13 @@ INDEX = '6f1a45f6aa0e08fb65577243539c3fbe70fad8df1b32598ec5a7069bb93ad98d'
 SLOTS = 295
 WORKERS = 4
 WAVES = 5
+PRIOR_VIEW = '3685cf40b3059af9b39100f10ea1a20d0ad61341ec825430644af0b947f72609'
+STABLE_VIEW = '5f14e4d582405cb7049d0c538b05f2d3fa3b46f1e69c497cb41155ccc6b29bfa'
+
+
+def inference_files():
+    return [fingerprint(Path(p).read_bytes()) for p in (
+        check.__file__,check.fire_backdrop.__file__,check.fire_temporal.__file__,check.worker.__file__)]
 
 
 def archive(root):
@@ -24,9 +31,13 @@ def archive(root):
     index = read(base/'results.json', INDEX)
     plan = read(base/'plan.json', index['plan'])
     require(plan['models'] == [check.PRIMARY, check.SECONDARY], 'Model versions differ')
-    require(plan['code'] == [fingerprint(Path(p).read_bytes()) for p in (
-        check.__file__,check.fire_backdrop.__file__,check.fire_temporal.__file__,check.worker.__file__)],
-        'Inference versions differ')
+    expected = list(plan['code'])
+    code = inference_files()
+    # View stability metadata was added for pre-alarm review. Before accepting
+    # this exact revision, compare the original four decisions on all samples.
+    if expected[1] == PRIOR_VIEW and code[1] == STABLE_VIEW:
+        expected[1] = STABLE_VIEW
+    require(expected==code, 'Inference versions differ')
     result = []
     for clip in check.clips(root):
         if clip['name'] not in ('vehicle','grass') and not clip['name'].startswith(('testpos','testneg')):
@@ -43,6 +54,8 @@ def archive(root):
         require(len(rows)==5*WAVES, 'Short capture')
         result.append((clip['name'],rows))
     require(len(result)==11, 'Incomplete clip set')
+    if code != plan['code']:
+        recheck_cpu(result)
     return result
 
 
@@ -59,21 +72,20 @@ def summarize(records):
                 recovered=sum(r['recovered'] for r in records))
 
 
-def run(root, out, provider):
+def processor(provider):
     require(provider in ('cpu','coreml'), 'Unknown processor')
-    samples = archive(root)
     config = {k:os.environ[k] for k in ('GA_SMOKE_PRIMARY_ONNX','GA_SMOKE_SECONDARY_ONNX')}
     config.update(GA_SMOKE_PROVIDER=provider,GA_SMOKE_PRIMARY_SHA256=check.PRIMARY,
                   GA_SMOKE_SECONDARY_SHA256=check.SECONDARY)
-    out.mkdir(mode=0o700,parents=True,exist_ok=False)
-    pin = check.seal(out/'protocol.json',dict(index=INDEX,processor=provider,slots=SLOTS,workers=WORKERS,
-        waves=WAVES,code=fingerprint(Path(__file__).read_bytes()),sources=[s[0] for s in samples]))
-    windows = [dict(segment=f'local-{n}',batch=0) for n in range(SLOTS)]
-    clocks = [Timeline() for _ in windows]
-    records = []
+    return config
+
+
+def measurements(samples, pin, config, slots):
+    windows = {n:dict(segment=f'local-{n}',batch=0) for n in slots}
+    clocks = {n:Timeline() for n in windows}
     epoch = datetime(2020,1,1,tzinfo=timezone.utc)
 
-    def measure(slot, wave, ready):
+    def measure(slot, wave, ready, start):
         delay = start+ready-perf_counter()
         if delay>0:
             sleep(delay)
@@ -81,6 +93,7 @@ def run(root, out, provider):
         name, rows = samples[slot%len(samples)]
         part = rows[5*wave:5*wave+5]
         window = windows[slot]
+        require(window['batch'] == wave, 'Repeated or missing capture batch')
         window['batch'] += 1
         batch = Capture()
         for i,t,raw,_ in part:
@@ -103,12 +116,38 @@ def run(root, out, provider):
                     alerts=sum(x['alarm'] for x in predictions),
                     recovered=sum(bool(x.get('compute_recovered')) for x in predictions))
 
+    return measure
+
+
+def recheck_cpu(samples):
+    slots = range(len(samples))
+    measure = measurements(samples,INDEX,processor('cpu'),slots)
+    try:
+        with ThreadPoolExecutor(WORKERS) as pool:
+            for wave in range(WAVES):
+                jobs = [pool.submit(measure,n,wave,0,perf_counter()) for n in slots]
+                for job in jobs:
+                    row = job.result()
+                    require(not row['recovered'] and not row['differences'],'CPU reference changed')
+    finally:
+        check.worker.close_workers()
+
+
+def run(root, out, provider):
+    config = processor(provider)
+    samples = archive(root)
+    out.mkdir(mode=0o700,parents=True,exist_ok=False)
+    pin = check.seal(out/'protocol.json',dict(index=INDEX,processor=provider,slots=SLOTS,workers=WORKERS,
+        waves=WAVES,code=fingerprint(Path(__file__).read_bytes()),inference=inference_files(),
+        sources=[s[0] for s in samples]))
+    measure = measurements(samples, pin, config, range(SLOTS))
+    records = []
     try:
         start = perf_counter()
         with ThreadPoolExecutor(WORKERS) as pool, (out/'timing.jsonl').open('x') as log:
             for wave in range(WAVES):
                 order = sorted((samples[n%len(samples)][1][wave*5+4][1],n) for n in range(SLOTS))
-                pending = [pool.submit(measure,n,wave,t) for t,n in order]
+                pending = [pool.submit(measure,n,wave,t,start) for t,n in order]
                 for future in as_completed(pending):
                     row = future.result()
                     log.write(json.dumps(row)+'\n')
