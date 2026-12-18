@@ -109,45 +109,78 @@ def _authorized_read(db, p, identity, lease, receipt=None):
     return row, grant, app, channel, gateway
 
 
+def _urgent_camera(db, workspace, ready, head):
+    """Look for another source that can see a confirmed urgent incident."""
+    from .industry_desk import IndustryDeskRecord as Desk
+    grant = IndustryObservationGrant
+    pending = select(IndustryTask.id).where(
+        IndustryTask.workspace_id == workspace, IndustryTask.app_id == grant.app_id,
+        IndustryTask.release_id == grant.release_id, IndustryTask.subject == grant.data['subject'].as_string(),
+        IndustryTask.urgent.is_(True), IndustryTask.status.in_(['pending', 'in_progress']),
+        select(Desk.id).where(Desk.workspace_id == workspace, Desk.task_id == IndustryTask.id,
+            Desk.app_id == IndustryTask.app_id, Desk.kind == 'place').exists()).exists()
+    candidates = ready.join(grant).where(grant.workspace_id == workspace, grant.bound.is_(True),
+        grant.data['camera_view']['heading'].as_string().is_not(None), pending,
+        Watch.data['lease'].as_string().is_(None), Watch.data['issue'].as_string().is_(None))
+    if head:
+        candidates = candidates.where(Watch.id != head.id)
+    for candidate in db.scalars(candidates.order_by(Watch.due,Watch.id)):
+        p = _Authority(workspace, candidate.actor_id)
+        binding = scoped(db, grant, candidate.grant_id, p)
+        if not _supplement(db, p, binding, candidate.data):
+            continue
+        # Recheck after locking. A simultaneous stop, claim or completed
+        # supplement must be observed before allocating a read.
+        row = db.scalar(ready.where(Watch.id == candidate.id).with_for_update(skip_locked=True)
+                        .execution_options(populate_existing=True))
+        if not row or row.data.get('lease') or row.data.get('issue') or row.actor_id != p.user_id:
+            continue
+        db.refresh(binding)
+        if extra := _supplement(db, p, binding, row.data):
+            return row, extra
+    return None, None
+
+
 def _claim(workspace):
     with Session(engine()) as db, db.begin():
-        # The fast path selects a single due camera in PostgreSQL. Concurrent
-        # readers lease different rows. Do not re-scan a whole fleet per frame.
         current = now()
         ready = select(Watch).where(Watch.workspace_id == workspace, Watch.enabled.is_(True))
-        due = db.scalar(ready.where(Watch.due <= current).order_by(Watch.due, Watch.id)
-            .limit(1).with_for_update(skip_locked=True))
-        if due:
-            candidates = (due,)
-        else:
-            pending = select(IndustryTask.subject).where(IndustryTask.workspace_id == workspace,
-                IndustryTask.urgent.is_(True), IndustryTask.status.in_(['pending','in_progress']))
-            candidates = db.scalars(ready.join(IndustryObservationGrant)
-                .where(Watch.data['lease'].as_string().is_(None), Watch.data['issue'].as_string().is_(None),
-                       IndustryObservationGrant.data['subject'].as_string().in_(pending))
-                .order_by(Watch.due,Watch.id))
-        for candidate in candidates:
-            p = _Authority(workspace, candidate.actor_id)
-            grant = scoped(db, IndustryObservationGrant, candidate.grant_id, p)
-            row = candidate
+        due = ready.where(Watch.due <= current)
+        head = db.scalar(due.order_by(Watch.due, Watch.id).limit(1).with_for_update(skip_locked=True))
+        # Each ordinary head may yield once per priority class, across worker
+        # restarts. Its original due time and monitoring consent stay intact.
+        yielded = set(head.data.get('yielded_to', ())) if head else set()
+        row = head
+        extra = None
+        if head and not head.data.get('requested') and 'request' not in yielded:
+            request = db.scalar(due.where(Watch.data['requested'].as_boolean().is_(True),
+                Watch.data['lease'].as_string().is_(None))
+                .order_by(Watch.data['checked'].as_string(), Watch.due, Watch.id)
+                .limit(1).with_for_update(skip_locked=True))
+            if request:
+                row = request
+                yielded.add('request')
+        if row:
+            p = _Authority(workspace, row.actor_id)
+            grant = scoped(db, IndustryObservationGrant, row.grant_id, p)
             extra = _supplement(db, p, grant, row.data)
-            if not due:
-                if not extra:
-                    continue
-                row = db.scalar(ready.where(Watch.id == candidate.id)
-                    .with_for_update(skip_locked=True).execution_options(populate_existing=True))
-                if not row or row.data.get('lease') or row.data.get('issue'):
-                    continue
-                extra = _supplement(db, p, grant, row.data)
-                if not extra:
-                    continue
-            token = uid()
-            if row.data.get('lease'):
-                # A worker died before committing this sample. Its outcome is unknown.
-                row.data = break_track(row.data)
-            row.data = {**row.data, 'lease': token, 'stream_until': None}
-            row.due = now() + timedelta(seconds=CONTINUOUS_SECONDS+30 if row.data.get('continuous') else 60)
-            return p, row.id, token, extra
+        if not extra and 'supplement' not in yielded and not (row and row.data.get('requested')):
+            urgent, extra = _urgent_camera(db, workspace, ready, head)
+            if urgent:
+                row = urgent
+                yielded.add('supplement')
+        if not row:
+            return None
+        if head and row.id != head.id:
+            head.data = {**head.data, 'yielded_to': sorted(yielded)}
+        token = uid()
+        if row.data.get('lease'):
+            # A worker died before committing this sample. Its outcome is unknown.
+            row.data = break_track(row.data)
+        row.data = {**row.data, 'lease': token, 'stream_until': None}
+        row.data.pop('yielded_to', None)
+        row.due = now() + timedelta(seconds=CONTINUOUS_SECONDS+30 if row.data.get('continuous') else 60)
+        return _Authority(workspace, row.actor_id), row.id, token, extra
 
 
 def _sequence(row, stamp, results, chosen, extra):

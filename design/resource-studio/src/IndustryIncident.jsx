@@ -168,7 +168,9 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
       window.clearTimeout(timer);
       const request=new AbortController();
       active=request;
-      let delay=10000;
+      // A visible duty screen needs headroom within the alarm delivery window.
+      // Keep hidden pages on the lower rate and never overlap requests.
+      let delay=document.visibilityState==='visible'?3000:10000;
       try{
         // Some clients keep awaiting a stalled response after abort. Race the
         // entire JSON read and ignore any late response from an older attempt.

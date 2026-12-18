@@ -1,6 +1,7 @@
 """Delayed delivery must never turn expired camera frames into fresh evidence."""
 from datetime import timedelta
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -142,3 +143,52 @@ def test_delayed_receipts_only_merge_on_one_unbroken_track(stream,station,client
     assert not notice['items'] and {f['frame'] for f in notice['late_frames']}=={first,same}
     split=observe(380,box=(.7,.1,.8,.2))
     assert alarms(wid)[split]!=seen[first]
+
+
+@pytest.mark.parametrize('revoke',[False,True])
+def test_camera_report_alert_overtakes_pending_uploads_without_borrowing_a_watch(client,station,monkeypatch,revoke):
+    from uuid import uuid4
+    from generic_agents import fire_notice
+    from generic_agents.industry_video import IndustryVideoWatch
+    from generic_agents.models import Observation
+    from tests.test_fire_obscured_evidence import picture
+    wid, url, _, change, _ = station
+    with Session(engine()) as db:
+        watch = db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
+        grant = db.get(observations.IndustryObservationGrant,watch.grant_id)
+        identity = dict(source_id=grant.source_id, entity_id=grant.entity_id, extractor_id=grant.extractor_id,
+                        release_id=grant.release_id)
+        unbind = dict(**identity,version=grant.version,bound=False,source='camera',metric='smoke_probability',
+                      threshold=grant.data['threshold'],max_age_seconds=grant.data['max_age_seconds'])
+    _ok(change('stop'))
+    endpoint = url+'/camera-reports'
+
+    def post(value, shade):
+        image = _ok(client.post('/api/evidence',content=picture(shade),headers={'content-type':'image/jpeg'}))
+        report = dict(**identity,observed_at=now().isoformat(),startup_mode='automatic',
+                      smoke_probability=value,evidence_id=image['id'],sha256=image['sha256'],request_id=str(uuid4()))
+        saved = _ok(client.post(endpoint,json=report))['id']
+        assert _ok(client.post(endpoint,json=report))['id']==saved
+        return saved
+
+    ordinary = post(.49,10)
+    assert not fire_notice.pending_job(wid)
+    second = post(.21,40)
+    emergency = post(.5,90)
+    urgent = fire_notice.pending_job(wid)
+    assert urgent and not fire_notice.pending_job(str(uuid4()))
+    with Session(engine()) as db:
+        assert db.get(Job,urgent).data['observation_id']==emergency
+    if revoke:
+        _ok(client.put(url+'/observation-grants',json=unbind))
+    monkeypatch.setattr(video,'kick',lambda *args,**kwargs:())
+    assert alerts.cycle(wid)
+    engine().dispose()
+    with Session(engine()) as db:
+        assert db.get(Observation,ordinary).status=='processed'
+        assert db.get(Observation,second).status!='processed'
+        signals = list(db.scalars(select(IndustryAlarm.signal_id).filter_by(workspace_id=wid)))
+        assert signals==([] if revoke else [emergency])
+        assert not db.scalar(select(Audit.id).filter_by(workspace_id=wid,action='industry.video.frame'))
+        assert not db.scalar(select(VideoReadReservation.id).filter_by(workspace_id=wid))
+    assert _ok(client.get(url+'/alerts'))['total']==int(not revoke) and not fire_notice.pending_job(wid)

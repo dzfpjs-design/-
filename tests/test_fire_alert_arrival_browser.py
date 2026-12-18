@@ -1,0 +1,166 @@
+"""Time one local smoke alarm on a signed-in duty officer's live, idle page."""
+from datetime import timedelta
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from uuid import uuid4
+
+
+def observe():
+    from playwright.sync_api import expect, sync_playwright
+    url, user, password, directory = json.load(sys.stdin)
+    folder = Path(directory)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page(viewport=dict(width=1280, height=840), locale='zh-CN')
+        errors = []
+        page.on('pageerror', lambda e: errors.append(type(e).__name__))
+        page.goto(url)
+        page.locator('input[autocomplete=username]').fill(user)
+        page.locator('input[type=password]').fill(password)
+        with page.expect_response(lambda r: r.url.endswith('/alerts') and r.ok) as initial:
+            page.locator('form button').first.click()
+        assert initial.value.json()['total'] == 0
+        bell = page.locator('.ia-alert-toggle')
+        expect(bell).to_have_attribute('aria-expanded','false')
+        (folder/'ready').touch()
+        # Do not reload, click, focus, change filters or trigger a manual poll.
+        card = page.locator('section.ia-inbox[aria-label="紧急告警"] button.ia-alert-item')
+        card.filter(has_text='疑似烟雾').wait_for(state='visible',timeout=45000)
+        (folder/'visible').touch()
+        expect(bell).to_contain_text('待签收 1')
+        expect(card).to_contain_text('待我签收')
+        page.locator('.ia-inbox').screenshot(path=folder/'arrival.png')
+        card.click()
+        page.get_by_role('button',name='签收任务',exact=True).click()
+        expect(page.locator('.ia-ack-done').first).to_be_visible()
+        page.reload()
+        expect(bell).to_contain_text('告警提醒')
+        signed = page.locator('.ia-ack-done').first
+        entry = page.locator('button.ia-row').filter(has_text='疑似烟雾')
+        signed.or_(entry).first.wait_for(state='visible')
+        if not signed.is_visible():
+            entry.click()
+        expect(signed).to_be_visible()
+        signed.screenshot(path=folder/'reloaded.png')
+        assert not errors
+        browser.close()
+
+
+if __name__ == '__main__':
+    observe()
+else:
+    import pytest
+    import uvicorn
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from generic_agents.api import app
+    from generic_agents.config import settings
+    from generic_agents.fire_media_clock import Capture
+    from generic_agents.industry_automation import IndustryAlarm
+    from generic_agents.industry_preview import load_app
+    from generic_agents.industry_tasks import _responsible, IndustryTask
+    from generic_agents.models import now, User
+    from generic_agents.security import Principal, password_hash
+    from tests.test_fire_continuous_watch import start
+    from tests.test_industry_video import _station, engine, process, worker
+    from tests.test_setup_trial import _ok
+
+    @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_BACKDROP_ROOT','GA_PLAYWRIGHT_PYTHON')),
+                        reason='Requires private vehicle footage, local vision runtime and browser')
+    def test_observed_alert_and_persisted_acceptance(client,account,monkeypatch,tmp_path):
+        decoded = subprocess.check_output([os.environ['GA_SMOKE_PYTHON'],
+            str(Path(__file__).with_name('test_fire_backdrop_browser.py')),str(tmp_path)],text=True,timeout=40)
+        frames = json.loads(decoded)[:10]
+        assert frames[7]==[21,2.1] and frames[-1]==[27,2.7]
+        for station in _station(client,account):
+            wid,current,_ = start(client,station)
+            identity = station[1].split('/')[-1]
+            owner = _ok(client.get('/api/me'))['user_id']
+            user, password = account[:2]
+            with Session(engine()) as db, db.begin():
+                setup = load_app(db,Principal(owner,wid,'admin',''),identity)
+                smoke, = [b for b in setup['businesses'] if b.get('sheet',{}).get('code')=='smoke']
+                actor = _responsible(setup,smoke['steps'][0])['user_id']
+                if actor != owner:
+                    # Only the isolated operator created by _station has no reusable login.
+                    assert actor == _ok(current.staff.get('/api/me'))['user_id']
+                    user, password = db.get(User,actor).username, str(uuid4())
+                    db.get(User,actor).password_hash = password_hash(password)
+
+            timing, real_infer = {}, worker.infer
+            def timed(batch,*args,**kwargs):
+                before = time.monotonic()
+                rows = real_infer(batch,*args,**kwargs)
+                after = time.monotonic()
+                if any(r['alarm'] for r in rows):
+                    assert batch.media[2]==(2100000,22) and [r['alarm'] for r in rows[:3]]==[False,False,True]
+                    timing.update(submit=before, inferred=after)
+                return rows
+
+            def replay(gateway,channel,deadline,validate,submit):
+                began, timing['start'] = now(), time.monotonic()
+                for offset in (0,5):
+                    batch = Capture()
+                    for i,t in frames[offset:offset+5]:
+                        batch.append((began+timedelta(seconds=t),(tmp_path/f'{i}.jpg').read_bytes()))
+                        batch.media.append((round(t*1e6),i+1))
+                    time.sleep(max(0,(batch[-1][0]-now()).total_seconds()))
+                    validate()
+                    submit(batch)
+                    if current()['latest'].get('signal'):
+                        process(wid)
+                        timing['processed'] = time.monotonic()
+
+            monkeypatch.setattr(worker,'infer',timed)
+            monkeypatch.setattr(worker,'read_segment',replay)
+            server = uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',port=0,log_level='warning',
+                                                   lifespan='off',access_log=False))
+            thread = threading.Thread(target=server.run,daemon=True)
+            thread.start()
+            try:
+                for _ in range(100):
+                    if server.started:
+                        break
+                    time.sleep(.05)
+                assert server.started
+                site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
+                monkeypatch.setattr(settings(),'allowed_origins',site)
+                url = f'{site}/setup/?view=industry&instance={identity}&workspace={wid}'
+                with subprocess.Popen([os.environ['GA_PLAYWRIGHT_PYTHON'],__file__],stdin=subprocess.PIPE,text=True) as proc:
+                    try:
+                        proc.stdin.write(json.dumps([url,user,password,str(tmp_path)]))
+                        proc.stdin.close()
+                        end = time.monotonic()+35
+                        while not (tmp_path/'ready').exists():
+                            assert proc.poll() is None and time.monotonic()<end
+                            time.sleep(.05)
+                        assert worker.watch_once(wid) and not current()['issue']
+                        # Read every timestamp on the server. Older macOS Python
+                        # versions give each process a different monotonic epoch.
+                        while not (tmp_path/'visible').exists():
+                            assert proc.poll() is None and time.monotonic()-timing['submit']<=31
+                            time.sleep(.01)
+                        timing['visible'] = time.monotonic()
+                        assert proc.wait(timeout=35)==0
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            finally:
+                server.should_exit=True
+                thread.join(5)
+            elapsed = {k:round(t-timing['start'],4) for k,t in timing.items()}
+            (tmp_path/'timing.json').write_text(json.dumps(elapsed))
+            assert timing['submit'] < timing['inferred'] < timing['processed']
+            assert 0 < timing['visible']-timing['submit'] <= 30
+            assert 0 < timing['visible']-timing['inferred'] < 8
+            engine().dispose()
+            with Session(engine()) as db:
+                event, = db.scalars(select(IndustryAlarm).filter_by(workspace_id=wid))
+                task = db.get(IndustryTask,event.task_id)
+                assert event.signal_id == current()['latest']['signal']
+                assert task.status=='in_progress' and task.accepted_by==actor and task.accepted_at

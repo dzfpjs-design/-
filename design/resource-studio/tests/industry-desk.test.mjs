@@ -1184,6 +1184,39 @@ const bellFocus=()=>act(async()=>window.dispatchEvent(new window.Event('focus'))
 const dispatchNotice={...fire,alert:{...due,started_at:at}};
 const noticeList=item=>({items:[item],total:1,recent:item});
 
+test('a visible desk checks for alerts sooner and returns to the slower rate when hidden',async t=>{
+  const previous=Object.getOwnPropertyDescriptor(document,'visibilityState');
+  let state='visible',checks=0;
+  Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>state});
+  const schedule=window.setTimeout,clear=window.clearTimeout,timers=new Map();
+  let id=63001;
+  window.setTimeout=(fn,ms,...args)=>{
+    if(ms!==3000&&ms!==10000)return schedule(fn,ms,...args);
+    timers.set(++id,{fn,ms});return id;
+  };
+  window.clearTimeout=key=>{if(!timers.delete(key))clear(key);};
+  t.after(()=>{
+    window.setTimeout=schedule;window.clearTimeout=clear;
+    if(previous)Object.defineProperty(document,'visibilityState',previous);
+    else delete document.visibilityState;
+  });
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return ++checks===1?emptyAlerts:noticeList(dispatchNotice);
+    if(url===path)return decision;
+  },{application:emergencyApp});
+  assert.equal(checks,1);
+  const fast=[...timers].filter(([,timer])=>timer.ms===3000);
+  assert.equal(fast.length,1);
+  state='hidden';
+  await act(async()=>{await fast[0][1].fn();});
+  assert.equal(checks,2);
+  assert.equal([...timers.values()].filter(timer=>timer.ms===3000).length,0);
+  assert.match(h.find('.ia-alert-toggle').textContent,/待签收/);
+  state='visible';await bellFocus();
+  assert.equal(checks,3);
+  assert.equal([...timers.values()].filter(timer=>timer.ms===3000).length,1);
+});
+
 test('a hung alert read times out, retries independently and ignores a late reply without replacing the draft',async t=>{
   const schedule=window.setTimeout,clear=window.clearTimeout;
   const pending=new Map();

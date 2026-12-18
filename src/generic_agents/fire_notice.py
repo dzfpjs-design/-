@@ -19,12 +19,15 @@ def marker(watch, grant):
 
 
 def pending_job(workspace):
-    """Prioritize a single committed watch receipt. The normal worker still owns the lease."""
+    """Prioritize one server-checked report or watch alarm, never the caller's flags."""
+    from .industry_camera_reports import _ACTION
+    watch = (Audit.action == 'industry.video.frame') & Audit.data['alarm_watch'].as_string().is_not(None)
+    report = (Audit.action == _ACTION) & Audit.data['priority_alarm'].as_boolean().is_(True)
     ready = select(Job.id).join(Audit, (Audit.workspace_id == Job.workspace_id)
             & (Audit.object_id == Job.data['observation_id'].as_string())).where(
         Job.workspace_id == workspace, Job.kind == 'process_observation',
         Job.status == 'queued', Job.available_at <= func.clock_timestamp(),
-        Audit.action == 'industry.video.frame', Audit.data['alarm_watch'].as_string().is_not(None)
+        watch | report
     ).order_by(Job.available_at, Job.id).limit(1)
     with Session(engine()) as db:
         return db.scalar(ready)

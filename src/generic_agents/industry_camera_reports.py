@@ -14,7 +14,7 @@ from sqlalchemy import select, text
 
 from .contracts import Contract, ObservationCreate, digest
 from .evidence import evidence_bytes
-from .industry_observation import _excluded, _grants, _recipients, _valid
+from .industry_observation import _evaluate, _excluded, _grants, _recipients, _valid
 from .industry_preview import load_app
 from .map_access import require_evidence
 from .models import Audit, Observation, now
@@ -98,7 +98,11 @@ def receive(db, p, app_id, body, *, worker_app=None):
         attributes={'smoke_probability':body.smoke_probability})
     saved = ingest_observation_record(command, p, db, commit=False)
     obs = scoped(db, Observation, saved['id'], p)
+    # Schedule a fresh, authorized camera report without issuing any of the
+    # watch-only receipts used for delayed delivery or continuous tracking.
+    priority = worker_app is None and _evaluate(grant.data, command.attributes)[0] == 'alarm'
     audit(db, p, _ACTION, obs.id, dict(app=app_id, release=app['release_id'], signature=signature,
+        **({'priority_alarm': True} if priority else {}),
         input_hash=obs.data['input_hash'], image=photo.id, sha=photo.sha256))
     if worker_app is None:
         db.commit()
