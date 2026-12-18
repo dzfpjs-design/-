@@ -829,6 +829,21 @@ test('late alarms reach a busy officer without losing a partially written report
   assert.ok(h.calls.every(c=>c.method==='GET'));
 });
 
+test('two simultaneous arrivals stay within reach without duplicating pending cards',async t=>{
+  const items=Array.from({length:22},(_,i)=>({...fire,id:'alarm'+i,title:'林区告警'+i}));
+  const recent=items[21],also_pending=items[20];
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return {items:items.slice(0,20),total:22,recent,also_pending,offset:0,more:true};
+    if(url===alertsPath+'?offset=20')return {items:items.slice(20),total:22,recent,also_pending,offset:20,more:false};
+    if(url.startsWith(base+'/tasks?'))return {items:[],more:false};
+  },{application:emergencyApp,direct:false});
+  const titles=()=>[...h.container.querySelectorAll('.ia-alert-item b')].map(node=>node.textContent);
+  assert.deepEqual(titles(),[recent.title,also_pending.title,...items.slice(0,20).map(item=>item.title)]);
+  await h.click(h.find('.ia-alert-pages button:last-child'));
+  assert.deepEqual(titles(),[recent.title,also_pending.title]);
+  assert.ok(h.calls.every(c=>c.method==='GET'));
+});
+
 test('alarm queue includes latest when full and pages through all pending cases',async t=>{
   const items=Array.from({length:21},(_,i)=>({...fire,id:'alarm'+i,title:'火情'+i}));
   const recent=items[20];

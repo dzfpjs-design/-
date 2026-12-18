@@ -9,12 +9,39 @@ import time
 
 def _browser():
     from playwright.sync_api import expect, sync_playwright
-    url, username, password = json.load(sys.stdin)
+    url, username, password, burst = json.load(sys.stdin)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        page = browser.new_page(viewport=dict(width=1280, height=840), locale='zh-CN')
+        size = dict(width=390,height=680) if burst else dict(width=1280,height=840)
+        page = browser.new_page(viewport=size, locale='zh-CN')
         errors, attempts = [], []
         page.on('pageerror', lambda e: errors.append(type(e).__name__))
+
+        if burst:
+            page.goto(url)
+            page.locator('input[autocomplete=username]').fill(username)
+            page.locator('input[type=password]').fill(password)
+            page.locator('form button').first.click()
+            titles = page.locator('.ia-inbox .ia-alert-item b')
+            expect(titles).to_have_count(burst)
+            expect(titles.nth(1)).to_be_in_viewport()
+            expect(titles.last).not_to_be_in_viewport()
+            if out:=os.getenv('GA_FIRE_BURST_SCREENSHOT'):
+                page.screenshot(path=out)
+            # Keep the page untouched. Unseen titles should pass through
+            # the second position, without consuming a single assignment.
+            end = time.monotonic()+25
+            while True:
+                with page.expect_response(lambda r:r.url.endswith('/alerts') and r.ok,timeout=6500) as poll:
+                    pass
+                items = poll.value.json()['items']
+                assert len(items)==burst and not errors
+                if all('display_token' not in item for item in items):
+                    break
+                assert time.monotonic()<end
+            expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 '+str(burst))
+            browser.close()
+            return
 
         def transient(route):
             attempts.append(route.request.post_data_json['task_id'])
@@ -71,14 +98,11 @@ else:
     from generic_agents.config import settings
     from generic_agents.industry_alert_display import shown_at
     from generic_agents.industry_task_models import IndustryTask
+    from tests.test_fire_continuity import alarms,stream
     from tests.test_industry_video import engine, process, station, worker
 
-    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires a built dashboard and Chromium')
-    def test_title_visibility_retry_and_restart(account, station, monkeypatch):
-        wid, url, current, _, _ = station
-        assert worker.watch_once(wid)
-        signal = current()['frame']['signal']
-        process(wid)
+    def _serve(account,station,monkeypatch,burst=0):
+        wid,url = station[:2]
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
                                                lifespan='off', access_log=False))
         thread = threading.Thread(target=server.run, daemon=True)
@@ -93,11 +117,34 @@ else:
             monkeypatch.setattr(settings(), 'allowed_origins', site)
             target = f'{site}/setup/?view=industry&instance={url.split("/")[-1]}&workspace={wid}'
             subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__], check=True, text=True, timeout=45,
-                           input=json.dumps([target,*account[:2]]))
+                           input=json.dumps([target,*account[:2],burst]))
         finally:
             server.should_exit = True
             thread.join(timeout=5)
         engine().dispose()
+
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires a built dashboard and Chromium')
+    def test_mobile_burst_shows_all_titles_without_accepting(account,station,stream,monkeypatch):
+        wid,observe = stream
+        for i in range(5):
+            assert observe(190*i,box=(.67,.2,.82,.38) if i%2 else (.1,.2,.3,.4))
+        mapping = alarms(wid)
+        assert len(set(mapping.values()))==5
+        _serve(account,station,monkeypatch,5)
+        with Session(engine()) as db:
+            for signal,task in mapping.items():
+                assert shown_at(db,wid,task,signal)
+                assert db.get(IndustryTask,task).status=='pending'
+
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires a built dashboard and Chromium')
+    def test_title_visibility_retry_and_restart(account, station, monkeypatch):
+        wid, url, current, _, _ = station
+        assert worker.watch_once(wid)
+        signal = current()['frame']['signal']
+        process(wid)
+        _serve(account,station,monkeypatch)
         with Session(engine()) as db:
             task, = db.scalars(select(IndustryTask).filter_by(workspace_id=wid))
             assert shown_at(db,wid,task.id,signal)

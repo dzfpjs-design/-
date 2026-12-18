@@ -153,9 +153,23 @@ def test_series_restart_gap_and_stale(client, monkeypatch):
 
 @pytest.mark.skipif(os.getenv('GA_HIMAWARI_CURRENT') != '1', reason='Explicit current NOAA network test')
 def test_current_noaa_to_workbench(client, account, monkeypatch, tmp_path):
+    from time import monotonic, sleep
     app, ws, sensor, url, body = setup_watch(client)
-    cycle(ws, once=True)
-    state = status(client, url)
+    # Publication of B07 and B13 need not coincide. Keep the same grant and
+    # observe the normal retry schedule, without turning the clock forward.
+    # Allow the next ten-minute scan if the current one is missing altogether.
+    deadline = monotonic()+730
+    for attempt in range(14):
+        cycle(ws, once=True)
+        state = status(client, url)
+        if state['state'] not in ('waiting','retry') or attempt==13:
+            break
+        assert count(ws)==0
+        delay = max(0.,(datetime.fromisoformat(state['next_attempt'])-now()).total_seconds())+.1
+        if monotonic()+delay > deadline:
+            break
+        print('H09',state['state'],'retry in',round(delay,1),flush=True)
+        sleep(delay)
     assert state['state'] == 'pending', state
     attrs = verify_job(ws)
     assert status(client,url)['state'] == 'processed'

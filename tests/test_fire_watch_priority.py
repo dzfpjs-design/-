@@ -74,6 +74,23 @@ def test_located_urgent_supplement_before_overdue_unrelated_camera(client, pair,
     assert by_channel(pair,pair.south)['latest']['alarm']
 
 
+def test_idle_threads_sleep_but_urgent_views_are_still_found(client,pair,station):
+    with Session(engine()) as db, db.begin():
+        for channel in (pair.north,pair.south):
+            row = watch(db,pair,channel)
+            row.due = now()+timedelta(seconds=120)
+            if channel==pair.south:
+                row.data = {**row.data,'issue':'等待读取间隔或可用次数'}
+    assert not worker.kick(pair.workspace)
+    task = alert(client,station)
+    threads = worker.kick(pair.workspace,once=True)
+    for thread in threads:
+        thread.join(12)
+    assert len(threads)==1 and not threads[0].is_alive()
+    assert by_channel(pair,pair.north)['supplement']['task_id']==task
+    assert not by_channel(pair,pair.south)['latest']
+
+
 def test_supplement_cannot_jump_a_budget_retry_or_disabled_watch(client,pair,station):
     alert(client,station)
     south = overdue(pair,pair.south)

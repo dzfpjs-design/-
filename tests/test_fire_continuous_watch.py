@@ -1,7 +1,9 @@
 """Live watch contracts on PostgreSQL with a controlled frame source."""
 from datetime import timedelta
 from io import BytesIO
+from threading import Event
 import time
+from types import SimpleNamespace
 
 from PIL import Image
 import pytest
@@ -36,6 +38,42 @@ def start(client,station):
     _ok(client.put(url+'/video-watch',json=body))
     assert current()['continuous'] and current()['continuous_seconds']==60
     return wid,current,change
+
+
+@pytest.mark.parametrize('once', [False,True])
+def test_short_poll_is_scoped_to_imminent_continuous_handoff(client,station,monkeypatch,once):
+    from generic_agents import industry_worker
+    wid,current,_ = start(client,station)
+    clock = [100.]
+    waiting,finish = Event(),Event()
+    deadlines = []
+    def read(gw,ch,end,validate,submit):
+        validate()
+        deadlines.append(end)
+        waiting.set()
+        finish.wait(12)
+        raise EOFError
+    monkeypatch.setattr(video,'time',SimpleNamespace(monotonic=lambda:clock[0]))
+    monkeypatch.setattr(video,'read_segment',read)
+    monkeypatch.setattr(industry_worker,'process_workspace',lambda wid:0)
+    monkeypatch.setattr('generic_agents.worker.process_once',lambda **kw:False)
+    thread, = video.kick(wid,once=once)
+    try:
+        assert waiting.wait(10) and current()['streaming']
+        clock[0] = deadlines[0]-4.01
+        assert not video.handoff_due(wid)
+        clock[0] = deadlines[0]-3
+        assert not video.handoff_due('another-workspace')
+        assert video.handoff_due(wid) is (not once)
+        assert industry_worker.cycle(wid) is (not once)
+        assert len(deadlines)==1
+        clock[0] = deadlines[0]+5.01
+        assert not video.handoff_due(wid)
+    finally:
+        finish.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert thread not in video._handoffs and thread not in video._running
 
 
 def test_ordered_batches_deliver_before_disconnect_one_reservation(client,station,monkeypatch):

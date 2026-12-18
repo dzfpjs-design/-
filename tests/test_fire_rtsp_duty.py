@@ -35,6 +35,8 @@ def observe():
             assert time.monotonic()<end and not errors
             page.wait_for_timeout(250)
         expect(cards.first).to_be_visible(timeout=12000)
+        total = int((folder/'stop').read_text())
+        expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 '+str(total),timeout=8000)
         page.locator('.ia-inbox').screenshot(path=folder/'delivery.png')
         # No clicks, artificial scrolling or acknowledgements before this snapshot.
         (folder/'visible').write_text(str(cards.count()))
@@ -265,13 +267,23 @@ def test_loopback_rotation_to_signed_display(client,account,monkeypatch,tmp_path
                         source = mapping[live[0]['subject']]['source_id']
                         assert not db.scalar(select(Observation.id).filter_by(workspace_id=wid,source_id=source)
                                              .where(Observation.created_at>stopped))
-                    traces = records(wid,channels,mapping,began)
                     for ch in channels.values():
                         if ch!=first:
                             stop(client,endpoint,ch)
                     assert all(not r['active'] for r in _ok(client.get(endpoint))['rows'])
-                    time.sleep(2)
-                (tmp_path/'stop').touch()
+                    time.sleep(4)
+                # A worker may open another task just before shutdown. Freeze
+                # the producer first, then allow normal visibility polls only.
+                end = time.monotonic()+20
+                while True:
+                    traces = records(wid,channels,mapping,began)
+                    opened = [a for t in traces for a in t['alarms'] if a['new']]
+                    if all(a['shown'] is not None for a in opened) or time.monotonic()>=end:
+                        break
+                    assert browser.poll() is None
+                    time.sleep(.5)
+                (tmp_path/'total').write_text(str(len(opened)))
+                (tmp_path/'total').rename(tmp_path/'stop')
             engine().dispose()
             with Session(engine()) as db:
                 assert not db.scalar(select(IndustryVideoWatch.id).filter_by(workspace_id=wid,enabled=True))
@@ -281,8 +293,9 @@ def test_loopback_rotation_to_signed_display(client,account,monkeypatch,tmp_path
                            traces=traces,received_cards=int((tmp_path/'visible').read_text()),revoked=True)
             (folder/'delivery.json').write_text(json.dumps(payload,ensure_ascii=False,allow_nan=False))
             assert all(len(t['segments'])>=minimum for t in traces)
-            opened = [a for t in traces for a in t['alarms'] if a['new']]
             assert opened, 'No new alarm reached the workbench'
+            if len(opened)<=20:
+                assert payload['received_cards']==len(opened)
             assert all(a['shown'] is not None and a['shown'] >= a['alarm'] for a in opened), (
                 'At least one new alarm lacks a valid visible-card receipt')
             assert all(not t['issue'] for t in traces)

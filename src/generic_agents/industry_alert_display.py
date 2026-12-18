@@ -68,8 +68,10 @@ def _token(p, app_id, task_id, origin, issued):
     return f'{issued}.' + hmac.digest(p.session_id.encode(), value.encode(), 'sha256').hex()
 
 
-def offer_displays(db, p, app_id, feed):
-    page = {v['id']: v for v in [*feed['items'], feed['recent']] if v and v['alert']['stage'] == 'intake'}
+def offer_displays(db, p, app_id, feed, allowed):
+    # Several cameras may open tasks between polls. Only pinning the newest
+    # hides its siblings behind the older queue, even on the first page.
+    page = {v['id']: v for v in allowed if v['alert']['stage'] == 'intake'}
     if not page:
         return feed
     # Never attribute a reassignment to the original duty officer, even if the
@@ -82,6 +84,12 @@ def offer_displays(db, p, app_id, feed):
         for task, origin in _openings(db, p.workspace_id, app_id, waiting).items():
             if origin and page[task]['version'] == origin[0]:
                 page[task]['display_token'] = _token(p, app_id, task, origin, issued)
+        # Keep the existing order, including escalation priority, and offer
+        # only one extra title. Polls cannot advance it without a real receipt.
+        for task,item in page.items():
+            if task != feed['recent']['id'] and item.get('display_token'):
+                feed['also_pending'] = item
+                break
     return feed
 
 

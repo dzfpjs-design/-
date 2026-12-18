@@ -237,7 +237,8 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
   },[expanded]);
   const escalated=feed?.has_escalated??feed?.items.some(item=>item.alert.escalated);
   const latest=feed?.recent||feed?.items[0],start=feed?.offset||0;
-  const pinned=latest&&(!feed.items.some(item=>item.id===latest.id)
+  const extra=feed?.also_pending;
+  const pinned=latest&&(extra||!feed.items.some(item=>item.id===latest.id)
     ||(!start&&feed.items.length>1&&feed.items[0].id!==latest.id));
   const sceneKey=failed?'failed':alertKey(latest)||state;
   function view(item){
@@ -287,8 +288,8 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
         <small>{start+1}–{start+feed.items.length} / {feed.total}</small>
         <button type="button" disabled={!feed.more} onClick={()=>page(start+20)}>下一页</button>
       </div>}
-      {pinned&&<div className="ia-latest">最新告警{entry(latest)}</div>}
-      {feed?.items.filter(item=>!pinned||item.id!==latest.id).map(entry)}
+      {pinned&&<div className="ia-latest">{extra?'待签收告警':'最新告警'}{entry(latest)}{extra&&entry(extra)}</div>}
+      {feed?.items.filter(item=>(!pinned||item.id!==latest.id)&&item.id!==extra?.id).map(entry)}
     </section>}
   </div>;
 }

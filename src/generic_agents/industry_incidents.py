@@ -541,5 +541,6 @@ def pending_alerts(db, p, app, responsible, offset=0):
     recent = max(items, key=lambda item: (item['alert']['escalated_at'] or
                  item['alert']['started_at'], item['id']), default=None)
     start = min(offset // 20, max(len(items)-1, 0) // 20) * 20
-    return dict(items=items[start:start+20], total=len(items), offset=start, recent=recent,
+    feed = dict(items=items[start:start+20], total=len(items), offset=start, recent=recent,
                 more=start + 20 < len(items), has_escalated=bool(items and items[0]['alert']['escalated']))
+    return feed, items

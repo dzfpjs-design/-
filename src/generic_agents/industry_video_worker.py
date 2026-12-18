@@ -35,7 +35,17 @@ from .video_read_boundary import guard, reserve, ReadBudgetWait
 logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _running = {}
+_handoffs = {}
 _LONG_SEGMENT_LIMIT = 4
+_MAX_TURNS = 8
+
+
+def handoff_due(workspace):
+    """Avoid a full idle poll just when a continuous reader will yield its slot."""
+    with _lock:
+        current = time.monotonic()
+        return any(_running.get(reader) == workspace and -5 <= end-current <= 4
+                   for reader,end in _handoffs.items())
 
 
 def _waiting_supplements(data):
@@ -111,8 +121,7 @@ def _authorized_read(db, p, identity, lease, receipt=None):
     return row, grant, app, channel, gateway
 
 
-def _urgent_camera(db, workspace, ready, head):
-    """Look for another source that can see a confirmed urgent incident."""
+def _urgent_candidates(workspace, ready):
     from .industry_desk import IndustryDeskRecord as Desk
     grant = IndustryObservationGrant
     pending = select(IndustryTask.id).where(
@@ -121,9 +130,15 @@ def _urgent_camera(db, workspace, ready, head):
         IndustryTask.urgent.is_(True), IndustryTask.status.in_(['pending', 'in_progress']),
         select(Desk.id).where(Desk.workspace_id == workspace, Desk.task_id == IndustryTask.id,
             Desk.app_id == IndustryTask.app_id, Desk.kind == 'place').exists()).exists()
-    candidates = ready.join(grant).where(grant.workspace_id == workspace, grant.bound.is_(True),
+    return ready.join(grant).where(grant.workspace_id == workspace, grant.bound.is_(True),
         grant.data['camera_view']['heading'].as_string().is_not(None), pending,
         Watch.data['lease'].as_string().is_(None), Watch.data['issue'].as_string().is_(None))
+
+
+def _urgent_camera(db, workspace, ready, head):
+    """Look for another source that can see a confirmed urgent incident."""
+    grant = IndustryObservationGrant
+    candidates = _urgent_candidates(workspace,ready)
     if head:
         candidates = candidates.where(Watch.id != head.id)
     for candidate in db.scalars(candidates.order_by(Watch.due,Watch.id)):
@@ -552,7 +567,7 @@ def _duration(db,row):
     return SECONDS if len(fleet)>_LONG_SEGMENT_LIMIT else cap
 
 
-def watch_once(workspace):
+def watch_once(workspace, *, yield_at=None):
     claim = _claim(workspace)
     if not claim:
         return False
@@ -582,6 +597,9 @@ def watch_once(workspace):
 
         stage = 'capture'
         if continuous:
+            if yield_at is not None and deadline >= yield_at:
+                with _lock:
+                    _handoffs[threading.current_thread()] = deadline
             from .fire_media_clock import Capture, Timeline
             from .fire_onset import BeforeAlarm
             timeline=Timeline()
@@ -654,20 +672,29 @@ def kick(workspace, *, once=False):
         try:
             # Drain already due work without waiting a full scheduler interval
             # per camera. Yield slots periodically for another workspace.
-            started_at = time.monotonic()
-            for _ in range(1 if once else 8):
-                if not watch_once(workspace) or time.monotonic()-started_at >= CONTINUOUS_SECONDS-5:
+            yield_at = time.monotonic() + CONTINUOUS_SECONDS - 5
+            for i in range(1 if once else _MAX_TURNS):
+                check_at = None if once else (0 if i+1 == _MAX_TURNS else yield_at)
+                if not watch_once(workspace, yield_at=check_at) or time.monotonic() >= yield_at:
                     break
+                if i+1 < _MAX_TURNS:
+                    with _lock:
+                        _handoffs.pop(threading.current_thread(), None)
         except Exception as exc:
             logger.error('Video scheduler: %s', type(exc).__name__)
         finally:
             with _lock:
+                _handoffs.pop(threading.current_thread(), None)
                 _running.pop(threading.current_thread(), None)
 
     readers = settings().video_watch_readers
     with Session(engine()) as db:
-        limit = len(db.scalars(select(Watch.id).filter_by(workspace_id=workspace, enabled=True)
-                               .limit(readers)).all())
+        # Existing leases occupy slots. Sleeping cameras do not need a thread
+        # unless a located urgent task might require an early additional view.
+        ready = select(Watch.id).filter_by(workspace_id=workspace, enabled=True)
+        eligible = ready.where((Watch.due <= now()) | Watch.data['lease'].as_string().is_not(None)
+                               | Watch.id.in_(_urgent_candidates(workspace,ready)))
+        limit = len(db.scalars(eligible.limit(readers)).all())
     started = []
     with _lock:
         capacity = min(limit - list(_running.values()).count(workspace), readers - len(_running))

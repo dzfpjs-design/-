@@ -25,6 +25,31 @@ def _first(client, url):
     return dict(task_id=item['id'], display_token=item['display_token'])
 
 
+def test_coincident_alarms_advance_only_after_a_signed_title_receipt(client,station,stream):
+    _,observe = stream
+    endpoint = station[1]+'/alerts'
+    for i in range(3):
+        assert observe(190*i,box=(.67,.2,.82,.38) if i==1 else (.1,.2,.3,.4))
+    def pending():
+        feed = _ok(client.get(endpoint))
+        assert len(feed['items'])==feed['total']==3
+        return feed
+    feed = pending()
+    original = [v['id'] for v in feed['items']]
+    first = feed['also_pending']
+    assert first['id'] != feed['recent']['id']
+    assert pending()['also_pending']['id']==first['id']
+    for _ in range(2):
+        extra = feed['also_pending']
+        _ok(client.post(endpoint+'/shown',json=dict(task_id=extra['id'],display_token=extra['display_token'])))
+        engine().dispose()
+        feed = pending()
+        assert [v['id'] for v in feed['items']]==original
+        assert feed.get('also_pending',{}).get('id')!=extra['id']
+    assert 'also_pending' not in feed
+    assert 'display_token' in feed['recent']
+
+
 def test_camera_display_is_atomic_and_never_accepts(client, station):
     wid, url, current, _, _ = station
     assert worker.watch_once(wid)

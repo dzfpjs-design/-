@@ -260,7 +260,10 @@ def cycle(workspace_id, *, daily=False, once=False):
         reconcile_daily(workspace_id)
     if processed or daily:
         deliver_pending(workspace_id)
-    from .industry_video_worker import kick
+    from .industry_video_worker import handoff_due, kick
+    # Check before kick so that a slot released during this cycle will
+    # either be filled now or be picked up on the next short poll.
+    handing_over = not once and handoff_due(workspace_id)
     threads = kick(workspace_id, once=once)
     from .industry_himawari_worker import kick as receive_satellite
     satellite = receive_satellite(workspace_id)
@@ -276,7 +279,7 @@ def cycle(workspace_id, *, daily=False, once=False):
             satellite.join(135)
             if satellite.is_alive():
                 raise TimeoutError('Satellite reception timed out')
-    return bool(count or processed)
+    return bool(count or processed or handing_over)
 
 
 def run(workspace_id, *, once=False):
