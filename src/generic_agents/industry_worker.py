@@ -258,6 +258,8 @@ def cycle(workspace_id, *, daily=False, once=False):
         deliver_pending(workspace_id)
     from .industry_video_worker import kick
     threads = kick(workspace_id, once=once)
+    from .industry_himawari_worker import kick as receive_satellite
+    satellite = receive_satellite(workspace_id)
     if once:
         from time import monotonic
         from .industry_video import CONTINUOUS_SECONDS
@@ -266,6 +268,10 @@ def cycle(workspace_id, *, daily=False, once=False):
             thread.join(max(0., deadline - monotonic()))
             if thread.is_alive():
                 raise TimeoutError('Camera watch still running at lease expiry')
+        if satellite:
+            satellite.join(135)
+            if satellite.is_alive():
+                raise TimeoutError('Satellite reception timed out')
     return bool(count or processed)
 
 

@@ -15,6 +15,7 @@ const modelName=name=>name.replace(/^deepseek-v(\d+)-(pro|flash)(?= · |$)/i,
 const dimensions=[['sources','source_id','监测设备'],['extractors','extractor_id','识别能力'],['entities','entity_id','监测对象']];
 const numbered=metric=>['smoke_probability','smoke_concentration'].includes(metric);
 const sourceName=(rows,id)=>rows.find(r=>r.id===id)?.name||'不可用';
+const shortName=name=>name.replace(/\s*[（(]JMA\s*\/\s*NOAA[）)]\s*$/i,'');
 const newGrant=()=>({source_id:'',extractor_id:'',entity_id:'',metric:'smoke_detected',
   source:'camera',threshold:'',max_age_seconds:3600,bound:true,version:0});
 
@@ -69,6 +70,75 @@ function savedSight(value,expected){
   if(!expected)return value==null;
   return value?.obstruction===expected.obstruction&&sightFields.every(([key])=>value[key]===expected[key]);
 }
+const coords=sightFields.slice(0,2);
+const pointOK=p=>coords.every(f=>validSight(f,p[f[0]]));
+const heatOK=p=>pointOK(p)&&+p.radius_m>=100&&+p.radius_m<=10000;
+const repeatedHeat=items=>new Set(items.map(p=>[+p.longitude,+p.latitude].join(','))).size!==items.length;
+const pointValues=p=>({longitude:Number(p.longitude),latitude:Number(p.latitude)});
+const heatValues=(point,items)=>({...pointValues(point),...(items.length?{
+  fixed_sources:items.map(p=>({...pointValues(p),radius_m:Number(p.radius_m)}))}:{})});
+function savedHeat(value,expected){
+  if(!expected)return value==null;
+  const same=(a,b)=>a?.latitude===b.latitude&&a?.longitude===b.longitude;
+  const actual=value?.fixed_sources||[], fixed=expected.fixed_sources||[];
+  return same(value,expected)&&actual.length===fixed.length&&fixed.every((p,i)=>
+    same(actual[i],p)&&actual[i].radius_m===p.radius_m);
+}
+const reception={waiting:'等待接收',receiving:'正在接收',pending:'等待分析',retry:'等待重试',
+  processed:'已分析',delayed:'接收延迟',blocked:'接收受阻',stopped:'已停止接收',invalid:'请核对接收设置'};
+const localTime=value=>new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',
+  month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+function Reception({point,bound,status}){
+  const state=bound?status?.state:'stopped';
+  return <div className="ia-satellite-status" data-state={state}>
+    <span>葵花九号 · JMA / NOAA　<b>{reception[state]||'接收状态待更新'}</b></span>
+    {pointOK(point)&&<small>经度 {point.longitude}°　纬度 {point.latitude}°
+      {!!point.fixed_sources?.length&&'　固定热源 '+point.fixed_sources.length+' 处'}</small>}
+    {(status?.observed_at||status?.received_at)&&<small>
+      {status.observed_at&&'观测 '+localTime(status.observed_at)+'　'}
+      {status.received_at&&'接收 '+localTime(status.received_at)}</small>}
+    {bound&&status?.summary&&<small>{status.summary}</small>}
+    {bound&&status?.next_attempt&&!['stopped','receiving'].includes(state)&&<small>
+      {['retry','delayed','blocked','invalid'].includes(state)?'下次重试':'下次接收'} {localTime(status.next_attempt)}</small>}
+  </div>;
+}
+function Coordinates({point,change,prefix=''}){
+  return coords.map(([key,label,min,max,hint])=>{
+    const wrong=point[key]!==''&&point[key]!=null&&!validSight([key,label,min,max],point[key]);
+    return <label key={key}>{label}（°）
+      <input type="number" aria-label={prefix+label} min={min} max={max} required step="any"
+        placeholder={hint} value={point[key]??''} aria-invalid={wrong}
+        onChange={e=>change({...point,[key]:e.target.value})}/>
+      {wrong&&<small>请输入 {min} 至 {max} 之间的数值</small>}
+    </label>;
+  });
+}
+function ReceptionFields({point,setPoint,items,update}){
+  return <>
+    <div className="ia-sight-fields"><Coordinates point={point} change={setPoint}/></div>
+    <details className="ia-fixed-heat">
+      <summary>附近固定热源{items.length?' · '+items.length+' 处':'（选填）'}</summary>
+      {items.map((p,i)=>{
+        const replace=v=>update(items.map((a,j)=>i===j?v:a));
+        const prefix='固定热源 '+(i+1)+' ';
+        return <div key={i} className="ia-heat-point">
+          <div className="ia-bar"><b>{prefix}</b>
+            <button type="button" aria-label={'移除固定热源 '+(i+1)}
+              onClick={()=>update(items.filter((_,j)=>i!==j))}>移除</button></div>
+          <div className="ia-sight-fields">
+            <Coordinates point={p} prefix={prefix} change={replace}/>
+            <label>半径（米）<input type="number" min="100" max="10000" step="any" required
+              aria-label={prefix+'半径'} placeholder="100 至 10000" value={p.radius_m??''}
+              onChange={e=>replace({...p,radius_m:e.target.value})}/></label>
+          </div>
+        </div>;
+      })}
+      {items.length<20&&<button type="button" onClick={()=>update([...items,{}])}>添加固定热源</button>}
+    </details>
+    {items.some(p=>!heatOK(p))?<small className="ia-heat-error">请补全固定热源的坐标和半径，半径为 100 至 10000 米。</small>:
+      repeatedHeat(items)&&<small className="ia-heat-error">请移除坐标重复的固定热源。</small>}
+  </>;
+}
 function CameraView({view,update}){
   return <div className="ia-sight-fields">
     {sightFields.map(field=>{
@@ -90,16 +160,36 @@ function CameraView({view,update}){
   </div>;
 }
 
-function GrantEditor({row,data,busy,save,cancel}){
+function GrantEditor({row,data,busy,save,cancel,automatic=false}){
   const [draft,setDraft]=useState(()=>row.version||!data.businesses||data.businesses.some(b=>b.smoke)?
     row:{...row,metric:'anomaly'});
   const [viewEnabled,setViewEnabled]=useState(!!row.camera_view);
   const [view,setView]=useState(row.camera_view||{obstruction:'unknown'});
+  const [receive,toggle]=useState(automatic||!!row.himawari);
+  const [point,setPoint]=useState(row.himawari||{});
+  const [items,update]=useState(row.himawari?.fixed_sources||[]);
+  const [ageChanged,setAgeChanged]=useState(false);
+  const satellite=draft.source==='satellite'&&draft.metric==='thermal_anomaly'&&(data.supports_himawari||!!row.himawari);
+  const auto=satellite&&receive;
+  const dedicated=!!data.himawari_pair&&draft.source_id===data.himawari_pair.source_id;
+  const clearSatellite=dedicated&&row.bound&&!!row.himawari&&!receive;
+  const satelliteSource=data.sources.some(s=>s.id===draft.source_id&&s.himawari);
+  const satelliteRule=data.extractors.some(s=>s.id===draft.extractor_id&&s.himawari);
+  const ready=data.supports_himawari&&satelliteSource&&satelliteRule;
+  const age=auto&&!ageChanged&&!row.himawari&&(draft.max_age_seconds===3600||draft.max_age_seconds<1200)?
+    1800:draft.max_age_seconds;
+  const heatFields=auto?{himawari:heatValues(point,items)}:row.himawari?{himawari:null}:{};
   const camera=draft.source==='camera'&&(data.supports_camera_view||!!row.camera_view);
   const needsView=camera&&viewEnabled;
   const patch=next=>{
+    if(data.himawari_pair&&next.source_id===data.himawari_pair.source_id){
+      next={...next,...data.himawari_pair,source:'satellite',metric:'thermal_anomaly',threshold:null,business_keys:[]};
+      toggle(true);
+    }
     if('source_id' in next&&draft.source_id)setView({obstruction:'unknown'});
-    if('entity_id' in next&&draft.entity_id)setView({...view,obstruction:'unknown'});
+    if('entity_id' in next&&draft.entity_id){
+      setView({...view,obstruction:'unknown'});setPoint({});update([]);
+    }
     if(next.source&&contextTypes[draft.metric]&&next.source!==contextTypes[draft.metric])
       next={...next,metric:'smoke_detected',threshold:'',business_keys:[]};
     setDraft({...draft,...next});
@@ -108,35 +198,49 @@ function GrantEditor({row,data,busy,save,cancel}){
     {camera_view:{...Object.fromEntries(sightFields.map(([key])=>[key,Number(view[key])])),obstruction:view.obstruction}}:
     row.camera_view?{camera_view:null}:{};
   const numeric=numbered(draft.metric),probability=draft.metric==='smoke_probability';
-  const seconds=Number(draft.max_age_seconds),threshold=Number(draft.threshold);
+  const seconds=Number(age),threshold=Number(draft.threshold),minimum=auto?1200:60;
   const duplicate=!row.version&&data.grants.some(other=>dimensions.every(([,key])=>other[key]===draft[key]));
   const {options,selected,fixed}=usage(data,draft);
-  const valid=(!needsView||sightFields.every(f=>validSight(f,view[f[0]])))&&
+  const valid=(!dedicated||auto||clearSatellite)&&(!needsView||sightFields.every(f=>validSight(f,view[f[0]])))&&
     (!data.businesses||selected.length>0)&&!duplicate&&dimensions.every(([rows,key])=>data[rows].some(r=>r.id===draft[key]))&&
-    Number.isInteger(seconds)&&seconds>=60&&seconds<=86400&&
+    Number.isInteger(seconds)&&seconds>=minimum&&seconds<=86400&&
+    (!auto||(ready&&pointOK(point)&&items.length<=20&&items.every(heatOK)&&!repeatedHeat(items)))&&
     (!numeric||draft.threshold!==''&&draft.threshold!=null&&Number.isFinite(threshold)&&threshold>0&&(!probability||threshold<=1));
-  return <fieldset disabled={busy} className={camera?'ia-sight-editor':undefined}>
+  const controls=<>
     <div className="ia-grant-fields">
       {dimensions.map(([rows,key,label])=><label key={key}>{label}
-        <select aria-label={label} disabled={row.version>0} value={draft[key]} onChange={e=>patch({[key]:e.target.value})}>
+        <select aria-label={label} title={satellite&&draft[key]?sourceName(data[rows],draft[key]):undefined}
+          disabled={row.version>0||(dedicated&&key==='extractor_id')} value={draft[key]} onChange={e=>patch({[key]:e.target.value})}>
           <option disabled value="">请选择</option>
-          {data[rows].map(r=><option key={r.id} value={r.id}>{r.name}</option>)}
+          {data[rows].map(r=><option key={r.id} value={r.id}>
+            {satellite&&r.himawari?shortName(r.name):r.name}</option>)}
         </select></label>)}
-      <label>来源类型<select aria-label="来源类型" value={draft.source} onChange={e=>patch({source:e.target.value})}>
+      <label>来源类型<select aria-label="来源类型" disabled={dedicated} value={draft.source} onChange={e=>patch({source:e.target.value})}>
         {Object.entries(kinds).map(([value,label])=><option key={value} value={value}>{label}</option>)}
       </select></label>
-      <label>监测指标<select aria-label="监测指标" value={draft.metric} onChange={e=>patch({metric:e.target.value,threshold:'',...(data.businesses?{business_keys:[]}:{})})}>
-        {Object.entries(metrics).filter(([key])=>!contextTypes[key]||(data.supports_fire_context&&contextTypes[key]===draft.source)).map(([value,label])=><option key={value} value={value}
+      <label>监测指标<select aria-label="监测指标" disabled={dedicated} value={draft.metric} onChange={e=>patch({metric:e.target.value,threshold:'',...(data.businesses?{business_keys:[]}:{})})}>
+        {Object.entries(metrics).filter(([key])=>!contextTypes[key]||(contextTypes[key]===draft.source&&
+          (data.supports_fire_context||key==='thermal_anomaly'&&(data.supports_himawari||row.himawari)))).map(([value,label])=><option key={value} value={value}
           disabled={!!data.businesses&&!usage(data,{metric:value}).options.length}>{label}</option>)}
       </select></label>
       {numeric&&<label>告警阈值{probability?'（大于 0，至多 1）':''}
         <input type="number" aria-label="告警阈值" min={0} max={probability?1:undefined} step="any"
           value={draft.threshold??''} onChange={e=>patch({threshold:e.target.value})}/>
       </label>}
-      <label>数据有效期（秒）<input type="number" aria-label="数据有效期" min={60} max={86400}
-        value={draft.max_age_seconds} onChange={e=>patch({max_age_seconds:e.target.value})}/></label>
+      <label>数据有效期（秒）<input type="number" aria-label="数据有效期" min={minimum} max={86400}
+        value={age} onChange={e=>{setAgeChanged(true);patch({max_age_seconds:e.target.value});}}/></label>
     </div>
-    {(!Number.isInteger(seconds)||seconds<60||seconds>86400)&&<small>有效期需为 60 至 86400 秒的整数</small>}
+    {(!Number.isInteger(seconds)||seconds<minimum||seconds>86400)&&<small>有效期需为 {minimum} 至 86400 秒的整数</small>}
+    {satellite&&<section className="ia-sight ia-satellite">
+      <div className="ia-bar"><label className="ia-check"><input type="checkbox" checked={receive}
+        disabled={(!ready&&!receive)||(dedicated&&receive&&(!row.bound||!row.himawari))} onChange={e=>toggle(e.target.checked)}/>自动接收葵花九号</label>
+        <small>JMA / NOAA</small></div>
+      {!ready&&<small>{!data.supports_himawari?'自动接收暂不可用。':
+        row.version?'此来源不支持自动接收，请返回监测来源接入葵花九号。':
+        !satelliteSource?'请选择支持葵花九号的遥感影像来源。':'请选择支持葵花九号的识别能力。'}</small>}
+      {auto&&ready&&<ReceptionFields {...{point,setPoint,items,update}}/>}
+    </section>}
+    {row.himawari&&!auto&&<small>{clearSatellite?'将清除监测点和固定热源设置。':'保存后将停止自动接收葵花九号。'}</small>}
     {camera&&<section className="ia-sight">
       <label className="ia-check"><input type="checkbox" checked={viewEnabled} onChange={e=>setViewEnabled(e.target.checked)}/>
         设置摄像头视野</label>
@@ -146,7 +250,7 @@ function GrantEditor({row,data,busy,save,cancel}){
       </>}
     </section>}
     {row.camera_view&&!needsView&&<small>保存后将移除此机位的视野设置。</small>}
-    {data.businesses&&(fixed?<p className="ia-route">用于{selected[0].name}</p>:
+    {data.businesses&&(fixed?!satellite&&<p className="ia-route">用于{selected[0].name}</p>:
       <fieldset className="ia-targets"><legend>用于哪些业务</legend>
         {!options.length&&<small>当前指标没有适用业务，请更换指标。</small>}
         {options.map(b=><label key={b.key} className="ia-check">
@@ -156,40 +260,139 @@ function GrantEditor({row,data,busy,save,cancel}){
       </fieldset>)}
     {draft.metric==='anomaly'&&<small>一般异常不触发火情告警</small>}
     {duplicate&&<small>此来源已绑定，请返回列表修改</small>}
-    <div className="ia-actions">
-      <button onClick={cancel}>取消</button>
-      <button className="ia-primary" disabled={!valid} onClick={()=>save({...draft,...cameraFields,
+  </>;
+  const actions=<div className="ia-actions">
+      {satellite&&fixed&&<small>用于{selected[0].name}</small>}
+      <button disabled={busy} onClick={cancel}>取消</button>
+      <button className="ia-primary" disabled={busy||!valid} onClick={()=>save(clearSatellite?
+        {...row,himawari:null,bound:false}:{...draft,...cameraFields,...heatFields,
         threshold:numeric?threshold:null,max_age_seconds:seconds,bound:true,
-        ...(data.businesses?{business_keys:selected.map(b=>b.key)}:{})})}>{row.bound?'保存来源':'保存并启用'}</button>
+        ...(data.businesses?{business_keys:selected.map(b=>b.key)}:{})})}>{clearSatellite?'停用并清除设置':row.bound?'保存来源':'保存并启用'}</button>
+    </div>;
+  if(satellite)return <div className="ia-heat-editor">
+    <div className="ia-heat-scroll"><fieldset disabled={busy} className="ia-sight-editor">{controls}</fieldset></div>
+    {actions}
+  </div>;
+  return <fieldset disabled={busy} className={camera?'ia-sight-editor':undefined}>{controls}{actions}</fieldset>;
+}
+
+function grantFields({subject,available,himawari_status,himawari,...fields}){
+  return himawari?{...fields,himawari}:fields;
+}
+function ReceptionRefresh({url,requestJSON,setData,release,busy}){
+  const [attempt,refresh]=useState(0),[loading,wait]=useState(false),[failed,fail]=useState(false);
+  useEffect(()=>{
+    if(busy)return;
+    const controller=new AbortController();
+    let timer;
+    async function poll(){
+      try{
+        const latest=await requestJSON(url,{cache:'no-store',signal:controller.signal});
+        if(controller.signal.aborted)return;
+        if(latest.release_id!==release||!Array.isArray(latest.grants))throw Error();
+        setData(latest);fail(false);
+      }catch{
+        if(!controller.signal.aborted)fail(true);
+      }finally{
+        if(!controller.signal.aborted){
+          wait(false);
+          timer=setTimeout(poll,30000);
+        }
+      }
+    }
+    if(attempt)poll();else timer=setTimeout(poll,30000);
+    return ()=>{controller.abort();clearTimeout(timer);};
+  },[attempt,busy,url,requestJSON,release,setData]);
+  return <>
+    <button type="button" disabled={busy||loading} onClick={()=>{wait(true);refresh(n=>n+1);}}>
+      {loading?'正在刷新…':'刷新状态'}</button>
+    {failed&&<small role="alert">接收状态未能更新，请重试。</small>}
+  </>;
+}
+
+function MonitoringObject({busy,createObject,done,cancel}){
+  const [value,change]=useState(''),[failure,failed]=useState(null);
+  const name=value.trim();
+  async function store(){
+    if(busy||!name||name.length>100)return;
+    const result=await createObject(name,failure?.created);
+    if(result.error)failed(result);
+    else done(result.latest,result.created.id);
+  }
+  return <fieldset className="ia-monitoring-object" disabled={busy}>
+    <label>监测对象名称
+      <input type="text" aria-label="监测对象名称" maxLength={100} autoFocus required value={value}
+        onChange={e=>{change(e.target.value);failed(null);}}
+        onKeyDown={e=>{
+          if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();store();}
+        }}/>
+    </label>
+    <div className="ia-actions">
+      <button type="button" className="ia-primary" disabled={!name||name.length>100} onClick={store}>
+        {failure?.created?'重新核对':'保存对象'}</button>
+      <button type="button" onClick={cancel}>取消</button>
     </div>
+    {failure&&<small role="alert">{failure.error}</small>}
   </fieldset>;
 }
 
-function Monitoring({data,busy,save,resources}){
+function Monitoring({data,busy,save,resources,register,createObject,url,requestJSON,setData}){
   const [editing,edit]=useState(null);
+  const [adding,add]=useState(false),[selectedId,select]=useState('');
   const missing=dimensions.filter(([rows])=>!data[rows].length).map(entry=>entry[2]);
-  if(editing)return <GrantEditor row={editing} {...{data,busy,save}} cancel={()=>edit(null)}/>;
+  const canRegister=data.supports_himawari&&data.businesses?.some(b=>b.smoke);
+  const addingObject=adding&&canRegister;
+  const empty=canRegister&&!data.entities.length;
+  const target=data.entities.find(r=>r.id===selectedId);
+  function connect(latest,preferred=selectedId){
+    if(!latest.entities.length)return;
+    const {source_id,extractor_id}=latest.himawari_pair;
+    const entity_id=latest.entities.some(r=>r.id===preferred)?preferred:
+      latest.entities.length===1?latest.entities[0].id:'';
+    const current=latest.grants.find(g=>g.source_id===source_id&&g.extractor_id===extractor_id&&g.entity_id===entity_id);
+    const row=current?grantFields(current):{...newGrant(),source_id,extractor_id,entity_id};
+    edit({row:{...row,source:'satellite',metric:'thermal_anomaly',threshold:null},automatic:true});
+  }
+  if(editing)return <GrantEditor {...editing} {...{data,busy,save}} cancel={()=>edit(null)}/>;
   return <>
-    {missing.length>0?<div className="ia-route">暂无可用的{missing.join('、')}
-        {resources&&<div className="ia-actions"><button type="button" disabled={busy} onClick={resources}>前往资源与能力</button></div>}</div>:
-      <div className="ia-actions"><button className="ia-primary" onClick={()=>edit(newGrant())}>添加监测来源</button></div>}
-    {!data.grants.length&&!missing.length&&<p className="ia-empty">暂未设置监测来源</p>}
+    {addingObject?<MonitoringObject {...{busy,createObject}} cancel={()=>add(false)}
+      done={(latest,id)=>{add(false);select(id);if(latest.himawari_pair)connect(latest,id);}}/>:
+    <>{empty?<p className="ia-route">{data.himawari_pair?'葵花九号已登记。':''}请先添加要监测的林区或地块。</p>:
+      canRegister&&target&&!data.himawari_pair?<p className="ia-route">已添加“{target.name}”，请选择监测来源。</p>:
+      missing.length>0&&<div className="ia-route">暂无可用的{missing.join('、')}
+        {resources&&<div className="ia-actions"><button type="button" disabled={busy} onClick={resources}>前往资源与能力</button></div>}</div>}
+    <div className="ia-actions">
+      {!missing.length&&<button className="ia-primary" disabled={busy}
+        onClick={()=>edit({row:{...newGrant(),entity_id:target?.id||''}})}>添加监测来源</button>}
+      {canRegister&&<button type="button" className={empty?'ia-primary':undefined}
+        disabled={busy} onClick={()=>add(true)}>添加监测对象</button>}
+      {canRegister&&<button disabled={busy} onClick={()=>data.himawari_pair?empty?add(true):connect(data):register(connect)}>
+        {data.himawari_pair?'接入葵花九号':'登记并发布葵花九号'}</button>}
+      {data.grants.some(g=>g.bound&&g.himawari)&&
+        <ReceptionRefresh {...{url,requestJSON,setData,busy}} release={data.release_id}/>}
+    </div>
+    {!data.grants.length&&!missing.length&&<p className="ia-empty">暂未设置监测来源</p>}</>}
     {data.grants.map((item,i)=>{
-      const {subject,available,...row}=item;
+      const {subject,available}=item;
+      const row=grantFields(item);
       const {options,selected}=usage(data,row);
       const unassigned=!!data.businesses&&!selected.length;
       const unavailable=dimensions.some(([rows,key])=>!data[rows].some(r=>r.id===row[key]));
       return <div className="ia-bar ia-grant" key={i}>
-        <div><strong>{subject||sourceName(data.entities,row.entity_id)} · {sourceName(data.sources,row.source_id)}</strong>
-          <small>{sourceName(data.extractors,row.extractor_id)} · {metrics[row.metric]}{numbered(row.metric)&&' ≥ '+row.threshold}</small>
+        <div><strong>{subject||sourceName(data.entities,row.entity_id)} · {row.himawari?
+          shortName(sourceName(data.sources,row.source_id)):sourceName(data.sources,row.source_id)}</strong>
+          <small>{sourceName(data.extractors,row.extractor_id)}{!row.himawari&&' · '+metrics[row.metric]}{numbered(row.metric)&&' ≥ '+row.threshold}</small>
           {row.camera_view&&<small>朝向 {row.camera_view.heading}° · 视场角 {row.camera_view.hfov}° ·
             有效距离 {row.camera_view.range_m} 米 · {obstacles[row.camera_view.obstruction]}</small>}
           {data.businesses&&<small>{!options.length?'请修改监测指标':unassigned?'请修改并选择适用业务':'用于'+selected.map(b=>b.name).join('、')}</small>}
           <small>{!row.bound?'已停用':unassigned?'待配置':available===false?'来源不可用':'已启用'} · 数据有效期 {row.max_age_seconds} 秒</small>
+          {row.himawari&&<Reception point={row.himawari} bound={row.bound} status={item.himawari_status}/>}
         </div>
         <div className="ia-actions">
-          <button disabled={busy||unavailable} onClick={()=>edit(row)}>修改</button>
-          <button disabled={busy||(!row.bound&&(unavailable||unassigned))} onClick={()=>save({...row,bound:!row.bound})}>{row.bound?'停用':'启用'}</button>
+          <button disabled={busy||addingObject||unavailable} onClick={()=>edit({row})}>修改</button>
+          <button disabled={busy||addingObject||(!row.bound&&(unavailable||unassigned))} onClick={()=>
+            !row.bound&&!row.himawari&&row.source_id===data.himawari_pair?.source_id?
+              edit({row,automatic:true}):save({...row,bound:!row.bound})}>{row.bound?'停用':'启用'}</button>
         </div>
       </div>;
     })}
@@ -220,6 +423,40 @@ function Panel({base,requestJSON,Photo,requestFile,smoke,onSaved,onClose,open,on
   function read(next){
     setData(null);warn('');say('');setTab(next);refresh(n=>n+1);
   }
+  async function createObject(name,created){
+    setBusy(true);warn('');say('');
+    try{
+      created=created||await requestJSON(url+'/monitoring-objects',{method:'POST',body:JSON.stringify({name})});
+      const latest=await load();
+      if(latest.release_id!==data.release_id||!latest.supports_himawari||
+        !created?.id||created.name!==name||!latest.entities.some(r=>r.id===created.id&&r.name===created.name)){
+        return {created,error:'监测对象未在当前清单中找到，请重新核对。'};
+      }
+      setData(latest);onSaved();
+      return {latest,created};
+    }catch(e){
+      const error=created?'对象已提交，暂时未能读取，请重新核对。':
+        e.status===409?'已有同名监测对象，请选择原对象或更换名称。':
+        e.status===403?'当前账号无权添加监测对象。':e.status===404?'监测对象或应用不存在，请重新读取。':
+        e.status===422?'请核对监测对象名称，最多 100 字。':'暂时无法确认保存结果，请重试。';
+      return {created,error};
+    }finally{setBusy(false);}
+  }
+  async function register(connect){
+    if(busy)return;
+    setBusy(true);warn('');say('');
+    try{
+      const pair=await requestJSON(url+'/himawari',{method:'POST'});
+      const latest=await load();
+      if(latest.release_id!==data.release_id||!latest.supports_himawari||
+        !['source_id','extractor_id'].every(k=>pair[k]&&pair[k]===latest.himawari_pair?.[k])||
+        !latest.sources.some(s=>s.id===pair.source_id&&s.himawari)||
+        !latest.extractors.some(s=>s.id===pair.extractor_id&&s.himawari))throw Error();
+      setData(latest);connect(latest);onSaved();
+    }catch(e){
+      warn(e.status===403?'当前账号无权发布监测来源。':'暂时无法确认葵花九号是否已登记，请重新读取。');
+    }finally{setBusy(false);}
+  }
   async function save(body){
     if(busy)return;
     setBusy(true);warn('');say('');
@@ -231,7 +468,8 @@ function Panel({base,requestJSON,Photo,requestFile,smoke,onSaved,onClose,open,on
       const latest=await load();
       const expectedModel='reasoning_model_id' in body?body.reasoning_model_id:data.reasoning_model_id;
       if(sources?latest.release_id!==data.release_id||!latest.grants.some(item=>Object.entries(body).every(([key,value])=>
-        key==='version'?item.version===value+1:key==='camera_view'?savedSight(item[key],value):key==='business_keys'?
+        key==='version'?item.version===value+1:key==='camera_view'?savedSight(item[key],value):
+        key==='himawari'?savedHeat(item[key],value):key==='business_keys'?
           JSON.stringify(item[key])===JSON.stringify(value):item[key]===value)):
         latest.enabled!==body.enabled||(latest.reasoning_model_id??null)!==(expectedModel??null)){
         throw Error();
@@ -239,6 +477,7 @@ function Panel({base,requestJSON,Photo,requestFile,smoke,onSaved,onClose,open,on
       setData(latest);reset(n=>n+1);say('已保存');onSaved();
     }catch(e){
       warn(written?'已提交，暂时无法核对结果。':e.status===409?'记录已更新，请重新读取。':
+        e.status===422&&body.himawari?'请核对监测点是否在葵花九号覆盖范围内，并检查固定热源。':
         e.status===422?'请核对所选内容和填写的数值。':'暂时无法确认保存结果，请重新读取。');
     }finally{setBusy(false);}
   }
@@ -257,7 +496,7 @@ function Panel({base,requestJSON,Photo,requestFile,smoke,onSaved,onClose,open,on
       onVerified={(latest,msg)=>{setData(latest);say(msg);reset(n=>n+1);onSaved();}} key={saved}/>}
     {data&&tab<3&&(tab===2?<Operations data={data} refresh={()=>read(2)} settings={()=>read(0)} sources={()=>read(1)}
       roles={data.staff.inactive.length?()=>read(3):onApps&&(()=>{onClose();onApps();})} open={id=>{onClose();open(id);}}/>:
-      sources?<Monitoring key={saved} {...{data,busy,save}} resources={onResources&&(()=>{onClose();onResources();})}/>:
+      sources?<Monitoring key={saved} {...{data,busy,save,register,createObject,url,requestJSON,setData}} resources={onResources&&(()=>{onClose();onResources();})}/>:
       <Summary key={data.revision} {...{data,busy,save}}/>)}
   </dialog>;
 }

@@ -379,10 +379,12 @@ export function IncidentEvidence({incident,locked}){
       <summary>多源观测 · {evidence.total??entries.length} 条</summary>
       <div className="ia-observations">
         {entries.map((entry,i)=><div className="ia-report" key={i}>
-          <b>{sourceLabels[entry.source]||entry.source}</b>
-          <time>{displayTime(entry.observed_at)}</time>
+          <b>{entry.satellite_received_at?'葵花九号 · 热红外':sourceLabels[entry.source]||entry.source}</b>
+          <time>{entry.satellite_received_at?'观测 ':''}{displayTime(entry.observed_at)}</time>
           <span>{entry.summary}</span>
-          <small>{[entry.use||verdictLabels[entry.verdict],entry.mode,entry.daily&&'已纳入每日汇总',entry.triggered&&'关联告警',entry.received&&'已接收'].filter(Boolean).join(' · ')}</small>
+          <small>{[entry.use||verdictLabels[entry.verdict],entry.satellite_received_at?
+            '接收 '+displayTime(entry.satellite_received_at)+' · JMA / NOAA':entry.mode,entry.daily&&'已纳入每日汇总',
+            entry.triggered&&'关联告警',entry.received&&!entry.satellite_received_at&&'已接收'].filter(Boolean).join(' · ')}</small>
         </div>)}
       </div>
     </details>}

@@ -69,6 +69,7 @@ def migrate():
     from .industry_sheets import IndustrySheet
     from .industry_automation import IndustryAutomation, IndustryWork, IndustryAlarm
     from .industry_observation import IndustryObservationGrant
+    from .industry_himawari import HimawariWatch, HimawariReceipt
     from .industry_risk import IndustryRiskPlan
     from .industry_video import IndustryVideoWatch
     from .fire_review import FireFrame, FireBook

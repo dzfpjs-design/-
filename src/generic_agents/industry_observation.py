@@ -17,6 +17,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .contracts import Contract, digest
 from .industry_camera import CameraView, coverage, task_point
 from .fire_fusion import CONTEXT, project, relate
+from . import industry_himawari as ahi
 from .industry_preview import load_app
 from .instance_observation_catalog import ensure_current_principal
 from .models import Base, Capability, DomainInstance, Entity, Membership, Observation, Payload, Row, Scoped, User, now
@@ -55,6 +56,7 @@ class Binding(Contract):
     extractor_id: UUID
     source: Literal['camera', 'sensor', 'satellite', 'field', 'other']
     camera_view: CameraView | None = None
+    himawari: ahi.Himawari | None = None
     business_keys: list[str] | None = Field(default=None, max_length=256)
     release_id: UUID | None = None
     metric: Literal['thermal_anomaly', 'fire_weather', 'smoke_detected', 'smoke_concentration', 'smoke_probability', 'anomaly']
@@ -65,6 +67,9 @@ class Binding(Contract):
 
     @model_validator(mode='after')
     def valid_cutoff(self):
+        if self.bound and self.himawari and (self.source != 'satellite'
+                or self.metric != 'thermal_anomaly' or self.max_age_seconds < 1200):
+            raise ValueError('葵花九号仅用于卫星热异常，有效期需至少 1200 秒。')
         if self.camera_view is not None and self.source != 'camera':
             raise ValueError('只有摄像头可设置机位视野。')
         if self.metric in CONTEXT and self.source != CONTEXT[self.metric]:
@@ -166,7 +171,7 @@ def _recipients(app, data):
 def _view(grant, available):
     return dict(entity_id=grant.entity_id, source_id=grant.source_id, extractor_id=grant.extractor_id,
                 bound=grant.bound, version=grant.version, available=available,
-                **{k: grant.data[k] for k in ('business_keys', 'camera_view') if k in grant.data},
+                **{k: grant.data[k] for k in ('business_keys', 'camera_view', 'himawari') if k in grant.data},
                 **{k: grant.data[k] for k in ('source', 'metric', 'threshold', 'max_age_seconds', 'subject')})
 
 
@@ -184,17 +189,21 @@ def choices(app_id: UUID, p: P, db: DB, response: Response):
     _active(app)
     fire = _targets(app, 'smoke_detected')
     other = _targets(app, 'anomaly')
+    supports_ahi = any((b.get('sheet') or {}).get('code') == 'smoke' for b in app['businesses'])
     result = {'sources': [], 'extractors': [], 'entities': [], 'grants': [], 'supports_camera_view': True, 'supports_fire_context': True,
               'release_id': app['release_id'],
               'businesses': [dict(key=b['key'], name=b['name'], smoke=b['key'] in fire, anomaly=b['key'] in other)
                              for b in app['businesses']]}
+    if supports_ahi:
+        result.update(supports_himawari=True, himawari_pair=ahi.pair(db,p))
     for cap in db.scalars(select(Capability).where(
             Capability.workspace_id == p.workspace_id, Capability.status == 'published',
             Capability.kind.in_(('source', 'specialist_model', 'tool'))).order_by(Capability.created_at)):
         try:
             if _eligible(published(db, p, cap.id)):
                 key = 'sources' if cap.kind == 'source' else 'extractors'
-                result[key].append({'id': cap.id, 'name': cap.data['description'][:120]})
+                result[key].append({'id': cap.id, 'name': cap.data['description'][:120],
+                                    **({'himawari':True} if supports_ahi and ahi.compatible(cap) else {})})
         except CHECK_ERRORS:
             continue
     for entity in db.scalars(select(Entity).where(Entity.workspace_id == p.workspace_id).order_by(Entity.external_id)):
@@ -204,7 +213,35 @@ def choices(app_id: UUID, p: P, db: DB, response: Response):
         except CHECK_ERRORS:
             continue
     for grant in db.scalars(_grants(p, app).order_by(IndustryObservationGrant.created_at)):
-        result['grants'].append(_view(grant, _valid(db, p, grant) and bool(_recipients(app, grant.data))))
+        view = _view(grant, _valid(db, p, grant) and bool(_recipients(app, grant.data)))
+        if 'himawari' in view:
+            view['himawari_status'] = ahi.status(db, p, grant, view['available'])
+        result['grants'].append(view)
+    return result
+
+
+def _fire_admin(app_id, p, db):
+    require(p, 'admin')
+    app = load_app(db, p, str(app_id), for_write=True)
+    ensure_current_principal(db, p)
+    _active(app)
+    if not any((b.get('sheet') or {}).get('code') == 'smoke' for b in app['businesses']):
+        raise HTTPException(409, '请先配置森林防火业务。')
+
+
+@router.post('/monitoring-objects', status_code=201)
+def register_site(app_id: UUID, body: ahi.ObjectName, p: P, db: DB):
+    _fire_admin(app_id, p, db)
+    result = ahi.create_site(db, p, body)
+    db.commit()
+    return result
+
+
+@router.post('/himawari')
+def register_satellite(app_id: UUID, p: P, db: DB):
+    _fire_admin(app_id, p, db)
+    result = ahi.pair(db, p, create=True)
+    db.commit()
     return result
 
 
@@ -233,6 +270,12 @@ def authorize(app_id: UUID, body: Binding, p: P, db: DB):
         elif (body.release_id or len(app['businesses']) > 1) and not _recipients(app, {'metric': body.metric}):
             raise HTTPException(422, '请先指定使用这项观测的业务。')
         subject, pin = _pins(db, p, **key, source_kind=body.source)
+        if not body.himawari and ahi.dedicated(published(db, p, key['source_id'], 'source')):
+            raise HTTPException(422, '请设置葵花九号自动接收的经纬度。')
+        if body.himawari and (not any((b.get('sheet') or {}).get('code') == 'smoke'
+                                      for b in app['businesses'])
+                              or not ahi.suitable(db, p, key['source_id'], key['extractor_id'])):
+            raise HTTPException(422, '请选择葵花九号来源和卫星热异常判读规则。')
         for other in db.scalars(_grants(p, app).filter_by(bound=True)):
             if other.entity_id != key['entity_id'] and other.data['subject'] == subject:
                 raise HTTPException(409, '对象编号重复，请先停用同名对象的授权。')
@@ -245,6 +288,10 @@ def authorize(app_id: UUID, body: Binding, p: P, db: DB):
                       threshold=body.threshold, max_age_seconds=body.max_age_seconds)
         if selected is not None:
             policy['business_keys'] = selected
+        if body.himawari:
+            policy['himawari'] = body.himawari.model_dump(exclude_unset=True)
+        elif previous.get('himawari') and 'himawari' not in body.model_fields_set:
+            raise HTTPException(409, '请刷新后核对卫星自动接收设置。')
         if body.source == 'camera':
             if body.camera_view:
                 policy['camera_view'] = body.camera_view.model_dump()
@@ -253,19 +300,23 @@ def authorize(app_id: UUID, body: Binding, p: P, db: DB):
         grant.enabled_at = now()
         # Re-enabling the same rule may restore a case's original alert. Changing
         # the meaning of a reading must never reinterpret that receipt.
-        keys = ('subject', 'pin', 'source', 'metric', 'threshold', 'camera_view')
+        keys = ('subject', 'pin', 'source', 'metric', 'threshold', 'camera_view', 'himawari')
         if previous and any(previous.get(k) != policy.get(k) for k in keys):
             policy['rule_since'] = grant.enabled_at.isoformat()
         elif 'rule_since' in previous:
             policy['rule_since'] = previous['rule_since']
         grant.data = policy
+    elif 'himawari' in body.model_fields_set and body.himawari is None and grant.data.get('himawari'):
+        grant.data = {k:v for k,v in grant.data.items() if k != 'himawari'}
     grant.actor_id = p.user_id
     grant.version = body.version + 1
     grant.bound = body.bound
     db.flush()
+    ahi.configure(db, grant)
     result = _view(grant, body.bound and bool(_recipients(app, grant.data)))
     audit(db, p, 'industry.observation.grant', grant.id,
-          {'app_id': app['id'], 'release_id': app['release_id'], 'binding': {k: v for k, v in result.items() if k != 'camera_view'},
+          {'app_id': app['id'], 'release_id': app['release_id'], 'binding': {k: v for k, v in result.items() if k not in ('camera_view','himawari')},
+           'satellite_authorization': digest(result['himawari']) if 'himawari' in result else None,
            'view_configured': 'camera_view' in result})
     db.commit()
     return result
@@ -289,7 +340,10 @@ def _evaluate(data, attributes):
             f'{_METRICS[metric]} {value:g}，阈值 {threshold:g}')
 
 
-def _reading(db, p, grant, obs, *, checking=False):
+def _reading(db, p, grant, obs, *, checking=False, predecessor=False):
+    proof = ahi.proof(db, grant, obs)
+    if proof is None:
+        return None
     original = obs.data.get('original_request')
     if (not original or original.get('startup_mode') not in ('automatic', 'manual')
             or not original.get('observed_at') or obs.data.get('original_acquisition_reception_only')
@@ -308,6 +362,11 @@ def _reading(db, p, grant, obs, *, checking=False):
     metric = grant.data['metric']
     if metric in CONTEXT:
         facts = project(metric,report['attributes'],obs.observed_at)
+        if proof:
+            context['satellite_received_at'] = obs.created_at.astimezone(timezone.utc).isoformat()
+            if facts and facts.get('persistent') and not predecessor:
+                if ahi.prior_run(db, p, grant, proof['slot'], proof['pixel'], obs.observed_at) != 2:
+                    facts.update(persistent=False, text='热异常待复测')
         if not facts and not checking:
             return None
         context['context'] = facts

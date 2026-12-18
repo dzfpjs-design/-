@@ -247,6 +247,21 @@ def _score(s, stamp, fixed):
     return flag('usable', '本次未检出明显热异常。')
 
 
+def advance(row, stamp, previous, count):
+    """Carry an anomaly run only within a single validated pixel history."""
+    if previous:
+        elapsed = (stamp-previous).total_seconds()
+        if elapsed <= 0:
+            raise ValueError('Duplicate or out-of-order scan')
+        if abs(elapsed-_CADENCE) > _TOLERANCE:
+            count = 0
+    count = count+1 if row.get('anomaly') is True else 0
+    row.update(consecutive=count, persistent=count >= 3)
+    if row['persistent']:
+        row['reason'] = '同一像元连续出现热异常，请优先安排独立核查。'
+    return count
+
+
 def assess_series(samples: Iterable[ThermalSample], *,
                   fixed_sources: Iterable[FixedHeatSource] = ()) -> list[dict]:
     """Chronological samples of one AHI full-disk pixel. Do not merge histories."""
@@ -266,17 +281,8 @@ def assess_series(samples: Iterable[ThermalSample], *,
         if track and key != track:
             raise ValueError('Different grids, pixels or locations in the same history')
         stamp = _utc(s.observed_at)
-        if previous:
-            elapsed = (stamp-previous).total_seconds()
-            if elapsed <= 0:
-                raise ValueError('Duplicate or out-of-order scan')
-            if abs(elapsed-_CADENCE) > _TOLERANCE:
-                count = 0
         row = _score(s, stamp, fixed)
-        count = count+1 if row['anomaly'] is True else 0
-        row.update(consecutive=count, persistent=count >= 3)
-        if row['persistent']:
-            row['reason'] = '同一像元连续出现热异常，请优先安排独立核查。'
+        count = advance(row, stamp, previous, count)
         records.append(row)
         track, previous = key, stamp
     return records

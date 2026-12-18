@@ -1,0 +1,238 @@
+"""Use real grants, UI and login, with no satellite worker or external browser traffic."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+
+POINT = dict(longitude=117.62, latitude=24.51,
+             fixed_sources=[dict(longitude=117.63, latitude=24.52, radius_m=350.5)])
+
+
+def verify():
+    from playwright.sync_api import sync_playwright
+
+    url, username, password, entity, directory = json.load(sys.stdin)
+    origin = urlsplit(url).netloc
+    errors = []
+
+    def local(route):
+        target = urlsplit(route.request.url)
+        if target.scheme == 'http' and target.netloc == origin:
+            route.continue_()
+        else:
+            route.abort()
+
+    def button(node, name):
+        return node.get_by_role('button', name=name, exact=True)
+
+    def field(name):
+        return dialog.get_by_label(name, exact=True)
+
+    def enter(width, height):
+        ctx = browser.new_context(viewport=dict(width=width, height=height), locale='zh-CN',
+                                  service_workers='block')
+        ctx.route('**/*', local)
+        tab = ctx.new_page()
+        tab.set_default_timeout(9000)
+        tab.on('pageerror', lambda exc: errors.append(type(exc).__name__))
+        tab.goto(url)
+        tab.locator('input[autocomplete=username]').fill(username)
+        tab.locator('input[type=password]').fill(password)
+        tab.locator('form button').first.click()
+        button(tab, '智能体管理').wait_for()
+        return ctx, tab
+
+    def sources():
+        button(page, '智能体管理').click()
+        panel = page.get_by_role('dialog', name='智能体管理', exact=True)
+        button(panel, '监测来源').click()
+        return panel
+
+    def inspect(name):
+        assert dialog.evaluate('n=>n.scrollWidth<=n.clientWidth+1')
+        assert dialog.evaluate('n=>n.getBoundingClientRect().left>=-1 && n.getBoundingClientRect().right<=innerWidth+1')
+        dialog.screenshot(path=str(Path(directory)/(name+'.png')))
+
+    def capture(name, method, suffix='/observation-grants'):
+        with page.expect_response(lambda r: r.request.method == method and urlsplit(r.url).path.endswith(suffix)) as reply:
+            button(dialog, name).click()
+            assert reply.value.ok, (name, reply.value.status, reply.value.json().get('detail'))
+        return reply.value
+
+    def status(state):
+        block = dialog.locator('.ia-satellite-status[data-state="'+state+'"]')
+        block.wait_for()
+        text = block.inner_text()
+        assert 'JMA / NOAA' in text and '固定热源 1 处' in text
+        assert '117.62' in text and '24.51' in text
+        assert ('等待接收' if state == 'waiting' else '已停止接收') in text
+
+    def save(name, expected, bound=True):
+        response = capture(name, 'PUT')
+        sent = response.request.post_data_json
+        assert 'himawari_status' not in sent and 'himawari' in sent
+        assert sent['himawari'] == expected and sent['bound'] is bound
+        assert sent['metric'] == 'thermal_anomaly' and sent['max_age_seconds'] == 1800
+        dialog.get_by_text('已保存', exact=True).wait_for()
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context, page = enter(807, 636)
+        dialog = sources()
+        if entity == 'current':
+            panel = dialog.locator('.ia-satellite-status[data-state="processed"]')
+            panel.wait_for()
+            assert all(t in panel.inner_text() for t in ('JMA / NOAA', '观测', '接收'))
+            inspect('current-station')
+            button(dialog, '关闭').click()
+            page.reload()
+            page.locator('button.ia-row').filter(has_text='紧急').first.click()
+            reports = page.locator('section.ia-incident-evidence .ia-observations')
+            satellite = reports.locator('.ia-report').filter(has_text='葵花九号')
+            satellite.wait_for()
+            assert all(t in satellite.inner_text() for t in ('观测', '接收', 'JMA / NOAA'))
+            assert reports.evaluate('n=>n.scrollWidth<=n.clientWidth+1')
+            reports.screenshot(path=str(Path(directory)/'current-evidence.png'))
+            assert not errors
+            browser.close()
+            return
+        empty = entity is None
+        if empty:
+            button(dialog, '添加监测对象').wait_for()
+            inspect('empty-monitoring')
+        pair = capture('登记并发布葵花九号', 'POST', '/observation-grants/himawari').json()
+        if empty:
+            button(dialog, '接入葵花九号').wait_for()
+            button(dialog, '添加监测对象').click()
+            field('监测对象名称').fill('  ')
+            assert button(dialog,'保存对象').is_disabled()
+            field('监测对象名称').fill('北区二号林班')
+            site = capture('保存对象','POST','/observation-grants/monitoring-objects').json()
+            entity = site['id']
+        automatic = dialog.get_by_role('checkbox', name='自动接收葵花九号')
+        automatic.wait_for()
+        assert automatic.is_checked()
+        if empty:
+            assert field('监测对象').input_value() == entity
+        assert field('监测设备').input_value() == pair['source_id']
+        assert field('识别能力').input_value() == pair['extractor_id']
+        assert field('来源类型').input_value() == 'satellite'
+        assert field('监测指标').input_value() == 'thermal_anomaly'
+        field('监测对象').select_option(entity)
+        assert field('经度').input_value() == field('纬度').input_value() == ''
+        assert field('数据有效期').input_value() == '1800'
+        assert button(dialog, '保存来源').is_disabled()
+        field('经度').fill('117.62')
+        field('纬度').fill('24.51')
+        dialog.locator('.ia-fixed-heat summary').click()
+        button(dialog, '添加固定热源').click()
+        field('固定热源 1 经度').fill('117.63')
+        field('固定热源 1 纬度').fill('24.52')
+        field('固定热源 1 半径').fill('99')
+        assert button(dialog, '保存来源').is_disabled()
+        field('固定热源 1 半径').fill('350.5')
+        button(dialog, '添加固定热源').click()
+        assert button(dialog, '保存来源').is_disabled()
+        button(dialog, '移除固定热源 2').click()
+        field('数据有效期').fill('1199')
+        assert button(dialog, '保存来源').is_disabled()
+        field('数据有效期').fill('1800')
+        inspect('himawari-config')
+        save('保存来源', POINT)
+        status('waiting')
+        page.reload()
+        dialog = sources()
+        status('waiting')
+        assert not button(dialog, '登记并发布葵花九号').count()
+        capture('刷新状态', 'GET')
+        status('waiting')
+        context.close()
+
+        context, page = enter(390, 844)
+        dialog = sources()
+        status('waiting')
+        inspect('himawari-waiting-narrow')
+        button(dialog, '修改').click()
+        dialog.locator('.ia-fixed-heat summary').click()
+        assert float(field('固定热源 1 半径').input_value()) == 350.5
+        assert float(field('固定热源 1 纬度').input_value()) == 24.52
+        assert float(field('固定热源 1 经度').input_value()) == 117.63
+        inspect('himawari-edit-narrow')
+        button(dialog, '取消').click()
+        save('停用', POINT, bound=False)
+        status('stopped')
+        inspect('himawari-stopped')
+        save('启用', POINT)
+        status('waiting')
+        button(dialog, '修改').click()
+        dialog.get_by_role('checkbox', name='自动接收葵花九号').uncheck()
+        assert not field('经度').count()
+        save('停用并清除设置', None, bound=False)
+        page.reload()
+        dialog = sources()
+        button(dialog, '接入葵花九号').wait_for()
+        assert not dialog.locator('.ia-satellite-status').count()
+        button(dialog, '修改').click()
+        assert not dialog.get_by_role('checkbox', name='自动接收葵花九号').is_checked()
+        assert not errors
+        context.close()
+        browser.close()
+
+
+if __name__ == '__main__':
+    verify()
+else:
+    import pytest
+    import uvicorn
+    from generic_agents.api import app
+    from generic_agents.config import settings
+    from tests.test_industry_automation import smoke_app
+    from tests.test_industry_observation import _sources
+    from tests.test_setup_trial import _ok
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Needs browser and built workbench')
+    @pytest.mark.parametrize('empty',[False,True])
+    def test_himawari_grant_from_workbench(client, account, monkeypatch, tmp_path, empty):
+        instance = smoke_app(client)
+        if empty:
+            grants = '/api/industry-apps/'+instance['id']+'/observation-grants'
+        else:
+            _, grants, binding, _ = _sources(client, instance)
+        before = _ok(client.get(grants))
+        assert before['supports_himawari'] and not before.get('himawari_pair')
+        inspect_workspace(instance, account, monkeypatch, tmp_path, None if empty else binding['entity_id'])
+        after = _ok(client.get(grants))
+        grant, = after['grants']
+        assert not grant['bound'] and grant['version'] == 4 and not grant.get('himawari')
+        assert 'himawari_status' not in grant
+        if empty:
+            assert not before['entities'] and after['entities']==[dict(id=grant['entity_id'],name='北区二号林班')]
+        else:
+            assert grant['entity_id'] == binding['entity_id']
+            assert after['entities'] == before['entities']
+        assert all(grant[key] == after['himawari_pair'][key] for key in ('source_id', 'extractor_id'))
+
+    def inspect_workspace(instance, account, monkeypatch, tmp_path, entity):
+        server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0,
+                                               log_level='warning', lifespan='off', access_log=False))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            for _ in range(120):
+                if server.started:
+                    break
+                time.sleep(.05)
+            assert server.started
+            host = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
+            monkeypatch.setattr(settings(), 'allowed_origins', host)
+            url = f"{host}/setup/?view=industry&instance={instance['id']}&workspace={account[2]}"
+            payload = [url, account[0], account[1], entity, str(tmp_path)]
+            subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__],
+                           text=True, input=json.dumps(payload), check=True, timeout=60)
+        finally:
+            server.should_exit = True
+            thread.join(5)

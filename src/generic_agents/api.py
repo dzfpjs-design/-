@@ -589,9 +589,13 @@ def ingest_observation(body: ObservationCreate, p: P, db: DB):
     return ingest_observation_record(body,p,db)
 
 
-def ingest_observation_record(body,p,db,*,reported_contract=None,mqtt_receipt_id=None,commit=True):
+def ingest_observation_record(body,p,db,*,reported_contract=None,mqtt_receipt_id=None,commit=True,
+                              himawari=False):
     require(p, "admin", "operator")
     source = published(db, p, body.source_id, "source"); scoped(db, Entity, body.entity_id, p)
+    from .industry_himawari import dedicated, _PREFIX
+    if not himawari and (dedicated(source) or body.source_record_id.startswith(_PREFIX)):
+        raise HTTPException(409, '葵花九号自动观测须由授权的卫星接收服务生成。')
     from zoneinfo import ZoneInfo
     observed_at = timestamp(body.observed_at)
     extractor = published(db, p, body.extractor_id)

@@ -191,7 +191,9 @@ def attach_evidence(db, p, app, row, result):
              'gap':'需补充观测'}.get(context)
         if value.get('signal_missing'):
             use = '需补充观测'
-        items.append(dict(**({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
+        origin_time = value.get('satellite_received_at')
+        items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
+                          **({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
                                **({'origin': True} if key == origin and key in alarm_ids else {}),
                                **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
                              if key in frames else {}), source={'weather':'火场气象','thermal':'卫星热红外','gap':'卫星热红外'}.get(
