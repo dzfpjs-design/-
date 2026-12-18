@@ -1,5 +1,5 @@
 """Check original photos through the watch worker, database and built workbench."""
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 import os
@@ -14,7 +14,7 @@ import time
 def _browser():
     from playwright.sync_api import expect, sync_playwright
 
-    url, user, password, digests, reason, destination = json.load(sys.stdin)
+    url, user, password, digests, reason, destination, secondary_box = json.load(sys.stdin)
     count = len(digests)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
@@ -38,6 +38,53 @@ def _browser():
             }""")
             assert actual == digest
 
+        def inspect_focus(result):
+            opener = button('放大查看值守画面', result)
+            dialog = result.locator('dialog[open]')
+            image = dialog.locator('img')
+            mark = dialog.locator('.iv-focus-box')
+            left, top, right, bottom = secondary_box
+
+            def check_view(zoomed):
+                check_image(image, digests[0])
+                expect(mark).to_be_visible()
+                expect(mark).to_be_in_viewport(ratio=.98)
+                expect(button('恢复全图' if zoomed else '放大疑点', dialog)).to_be_in_viewport()
+                expect(button('隐藏标记', dialog)).to_be_in_viewport()
+                expect(button('关闭大图', dialog)).to_be_in_viewport()
+                assert dialog.evaluate("""el => {
+                    const r = el.getBoundingClientRect();
+                    return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight
+                        && el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1;
+                }""")
+                # Project the detector's original XYXY coordinates through the actual zoom.
+                view, rect = image.bounding_box(), mark.bounding_box()
+                for axis, size, low, high in [('x', 'width', left, right), ('y', 'height', top, bottom)]:
+                    assert abs(rect[axis] - (view[axis]+view[size]*low)) < 3
+                    assert abs(rect[axis]+rect[size] - (view[axis]+view[size]*high)) < 3
+                return view['width']
+
+            opener.click()
+            width = check_view(False)
+            page.screenshot(path=str(Path(destination)/'hint-focus-full.png'))
+            button('放大疑点', dialog).click()
+            assert check_view(True) > width * 1.25
+            page.screenshot(path=str(Path(destination)/'hint-focus-zoom.png'))
+            button('恢复全图', dialog).click()
+            assert abs(check_view(False)-width) < 1
+            button('放大疑点', dialog).click()
+            button('隐藏标记', dialog).click()
+            expect(button('显示标记', dialog)).to_be_visible()
+            expect(mark).to_be_hidden()
+            check_image(image, digests[0])
+            # Closing while both zoomed and hidden must reset both states.
+            button('关闭大图', dialog).click()
+            expect(dialog).to_have_count(0)
+            opener.click()
+            assert abs(check_view(False)-width) < 1
+            button('关闭大图', dialog).click()
+            expect(dialog).to_have_count(0)
+
         page.goto(url)
         page.locator('input[autocomplete=username]').fill(user)
         page.locator('input[type=password]').fill(password)
@@ -51,19 +98,47 @@ def _browser():
         latest = card.locator('.iv-result')
         expect(latest.locator('strong')).to_contain_text('疑点')
         expect(latest).to_contain_text(reason)
-        expect(latest).to_contain_text('2 帧' if count == 1 else '1 帧')
+        expect(latest).to_contain_text('2 帧' if count == 1 or secondary_box else '1 帧')
         expect(latest).not_to_contain_text(re.compile('未达告警线|已派单|已安排补查|上次留图|上次报警'))
         expect(latest.locator('.iv-alarm')).to_have_count(0)
         check_image(latest.locator('.ia-thumb img'), digests[0])
         opener = card.get_by_role('button', name=re.compile('^画面复核与抽查'))
         expect(opener).to_contain_text(f'待核对 {count} 张')
         card.screenshot(path=str(Path(destination)/f'hint-{count}-card.png'))
+        if secondary_box is not None:
+            inspect_focus(latest)
         opener.click()
         review = card.locator('.ivr-review')
         expect(button(f'待核对 {count}', review)).to_have_attribute('aria-pressed', 'true')
         expect(review.get_by_role('button', name=re.compile('^补查线索'))).to_have_attribute(
             'aria-pressed', 'true')
         frame = review.locator('.ivr-frame')
+        if secondary_box and count==2:
+            view = frame.get_by_role('dialog', name='前后画面对比')
+            # Withhold one image once. A partial pair must not be displayed.
+            page.route('**/review/hint/*',lambda route:route.abort(),times=1)
+            button('前后对比',frame).click()
+            expect(button('重新读取',view)).to_be_visible()
+            expect(view.locator('img')).to_have_count(0)
+            button('重新读取',view).click()
+            pictures = view.locator('img')
+            for i in range(2):
+                check_image(pictures.nth(i),digests[1-i])
+            expect(view.locator('.iv-focus-box')).to_have_count(2)
+            assert view.evaluate('d=>d.scrollHeight<=d.clientHeight+1 && d.scrollWidth<=d.clientWidth+1')
+            assert view.locator('time').nth(0).get_attribute('datetime') < view.locator('time').nth(1).get_attribute('datetime')
+            page.screenshot(path=str(Path(destination)/'comparison.png'))
+            button('放大疑点',view).click()
+            for i in range(2):
+                expect(view.locator('.iv-focus-box').nth(i)).to_be_in_viewport(ratio=.98)
+            page.screenshot(path=str(Path(destination)/'comparison-focus.png'))
+            button('隐藏标记',view).click()
+            expect(view.locator('.iv-focus-box')).to_have_count(0)
+            button('关闭对比',view).click()
+            expect(view).to_have_count(0)
+            expect(button('待核对 2',review)).to_be_visible()
+        else:
+            expect(button('前后对比',frame)).to_have_count(0)
         for index, digest in enumerate(digests):
             if index:
                 previous = frame.locator('time').get_attribute('datetime')
@@ -118,14 +193,34 @@ else:
              'bfffeec2b976338abf0e3c263baf3ebaf2aaa8d430535c6bb1675031238c4f48'),
             ('ebf436b8da895c09c8a284091103bedac2607511a0621bdd24630d10881501a1',
              '3da249483b2de0b003d157eba2334dc1ec7d4db6b71e23f7581f87900dfe4774'),
+            ('b4c89e933e94c197eec9b94b601a32a01f4a54a1c830b323fbdad17d48f6a4ed',
+             '24e959c34d89814c2db29c9cb903ea6f2cc6c7fda3be760b1633be42db37fe5b'),
+            ('026e12b2a5409c8e47bc58eea8016addd79fe8aec357bd44a101a4c2d8866fcf',
+             'e0e5e842f76cb8e980e276801930f46c4092de2a9dcbd44f23a1d6073e95379b'),
         ]
         batch = [(Path(os.environ['GA_FIRE_AWF'])/'objects'/(key+'.jpg')).read_bytes() for key,_ in pair]
         assert [sha256(photo).hexdigest() for photo in batch] == [digest for _,digest in pair]
         monkeypatch.setattr(worker, '_blocked', _raise_blocked)
         for active in _station(client,account):
-            _check(client, active, account, monkeypatch, tmp_path, [(batch, 'weak')])
+            _check(client, active, account, monkeypatch, tmp_path,
+                   [(batch[:2], 'weak'), (batch[2:], 'weak')], check_focus=True)
+            from tests.test_fire_review import _endpoint, _change
+            _,url,current,change,_ = active
+            path=_endpoint(url,current)
+            latest,prior=_ok(client.get(path+'?view=hints'))['frames']
+            assert latest['comparison']['id']==prior['id'] and 'comparison' not in prior
+            assert 'region' not in latest and 'region' not in prior
+            link=path+'/hint/'+prior['id']
+            assert current.staff.get(link).status_code==403
+            _change(client,path,'hint_label',frame_id=prior['id'],label='uncertain')
+            engine().dispose()
+            only,=_ok(client.get(path+'?view=hints'))['frames']
+            assert only['id']==latest['id'] and 'comparison' not in only and only['label'] is None
+            assert 'region' not in only
+            _ok(change('stop'))
+            assert client.get(link).status_code in (403,404,409)
 
-    def _check(client, active, account, monkeypatch, tmp_path, polls):
+    def _check(client, active, account, monkeypatch, tmp_path, polls, *, check_focus=False):
         wid, url, current, _, _ = active
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
                                                lifespan='off', access_log=False))
@@ -147,17 +242,36 @@ else:
                     delay = (datetime.fromisoformat(current()['due']) - now()).total_seconds()
                     assert delay <= 11
                     time.sleep(max(0., delay)+.02)
-                monkeypatch.setattr(worker, 'capture', lambda *a: [(now(), photo) for photo in batch])
+                # Exercise a second poll with two later original frames. Controlled capture
+                # timestamps test photo selection and persistence only, never time-to-detection.
+                second_pair = check_focus and bool(digests)
+                def capture(*args):
+                    if second_pair:
+                        end = now()
+                        return [(end-timedelta(seconds=2.5),batch[0]), (end,batch[1])]
+                    return [(now(), photo) for photo in batch]
+                monkeypatch.setattr(worker, 'capture',capture)
                 assert worker.watch_once(wid)
                 process(wid)
                 engine().dispose()
-                digests.insert(0, sha256(batch[0]).hexdigest())
+                digests.insert(0, sha256(batch[-1 if second_pair else 0]).hexdigest())
                 row = current()
                 latest = row['latest']
                 assert not latest['alarm'] and latest['category'] == expected
                 assert row['frame']['signal'] == latest['signal'] and row['pending_hints'] == len(digests)
                 assert _ok(client.get(url+'/alerts'))['total'] == 0
-                payload = [desk, account[0], account[1], digests, latest['reason'], str(tmp_path)]
+                secondary_box = None
+                if check_focus:
+                    from sqlalchemy import select
+                    from sqlalchemy.orm import Session
+                    from generic_agents.fire_review import FireFrame
+                    with Session(engine()) as db:
+                        original = db.scalars(select(FireFrame).filter_by(
+                            workspace_id=wid, signal=latest['signal'])).one()
+                        assert original.data['sha'] == digests[0]
+                        secondary_box = original.data['features']['secondary_box']
+                        assert secondary_box and len(secondary_box) == 4
+                payload = [desk, account[0], account[1], digests, latest['reason'], str(tmp_path), secondary_box]
                 subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__],
                                text=True, input=json.dumps(payload), check=True, timeout=60)
             assert current()['pending_hints'] == len(polls)

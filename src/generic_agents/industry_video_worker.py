@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from .contracts import digest
 from .db import engine
 from .fire_visibility import visibility_status
+from .fire_watch_focus import location as watch_location
 from .fire_signal import interrupted as break_track, update as signal_update
 from .industry_automation import IndustryAlarm, IndustryAutomation
 from .industry_camera import coverage, task_point
@@ -365,6 +366,12 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
                 # still controls alarm throttling independently.
                 data['review_photo'] = dict(at=stamp.isoformat(), alarm=False, signal=signal)
                 data['sent'] = {k:v for k,v in last.items() if k not in ('isolated_hint','repeated_hint')}
+            from .fire_sampling import hide_suggestions
+            if not (missing or extra or row.data.get('requested') or hide_suggestions(row,stamp)):
+                focus = watch_location(result,grant.data['threshold'],
+                                       result.get('temporal_review') if matched else None)
+                if focus:
+                    data.get('review_photo',data['sent'])['focus'] = focus
         if extra:
             waiting = _waiting_supplements(data)
             data.pop('retry_supplement', None)

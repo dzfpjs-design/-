@@ -1,0 +1,30 @@
+.iv-camera .ia-photo dialog:has(.iv-focus),.iv-camera dialog.iv-pair-dialog {
+  box-sizing:border-box;max-width:96vw;max-height:96dvh;padding:12px;border:0;border-radius:12px;
+  color:#17385a;background:#fff;box-shadow:0 12px 80px #001d3c33;
+}
+.iv-pair-dialog::backdrop {background:#061d39b8}
+.iv-focus-controls {display:inline-flex;gap:8px;vertical-align:middle;margin-left:8px}
+.iv-focus {position:relative;overflow:hidden;background:#101c27;width:fit-content;margin:10px auto 0;line-height:0}
+.iv-camera dialog .iv-focus img {
+  display:block;width:auto;height:auto;max-width:calc(96vw - 28px);max-height:calc(96dvh - 90px);
+  margin:0;transform-origin:0 0;image-orientation:none;object-fit:contain;
+}
+.iv-focus-box {
+  position:absolute;box-sizing:border-box;border:2px solid #ffbd42;box-shadow:0 0 0 1px #24180090;
+  pointer-events:none;
+}
+.iv-pair {display:flex;gap:12px;margin:12px 0 0}
+.iv-pair figure {margin:0}
+.iv-pair figcaption {font-weight:600;line-height:1.4;font-size:.95rem}
+.iv-pair time {font-weight:400;color:#425f7b}
+.iv-camera .iv-pair .iv-focus img {max-width:calc(48vw - 21px);max-height:calc(96dvh - 127px)}
+@media(max-width:630px) and (orientation:portrait){
+  .iv-pair {flex-direction:column}
+  .iv-camera .iv-pair .iv-focus img {max-width:calc(96vw - 28px);max-height:calc(48dvh - 100px)}
+}
+@media(max-width:480px){
+  .ia-desk .iv-camera dialog:has(.iv-focus) button,.ia-desk .iv-camera dialog.iv-pair-dialog button {
+    padding:0 6px;font-size:.86rem;min-height:34px;
+  }
+  .iv-focus-controls {gap:4px;margin-left:4px}
+}

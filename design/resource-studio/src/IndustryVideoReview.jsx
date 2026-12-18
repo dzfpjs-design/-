@@ -1,5 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import './industry-video-review.css';
+import {CompareHints} from './IndustrySmokeFocus';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
 const views={pending:'待复核',reviewed:'已复核'};
@@ -213,6 +214,7 @@ function Frame({frame,url,requestFile,Photo,locked,submit}){
       <b>{frame.subject}</b>
       <time dateTime={frame.at}>{stamp(frame.at)}{region&&<span className="ivr-marked">已标记烟羽</span>}</time>
       {frame.hint&&frame.earlier&&<RecurringArea frame={frame}/>}
+      {frame.hint&&frame.comparison&&<CompareHints {...{frame,url,requestFile,stamp,locked}}/>}
       {frame.field&&<p>现场核查　{frame.field}</p>}
       {!frame.spot&&!frame.hint&&<small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>}
       {frame.spot&&frame.label==='smoke'&&<small>{frame.next_alarm?

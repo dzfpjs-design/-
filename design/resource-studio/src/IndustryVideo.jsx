@@ -1,6 +1,7 @@
 import React,{useState,useEffect,useRef} from 'react';
 import './industry-video.css';
 import IndustryVideoReview from './IndustryVideoReview';
+import {WatchFocus} from './IndustrySmokeFocus';
 
 const time=s=>new Date(s).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
 const pct=n=>Math.round(n*1000)/10+'%';
@@ -69,7 +70,9 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
     {current&&row.overdue&&<p role="alert">未收到新的值守结果，请检查采集服务。</p>}
     {row.issue&&<p className="ia-warn">{row.issue} · {time(row.due)} 后重试</p>}
     {latest&&<div className="iv-result" data-routine={!latest.alarm&&!detail&&!latest.quality&&!latest.processor_issue&&!latest.degraded}>
-      {frame&&Photo&&(currentImage||(!detail&&(!latest.alarm||frame.alarm)))&&<div><Photo url={url+'/'+row.grant_id+'/frame/'+frame.signal}
+      {frame&&Photo&&(currentImage||(!detail&&(!latest.alarm||frame.alarm)))&&<div><Photo key={frame.signal}
+        url={url+'/'+row.grant_id+'/frame/'+frame.signal}
+        renderPreview={frame.focus?props=><WatchFocus key={props.src} {...props} box={frame.focus}/>:undefined}
         requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/><small>{currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图'} {time(frame.at)}</small></div>}
       <div><strong className={latest.alarm?'iv-alarm':''}>
         {latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':limited?'无法看清监测区域':

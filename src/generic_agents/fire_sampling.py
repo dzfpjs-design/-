@@ -46,6 +46,17 @@ def _policy(db, row):
     return None
 
 
+def hide_suggestions(row,stamp):
+    """Suppress model overlays during blind sampling, even at a worker restart."""
+    policy = row.data.get('sampling')
+    if not policy:
+        return False
+    try:
+        return stamp < datetime.fromisoformat(policy['until'])
+    except (TypeError, KeyError, ValueError):
+        return True
+
+
 def consent(row):
     from .fire_review import _scope
     return digest(['fire-spot-v1', row.id, _scope(row), row.data.get('sampling')])

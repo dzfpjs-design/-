@@ -9,6 +9,7 @@ from . import fire_sampling
 from .industry_automation import IndustryAlarm
 from .industry_camera_reports import _photo
 from .models import Observation
+from .fire_watch_focus import comparable, location
 
 
 def _integrity(frame):
@@ -17,6 +18,8 @@ def _integrity(frame):
                    frame.data.get('model_revision'), frame.data.get('learned')]
     if 'temporal' in frame.data:
         fields.append(frame.data['temporal'])
+    if 'focus' in frame.data:
+        fields.append({'focus':frame.data['focus']})
     return digest(fields)
 
 
@@ -26,6 +29,12 @@ def mark(frame, row, result, extra):
     if (not extra and not row.data.get('requested') and frame.task_id is None and
             result.get('alarm') is False and (result.get('follow_up') or result.get('learned')
                                              or result.get('category') == 'weak')):
+        if (not fire_sampling.hide_suggestions(row,frame.observed) and 'temporal' not in frame.data
+                and result.get('category')=='weak' and not result.get('follow_up')
+                and not result.get('learned') and row.data.get('activation')):
+            box = location(result,frame.data['features']['threshold'])
+            if box:
+                frame.data['focus'] = dict(box=box,watch=digest([row.id,row.data['activation']]))
         frame.data = {**frame.data, 'hint': _integrity(frame)}
 
 
@@ -63,9 +72,11 @@ def listing(db, row, grant, view, offset):
     info = dict(hints=pending, examined=sum(counts.values())-pending, confirmed=counts.get('smoke', 0))
     states = dict(hints=f.label.is_(None), examined=f.label.is_not(None), confirmed=f.label == 'smoke')
     if view in states:
-        rows = db.scalars(query.where(states[view]).order_by(f.observed.desc(), f.id).offset(offset).limit(20))
+        # Fetch one extra row to preserve the same comparison at page boundaries.
+        rows = db.scalars(query.where(states[view]).order_by(f.observed.desc(), f.id)
+                          .offset(offset).limit(21 if view=='hints' else 20)).all()
         info['frames'] = []
-        for frame in rows:
+        for i,frame in enumerate(rows[:20]):
             item = dict(id=frame.id, at=frame.observed, subject=grant.data['subject'],
                         label=frame.label, hint=True)
             if frame.data.get('region'):
@@ -76,6 +87,20 @@ def listing(db, row, grant, view, offset):
                 item['area'] = frame.data['temporal']['box']
                 if 'media_interval_us' in frame.data['temporal']:
                     item['interval_ms'] = round(frame.data['temporal']['media_interval_us']/1000)
+            if (view=='hints' and 'focus' in frame.data and i+1<len(rows)
+                    and 'focus' in rows[i+1].data):
+                prior=rows[i+1]
+                try:
+                    validate(frame)
+                    validate(prior)
+                except HTTPException:
+                    # One damaged comparison must not hide other pending pictures.
+                    # Both image and label endpoints still verify the full receipt.
+                    pass
+                else:
+                    if comparable(frame,prior):
+                        item['comparison']=dict(at=prior.observed,id=prior.id,
+                                                box=prior.data['focus']['box'],current=frame.data['focus']['box'])
             info['frames'].append(item)
     return info
 
