@@ -197,20 +197,35 @@ def _new_location(last, result):
     return False
 
 
+def _secondary_repeat(result):
+    # Detector evidence only. A clock-verified temporal pair has its own rules.
+    return (result.get('observation_issue') == 'secondary_repeat'
+            and result.get('category') == 'weak' and result.get('support_count', 0) >= 2
+            and not result.get('signal_missing') and not result.get('alarm')
+            and result.get('visibility') not in ('limited', 'unknown'))
+
+
 def _select_frame(db, p, batch, results, requested, last=None):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
+    def tier(r):
+        # A second detector can flag smoke while the primary is nearly silent.
+        # Only compare probabilities and recent bytes within the same urgency.
+        weak = not r['alarm'] and r.get('category') == 'weak'
+        return (r['alarm'], not r.get('signal_missing'), r['follow_up'],
+                not requested and _temporal(r), bool(r.get('learned')), _secondary_repeat(r), weak,
+                weak and r.get('visibility') not in ('limited','unknown'))
+
     usable = [i for i, r in enumerate(results) if r['alarm'] or not r.get('signal_missing')]
-    ranked = sorted(usable or range(len(batch)), key=lambda i: (
-        results[i]['alarm'], not results[i].get('signal_missing'), _new_location(last,results[i]), results[i]['follow_up'],
-        not requested and _temporal(results[i]), bool(results[i].get('learned')),
-        results[i]['smoke_probability'], i), reverse=True)
+    def priority(i):
+        r = results[i]
+        alarm, live, *kind = tier(r)
+        return (alarm, live, _new_location(last,r), *kind, r['smoke_probability'], i)
+    ranked = sorted(usable or range(len(batch)), key=priority, reverse=True)
     first = ranked[0]
     if len(ranked) == 1 or not (requested or results[first]['alarm'] or results[first]['follow_up']
-                                or _temporal(results[first])):
+                                or results[first].get('learned') or results[first].get('category') == 'weak'):
         return first
     # Never trade a replayed alarm for a non-alarm or a review for a clear.
-    def tier(r):
-        return (r['alarm'], bool(r.get('signal_missing')), r['follow_up'], not requested and _temporal(r))
     candidates = {i: hashlib.sha256(batch[i][1]).hexdigest() for i in ranked
                   if tier(results[i]) == tier(results[first])}
     if len(set(candidates.values())) < 2:
@@ -256,6 +271,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
     matched = (sequence is not None and not missing and not extra and not row.data.get('requested') and _temporal(result))
     if matched:
         result = {**result, 'reason':'同一位置多次出现疑点，请核对画面。'}
+    elif (not alarm and not missing and result['category']=='weak' and not result['follow_up']
+          and not result.get('learned') and result.get('support_count',0)<2):
+        result = {**result, 'reason':'发现疑似烟雾特征，请结合前后画面核对。'}
     plume = _sequence(row, stamp, results, result, extra) if alarm and not (gap_before or gap_after) else None
     # The last published photo can predate a quiet interval. Keep it viewable
     # without treating a later alarm as a repeat, even without a usable box.
@@ -277,6 +295,14 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
         prior = data.get('last_temporal')
         publish = ((not last or not last['alarm'] or publish) and
                    (not prior or (stamp-datetime.fromisoformat(prior)).total_seconds() >= 120))
+    elif (not publish and last and not last['alarm'] and not alarm
+          and (last.get('isolated_hint') or last.get('repeated_hint'))
+          and (result['follow_up'] or result.get('learned')
+               or (last.get('isolated_hint') and _secondary_repeat(result)))
+          and stamp > datetime.fromisoformat(last['at'])):
+        # Keep one stronger photo immediately. This replaces only a weak
+        # reminder, never a primary alarm or another promoted review.
+        publish = True
     if missing and not alarm:
         publish = False
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
@@ -320,14 +346,25 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
                 register(db,row,grant,signal,stamp,photo,result,extra,
                          temporal=result['temporal_review'] if matched else None)
             item['signal'] = signal
+            if result.get('learned') and not alarm:
+                item['reason'] = '与已核实的烟雾画面特征相似，已保存画面，请复核。'
             if matched:
                 data['last_temporal'] = stamp.isoformat()
             if not matched or not last:
+                data.pop('review_photo', None)
                 data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
+                if (not alarm and not matched and not missing and not extra and not row.data.get('requested')
+                        and result['category']=='weak' and not result['follow_up'] and not result.get('learned')):
+                    data['sent']['repeated_hint' if _secondary_repeat(result) else 'isolated_hint'] = True
                 if missing:
                     data['sent'].update(signal_missing=True, since=data.get('signal_outage', {}).get('since'))
                 if (location:=_alarm_box(result)):
                     data['sent']['box'] = list(location)
+            else:
+                # The evidence viewer follows the new image, while sent.at
+                # still controls alarm throttling independently.
+                data['review_photo'] = dict(at=stamp.isoformat(), alarm=False, signal=signal)
+                data['sent'] = {k:v for k,v in last.items() if k not in ('isolated_hint','repeated_hint')}
         if extra:
             waiting = _waiting_supplements(data)
             data.pop('retry_supplement', None)
@@ -339,7 +376,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
             data['supplement_wait'] = waiting
             data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
                                       duplicate=bool(duplicate))
-    quality = next((r.get('observation_reason') for r in reversed(results) if r.get('needs_observation')), None)
+    # Localized instructions must describe the selected image. Camera faults
+    # still apply across all images in the current poll.
+    quality = next((r.get('observation_reason') for r in reversed(results)
+                    if r.get('needs_observation') and r.get('observation_issue')
+                    not in ('secondary_repeat','single_frame')), None)
+    if not quality and result.get('needs_observation'):
+        quality = result.get('observation_reason')
     visibility = visibility_status(results)
     if matched:
         quality = result['reason']

@@ -21,7 +21,7 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
   const asking=pending===confirmation;
   useEffect(()=>{if(!asking)ask(null);},[asking]);
   useEffect(()=>{if(active||!canStream)stream(null);},[active,canStream]);
-  const currentImage=frame&&latest&&new Date(frame.at).getTime()===new Date(latest.at).getTime();
+  const currentImage=frame&&latest?.signal&&frame.signal===latest.signal;
   const limited=latest?.visibility==='limited';
   const unclear=latest?.visibility==='unknown';
   const missing=latest?.signal_status==='missing';
@@ -73,7 +73,7 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
         requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/><small>{currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图'} {time(frame.at)}</small></div>}
       <div><strong className={latest.alarm?'iv-alarm':''}>
         {latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':limited?'无法看清监测区域':
-          unclear?'请核对监控画面':'未达告警线 · '+pct(latest.score)}</strong>
+          unclear?'请核对监控画面':latest.review_revision||['weak','persistent','broad'].includes(latest.category)?'画面有疑点':'未达告警线 · '+pct(latest.score)}</strong>
         <small>{time(latest.at)} · {latest.count} 帧</small>
         {detail&&<p className="ia-warn">{detail}</p>}
         {latest.reason!==detail&&(latest.alarm||(!missing&&!returning&&(!limited||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}

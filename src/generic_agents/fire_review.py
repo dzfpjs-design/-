@@ -149,7 +149,7 @@ def boost(db, row, grant, results):
         if extra['follow_up']:
             entry['learned']=True
             entry['model_revision']=active['revision']
-            entry['reason']='与已核实的烟雾画面特征相似，已安排补查。'
+            entry['reason']='与已核实的烟雾画面特征相似，建议复核。'
 
 
 def _access(db,p,app_id,grant_id,write=False):

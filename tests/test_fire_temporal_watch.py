@@ -36,10 +36,20 @@ def test_more_useful_hint_survives_throttle_reload_and_stop(client, station, mon
     def stream(g,c,d,validate,submit):
         first.extend(picture('red')[0])
         submit(timed([tuple(first)]))
+        card = current()
+        prefix = station[1]+'/video-watch/'+card['grant_id']+'/frame/'
+        old = prefix+card['frame']['signal']
+        assert client.get(old).content==first[1]
         sleep(2.05)  # Exercise the ordinary observation clock and future-frame rejection.
         submit(timed([(first[0]+timedelta(seconds=2),second),
                 (first[0]+timedelta(seconds=2.3),picture('black')[0][1])]))
+        card = current()
+        assert card['frame']['signal']==card['latest']['signal']
+        link = prefix+card['frame']['signal']
+        assert client.get(link).content==second and current.staff.get(link).status_code==403
+        assert client.get(old).status_code in (403,404,409)
         submit(timed([(first[0]+timedelta(seconds=3),picture('orange')[0][1])]))
+        assert client.get(link).content==second
     def infer(batch,context,*args):
         window=context['_segment']
         seen.append((window['segment'],window['batch']))

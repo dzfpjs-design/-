@@ -145,7 +145,7 @@ def overview(app_id: str, p: P, db: DB, response: Response):
                            and data.get('stream_until') and data['stream_until'] > now().timestamp()),
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
             review_scope=scopes.get(grant.id),requested=bool(data.get('requested')),
-            latest=data.get('latest'), frame=data.get('sent'), supplement=data.get('supplement'), issue=data.get('issue'),
+            latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'), issue=data.get('issue'),
             due=row.due if current else None, overdue=bool(current and now()-row.due>timedelta(seconds=60)),
             reading=bool(current and data.get('lease') and row.due>now())))
     pending=pending_counts(db,p.workspace_id,scopes.values())
@@ -221,6 +221,15 @@ def change(app_id: str, body: Command, p: P, db: DB):
     db.commit()
     return {'ok': True}
 
+def _display_frame(data):
+    retained = data.get('sent')
+    review = data.get('review_photo')
+    latest = data.get('latest') or {}
+    if review and (not latest.get('alarm') or latest.get('signal') == review.get('signal')):
+        return review
+    return {k:v for k,v in retained.items() if k not in ('isolated_hint','repeated_hint')} if retained else None
+
+
 @router.get('/{grant_id}/frame/{signal_id}')
 def preview(app_id: str, grant_id: str, signal_id: str, p: P, db: DB):
     from .models import Audit, Observation
@@ -232,7 +241,7 @@ def preview(app_id: str, grant_id: str, signal_id: str, p: P, db: DB):
         row = _row(db, p, grant)
         opt = settings_for(db, app, p.workspace_id)
         if (_bound(row, grant, opt, models()) and row.enabled
-                and row.data.get('sent', {}).get('signal') == signal_id):
+                and (_display_frame(row.data) or {}).get('signal') == signal_id):
             channel = scoped(db, MediaChannel, row.channel_id, p)
             proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
             obs = scoped(db, Observation, signal_id, p)
