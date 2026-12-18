@@ -24,6 +24,19 @@ def test_operator_limit_and_defaults(monkeypatch):
             Settings(_env_file=None)
 
 
+@pytest.mark.parametrize('readers,enabled,limit,seconds', [
+    (4,4,60,60),(4,5,60,12),(4,8,60,12),(8,8,60,30),
+    (8,8,19,19),(8,8,12,12),(8,9,60,12),(6,7,60,12),(6,5,60,30),
+])
+def test_rotation_respects_both_concurrency_and_read_permission(monkeypatch,readers,enabled,limit,seconds):
+    from types import SimpleNamespace
+    from generic_agents import industry_video_worker as worker
+    monkeypatch.setattr(worker.settings(),'video_watch_readers',readers)
+    row = SimpleNamespace(workspace_id='scope',data=dict(continuous=True,continuous_seconds=limit))
+    db = SimpleNamespace(scalars=lambda query:SimpleNamespace(all=lambda:list(range(enabled))))
+    assert worker._duration(db,row)==seconds
+
+
 def test_eight_readers_share_four_execution_slots(monkeypatch):
     entered, release = Event(),Event()
     guard = Lock()

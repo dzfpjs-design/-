@@ -227,8 +227,11 @@ def stop(client, url, channel):
 def test_loopback_rotation_to_signed_display(client,account,monkeypatch,tmp_path):
     trace = os.environ['GA_FIRE_RTSP_TRIAL']=='trace'
     extended = trace or os.environ['GA_FIRE_RTSP_TRIAL']=='extended'
-    minimum = 7 if extended else 2
     clips = sources((Path(os.environ['GA_FIRE_TEMPORAL'])/'FIRESENSE').resolve(),extended)
+    expanded = 4 < len(clips) <= settings().video_watch_readers
+    # Cover at least the same amount of authorized reading time as seven
+    # short rotations (84 s). Verify the actual committed capture spans too.
+    minimum = (3 if extended else 2) if expanded else (7 if extended else 2)
     folder = Path(os.environ['GA_FIRE_RTSP_OUTPUT'])
     folder.mkdir(parents=True,exist_ok=False,mode=0o700)
     for station in _station(client,account):
@@ -306,6 +309,9 @@ def test_loopback_rotation_to_signed_display(client,account,monkeypatch,tmp_path
                 from tests.fire_wire_trace import verify
                 verify(wid,channels,clips,tmp_path,folder,payload)
             assert all(len(t['segments'])>=minimum for t in traces)
+            if expanded:
+                assert all(sum(s['last']-s['first'] for s in t['segments']) >= 28*minimum
+                           for t in traces)
             assert opened, 'No new alarm reached the workbench'
             if len(opened)<=20:
                 assert payload['received_cards']==len(opened)

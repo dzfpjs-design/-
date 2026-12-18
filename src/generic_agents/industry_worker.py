@@ -145,11 +145,23 @@ def _handle(db, p, app, work):
 
 
 def process_app(workspace_id, app_id):
-    """One scheduler tick. The instance row serializes claims, revocation and manual commands."""
+    """One scheduler tick. None requests another poll after camera contention."""
     with Session(engine()) as db, db.begin():
         instance = db.scalar(select(DomainInstance).where(DomainInstance.workspace_id==workspace_id,
             DomainInstance.id==app_id,DomainInstance.status==_ACTIVE).with_for_update(skip_locked=True))
         if not instance:
+            # SKIP LOCKED must not turn a busy, monitored release into a
+            # three-second idle sleep. This read is only a scheduling hint.
+            # The next tick still has to lock the application and reauthorize.
+            grant = IndustryObservationGrant
+            monitored = db.scalar(select(grant.id).join(DomainInstance,DomainInstance.id==grant.app_id)
+                .where(grant.workspace_id==workspace_id,grant.app_id==app_id,grant.bound.is_(True),
+                    DomainInstance.workspace_id==workspace_id,DomainInstance.status==_ACTIVE,
+                    grant.release_id==DomainInstance.active_release_id,
+                    grant.data['source'].as_string()=='camera',
+                    grant.data['metric'].as_string()=='smoke_probability').limit(1))
+            if monitored:
+                return None
             return False
         opt = db.scalar(select(IndustryAutomation).where(IndustryAutomation.workspace_id==workspace_id,
             IndustryAutomation.app_id==app_id, IndustryAutomation.release_id==instance.active_release_id,
@@ -227,16 +239,22 @@ def process_app(workspace_id, app_id):
 
 
 def process_workspace(workspace_id):
+    """Return completed work count, or None when only a busy camera app was skipped."""
     with Session(engine()) as db:
         keys = list(db.scalars(select(IndustryAutomation.app_id).where(
             IndustryAutomation.workspace_id==workspace_id, IndustryAutomation.enabled.is_(True))))
     count = 0
+    contended = False
     for key in keys:
         try:
-            count += int(process_app(workspace_id,key))
+            result = process_app(workspace_id,key)
+            if result is None:
+                contended = True
+            elif result:
+                count += 1
         except Exception as exc:
             logging.getLogger(__name__).error('industry worker: %s',type(exc).__name__)
-    return count
+    return None if contended and not count else count
 
 
 def cycle(workspace_id, *, daily=False, once=False):
@@ -279,7 +297,7 @@ def cycle(workspace_id, *, daily=False, once=False):
             satellite.join(135)
             if satellite.is_alive():
                 raise TimeoutError('Satellite reception timed out')
-    return bool(count or processed or handing_over)
+    return count is None or bool(count or processed or handing_over)
 
 
 def run(workspace_id, *, once=False):

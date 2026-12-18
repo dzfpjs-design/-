@@ -39,6 +39,7 @@ _lock = threading.Lock()
 _running = {}
 _handoffs = {}
 _LONG_SEGMENT_LIMIT = 4
+_EXPANDED_SEGMENT_SECONDS = 30
 _MAX_TURNS = 8
 _CLAIM_SECONDS = 10
 
@@ -593,9 +594,16 @@ def _duration(db,row):
     cap = row.data['continuous_seconds']
     if type(cap) is not int or not SECONDS <= cap <= CONTINUOUS_SECONDS:
         raise HTTPException(409)
+    capacity = settings().video_watch_readers
     fleet = db.scalars(select(Watch.id).filter_by(workspace_id=row.workspace_id,enabled=True)
-                       .limit(_LONG_SEGMENT_LIMIT+1)).all()
-    return SECONDS if len(fleet)>_LONG_SEGMENT_LIMIT else cap
+                       .limit(capacity+1)).all()
+    if len(fleet)>capacity:
+        return SECONDS
+    if len(fleet)>_LONG_SEGMENT_LIMIT:
+        # Only extend when all cameras fit. Leave time within a minute for
+        # another reader to take over in case this process disappears.
+        return min(_EXPANDED_SEGMENT_SECONDS,cap)
+    return cap
 
 
 def watch_once(workspace, *, yield_at=None, node=None):
