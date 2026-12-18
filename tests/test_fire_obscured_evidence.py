@@ -1,0 +1,185 @@
+"""Loss of a fixed view does not erase a fire alarm or prove a clear scene."""
+from datetime import timedelta
+from io import BytesIO
+from uuid import uuid4
+
+from PIL import Image
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from generic_agents import industry_video_worker as worker
+from generic_agents.db import engine
+from generic_agents.fire_fusion import combine
+from generic_agents.fire_review import FireFrame
+from generic_agents.fire_signal import update
+from generic_agents.industry_automation import IndustryAlarm
+from generic_agents.industry_worker import process_workspace
+from generic_agents.models import Audit, now
+from tests.test_industry_observation import _ingest
+from tests.test_industry_video import process, station
+from tests.test_setup_trial import _ok
+
+
+def picture(shade):
+    photo = BytesIO()
+    Image.new('RGB', (120, 90), (0, shade, 0)).save(photo, 'JPEG')
+    return photo.getvalue()
+
+
+def locate(client, path):
+    task = _ok(client.get(path))
+    _ok(client.post(path + '/place', json=dict(version=task['version'], revision=0,
+        request_id=str(uuid4()), latitude=24.009, longitude=117., reason='现场定位')))
+
+
+def quiet(**flags):
+    return dict(smoke_probability=.02, secondary_score=.03, alarm=False, follow_up=False,
+                category='insufficient', reason='未达告警线', visibility='detail', **flags)
+
+
+@pytest.mark.parametrize('alarm_affected', [False, True])
+def test_evidence_tracks_the_published_photo_not_the_batch(client, station, monkeypatch, alarm_affected):
+    wid, url, current, _, _ = station
+    alarm = dict(worker.infer()[0], visibility='detail', view_changed=alarm_affected)
+    monkeypatch.setattr(worker, 'capture', lambda *a: [(now(),picture(v)) for v in (80,145)])
+    monkeypatch.setattr(worker, 'infer', lambda *a: [alarm, quiet(view_changed=not alarm_affected)])
+    assert worker.watch_once(wid)
+    row = current()
+    latest, signal = row['latest'], row['frame']['signal']
+    assert latest['view_changed'] and latest['last_view_changed'] == (not alarm_affected)
+    assert latest['alarm'] and latest['signal'] == signal and 'signal_status' not in latest
+    process(wid)
+    engine().dispose()
+    with Session(engine()) as db:
+        log = db.scalar(select(Audit).filter_by(workspace_id=wid, object_id=signal,
+                                               action='industry.video.frame'))
+        assert bool(log.data.get('view_changed')) == alarm_affected
+        candidate = db.scalar(select(FireFrame.id).filter_by(workspace_id=wid, signal=signal))
+        assert (candidate is None) == alarm_affected
+        task_id = db.scalar(select(IndustryAlarm.task_id).filter_by(workspace_id=wid,signal_id=signal))
+    path = url + '/tasks/' + task_id
+    locate(client,path)
+    evidence = _ok(client.get(path))['incident_evidence']
+    frame, = [s for s in evidence['items'] if s.get('frame') == signal]
+    camera, = [i for i in _ok(client.get(url+'/operations'))['feeds'] if i['source']=='camera']
+    assert camera['state']=='view_changed'
+    assert frame['origin'] and frame['triggered'] and frame['verdict'] == 'alarm'
+    if alarm_affected:
+        assert '调看其他机位' in evidence['location_notice']
+        assert frame['use']=='需补充观测' and frame['coverage']=='unknown'
+        assert frame['basis']=='原监测背景无法确认，请调看其他机位。'
+        assert '摄像头' not in evidence['fusion']['sources']
+    else:
+        assert frame['coverage']=='inside' and '摄像头' in evidence['fusion']['sources']
+
+
+@pytest.mark.parametrize('sensor_first', [False, True])
+def test_shifted_camera_and_sensor_cannot_absorb_one_another(client, station, monkeypatch, sensor_first):
+    wid, url, current, _, sensor = station
+    alarm = dict(worker.infer()[0], view_changed=True, visibility='detail')
+    monkeypatch.setattr(worker, 'infer', lambda *a: [alarm])
+
+    def notify_sensor():
+        identity = _ingest(client, sensor, {'smoke_concentration':87})
+        process_workspace(wid)
+        return identity
+
+    if sensor_first:
+        other = notify_sensor()
+    assert worker.watch_once(wid)
+    identity = current()['frame']['signal']
+    process(wid)
+    if not sensor_first:
+        other = notify_sensor()
+    engine().dispose()
+    with Session(engine()) as db:
+        tasks = {v.signal_id: v.task_id for v in db.scalars(select(IndustryAlarm).filter_by(workspace_id=wid))}
+    assert tasks[identity] != tasks[other]
+    assert '单独核查' in _ok(client.get(url+'/tasks/'+tasks[identity]))['title']
+
+
+def test_rechecking_a_shifted_camera_cannot_label_a_different_scene(client, station, monkeypatch):
+    wid, url, current, change, _ = station
+    assert worker.watch_once(wid)
+    process(wid)
+    task, = _ok(client.get(url+'/tasks'))['items']
+    locate(client,url+'/tasks/'+task['id'])
+    _ok(change('check'))
+    monkeypatch.setattr(worker,'capture',lambda *a:[(now(),picture(60))])
+    monkeypatch.setattr(worker,'infer',lambda *a:[quiet(view_changed=True)])
+    assert worker.watch_once(wid)
+    identity = current()['latest']['signal']
+    process(wid)
+    engine().dispose()
+    with Session(engine()) as db:
+        assert db.scalar(select(FireFrame.id).filter_by(workspace_id=wid,signal=identity)) is None
+    assert client.get(url+'/video-watch/'+current()['grant_id']+'/frame/'+identity).content == picture(60)
+
+
+def test_supplement_retries_until_a_usable_frame(client, station, monkeypatch):
+    wid, url, current, _, sensor = station
+    _ingest(client,sensor,{'smoke_concentration':87})
+    process_workspace(wid)
+    task, = _ok(client.get(url+'/tasks'))['items']
+    locate(client, url+'/tasks/'+task['id'])
+    monkeypatch.setattr(worker,'infer',lambda *a: [quiet(view_changed=True)])
+    assert worker.watch_once(wid)
+    assert current()['latest']['last_view_changed'] and not current()['supplement']
+    assert next(v for v in _ok(client.get(url+'/operations'))['feeds'] if v['source']=='camera')['state']=='view_changed'
+    with Session(engine()) as db, db.begin():
+        watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+        assert not watch.data.get('covered') and not watch.data.get('signal_outage')
+        key, = watch.data['supplement_wait']
+        watch.data = {**watch.data, 'supplement_wait': {key:(now()-timedelta(seconds=1)).isoformat()}}
+    engine().dispose()
+    monkeypatch.setattr(worker,'infer',lambda *a: [quiet()])
+    assert worker.watch_once(wid)
+    assert 'view_changed' not in current()['latest'] and current()['supplement']['task_id']==task['id']
+    process(wid)
+    assert next(v for v in _ok(client.get(url+'/operations'))['feeds'] if v['source']=='camera')['state']=='current'
+    with Session(engine()) as db:
+        watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+        assert watch.data['covered']==[key] and not watch.data.get('supplement_wait')
+
+
+def test_alarm_restarts_on_view_loss_and_recovery_without_flooding(station, monkeypatch):
+    wid, _, current, _, _ = station
+    alarm = worker.infer()[0]
+
+    def capture(shade, changed):
+        with Session(engine()) as db, db.begin():
+            watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+            watch.due = now()
+        monkeypatch.setattr(worker, 'capture', lambda *a: [(now(), picture(shade))])
+        monkeypatch.setattr(worker, 'infer', lambda *a: [dict(alarm, view_changed=changed, visibility='detail')])
+        assert worker.watch_once(wid)
+        return current()['latest']
+
+    assert capture(10, False)['signal']
+    assert capture(50, True)['signal']
+    repeated = capture(100, True)
+    assert repeated['alarm'] and 'signal' not in repeated and 'signal_status' not in repeated
+    assert capture(150, False)['signal']
+
+
+def test_obscured_alarm_is_not_an_independent_vote_or_clearance():
+    sensor = dict(source='sensor', verdict='alarm')
+    camera = dict(source='camera', verdict='alarm', coverage='inside', view_changed=True)
+    assert combine([sensor,camera], [], None, has_location=True)['sources']==['烟雾传感器']
+    field = [dict(findings=dict(field='clear'))]
+    blocked = combine([camera],field,None,has_location=True)
+    assert not blocked['sources'] and blocked['conflict']
+    assert any('原监测背景' in line for line in blocked['reasons'])
+    assert '多类' in combine([sensor,camera,dict(camera,view_changed=False)],[],None,has_location=True)['title']
+
+
+def test_ongoing_view_change_does_not_confirm_signal_recovery():
+    start = now()
+    data = {}
+    def report(second, **flags):
+        return update(data, [(start+timedelta(seconds=second), picture(20*second))], [quiet(**flags)])
+    assert report(1,signal_missing=True)[0][0]=='lost'
+    assert not report(2) and not report(5,view_changed=True)
+    assert not report(6) and report(9)[0][0]=='restored'
+    assert not data.get('signal_outage')

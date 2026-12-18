@@ -190,7 +190,7 @@ def attach_evidence(db, p, app, row, result):
         context=(value.get('context') or {}).get('kind')
         use={'weather':'气象参考','thermal':'热源线索' if value.get('context_alert') else '卫星参考',
              'gap':'需补充观测'}.get(context)
-        if value.get('signal_missing'):
+        if value.get('signal_missing') or value.get('view_changed'):
             use = '需补充观测'
         origin_time = value.get('satellite_received_at')
         items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
@@ -226,6 +226,7 @@ def attach_evidence(db, p, app, row, result):
         notice = {
             'outside_view': '已有事件的位置超出视野，请单独核查这次警报。',
             'blocked_view': '该机位的监测方向有遮挡，请从其他机位或现场核查。',
+            'changed_view': '报警时无法确认原监测区域，请调看其他机位或安排现场核查。',
         }.get(opening.get('association'))
         if notice:
             result['incident_evidence']['location_notice'] = notice

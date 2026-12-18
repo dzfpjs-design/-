@@ -70,7 +70,7 @@ def dispatch_advice(db, p, app, row, aircraft, *, outstanding):
             continue
         original = bool(origin and key == (origin.namespace, origin.name))
         entry.update(coverage=item['coverage'], basis=item['basis'], origin=original)
-        if original or not item['metric_ok']:
+        if original or item.get('view_changed') or not item['metric_ok']:
             continue
         # The list is already newest first. Prefer a checked sight line,
         # then alarms over other recent measurements of equal visibility.

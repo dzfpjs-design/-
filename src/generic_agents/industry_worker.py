@@ -75,7 +75,7 @@ def _alarms(db, p, app):
             row.urgent = True
         if new:
             prefix = {'outside_view': '单独核查 · ', 'blocked_view': '单独核查 · ',
-                      'separate': '再次报警 · '}.get(association, '')
+                      'changed_view': '单独核查 · ', 'separate': '再次报警 · '}.get(association, '')
             row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
                 business_key=business['key'],created_by=p.user_id,
                 title=(('烟雾警报延迟 · ' if delayed else prefix+'疑似烟雾 · ')+subject)[:300],subject=subject,

@@ -93,6 +93,11 @@ def handoff(detector,frames,context,rows,window):
         if (any(v.observation.captured_at>last for v in prior)
                 or any(x.observation.captured_at>=y.observation.captured_at for x,y in zip(prior,prior[1:]))):
             raise ValueError('Prior clock mismatch')
+    from .fire_backdrop import assess
+    bound = before.get('binding') == binding and before.get('batch') == sequence-1
+    reference, affected = assess(frames, rows, incoming, before if bound else {}, MAX_GAP)
+    for row in affected:
+        row['view_changed'] = True
     current=[]
     matches=[]
     for row,(at,jpeg) in zip(rows,frames,strict=True):
@@ -111,7 +116,9 @@ def handoff(detector,frames,context,rows,window):
                            observation_reason='连续画面完全相同，请检查视频连接并调看其他机位。')
         else:
             still=[view.pixels_sha256.hex(),at.isoformat(),1]
-        if (not view or view.descriptors is None
+        # Never carry a weak match through an unconfirmed change of scene,
+        # even if a later frame in the same batch returns to the original view.
+        if (not view or view.descriptors is None or row.get('view_changed')
                 or row.get('visibility')!='detail'
                 or row.get('observation_issue') in ('low_detail','stale','frozen','auxiliary_unavailable')):
             prior.clear()
@@ -130,6 +137,8 @@ def handoff(detector,frames,context,rows,window):
             current.append(view)
     result=dict(binding=binding,batch=sequence,at=last.isoformat(),still=still,
                 views=[_pack(v) for v in (prior+current)[-MAX_VIEWS:]])
+    if reference:
+        result['backdrop'] = reference
     if len(json.dumps(result))>MAX_BYTES:
         raise ValueError('Excessive feature packet')
     for row,match in matches:

@@ -27,14 +27,19 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
   const unclear=latest?.visibility==='unknown';
   const missing=latest?.signal_status==='missing';
   const returning=latest?.signal_status==='returning';
+  const changed=latest?.view_changed;
+  const stillChanged=changed&&latest.last_view_changed;
   const since=latest?.signal_since&&new Date(latest.signal_since).toLocaleString('zh-CN',
     {timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
   const detail=missing?since+' 起画面中断，请检查视频源或调看其他机位。':
     returning?'等待下一帧确认恢复。':
+    stillChanged?'视野变化，请调看其他机位。':
+    changed?'部分画面无法确认原监测区域，请核对现场。':
     limited?'画面细节不足，请调看其他机位。':unclear?'画面质量检查失败，请复查。':
     latest?.visibility==='partial'?'部分画面细节不足。':'';
   const status=!active?'未开启':!current?'待核对':row.overdue?'值守中断':
-    row.issue?'等候重试':missing?'信号中断':returning?'恢复确认中':limited?'视野受限':unclear?'画面待核':detail?'视野部分受限':
+    row.issue?'等候重试':missing?'信号中断':returning?'恢复确认中':stillChanged?'视野待核':
+    changed?'视野曾变化':limited?'视野受限':unclear?'画面待核':detail?'视野部分受限':
       row.streaming?'正在取流':row.reading?'正在分析':continuous?'等待读取':!latest?'等待画面':'值守中';
   const act=async action=>{
     if(action==='start'&&(!asking||!canStart))return false;
@@ -70,16 +75,18 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy})
     {current&&row.overdue&&<p role="alert">未收到新的值守结果，请检查采集服务。</p>}
     {row.issue&&<p className="ia-warn">{row.issue} · {time(row.due)} 后重试</p>}
     {latest&&<div className="iv-result" data-routine={!latest.alarm&&!detail&&!latest.quality&&!latest.processor_issue&&!latest.degraded}>
-      {frame&&Photo&&(currentImage||(!detail&&(!latest.alarm||frame.alarm)))&&<div><Photo key={frame.signal}
+      {frame&&Photo&&(currentImage||(!detail&&(!latest.alarm||frame.alarm)))&&<div className={changed?'iv-area-check':undefined}><Photo key={frame.signal}
         url={url+'/'+row.grant_id+'/frame/'+frame.signal}
         renderPreview={frame.focus?props=><WatchFocus key={props.src} {...props} box={frame.focus}/>:undefined}
-        requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/><small>{currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图'} {time(frame.at)}</small></div>}
+        requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/>{(!changed||!currentImage)&&
+          <small>{currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图'} {time(frame.at)}</small>}</div>}
       <div><strong className={latest.alarm?'iv-alarm':''}>
-        {latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':limited?'无法看清监测区域':
+        {latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':
+          changed?'请核对监测区域':limited?'无法看清监测区域':
           unclear?'请核对监控画面':latest.review_revision||['weak','persistent','broad'].includes(latest.category)?'画面有疑点':'未达告警线 · '+pct(latest.score)}</strong>
         <small>{time(latest.at)} · {latest.count} 帧</small>
         {detail&&<p className="ia-warn">{detail}</p>}
-        {latest.reason!==detail&&(latest.alarm||(!missing&&!returning&&(!limited||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}
+        {latest.reason!==detail&&!changed&&(latest.alarm||(!missing&&!returning&&(!limited||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}
         {latest.processor_issue&&<small>{latest.processor_issue}</small>}
         {latest.duplicate&&<small>画面重复，已保留原记录</small>}
         {!missing&&latest.quality&&latest.quality!==latest.reason&&latest.quality!==detail&&<small>{latest.quality}</small>}

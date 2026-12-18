@@ -6,7 +6,8 @@ const format=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-
 const stamp=value=>value?format.format(new Date(value)):'';
 const elapsed=seconds=>seconds==null?'—':seconds<60?seconds+' 秒':Math.floor(seconds/60)+' 分 '+seconds%60+' 秒';
 const source={camera:'摄像头',sensor:'环境传感器',satellite:'遥感影像'};
-const feedState={unassigned:'请指定使用业务',invalid_metric:'指标缺失或无效',missing:'有效期内无可用数据',paused:'暂未读取',invalid:'授权失效',current:'最近观测'};
+const feedState={unassigned:'请指定使用业务',invalid_metric:'指标缺失或无效',missing:'有效期内无可用数据',paused:'暂未读取',
+  view_changed:'视野待核',invalid:'授权失效',current:'最近观测'};
 const workers={paused:'已暂停',unseen:'等待首次响应',late:'超过 3 分钟未响应',blocked:'需处理',recent:'已响应'};
 const taskState={overdue:'签收超时',pending:'待签收',in_progress:'办理中',failed:'办理失败',
   needs_input:'待补资料',queued:'排队中'};

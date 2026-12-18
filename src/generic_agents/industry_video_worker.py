@@ -178,7 +178,7 @@ def _sequence(row, stamp, results, chosen, extra):
 
 def _temporal(result):
     interval = (result.get('temporal_review') or {}).get('media_interval_us')
-    return (result.get('visibility') == 'detail' and result.get('category') == 'weak'
+    return (not result.get('view_changed') and result.get('visibility') == 'detail' and result.get('category') == 'weak'
             and not result['alarm'] and not result['follow_up']
             and type(interval) is int and 2000000 <= interval <= 6000000)
 
@@ -202,7 +202,7 @@ def _secondary_repeat(result):
     # Detector evidence only. A clock-verified temporal pair has its own rules.
     return (result.get('observation_issue') == 'secondary_repeat'
             and result.get('category') == 'weak' and result.get('support_count', 0) >= 2
-            and not result.get('signal_missing') and not result.get('alarm')
+            and not result.get('signal_missing') and not result.get('alarm') and not result.get('view_changed')
             and result.get('visibility') not in ('limited', 'unknown'))
 
 
@@ -220,7 +220,7 @@ def _select_frame(db, p, batch, results, requested, last=None):
     def priority(i):
         r = results[i]
         alarm, live, *kind = tier(r)
-        return (alarm, live, _new_location(last,r), *kind, r['smoke_probability'], i)
+        return (alarm, live, _new_location(last,r), *kind, not r.get('view_changed'), r['smoke_probability'], i)
     ranked = sorted(usable or range(len(batch)), key=priority, reverse=True)
     first = ranked[0]
     if len(ranked) == 1 or not (requested or results[first]['alarm'] or results[first]['follow_up']
@@ -243,14 +243,18 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
     from .fire_review import boost, register
-    boost(db,row,grant,[r for r in results if not r.get('signal_missing')])
+    boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not r.get('view_changed')])
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'))
     stamp, image = batch[index]
     result = results[index]
     sha = hashlib.sha256(image).hexdigest()
     data = {**row.data, 'lease': None, 'issue': None, 'attempts': 0, 'requested': False}
-    gap_before = any(r.get('signal_missing') for r in results[:index])
-    gap_after = any(r.get('signal_missing') for r in results[index:])
+    # A view break invalidates location continuity, not reception. Stamp only
+    # the selected photo; later clear frames must not rewrite that evidence.
+    changed = bool(result.get('view_changed'))
+    view_break = any(r.get('view_changed') for r in results)
+    gap_before = any(r.get('signal_missing') or r.get('view_changed') for r in results[:index])
+    gap_after = any(r.get('signal_missing') or r.get('view_changed') for r in results[index:])
     if gap_before or gap_after:
         data.pop('repeat_track', None)
         data.pop('last_temporal', None)
@@ -259,7 +263,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
     missing = result.get('signal_missing')
     if missing:
         result = {**result, 'reason':'该帧未收到现场画面，请调看其他机位。'}
-    if missing and extra:
+    if (missing or changed) and extra:
         waiting = _waiting_supplements(data)
         waiting[extra['key']] = (now()+timedelta(seconds=30)).isoformat()
         data['supplement_wait'] = waiting
@@ -282,6 +286,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
                                (row.data.get('latest') or {}).get('alarm') is False)
     new_plume = (plume or row.data.get('plume')) and not (plume or {}).get('last')
     restarted = alarm and (interrupted or new_plume or _new_location(last,result))
+    if changed and alarm:
+        # Do not flood the alarm queue on every batch of one sustained loss.
+        # A new location or an intervening quiet period may still restart it.
+        latest = row.data.get('latest') or {}
+        restarted = bool(not last or not last['alarm'] or not last.get('view_changed')
+                         or row.data.get('issue') or not latest.get('alarm')
+                         or not latest.get('last_view_changed') or _new_location(last,result))
     # A clock overlay changes every JPEG on some offline cameras. A further
     # outage notice uses the normal reminder interval. A real alarm bypasses it.
     if missing and alarm:
@@ -309,6 +320,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
         score=result['smoke_probability'], category=result['category'],
         degraded=any(entry['secondary_score'] is None for entry in results))
+    if view_break:
+        item.update(view_changed=True, last_view_changed=bool(results[-1].get('view_changed')))
     from .fire_repeat import advance
     if sequence is not None and not publish:
         advance(data,sequence,stamp,result,None)
@@ -336,6 +349,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
             repeat = advance(data,sequence,stamp,result,signal) if sequence is not None else None
             audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
                 **(dict(signal_missing=True) if missing else {}),
+                **(dict(view_changed=True) if changed else {}),
                 **(dict(repeat_of=repeat) if repeat else {}),
                 **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
                 **(dict(segment_batch=sequence) if sequence is not None else {}),
@@ -343,7 +357,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
                 continuity=continuity,
                 category=result['category'], models=data['models'], receipt=data['receipt'],
                 secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
-            if not missing:
+            # The photo and its signal are retained above. A scene outside the
+            # confirmed view cannot teach this camera's local review model.
+            if not (missing or changed):
                 register(db,row,grant,signal,stamp,photo,result,extra,
                          temporal=result['temporal_review'] if matched else None)
             item['signal'] = signal
@@ -354,11 +370,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
             if not matched or not last:
                 data.pop('review_photo', None)
                 data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
-                if (not alarm and not matched and not missing and not extra and not row.data.get('requested')
+                if (not alarm and not matched and not missing and not changed and not extra and not row.data.get('requested')
                         and result['category']=='weak' and not result['follow_up'] and not result.get('learned')):
                     data['sent']['repeated_hint' if _secondary_repeat(result) else 'isolated_hint'] = True
                 if missing:
                     data['sent'].update(signal_missing=True, since=data.get('signal_outage', {}).get('since'))
+                if changed:
+                    data['sent']['view_changed'] = True
                 if (location:=_alarm_box(result)):
                     data['sent']['box'] = list(location)
             else:
@@ -367,7 +385,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
                 data['review_photo'] = dict(at=stamp.isoformat(), alarm=False, signal=signal)
                 data['sent'] = {k:v for k,v in last.items() if k not in ('isolated_hint','repeated_hint')}
             from .fire_sampling import hide_suggestions
-            if not (missing or extra or row.data.get('requested') or hide_suggestions(row,stamp)):
+            if not (missing or changed or extra or row.data.get('requested') or hide_suggestions(row,stamp)):
                 focus = watch_location(result,grant.data['threshold'],
                                        result.get('temporal_review') if matched else None)
                 if focus:
@@ -395,6 +413,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None):
         quality = result['reason']
     if any(r.get('comparison_failed') for r in results):
         quality = '连续画面对比暂不可用，请核对单帧画面。'
+    if view_break:
+        needs = True
     if visibility:
         item['visibility'] = visibility
         needs = True

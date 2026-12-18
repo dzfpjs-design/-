@@ -9,7 +9,7 @@ from .smoke_sequence import _aligned, _box
 def advance(data, serial, stamp, result, signal):
     """Stay within one camera read. At most one weak batch may bridge two alarms."""
     prior = data.pop('repeat_track',None)
-    if serial is None or result.get('secondary_score') is None:
+    if serial is None or result.get('secondary_score') is None or result.get('view_changed'):
         return None
     box = _box(result.get('box'))
     hot = result['alarm'] and result['category']=='broad'
@@ -57,7 +57,8 @@ def pending_repeat(db,p,app,row,sign,previous):
         if not previous or current.get('repeat_of')!=previous:
             return False
         old=_frame_audit(db,p,previous,'industry.video.frame')
-        if (old['watch']!=current['watch'] or old['receipt']!=current['receipt']
+        if (old.get('view_changed') or current.get('view_changed')
+                or old['watch']!=current['watch'] or old['receipt']!=current['receipt']
                 or old['category']!='broad' or current['category']!='broad'
                 or old['segment_batch']+2>current['segment_batch']
                 or not _aligned(_box(old['box']),_box(current['box']),.5)):

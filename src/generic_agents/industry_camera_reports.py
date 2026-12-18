@@ -106,18 +106,28 @@ def receive(db, p, app_id, body, *, worker_app=None):
 
 
 def mark_missing(db, p, readings, *, alarms_only):
-    """Preserve alarm delivery. A card is never a view of the scene, even after recovery."""
+    """Reapply the condition of each original frame, never the camera's latest state."""
     ids = {r['observation_id'] for r in readings if r['source'] == 'camera'}
     if not ids:
         return
-    missing = set(db.scalars(select(Audit.object_id).where(
+    missing, changed = set(), set()
+    lost = Audit.data['signal_missing'].as_boolean().is_(True)
+    shifted = Audit.data['view_changed'].as_boolean().is_(True)
+    for identity, is_lost in db.execute(select(Audit.object_id, lost).where(
         Audit.workspace_id == p.workspace_id, Audit.action == 'industry.video.frame',
-        Audit.object_id.in_(ids), Audit.data['signal_missing'].as_boolean().is_(True))))
+        Audit.object_id.in_(ids), lost | shifted)):
+        (missing if is_lost else changed).add(identity)
     for item in readings:
         if item['observation_id'] in missing:
             item.update(signal_missing=True, summary='摄像头：报警时未收到现场画面')
             if not alarms_only:
                 item.update(verdict='unknown', coverage='unknown', basis=None, metric_ok=False)
+        elif item['observation_id'] in changed:
+            item.update(view_changed=True, coverage='unknown', basis='原监测背景无法确认，请调看其他机位。')
+            if item['verdict'] == 'alarm':
+                item['summary'] += '，原监测背景无法确认'
+            else:
+                item.update(verdict='unknown', summary='摄像头：原监测背景无法确认，不能排除异常')
 
 
 def references(db, p, row, readings):

@@ -36,11 +36,22 @@ def _staff(db, p, app, opt):
                 dispatch=bool(codes & {'smoke', 'response'}))
 
 
-def _monitoring(db, p, app, enabled):
+def _monitoring(db, p, app, enabled, revision):
     # Use the same checks as the worker, including receipt and age. Never join
     # public reference images or replay data into an operational result.
     grants = list(db.scalars(_grants(p, app).filter_by(bound=True)))
     readings = {v['grant_id']: v for v in _read(db, p, app, checking=True)} if enabled and grants else {}
+    # A batch can select a valid alarm photo and then lose sight of the area.
+    # Preserve that photo for the incident but do not count current coverage.
+    from .industry_video import IndustryVideoWatch as Watch
+    cameras = {g.id: g.version for g in grants if g.data['source'] == 'camera'}
+    shifted = set()
+    if enabled and cameras:
+        for watch in db.scalars(select(Watch).filter_by(workspace_id=p.workspace_id, enabled=True)
+                                .where(Watch.grant_id.in_(list(cameras)))):
+            if (watch.data.get('grant') == cameras[watch.grant_id] and watch.data.get('automation') == revision
+                    and (watch.data.get('latest') or {}).get('last_view_changed')):
+                shifted.add(watch.grant_id)
     result = []
     for grant in grants:
         available = _valid(db, p, grant)
@@ -48,6 +59,7 @@ def _monitoring(db, p, app, enabled):
         keys = _recipients(app, grant.data) if available else []
         targets = [b['name'] for b in app['businesses'] if b['key'] in keys]
         state = ('invalid' if not available else 'unassigned' if not targets else 'paused' if not enabled else
+                 'view_changed' if grant.id in shifted or (reading and reading.get('view_changed')) else
                  'missing' if not reading else 'current' if reading['metric_ok'] else 'invalid_metric')
         result.append(dict(state=state, source=grant.data['source'], businesses=targets,
                            subject=grant.data['subject'] if available else None,
@@ -126,6 +138,6 @@ def check_operations(app_id: str, p: P, db: DB, response: Response):
              else 'unavailable')
     return dict(release=app['release_number'], checked_at=at, worker=heartbeat,
                 heartbeat_at=opt.checked_at, source_valid=source_valid, staff=staff, model=model,
-                feeds=_monitoring(db, p, app, bool(opt.enabled and allowed)),
+                feeds=_monitoring(db, p, app, bool(opt.enabled and allowed), opt.revision),
                 smoke_workflow=any(is_smoke(app, b['key']) for b in app['businesses']),
                 activity=_activity(db, p, app, at))

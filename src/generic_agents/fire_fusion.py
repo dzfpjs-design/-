@@ -118,6 +118,7 @@ def combine(readings, records, flight, *, has_location):
     sources=set()
     weak=False
     missing=False
+    changed=False
     weather=None
     satellite=False
     fixed_review=False
@@ -125,6 +126,10 @@ def combine(readings, records, flight, *, has_location):
     for item in readings:
         if item.get('signal_missing'):
             missing=True
+            continue
+        if item.get('view_changed'):
+            changed=True
+            weak |= item.get('verdict') == 'alarm'
             continue
         if item.get('context'):
             if item.get('context_alert') and item['context'].get('fixed_review'):
@@ -145,7 +150,9 @@ def combine(readings, records, flight, *, has_location):
             sources.add(_NAMES[source])
     if missing:
         reasons.append('有报警机位未收到现场画面，请调看其他机位')
-    if weak:
+    if changed:
+        reasons.append('原监测背景无法确认，请调看其他机位')
+    elif weak:
         reasons.append('报警机位视野待核实')
     if satellite:
         reasons.append('现场位于热异常像元范围内，需核对热源')

@@ -21,4 +21,7 @@
 .iv-result>div:last-child {flex:1 1 220px;display:grid;gap:5px;line-height:1.5}
 .iv-result small {display:block;color:#516782}
 .iv-result .iv-alarm {color:#b53225}
+.iv-result .iv-area-check {flex:1 1 180px;min-width:0}
+.ia-desk .iv-area-check .ia-photo button.ia-thumb {width:100%;height:auto;aspect-ratio:16/9;background:#142639;border:0}
+.iv-area-check .ia-photo .ia-thumb img {object-fit:contain}
 .iv-view {color:#19694e;font-size:.9rem}
