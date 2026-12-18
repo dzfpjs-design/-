@@ -411,12 +411,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                 **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
                 **(dict(segment_batch=sequence) if sequence is not None else {}),
                 **(dict(media_clock=result['media_clock']) if 'media_clock' in result else {}),
+                **(dict(adjacent=result['adjacent']) if 'adjacent' in result else {}),
                 continuity=continuity,
                 category=result['category'], models=data['models'], receipt=data['receipt'],
                 secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
             # The photo and its signal are retained above. A scene outside the
             # confirmed view cannot teach this camera's local review model.
-            if not (missing or changed):
+            if not (missing or changed) and ('adjacent' not in result or result.get('view_stable') is True):
                 register(db,row,grant,signal,stamp,photo,result,extra,
                          temporal=result['temporal_review'] if matched else None)
             item['signal'] = signal
@@ -615,9 +616,26 @@ def watch_once(workspace, *, yield_at=None):
                     timeline.before(batch,context['_segment'])
                 if before is not None and (not isinstance(batch,Capture) or timeline.broken):
                     before.clear()
+                alternate = (dict(context, _segment=dict(context['_segment']))
+                             if isinstance(batch,Capture) and batch.adjacent and not timeline.broken
+                             and settings().video_watch_adjacent else None)
                 results = infer(batch,context,pins,validate)
                 if isinstance(batch,Capture):
                     timeline.after(batch,results,context['_segment'])
+                    if alternate:
+                        from .fire_adjacent import recover
+                        try:
+                            stats = recover(batch, results, alternate, pins, validate, infer)
+                        except HTTPException:
+                            raise
+                        except Exception as exc:
+                            validate()
+                            logger.warning('camera lookback unavailable (%s)', type(exc).__name__)
+                            stats = {'failed':1}
+                        if stats:
+                            counts = timeline.data.setdefault('adjacent', {})
+                            for k,v in stats.items():
+                                counts[k] = counts.get(k, 0)+v
                 stage = 'save'
                 with Session(engine()) as db, db.begin():
                     row,grant,app,_,_ = _authorized_read(db,p,identity,lease,receipt)

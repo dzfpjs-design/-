@@ -201,9 +201,19 @@ def _score(detector, frames, context):
     # carry its own bounded descriptor window across adjacent requests.
     context=dict(context)
     window=context.pop('_segment',None)
+    paired=context.pop('_check_pairs',False)
     detector._history.clear()
     try:
         rows=[detector.analyze(raw,captured_at=stamp,**context) for stamp,raw in frames]
+        if paired:
+            from generic_agents.smoke_fixed_view import same_background
+            key = tuple(context[k] for k in ('scope_id', 'source_id', 'view_id', 'threshold'))
+            views = list(detector._history.get(key, ()))
+            if len(views) == len(rows) and len(rows)%2 == 0:
+                for i in range(0,len(views),2):
+                    a,b = views[i:i+2]
+                    rows[i]['pair_aligned'] = (a.pixels_sha256 != b.pixels_sha256
+                                                and same_background(a,b))
         if window and rows:
             try:
                 from generic_agents.fire_visibility import inspect_frames

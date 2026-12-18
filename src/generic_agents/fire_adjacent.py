@@ -1,0 +1,128 @@
+"""In-memory lookback on one continuous, authorized camera read."""
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import os
+from struct import Struct
+
+from .fire_media_clock import HEADER, UNKNOWN
+from .smoke_sequence import _aligned
+
+
+_LENGTH = Struct('>I')
+_SKIPPED = Struct('>qI')
+_FLAG = 1 << 31
+
+
+class CameraPipe:
+    """Consume one bounded chunk per readiness signal so partial frames cannot block a flush."""
+    def __init__(self, adjacent=False):
+        self.enabled = adjacent
+        self.buf = bytearray()
+        self.target = HEADER.size
+        self.header = None
+        self.payload = False
+        self.skipped = None
+        self.last = None
+
+    def read(self, stream):
+        part = os.read(stream.fileno(), self.target-len(self.buf))
+        if not part:
+            raise EOFError('stream ended')
+        self.buf.extend(part)
+        if len(self.buf) != self.target:
+            return None
+        if self.header is None:
+            pts, number = HEADER.unpack(self.buf)
+            prior = bool(number & _FLAG)
+            number &= ~_FLAG
+            if not number or (prior and not self.enabled):
+                raise ValueError('Unexpected camera packet')
+            self.header = pts, number, prior
+            self.target += _SKIPPED.size if prior else _LENGTH.size
+            return None
+        pts, number, prior = self.header
+        if not self.payload:
+            size, = _LENGTH.unpack_from(self.buf, self.target-_LENGTH.size)
+            if not 0 < size <= 1024*1024:
+                raise ValueError('frame size exceeded')
+            self.target += size
+            self.payload = True
+            return None
+        start = HEADER.size + (_SKIPPED.size if prior else _LENGTH.size)
+        raw = bytes(memoryview(self.buf)[start:])
+        if not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):
+            raise ValueError('invalid JPEG')
+        if prior:
+            epoch, _ = _SKIPPED.unpack_from(self.buf, HEADER.size)
+        self.buf.clear()
+        self.target, self.header, self.payload = HEADER.size, None, False
+        if prior:
+            if self.skipped:
+                raise ValueError('Two preceding frames for a single sample')
+            stamp = datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(microseconds=epoch)
+            self.skipped = stamp, raw, pts, number
+            return None
+        received = datetime.now().astimezone()
+        earlier, self.skipped = self.skipped, None
+        if earlier and not self._continuous(earlier, received, raw, pts, number):
+            earlier = None
+        if self.enabled:
+            self.last = received, raw, pts, number
+        return received, raw, (pts, number), earlier
+
+    def _continuous(self, earlier, received, raw, pts, number):
+        if self.last is None:
+            return False
+        prev, image, start, index = self.last
+        at, picture, stamp, n = earlier
+        return (index < n == number-1 and UNKNOWN < start < stamp < pts <= start+2_000_000
+                and pts-stamp <= 250_000 and prev < at < received <= prev+timedelta(seconds=2)
+                and received-at <= timedelta(milliseconds=500) and image != picture != raw)
+
+
+def recover(batch, results, context, pins, validate, infer):
+    """Only a separately scored primary detection can become evidence. No temporal state is shared."""
+    threshold = context['threshold']
+    if not batch.adjacent or any(r['alarm'] for r in results):
+        return None
+    choices = []
+    for i, (r, (_, number)) in enumerate(zip(results, batch.media, strict=True)):
+        if (number in batch.adjacent and not r.get('signal_missing') and not r.get('view_changed')
+                and not r.get('comparison_failed') and r.get('box')
+                and max(.4, threshold-.1) <= r['smoke_probability'] < threshold):
+            choices.append(i)
+    if not choices:
+        return None
+    # At most two chronological pairs in the normal four/five-image inference budget.
+    ranked = sorted(choices, key=lambda i:results[i]['smoke_probability'], reverse=True)
+    choices = sorted(ranked[:2])
+    candidates = [batch.adjacent[batch.media[i][1]] for i in choices]
+    isolated = dict(context, _check_pairs=True)
+    pairs = [image for i,earlier in zip(choices,candidates,strict=True)
+             for image in (earlier[:2], batch[i])]
+    validate()
+    checks = infer(pairs, isolated, pins, validate)
+    validate()
+    supported = []
+    for i, frame, check, anchor in zip(choices, candidates, checks[::2], checks[1::2], strict=True):
+        if (check['alarm'] and check['smoke_probability'] >= threshold and check.get('box')
+                and check.get('pair_aligned') is True and not anchor['alarm']
+                and all(not v.get('signal_missing') and not v.get('view_changed')
+                        and not v.get('comparison_failed') for v in (check,anchor))
+                and _aligned(check['box'], results[i]['box'], .30)):
+            supported.append((i,frame,check))
+    stats = dict(checked=len(choices), confirmed=len(supported))
+    if not supported:
+        return stats
+    # Keep one original at its chronological position, preserving all routine samples and clocks.
+    i, (at,raw,pts,n), check = max(supported, key=lambda v:v[2]['smoke_probability'])
+    check.pop('temporal_review', None)
+    hint_pts, hint_number = batch.media[i]
+    check['media_clock'] = dict(pts_us=pts, ordinal=n)
+    check['adjacent'] = dict(trigger_ordinal=hint_number, trigger_pts_us=hint_pts,
+                              trigger_sha=sha256(batch[i][1]).hexdigest(),
+                              trigger_probability=results[i]['smoke_probability'])
+    batch.insert(i, (at,raw))
+    batch.media.insert(i, (pts,n))
+    results.insert(i, check)
+    return stats

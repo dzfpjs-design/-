@@ -8,6 +8,53 @@ import threading
 import time
 
 
+def media_time(frame):
+    try:
+        pts = round(frame.pts*frame.time_base*1000000)
+        if -(1<<63) < pts < 1<<63:
+            return pts
+    except (ArithmeticError, TypeError, ValueError):
+        pass
+    return -(1<<63)
+
+
+def picture(frame):
+    if frame.width <= 0 or frame.height <= 0 or frame.width * frame.height > 16000000:
+        raise ValueError('invalid dimensions')
+    image = frame.to_image()
+    image.thumbnail((1280, 720))
+    buffer = io.BytesIO()
+    image.save(buffer, format='JPEG', quality=72, optimize=False)
+    data = buffer.getvalue()
+    if not 0 < len(data) <= 1024 * 1024:
+        raise ValueError('frame size')
+    return data
+
+
+def preceding(skipped, current, clock, last, pts, through):
+    if not skipped or through is None or clock-last > 2:
+        return None
+    frame, tick, epoch = skipped
+    prior = media_time(frame)
+    if (through == -(1<<63) or not through < prior < pts or pts-prior > 250000
+            or pts-through > 2000000 or not last < tick < clock
+            or (frame.width, frame.height) != (current.width, current.height)):
+        return None
+    try:
+        return prior, epoch, picture(frame)
+    except Exception:
+        # Optional JPEG failures must not cost the scheduled frame.
+        return None
+
+
+def consecutive(prior, frame):
+    pts = media_time(frame)
+    valid = (prior is not None and prior[0] != -(1<<63)
+             and prior[0] < pts <= prior[0]+2_000_000
+             and prior[1:] == (frame.width, frame.height))
+    return (pts, frame.width, frame.height), valid
+
+
 def main():
     request = json.loads(sys.stdin.buffer.readline(8192))
     def watch_parent():
@@ -19,6 +66,11 @@ def main():
     import av
     started = time.monotonic()
     previous = 0.
+    through = skipped = None
+    previous_frame = None
+    unbroken = False
+    clocked = request.get('media_clock') is True and request.get('segmented') is True
+    adjacent = clocked and request.get('watch') is True and request.get('adjacent') is True
     interval = .25 if request.get('watch') is True and request.get('segmented') is True else .5
     options = {'rtsp_transport': 'tcp', 'allowed_media_types': 'video',
                'protocol_whitelist': 'rtsp,tcp', 'rw_timeout': '5000000'}
@@ -32,21 +84,25 @@ def main():
         for ordinal,frame in enumerate(incoming.decode(incoming.streams.video[0]),1):
             clock = time.monotonic()
             if clock - started > 75: break
-            if clock - previous < interval: continue
-            if frame.width <= 0 or frame.height <= 0 or frame.width * frame.height > 16000000:
-                raise ValueError('invalid dimensions')
-            image = frame.to_image(); image.thumbnail((1280, 720))
-            buffer = io.BytesIO(); image.save(buffer, format='JPEG', quality=72, optimize=False)
-            data = buffer.getvalue()
-            if not 0 < len(data) <= 1024 * 1024: raise ValueError('frame size')
-            if request.get('media_clock') is True and request.get('segmented') is True:
-                # Relative timestamps only. Invalid clocks must not cost an alarm.
-                try:
-                    pts=round(frame.pts*frame.time_base*1000000)
-                    if not -(1<<63)<pts<1<<63:
-                        pts=-(1<<63)
-                except (ArithmeticError,TypeError,ValueError):
-                    pts=-(1<<63)
+            if adjacent:
+                previous_frame, valid = consecutive(previous_frame, frame)
+                unbroken = unbroken and valid
+            if clock - previous < interval:
+                if adjacent and unbroken:
+                    skipped = frame, clock, time.time_ns()//1000
+                continue
+            data = picture(frame)
+            if clocked:
+                pts = media_time(frame)
+                if adjacent:
+                    item = preceding(skipped, frame, clock, previous, pts, through) if unbroken else None
+                    if item:
+                        prior, epoch, raw = item
+                        # Top bit marks a skipped frame. Its timestamp is the local decode time.
+                        sys.stdout.buffer.write(struct.pack('>qIqI', prior, (ordinal-1) | (1<<31),
+                                                            epoch, len(raw)) + raw)
+                    through, skipped = pts, None
+                    unbroken = pts != -(1<<63)
                 sys.stdout.buffer.write(struct.pack('>qI',pts,ordinal))
             sys.stdout.buffer.write(struct.pack('>I', len(data)) + data)
             sys.stdout.buffer.flush()

@@ -11,12 +11,17 @@ import time
 
 from .industry_video_inference import runtime
 
+_MAX_BATCH_WAIT = 1.5
 
-def batches(proc, deadline, submit, *, clocked=False):
+
+def batches(proc, deadline, submit, *, clocked=False, adjacent=False):
     """Watch the authority even while the camera stalls. Never silently skip a batch."""
-    from .instance_live_video import _read_exact, _read_frame
-    from .fire_media_clock import Capture, HEADER
+    from .instance_live_video import _read_frame
+    from .fire_media_clock import Capture
+    from .fire_adjacent import CameraPipe
+    reader = CameraPipe(adjacent) if clocked else None
     pending, batch = [], Capture() if clocked else []
+    flush_at = deadline
     expiry = time.monotonic()+8
     total = 0
     def ordered(previous, frames):
@@ -31,7 +36,15 @@ def batches(proc, deadline, submit, *, clocked=False):
                 while pending and pending[0].done():
                     pending[0].result()
                     pending.pop(0)
-                seconds = min(expiry,deadline) - time.monotonic()
+                tick = time.monotonic()
+                if batch and (len(batch) == 5 or tick >= flush_at):
+                    if len(pending) >= 5:
+                        raise TimeoutError('Processing queue full')
+                    pending.append(scores.submit(ordered, pending[-1] if pending else None, batch))
+                    batch = Capture() if clocked else []
+                    flush_at = deadline
+                    continue
+                seconds = min(expiry,deadline,flush_at) - tick
                 if seconds <= 0:
                     if expiry < deadline:
                         raise TimeoutError('Silent camera')
@@ -40,25 +53,28 @@ def batches(proc, deadline, submit, *, clocked=False):
                     continue
                 try:
                     if clocked:
-                        stamp=HEADER.unpack(_read_exact(proc,HEADER.size,min(expiry,deadline)))
-                    raw = _read_frame(proc, min(expiry,deadline))
+                        item = reader.read(proc.stdout)
+                        if item is None:
+                            continue
+                        received, raw, stamp, earlier = item
+                    else:
+                        raw = _read_frame(proc, min(expiry,deadline))
+                        received = datetime.now().astimezone()
                 except (TimeoutError, EOFError):
                     if time.monotonic() >= deadline:
                         break
                     raise
-                received = datetime.now().astimezone()
                 if time.monotonic() >= deadline:
                     break
                 expiry = time.monotonic()+8
+                if not batch:
+                    flush_at = min(deadline, time.monotonic()+_MAX_BATCH_WAIT)
                 batch.append((received,raw))
                 if clocked:
                     batch.media.append(stamp)
+                    if earlier:
+                        batch.adjacent[stamp[1]] = earlier
                 total += 1
-                if len(batch)==5:
-                    if len(pending)>=5:
-                        raise TimeoutError('Processing queue full')
-                    pending.append(scores.submit(ordered, pending[-1] if pending else None, batch))
-                    batch = Capture() if clocked else []
             if not total:
                 raise EOFError('No camera frames')
         finally:
@@ -76,6 +92,7 @@ def batches(proc, deadline, submit, *, clocked=False):
 
 
 def read_segment(gateway,channel,deadline,validate,submit):
+    from .config import settings
     from .media import stream_url
     from .instance_live_video import _stop
     _,decoder,_ = runtime()
@@ -108,10 +125,11 @@ def read_segment(gateway,channel,deadline,validate,submit):
         with ThreadPoolExecutor(max_workers=1,thread_name_prefix='watch-grant') as checks:
             guard_task=checks.submit(guard)
             try:
-                proc.stdin.write(json.dumps(dict(url=stream_url(gateway,channel),
+                adjacent = settings().video_watch_adjacent
+                proc.stdin.write(json.dumps(dict(url=stream_url(gateway,channel),adjacent=adjacent,
                                               parent_pid=os.getpid(),watch=True,segmented=True,media_clock=True)).encode()+b'\n')
                 proc.stdin.close()
-                batches(proc,deadline,submit,clocked=True)
+                batches(proc,deadline,submit,clocked=True,adjacent=adjacent)
             finally:
                 stopped.set()
                 guard_task.result()

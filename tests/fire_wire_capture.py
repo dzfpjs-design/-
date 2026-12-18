@@ -26,6 +26,7 @@ def run(workspace,folder):
         selection=row.data['latest']
         shots=[dict(at=at.isoformat(),jpeg=sha256(raw).hexdigest(),pts=pts,ordinal=ordinal,
                     p=v['smoke_probability'],s=v['secondary_score'],alarm=v['alarm'],
+                    **(dict(adjacent=v['adjacent']) if v.get('adjacent') else {}),
                     recovered=bool(v.get('compute_recovered')),category=v['category'])
                for (at,raw),(pts,ordinal),v in zip(batch,batch.media,results,strict=True)]
         entry=dict(channel=row.channel_id,frames=shots,selected=selection['at'],

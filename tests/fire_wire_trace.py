@@ -24,7 +24,17 @@ def match(batch,index):
     shots=batch['frames']
     picked,=[v for v in shots if v['at']==batch['selected']]
     assert picked['alarm']==any(v['alarm'] for v in shots)
-    for v in shots:
+    for i,v in enumerate(shots):
+        if 'adjacent' in v:
+            hint = v['adjacent']
+            assert v is picked and v['alarm'] and i+1 < len(shots)
+            trigger = shots[i+1]
+            assert not trigger['alarm'] and .4 <= trigger['p'] < .5
+            assert v['ordinal']+1 == trigger['ordinal'] == hint['trigger_ordinal']
+            assert trigger['jpeg'] == hint['trigger_sha'] != v['jpeg']
+            assert trigger['pts'] == hint['trigger_pts_us']
+            assert 0 < trigger['pts']-v['pts'] <= 250000
+            assert hint['trigger_probability'] == trigger['p']
         original=index[v['jpeg']]
         assert abs(original['primary']-v['p'])<=.0001
         assert abs(original['secondary']-v['s'])<=.0001
@@ -65,6 +75,8 @@ def verify(wid,channels,clips,tmp_path,folder,payload):
             counts['frames']+=len(batch['frames'])
             counts['hits']+=sum(v['alarm'] for v in batch['frames'])
             counts['recovered']+=sum(v['recovered'] for v in batch['frames'])
+            if 'adjacent' in picked:
+                counts['adjacent']+=1
             counts['alarm_batches']+=int(picked['alarm'])
             signal=batch['signal']
             if signal:
