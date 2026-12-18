@@ -1,0 +1,91 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>林火首烟对比</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:18px;max-width:1180px;background:#f1f5f4;color:#14372f;font:15px/1.55 system-ui,sans-serif}
+header,nav,section,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:22px;letter-spacing:.04em;margin:0}
+small,footer{font-size:13px;color:#526861}button,select{font:inherit;cursor:pointer;border-radius:7px;color:inherit;border:1px solid #b9cec6;background:white;padding:6px 10px}
+select{max-width:100%}button:hover,button[aria-pressed=true]{background:#10604c;color:white}button:disabled{opacity:.4;cursor:default}
+main{margin:12px 0;background:white;padding:14px;border:1px solid #dae3df;border-radius:14px}
+article{display:grid;grid-template-columns:1fr 1fr;gap:12px}figure{margin:12px 0 0;min-width:0}figcaption{display:flex;justify-content:space-between;align-items:center;gap:5px;flex-wrap:wrap;padding-bottom:5px}
+canvas{display:block;width:100%;height:auto;background:#132922;border-radius:7px}time,#offset{font-variant-numeric:tabular-nums}
+input{accent-color:#146c51}input[type=range]{flex:1;min-width:130px}section{margin:11px 0}
+#feedback{background:#ebf4ef;border-radius:7px;font-weight:500;padding:9px 12px}footer{justify-content:space-between}
+label{cursor:pointer;user-select:none}strong{font-weight:600}#clock{color:#825110}
+@media(min-width:651px) and (max-height:700px){body{padding:8px 14px}main{margin:8px 0;padding:10px}figure{margin-top:7px}section{margin:7px 0}#feedback{padding:6px 10px}}
+@media(max-width:650px){article{grid-template-columns:1fr}body,main{padding:10px}nav,section{gap:6px}button,select{padding:5px 7px;font-size:14px}}
+</style>
+<header><h1>林火首烟对比</h1><nav><select id="scene" aria-label="火场"><option value="crystal">Crystal · 纳帕县</option><option value="cow">Cow · 克恩县</option></select>
+<select id="model" aria-label="识别方案"><option value="focus">原双模型与辅助定位</option><option value="base">原双模型</option><option value="joint">时序联合复核</option>
+<option value="quokka_fixed">8.0 版 · 0.50</option><option value="raccoon_fixed">8.1 版 · 0.50</option>
+<option value="quokka_weak">8.0 版 · 0.05</option><option value="raccoon_weak">8.1 版 · 0.05</option></select></nav></header>
+<main>
+<nav><button id="first">初判疑似</button><button id="alternate">复阅疑似</button><button id="clear">复阅可辨</button>
+<button id="zoom" aria-pressed="true">放大烟羽</button><label><input id="marks" type="checkbox" checked>显示标记</label></nav>
+<article><figure><figcaption><strong>较早画面</strong><time id="t1"></time></figcaption><canvas width="640" height="360" id="before"></canvas></figure>
+<figure><figcaption><strong>当前画面</strong><time id="t2"></time></figcaption><canvas width="640" height="360" id="now"></canvas></figure></article>
+<section><button id="prev">上一张</button><input type="range" aria-label="观测时间" id="index" min="0"><button id="next">下一张</button><strong id="offset"></strong></section>
+<small>黄色实线为模型提示，青色虚线为初判范围，白色点线为独立复阅范围。</small>
+<section id="feedback" role="status"></section><small id="clock"></small>
+</main>
+<footer><span id="source"></span><span>ALERTCalifornia | UC San Diego · PG&amp;E / CAL FIRE</span></footer>
+<script>
+const cases=__FRAMES__, el=id=>document.getElementById(id)
+let scene, i, zoom=true, seq=0
+function show(id,row,key,large,marks,at) {
+ const canvas=el(id),ctx=canvas.getContext('2d'),img=new Image()
+ canvas.setAttribute('aria-busy','true')
+ ctx.clearRect(0,0,640,360)
+ if(!row){canvas.setAttribute('aria-busy','false');return}
+ const [x,y]=el('scene').value==='crystal'?[317,110]:[174,155]
+ img.onload=()=>{
+  if(at!==seq)return
+  ctx.save()
+  if(large){ctx.scale(4,4);ctx.translate(-x,-y)}
+  ctx.drawImage(img,0,0)
+  if(marks)for(const [box,color,style] of [[row.area,'#00ebff',[7,4]],[row.other,'white',[2,3]],[row.boxes[key],'#ffca32',[]]]){
+   if(!box)continue
+   const [a,b,c,d]=box,w=large?4:1
+   ctx.lineWidth=2/w;ctx.strokeStyle=color;ctx.setLineDash(style.map(n=>n/w));ctx.strokeRect(a,b,c-a,d-b)
+  }
+  ctx.restore();canvas.setAttribute('aria-busy','false')
+ }
+ img.onerror=()=>{if(at===seq){canvas.setAttribute('aria-busy','false');el('feedback').textContent='未读取到原图，请检查归档是否完整。'}}
+ img.src=row.file
+}
+function overlap(a,b){
+ if(!a||!b)return '—'
+ const area=p=>(p[2]-p[0])*(p[3]-p[1])
+ const span=j=>Math.max(0,Math.min(a[j+2],b[j+2])-Math.max(a[j],b[j]))
+ const q=span(0)*span(1)
+ return (q/(area(a)+area(b)-q)).toFixed(2)
+}
+function render(){
+ seq++
+ const rows=scene.images,row=rows[i],key=el('model').value,box=row.boxes[key]
+ const prior=rows.slice(0,i).filter(r=>r.delta<=row.delta-60).pop()||rows[0]
+ el('t1').textContent=i?prior.clock:'无更早画面';el('t2').textContent=row.clock
+ el('index').max=rows.length-1;el('index').value=i
+ el('prev').disabled=i===0;el('next').disabled=i===rows.length-1
+ el('offset').textContent='距初判 '+(row.delta>0?'+':'')+row.delta+' 秒'
+ el('zoom').setAttribute('aria-pressed',String(zoom))
+ for(const k of ['first','clear','alternate'])el(k).setAttribute('aria-pressed',String(scene[k]===row.frame))
+ show('before',i?prior:null,key,zoom,el('marks').checked,seq);show('now',row,key,zoom,el('marks').checked,seq)
+ const [x,y]=el('scene').value==='crystal'?[317,110]:[174,155]
+ const outside=zoom&&box&&(box[2]<=x||box[0]>=x+160||box[3]<=y||box[1]>=y+90)
+ el('feedback').textContent=box?(outside?'提示位于放大区外，取消放大可查看。':'模型已提示　')+'与初判框重合度 '+overlap(box,row.area)+'　与复阅框重合度 '+overlap(box,row.other):'当前画面未达到所选方案的提示条件'
+ const cow=el('scene').value==='cow'
+ el('source').textContent=scene.day+'  ·  '+scene.camera
+ el('clock').textContent=(cow?'片头时火情已通报，只核对烟羽位置。':'两次疑似判断相差 30 秒，按画面原始时钟计时。')+
+ (row.transcription&&!row.clock.startsWith(row.transcription)?'复阅手录时间与画面不符，已按帧号核对。':'')
+}
+function jump(key){i=scene.images.findIndex(x=>x.frame===scene[key]);render()}
+function change(){scene=cases[el('scene').value];jump('clear')}
+for(const k of ['first','clear','alternate'])el(k).onclick=()=>jump(k)
+el('scene').onchange=change;el('model').onchange=el('marks').onchange=render
+el('index').oninput=e=>{i=Number(e.target.value);render()}
+el('prev').onclick=()=>{i--;render()};el('next').onclick=()=>{i++;render()}
+el('zoom').onclick=()=>{zoom=!zoom;render()}
+change()
+</script></html>
