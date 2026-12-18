@@ -6,7 +6,7 @@ import {cueViewport,viewport} from './industry-review-viewport.mjs';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
 const views={pending:'待复核',reviewed:'已复核'};
-const saved={authorize:'已允许本机学习',revoke:'已撤销学习授权',publish:'已启用补查方案',rollback:'已回退',
+const saved={authorize:'已允许本机学习',reassess:'已重新评估',revoke:'已撤销学习授权',publish:'已启用补查方案',rollback:'已回退',
   start_sampling:'已开启抽查',stop_sampling:'已停止抽查'};
 const pageSize=20;
 const stamp=value=>new Date(value).toLocaleString('zh-CN',{
@@ -43,6 +43,8 @@ function Candidate({data,blocked,confirm,ask,save}){
           {learning?'撤销学习授权':'允许本机学习'}</button>
       </>}
     </div>
+    {learning&&data.needs_evaluation&&!confirm&&
+      <button type="button" disabled={blocked} onClick={()=>save({action:'reassess'})}>重新评估</button>}
     {learning&&confirm!==permission&&(candidate||active)?<>
     <div className="ia-bar"><b>补查建议</b>
       <span>{active?'已启用':canPublish?'可启用':'暂不建议启用'}</span>

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
 from . import fire_sampling as samples, fire_hints as hints
+from . import fire_review_partition as partition
 from .industry_automation import IndustryAlarm, settings_for
 from .industry_camera_reports import _photo
 from .industry_observation import _grants
@@ -46,7 +47,7 @@ class FireBook(Row, Scoped, Payload, Base):
 
 
 class Change(Contract):
-    action: Literal['label','publish','rollback','authorize','revoke','start_sampling','stop_sampling','spot_label','hint_label']
+    action: Literal['label','publish','rollback','authorize','revoke','start_sampling','stop_sampling','spot_label','hint_label','reassess']
     consent: str | None = Field(None, max_length=64)
     request_id: UUID
     frame_id: UUID | None = None
@@ -133,7 +134,7 @@ def stop_learning(db,row):
 def boost(db, row, grant, results):
     """A review ranker cannot lower scores, suppress alarms or open an incident."""
     book=_book(db,row)
-    if not book or not (active:=book.data.get('active')) or not _allowed(db,book):
+    if not book or not partition.current(active:=book.data.get('active')) or not _allowed(db,book):
         return
     if not hints.intact(db,row,grant,book):
         return
@@ -248,7 +249,7 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
                               **({'onset':True} if f.signal in available else {}),
                               **({'region':f.data['region']} if f.data.get('region') else {})) for f,t in entries]
     learning=_allowed(db,book)
-    data=book.data if learning else {}
+    data=partition.usable(book.data) if learning else {}
     active=data.get('active')
     candidate=data.get('candidate')
     try:
@@ -268,11 +269,17 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
         data={**data,'note':'补查记录无法核对，当前使用原补查规则。'}
     return dict(version=book.version if book else 0,pending=counts.get(True,0),reviewed=counts.get(False,0),
         active=bool(active),learning=learning,previous=bool(data.get('history')),note=data.get('note',''),
+        needs_evaluation=bool(data.get('needs_evaluation')),
         **extra,comparison=comparison,blocked_by_sample=blocked,
         hint_check=lead_check,blocked_by_hint=unsafe,
         candidate=dict(**{k:candidate['report'][k] for k in _REPORT},
                        active=bool(active and active['revision']==candidate['revision']),
                        recommended=candidate['recommended'] and not blocked and not unsafe) if candidate else None)
+
+def _example(frame):
+    return dict(**frame.data['features'],region=frame.data.get('region'),
+                frame_sha256=frame.data['sha'],positive=frame.label=='smoke')
+
 
 def _learn(db,p,grant,row,revision,verify=False):
     from .fire_learning import train
@@ -280,10 +287,10 @@ def _learn(db,p,grant,row,revision,verify=False):
     duplicate=select(s.id).where(s.workspace_id==p.workspace_id,s.scope==_scope(row),
                                 s.sha==FireFrame.data['sha'].as_string()).exists()
     query=_closed(p,grant,row).where(FireFrame.label.in_(['smoke','clear']),~duplicate)
-    groups={}
-    for frame,task in db.execute(query.order_by(FireFrame.observed,FireFrame.id)):
-        if frame.data.get('label_revision',0)>revision:
-            continue
+    records=[]
+    challenges=[]
+    query=query.add_columns(Observation.observed_at).order_by(FireFrame.observed,FireFrame.id)
+    for frame,task,stamp in db.execute(query):
         if frame.data['features'].get('secondary_score') is None:
             continue
         if verify:
@@ -291,23 +298,25 @@ def _learn(db,p,grant,row,revision,verify=False):
                 _image(db,p,(frame,task))
             except (HTTPException,OSError):
                 return None,'部分原图不可用，请先核对归档资料。'
-        # Freeze the split per camera / local capture day before considering
-        # labels. Repeated dispatches at the same site cannot cross the split.
-        from zoneinfo import ZoneInfo
-        day=task.created_at.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
-        bucket=digest([row.channel_id,day])
-        groups.setdefault(task.id,[]).append(dict(**frame.data['features'],
-            **({'region':frame.data['region']} if frame.data.get('region') else {}),
-            frame_sha256=frame.data['sha'],positive=frame.label=='smoke',group=task.id,
-            split='holdout' if int(bucket[:8],16)%3==0 else 'train'))
-    # An empty landscape and a later plume can legitimately belong to one
-    # event. A mixed case is not an all-positive or all-negative control.
-    examples=[r for items in groups.values() if len({x['positive'] for x in items})==1 for r in items]
+        try:
+            day=partition.capture_day(frame.observed,stamp)
+        except ValueError as exc:
+            return None,str(exc)
+        example=_example(frame)
+        # Later findings can block a rollback but never improve an old score.
+        challenges.append(example)
+        if frame.data.get('label_revision',0)<=revision:
+            records.append((task.id,day,example))
     try:
+        examples=partition.examples(row.channel_id,records,partition.links(db,p.workspace_id,grant))
         candidate=train(examples,threshold=grant.data['threshold'])
+        reason=partition.objection(candidate['model'],challenges)
+        if reason:
+            candidate.update(recommended=False,reason=reason)
     except ValueError as exc:
         return None,str(exc)
-    candidate.update(revision=revision, training_digest=digest(examples))
+    candidate.update(revision=revision,partition=partition.POLICY,
+                     training_digest=digest([partition.POLICY,records,examples]))
     return candidate,candidate['reason']
 
 
@@ -342,7 +351,7 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         raise HTTPException(422,'请单独提交复核结果。')
     learning=_allowed(db,book)
     proof=_review_proof(book)
-    data=dict(book.data) if learning else dict(proof)
+    data=partition.usable(book.data) if learning else dict(proof)
     previous=data.get('active')
     version=book.version+1
     if body.action in ('hint_label','publish') and not hints.intact(db,row,grant,book):
@@ -378,6 +387,16 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
             data['hint_basis']=hints.basis(db,row,grant)
         if learning and not (spot or hint):
             data['candidate'],data['note']=_learn(db,p,grant,row,version)
+            if data['candidate']:
+                data.pop('needs_evaluation',None)
+            if (previous and not correction and frame.label in ('smoke','clear')
+                    and frame.data['features'].get('secondary_score') is not None):
+                try:
+                    unsafe=bool(partition.objection(previous['model'],[_example(frame)]))
+                except (KeyError,TypeError,ValueError,OverflowError):
+                    unsafe=True
+                if unsafe:
+                    data.update(active=None,history=[],note='补查与新复核结果不符，已恢复原补查规则。')
         if hint and previous:
             try:
                 unsafe=counts_as_error(hints.challenge(db,p,row,grant,previous))
@@ -401,6 +420,12 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
             raise HTTPException(409,'已允许在本机学习。')
         data={**proof,'authorized_by':p.user_id}
         data['candidate'],data['note']=_learn(db,p,grant,row,version,verify=True)
+    elif body.action=='reassess':
+        if not learning or not data.get('needs_evaluation'):
+            raise HTTPException(409,'请刷新后核对补查方案。')
+        data['candidate'],data['note']=_learn(db,p,grant,row,version,verify=True)
+        if data['candidate']:
+            data.pop('needs_evaluation',None)
     elif body.action=='revoke':
         data=proof
     elif body.action=='publish':

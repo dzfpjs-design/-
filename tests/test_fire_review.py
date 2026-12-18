@@ -92,10 +92,14 @@ def test_pending_review_revisit_and_revocation(client,station,monkeypatch):
 
 def _seed(db,wid):
     """Enough independent, labelled groups to exercise release mechanics only."""
+    from generic_agents.industry_preview import load_app
     row=db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
     grant=db.get(IndustryObservationGrant,row.grant_id)
     original=db.scalar(select(IndustryTask).filter_by(workspace_id=wid))
     p=Principal(row.actor_id,wid,'admin','')
+    app=load_app(db,p,grant.app_id)
+    stages=app['coordination'][original.business_key]
+    field=next(key for key,stage in stages.items() if stage=='field')
     remaining={True:[True,False,True,False],False:[True,False,True,False,True]}
     labels=[]
     for day in range(1,500):
@@ -109,6 +113,7 @@ def _seed(db,wid):
             created_at=stamp,created_by=p.user_id,subject=original.subject,title='核查',
             business_key=original.business_key,urgent=True)
         _archive(task)
+        task.history[0]['step_id']=field
         observation=Observation(workspace_id=wid,entity_id=grant.entity_id,source_id=grant.source_id,
             status='processed',source_record_id=str(uuid4()),processing_version='1',observed_at=stamp)
         db.add_all([task,observation])
