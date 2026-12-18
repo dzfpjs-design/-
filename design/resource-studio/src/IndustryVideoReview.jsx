@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import './industry-video-review.css';
 import {CompareHints} from './IndustrySmokeFocus';
 import FireOnset from './IndustryFireOnset';
+import {cueViewport,viewport} from './industry-review-viewport.mjs';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
 const views={pending:'待复核',reviewed:'已复核'};
@@ -86,19 +87,22 @@ function regionStyle([x1,y1,x2,y2],scale){
     transformOrigin:'top left',transform:'scale('+1/scale+')'};
 }
 
-function viewport(scale,x,y){
-  const limit=n=>Math.max(1-scale,Math.min(0,n));
-  return {scale,x:limit(x),y:limit(y)};
-}
-
-function RegionPreview({src,label,close,region,votes,locked,choose}){
+function RegionPreview({src,label,close,region,votes,locked,choose,cue}){
   const [loaded,load]=useState(false),[failed,fail]=useState(false);
   const [editing,edit]=useState(false),[draft,draw]=useState(null),[dragging,drag]=useState(false);
   const [view,show]=useState(()=>viewport(1,0,0)),[moving,pan]=useState(false);
+  const [inspecting,inspect]=useState(false);
   const start=useRef(null);
   const visible=editing?draft:region;
+  const target=cue&&cueViewport(cue);
   const drawing=editing&&!moving, movable=view.scale>1&&!drawing;
+  function toggleCue(){
+    if(inspecting){zoom(1);return;}
+    show(target);
+    inspect(true);
+  }
   function zoom(scale){
+    if(scale===1)inspect(false);
     const box=draft||region;
     const focus=view.scale===1&&box;
     const cx=focus?(box[0]+box[2])/2:(.5-view.x)/view.scale;
@@ -147,7 +151,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose}){
     start.current=null;drag(false);
   }
   function reset(active){
-    start.current=null;drag(false);draw(null);pan(false);edit(active);
+    start.current=null;drag(false);draw(null);pan(false);edit(active);inspect(false);
   }
   function shift(e){
     const delta={ArrowLeft:[.2,0],ArrowRight:[-.2,0],ArrowUp:[0,.2],ArrowDown:[0,-.2]}[e.key];
@@ -156,11 +160,13 @@ function RegionPreview({src,label,close,region,votes,locked,choose}){
     show(viewport(view.scale,view.x+delta[0],view.y+delta[1]));
   }
   return <>
-    {loaded&&<div className="ivr-region-head">
+    {loaded&&<div className="ivr-region-head" data-cue={!!cue&&!editing}>
       <div className="ivr-zoom" role="group" aria-label="画面倍率">
         {[1,2,4].map(scale=><button key={scale} type="button" disabled={dragging}
           aria-pressed={view.scale===scale} onClick={()=>zoom(scale)}>{scale===1?'复原':scale+'×'}</button>)}
       </div>
+      {cue&&!editing&&<button type="button" className="ivr-locate" disabled={dragging||locked}
+        aria-pressed={inspecting} onClick={toggleCue}>{inspecting?'还原画面':target.scale===1?'查看疑点':'放大疑点'}</button>}
       {editing?view.scale>1?
         <button type="button" disabled={dragging} onClick={()=>pan(!moving)}>{moving?'框选烟羽':'平移画面'}</button>:
         <span>{draft&&!dragging?'烟羽位置':'拖动框选烟羽'}</span>:
@@ -174,6 +180,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose}){
         onPointerUp={e=>finish(e,false)} onPointerCancel={e=>finish(e,true)}
         onLostPointerCapture={e=>finish(e,true)}>
         <img src={src} alt={label+'大图'} draggable={false} onLoad={()=>load(true)} onError={()=>fail(true)}/>
+        {loaded&&cue&&inspecting&&!editing&&<span className="ivr-cue" role="img" aria-label="疑点位置" style={regionStyle(cue,view.scale)}/>}
         {loaded&&visible&&<span className="ivr-region" role="img" aria-label="烟羽位置" style={regionStyle(visible,view.scale)}/>}
       </div>
     </div>
@@ -190,6 +197,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose}){
 function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit}){
   const [ready,allow]=useState(false);
   const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
+  const cue=frame.hint&&!frame.spot&&!frame.label&&frame.review_cue?.length===4?frame.review_cue:null;
   const choose=(label,box=null)=>submit({action:frame.spot?'spot_label':frame.hint?'hint_label':'label',
     frame_id:frame.id,label,...(box||region?{region:box}:{})});
   const votes=modal=><div className="ivr-vote" role="group" aria-label="画面判断">
@@ -209,7 +217,7 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit}){
       }}>
       <Photo url={url+(frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
         label={frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
-        renderPreview={props=><RegionPreview key={props.src} {...props} {...{region,votes,locked,choose}}/>}/>
+        renderPreview={props=><RegionPreview key={props.src} {...props} {...{region,votes,locked,choose,cue}}/>}/>
     </div>
     <div className="ivr-verdict">
       <b>{frame.subject}</b>

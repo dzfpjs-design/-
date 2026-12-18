@@ -15,6 +15,17 @@ def compact(value):
         return list(box)
 
 
+def review_cue(features):
+    """An optional magnifier for an existing weak hint, never evidence of smoke."""
+    p, s = features.get('smoke_probability'), features.get('secondary_score')
+    if (features.get('threshold') != .5 or features.get('follow_up')
+            or not (_unit(p) and .2 <= p < .5 and _unit(s) and .05 <= s < .5)):
+        return None
+    a, b = compact(features.get('box')), compact(features.get('secondary_box'))
+    if a and b and _aligned(a, b, .25):
+        return a if p >= s else b
+
+
 def location(result, threshold, temporal=None):
     if (result.get('visibility')!='detail' or result.get('signal_missing')
             or result.get('observation_issue') in ('frozen','stale','low_detail')):

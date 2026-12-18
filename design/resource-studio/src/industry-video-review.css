@@ -19,6 +19,17 @@
 .ia-desk .ivr-frame .ia-photo .ivr-zoom button:first-child {border-radius:7px 0 0 7px}
 .ia-desk .ivr-frame .ia-photo .ivr-zoom button:last-child {border-radius:0 7px 7px 0}
 .ivr-zoom button+button {margin-left:-1px}
+.ivr-cue {position:absolute;pointer-events:none;outline:2px dashed #ffce56;outline-offset:2px;box-shadow:0 0 0 4px #30231399}
+.ia-desk .ivr-frame .ia-photo .ivr-region-head[data-cue=true] button {padding-inline:5px;white-space:nowrap}
+.ivr-frame .ia-photo dialog:has(.ivr-locate) {min-width:min(370px,96vw)}
+.ia-desk .ivr-frame .ia-photo dialog:has(.ivr-locate)>button:first-child {padding-inline:5px}
+.ivr-region-head[data-cue=true] {left:88px}
+.ia-desk .ivr-frame .ia-photo .ivr-locate {font-weight:600;color:#075ca8;background:#edf6ff;border-color:#9bc6ed}
+.ia-desk .ivr-frame .ia-photo .ivr-locate[aria-pressed=true] {color:white;background:#085ba5}
+@media(max-width:380px){
+  .ivr-region-head[data-cue=true] {left:82px;right:8px}
+  .ia-desk .ivr-frame .ia-photo .ivr-region-head[data-cue=true] button {padding-inline:3px;min-width:30px}
+}
 .ivr-zoom button[aria-pressed=true],.ivr-zoom button:focus-visible {position:relative;z-index:1}
 .ivr-viewport {width:max-content;overflow:clip;margin:10px auto 0}
 .ivr-canvas {position:relative;width:max-content;line-height:0;transform-origin:top left;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}

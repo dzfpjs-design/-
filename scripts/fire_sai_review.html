@@ -17,19 +17,25 @@ nav b{font-size:22px}section{margin-top:14px;border:1px solid #d9e2e4;padding:14
 .bar{margin-bottom:12px}.side{gap:7px}.legend{display:inline-flex;align-items:center;gap:5px;font-size:14px}
 .legend:before{content:"";width:13px;height:11px;border:2px solid #009578;border-radius:3px}
 .legend.detect:before{border-color:#bd6413;border-style:dashed}
+.legend.proposal:before{border-color:#7544bc;border-style:dashed}
 #canvas{display:grid;place-items:center;overflow:hidden;position:relative;height:clamp(235px,calc(100dvh - 386px),76dvh);background:#10242c;border-radius:9px;touch-action:none}
 #canvas p{position:absolute;color:white}
-#layer{position:relative;line-height:0;user-select:none;transform-origin:center}
+#layer{position:absolute;left:50%;top:50%;line-height:0;user-select:none}
 #layer img{width:100%;height:100%;image-orientation:none;pointer-events:none}
 #layer i{position:absolute;display:block;border:2px solid #30ffb7;outline:1px solid #09201a;pointer-events:none}
 #layer i.det{border-color:#ffbf38;border-style:dashed}
+#layer i.proposal{border-color:#dfacff;border-style:dashed}
 #canvas.big{cursor:grab}
 .line{margin-top:12px}#counter{min-width:72px;text-align:center;font-variant-numeric:tabular-nums}
 footer{margin-top:12px}a{color:#21667a}.side button{font-size:14px;padding:6px 12px}
 #description{font-weight:600}
 #original{background:#fff2dc;color:#874900;border-radius:5px;padding:4px 7px;font-size:13px}
-#same{display:flex;gap:5px;flex-wrap:wrap;margin:8px 0}
-#same button{min-height:32px;border-radius:6px;font-size:13px;padding:4px 9px}
+#compare,#same{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+#compare{gap:6px 14px;margin-bottom:8px}
+#compare button,#clue{min-height:32px;border-radius:6px;font-size:13px;padding:4px 9px}
+#inspect,#diagnosis{color:#60379b}
+#inspect[aria-pressed=true]{background:#f5eeff;border-color:#8451b8;box-shadow:none}
+#diagnosis{font-size:14px;font-variant-numeric:tabular-nums}
 #same button[data-alarm=true]{color:#a84517}
 #same button[data-alarm=true][aria-pressed=true]{background:#fff4e7;border-color:#bb571e;box-shadow:none}
 @media(max-width:720px){
@@ -37,7 +43,8 @@ main{padding:10px}h1{font-size:21px}nav{grid-template-columns:1fr 1fr;gap:6px}
 nav button{padding:6px 9px;font-size:13px}nav b{font-size:18px}header{gap:7px;margin-bottom:10px}
 section{padding:9px;margin-top:10px}.line{font-size:13px}.side{gap:5px}.side button{padding:5px 9px}
 #canvas{height:clamp(205px,calc(100dvh - 600px),55dvh)}.bar,.line{gap:6px}footer{gap:2px}
-#same{display:grid;grid-template-columns:1fr 1fr}#same button{font-size:12px;padding:4px}
+#same{width:100%;display:grid;grid-template-columns:1fr 1fr}#compare button,#clue{font-size:12px;padding:4px 6px}
+#compare{gap:5px 8px}#diagnosis,.legend{font-size:12px}
 }
 </style>
 <main>
@@ -48,10 +55,12 @@ section{padding:9px;margin-top:10px}.line{font-size:13px}.side{gap:5px}.side but
 </select></label></header>
 <nav aria-label="筛选画面"></nav>
 <section>
-<div class="bar"><div class="side"><span class="legend">烟雾标注</span><span class="legend detect">触发位置</span></div>
+<div class="bar"><div class="side"><span class="legend">烟雾标注</span><span id="position" class="legend detect">触发位置</span></div>
+<button id="clue" hidden></button>
 <div class="side" id="zoom"><button data-mag="1">全图</button><button data-mag="2">2×</button><button data-mag="4">4×</button>
 <button id="toggle">隐藏框</button></div></div>
-<div id="same" role="group" aria-label="同一画面切换识别结果"></div>
+<div id="compare"><div id="same" role="group" aria-label="同一画面切换识别结果"></div>
+<button id="inspect" hidden>查看候选框</button><span id="diagnosis" role="status" hidden></span></div>
 <div id="original" hidden>红框和分数来自原图。</div>
 <div id="canvas"><p role="status"></p><div id="layer" hidden><img alt="当前监测画面"></div></div>
 <div class="line"><span id="description"></span><div class="side"><button id="prev">上一张</button>
@@ -70,7 +79,9 @@ if([...method.options].some(el=>el.value===state[0]))method.value=state[0];
 const positive=images.filter(x=>x.boxes.length).length;
 get('#totals').textContent=images.length+' 张图片 · 有烟标注 '+positive+' 张 · 空标注 '+(images.length-positive)+' 张';
 let selected=Object.hasOwn(groups,state[1])?state[1]:'miss',index=parseInt(state[2],10)||0,list=[],scale=1,x=0,y=0,drag,showBoxes=true,current;
-function panel(){
+const clue=get('#clue'),inspect=get('#inspect'),diagnosis=get('#diagnosis'),position=get('#position');
+let onlyClues=selected==='miss'&&state[3]==='clues',showProposal=onlyClues,focusBox;
+function panel(keep){
   get('nav').replaceChildren();
   const counts={};
   for(const k of Object.keys(groups))counts[k]=images.filter(d=>d[method.value].group===k).length;
@@ -78,63 +89,108 @@ function panel(){
   for(const [key,title] of Object.entries(groups)){
     const btn=document.createElement('button'),b=document.createElement('b');
     btn.dataset.kind=key;btn.textContent=title;b.textContent=counts[key];btn.append(b);btn.disabled=!counts[key];
-    btn.setAttribute('aria-pressed',selected===key);btn.onclick=()=>{selected=key;index=0;panel();};get('nav').append(btn);
+    btn.setAttribute('aria-pressed',selected===key);btn.onclick=()=>{selected=key;index=0;onlyClues=showProposal=false;panel();};get('nav').append(btn);
   }
-  list=images.filter(d=>d[method.value].group===selected);render();
+  list=images.filter(d=>d[method.value].group===selected);
+  const withClues=list.filter(d=>d[method.value].proposal?.aligned);
+  clue.hidden=selected!=='miss';
+  clue.disabled=!withClues.length;
+  if(clue.hidden||clue.disabled)onlyClues=false;
+  clue.textContent='只看有定位线索的 '+withClues.length+' 张';
+  clue.setAttribute('aria-pressed',onlyClues);
+  if(onlyClues)list=withClues;
+  if(keep)index=Math.max(0,list.indexOf(keep));
+  render();
 }
-function layout(){
+clue.onclick=()=>{
+  onlyClues=!onlyClues;showProposal=onlyClues;
+  if(onlyClues&&!showBoxes)get('#toggle').click();
+  panel(list[index]);
+};
+function layout(center=false){
   if(!current?.naturalWidth||layer.hidden)return;
   let w=canvas.clientWidth,h=canvas.clientHeight,ratio=current.naturalWidth/current.naturalHeight;
   const width=Math.min(w,h*ratio),height=width/ratio;
-  layer.style.width=width+'px';layer.style.height=height+'px';
+  // Scale the photo dimensions so a tiny plume isn't obscured by a magnified border.
+  layer.style.width=width*scale+'px';layer.style.height=height*scale+'px';
+  if(center===true&&scale>1&&focusBox&&showBoxes){
+    const [l,t,r,b]=focusBox;
+    x=(1-l-r)*width*scale/2;y=(1-t-b)*height*scale/2;
+  }
   const clamp=(v,d)=>Math.sign(v)*Math.min(Math.abs(v),Math.max(0,d)/2);
   x=clamp(x,width*scale-w);y=clamp(y,height*scale-h);
-  layer.style.transform='translate('+x+'px,'+y+'px) scale('+scale+')';
-  for(const i of layer.querySelectorAll('i'))i.style.borderWidth=2/scale+'px';
+  layer.style.transform='translate(-50%,-50%) translate('+x+'px,'+y+'px)';
 }
 function zoom(value){
   scale=value;x=0;y=0;canvas.classList.toggle('big',scale>1);
   for(const b of document.querySelectorAll('[data-mag]'))b.setAttribute('aria-pressed',Number(b.dataset.mag)===scale);
-  layout();
+  layout(true);
 }
 function render(){
   index=Math.max(0,Math.min(list.length-1,index));
   const shot=list[index],message=get('#canvas p');
   get('#prev').disabled=index===0;get('#next').disabled=index+1>=list.length;
   get('#counter').textContent=list.length?(index+1)+' / '+list.length:'0 / 0';
-  location.replace('#'+method.value+'/'+selected+'/'+index);
-  layer.hidden=true;layer.replaceChildren();current=null;drag=null;zoom(1);
+  location.replace('#'+method.value+'/'+selected+'/'+index+(onlyClues?'/clues':''));
+  layer.hidden=true;layer.replaceChildren();current=null;drag=null;focusBox=null;zoom(1);
   get('#same').replaceChildren();get('#original').hidden=!shot?.overlay;
+  inspect.hidden=diagnosis.hidden=true;get('#description').textContent='';
+  position.className='legend detect';position.textContent='触发位置';
   if(!shot){message.textContent='当前方案没有符合条件的画面';get('#description').textContent='';return;}
   message.textContent='正在读取画面…';
-  function mark(box,det){
+  function mark(box,kind=''){
     const [l,t,r,b]=box,band=document.createElement('i');
-    if(det)band.className='det';
+    band.className=kind;
     Object.assign(band.style,{left:l*100+'%',top:t*100+'%',width:(r-l)*100+'%',height:(b-t)*100+'%',display:showBoxes?'block':'none'});
     layer.append(band);
   }
   let chosen=method.value;
   function display(){
-    const hit=shot[chosen];
+    const hit=shot[chosen],proposal=showProposal&&hit.proposal;
+    inspect.hidden=!hit.proposal;
+    inspect.setAttribute('aria-pressed',!!proposal);
+    inspect.textContent=proposal?'收起候选框':'查看候选框';
+    diagnosis.hidden=!proposal;
+    position.className=proposal?'legend proposal':'legend detect';
+    position.textContent=proposal?(chosen==='alarm'?'主模型候选框':'候选框'):'触发位置';
+    if(proposal){
+      const outcome=!proposal.box?'无有效候选框':proposal.iou===null?'无烟雾标注':
+        (proposal.aligned?'位置吻合':'位置不符')+' · 交并比 '+decimal(proposal.iou);
+      diagnosis.textContent='分值 '+decimal(proposal.score)+' · '+outcome;
+    }
     get('#description').textContent=(groups[hit.group]||'空标注未触发')+'　'+(shot.boxes.length?shot.boxes.length+' 个烟雾标注':'无烟雾标注');
     for(const b of get('#same').children)b.setAttribute('aria-pressed',b.value===chosen);
     for(const i of layer.querySelectorAll('i'))i.remove();
-    for(const box of shot.boxes)mark(box,false);
-    if(hit.box)mark(hit.box,true);
-    layout();
+    for(const box of shot.boxes)mark(box);
+    if(hit.box)mark(hit.box,'det');
+    focusBox=proposal?.box;
+    if(focusBox)mark(focusBox,'proposal');
+    layout(true);
   }
+  inspect.onclick=()=>{
+    showProposal=!showProposal;
+    if(showProposal&&!showBoxes)get('#toggle').click();
+    display();
+  };
   for(const [key,name] of Object.entries({alarm:'当前规则',primary:'YOLO11n',secondary:'YOLOv8s',candidate:'PyroNear'})){
     const btn=document.createElement('button'),active=!['miss','quiet'].includes(shot[key].group);
     btn.textContent=name+(active?' · 触发':' · 未触发');btn.value=key;btn.dataset.alarm=active;
-    btn.onclick=()=>{chosen=key;display();};get('#same').append(btn);
+    btn.disabled=true;btn.onclick=()=>{chosen=key;display();};get('#same').append(btn);
   }
   const img=new Image();current=img;img.alt='当前监测画面';
-  img.onload=()=>{if(current!==img)return;message.textContent='';layer.append(img);layer.hidden=false;display();};
+  img.onload=()=>{if(current!==img)return;message.textContent='';layer.append(img);layer.hidden=false;
+    for(const b of get('#same').children)b.disabled=false;
+    display();};
   img.onerror=()=>{if(current===img)message.textContent='无法读取原图，请检查本地图片目录';};
   img.src='images/'+shot.image+'.jpg';
 }
 get('#prev').onclick=()=>{index--;render();};get('#next').onclick=()=>{index++;render();};
-method.onchange=()=>{index=0;panel();};
+// Avoid rounding a value up to the next decision boundary.
+function decimal(v){
+  if(v>0&&v<.001)return '<0.001';
+  return (Math.floor(v*1000)/1000).toFixed(3);
+}
+method.onchange=()=>{index=0;onlyClues=showProposal=false;panel();};
 get('#toggle').onclick=e=>{showBoxes=!showBoxes;e.target.textContent=showBoxes?'隐藏框':'显示框';
   for(const i of layer.querySelectorAll('i'))i.style.display=showBoxes?'block':'none';};
 for(const b of document.querySelectorAll('[data-mag]'))b.onclick=()=>zoom(Number(b.dataset.mag));

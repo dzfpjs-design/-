@@ -9,7 +9,7 @@ from . import fire_sampling
 from .industry_automation import IndustryAlarm
 from .industry_camera_reports import _photo
 from .models import Observation
-from .fire_watch_focus import comparable, location
+from .fire_watch_focus import comparable, location, review_cue
 
 
 def _integrity(frame):
@@ -20,6 +20,8 @@ def _integrity(frame):
         fields.append(frame.data['temporal'])
     if 'focus' in frame.data:
         fields.append({'focus':frame.data['focus']})
+    if 'review_cue' in frame.data:
+        fields.append({'review_cue':frame.data['review_cue']})
     return digest(fields)
 
 
@@ -35,7 +37,30 @@ def mark(frame, row, result, extra):
             box = location(result,frame.data['features']['threshold'])
             if box:
                 frame.data['focus'] = dict(box=box,watch=digest([row.id,row.data['activation']]))
+            elif (result.get('visibility') == 'detail'
+                  and result.get('observation_issue') in (None, 'single_frame')
+                  and not any(result.get(k) for k in ('signal_missing','view_changed','comparison_failed'))):
+                cue = review_cue(frame.data['features'])
+                if cue:
+                    frame.data['review_cue'] = dict(box=cue, watch=digest([row.id,row.data['activation']]))
         frame.data = {**frame.data, 'hint': _integrity(frame)}
+
+
+def _magnifier(frame, row):
+    # Never substitute for a human selection, temporal evidence or paired comparison.
+    cue = frame.data.get('review_cue')
+    if (not isinstance(cue, dict) or frame.label is not None or frame.task_id is not None
+            or any(k in frame.data for k in ('focus', 'temporal', 'region'))
+            or frame.data.get('learned') or not row.data.get('activation')
+            or cue.get('watch') != digest([row.id,row.data['activation']])
+            or fire_sampling.hide_suggestions(row, frame.observed)):
+        return None
+    try:
+        validate(frame)
+    except HTTPException:
+        return None
+    box = review_cue(frame.data['features'])
+    return box if box and box == cue.get('box') else None
 
 
 def _unassigned(workspace, scopes):
@@ -81,6 +106,8 @@ def listing(db, row, grant, view, offset):
                         label=frame.label, hint=True)
             if frame.data.get('region'):
                 item['region'] = frame.data['region']
+            if view == 'hints' and (cue := _magnifier(frame, row)):
+                item['review_cue'] = cue
             if 'temporal' in frame.data:
                 validate(frame)
                 item['earlier'] = frame.data['temporal']['earlier']
