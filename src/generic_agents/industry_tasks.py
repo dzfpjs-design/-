@@ -11,6 +11,7 @@ from .contracts import Contract, digest
 from .db import session
 from .industry_alert_display import DisplayReceipt, offer_displays, record_display
 from .industry_camera_reports import CameraReport, frame, receive
+from .fire_camera_pairs import CameraComparison, compare
 from .industry_incidents import (alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
 from .industry_preview import load_app, load_task_app
@@ -477,6 +478,22 @@ def receive_camera(app_id: UUID, body: CameraReport, p: P, db: DB):
 def read_camera(app_id: str, task_id: str, observation_id: UUID, p: P, db: DB):
     app = load_task_app(db, p, app_id, task_id)
     return frame(db, p, app, _one(db, app, p, task_id), str(observation_id))
+
+
+@router.get('/{app_id}/tasks/{task_id}/camera-pairs/{peer_id}')
+def camera_comparison(app_id: str, task_id: str, peer_id: UUID, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    app = load_task_app(db, p, app_id, task_id)
+    return compare(db, p, app, _one(db, app, p, task_id), _one(db, app, p, str(peer_id)), _current)
+
+
+@router.post('/{app_id}/tasks/{task_id}/camera-pairs/{peer_id}')
+def compare_alarms(app_id: str, task_id: str, peer_id: UUID, body: CameraComparison,
+                   p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    app = load_task_app(db, p, app_id, task_id, for_write=True, task_only=True)
+    return compare(db, p, app, _one(db, app, p, task_id, lock=True),
+                   _one(db, app, p, str(peer_id), lock=True), _current, body)
 
 
 @router.post('/{app_id}/tasks/{task_id}')

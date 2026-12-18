@@ -253,6 +253,9 @@ def test_loopback_rotation_to_signed_display(client,account,monkeypatch,tmp_path
                         if min(len(t['segments']) for t in traces)>=minimum:
                             break
                         time.sleep(1)
+                    if trace and os.getenv('GA_FIRE_VERIFY_PAIRS') == '1':
+                        from tests.fire_wire_trace import verify_pairs
+                        verify_pairs(client, wid, url, channels, folder)
                     # Stop a live read by its original watch, leaving the others enabled.
                     state = _ok(client.get(endpoint))['rows']
                     for item in state:

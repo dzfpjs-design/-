@@ -28,7 +28,7 @@ def _decode(destination):
 
 def _browser():
     from playwright.sync_api import expect, sync_playwright
-    site, wid, app, username, password, digest, folder = json.load(sys.stdin)
+    site, wid, app, username, password, digest, folder, duty = json.load(sys.stdin)
     with sync_playwright() as driver:
         browser = driver.chromium.launch(headless=True)
         for width in (1330, 390):
@@ -83,11 +83,93 @@ def _browser():
             expect(card.get_by_role('button', name='复查已安排', exact=True)).to_be_visible()
             assert not errors
             page.close()
+        # Both tasks are still due. Compare from the assigned person's session.
+        for width in (1200, 390):
+            page = browser.new_page(viewport=dict(width=width,height=830),locale='zh-CN',
+                                    timezone_id='Asia/Shanghai')
+            page.context.add_cookies([dict(name=k,value=v,url=site) for k,v in duty.items()])
+            page.set_default_timeout(9000)
+            errors = []
+            page.on('pageerror', lambda ex: errors.append(type(ex).__name__))
+            page.goto(f'{site}/setup/?view=industry&instance={app}&workspace={wid}')
+            bell = page.locator('.ia-alert-toggle')
+            expect(bell).to_contain_text('待签收 2')
+            expect(bell).to_have_attribute('aria-expanded','true')
+            page.locator('.ia-alert-item').filter(has_text='单独核查').click()
+            launch = page.locator('.ia-pair-launch')
+            expect(launch).to_contain_text('对比上次报警')
+            if width == 390:
+                expect(launch).to_contain_text('同一火情')
+            launch.click()
+            compare = page.get_by_role('dialog',name='报警画面对比')
+            expect(compare.locator('.ia-pair-pane .ia-thumb img')).to_have_count(2)
+            expect(compare.locator('.ia-pair-pane').last).to_contain_text('视野待核')
+            digests = compare.locator('.ia-pair-pane .ia-thumb img').evaluate_all("""async imgs => Promise.all(imgs.map(async img => {
+                await img.decode();
+                const data = await (await fetch(img.currentSrc)).arrayBuffer();
+                const hash = await crypto.subtle.digest('SHA-256', data);
+                return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2,'0')).join('');
+            }))""")
+            assert digests[1] == digest and digests[0] != digest
+            assert compare.evaluate('e => e.scrollWidth <= e.clientWidth')
+            compare.screenshot(path=str(Path(folder)/f'pair-{width}.png'))
+            compare.get_by_role('button',name='放大查看较早报警画面').click()
+            expect(compare.get_by_role('dialog', name='较早报警画面大图')).to_be_visible()
+            compare.get_by_role('button',name='关闭大图').click()
+            if width == 1200:
+                def lost_reply(route):
+                    assert route.request.method == 'POST'
+                    assert route.fetch().ok
+                    route.abort()
+                page.route('**/camera-pairs/*',lost_reply,times=1)
+                compare.get_by_role('button',name='同一火情').click()
+                compare.get_by_role('button',name='重试保存').click()
+                expect(compare.get_by_role('button',name='撤销标记')).to_be_enabled()
+                compare.get_by_role('button',name='查看另一次报警').click()
+                expect(launch).to_contain_text('对比下次报警')
+                expect(launch).to_contain_text('同一火情')
+            else:
+                compare.get_by_role('button',name='撤销标记').click()
+                expect(compare.get_by_role('button',name='不同火情')).to_be_enabled()
+                compare.get_by_role('button',name='不同火情').click()
+                expect(compare.get_by_role('button',name='撤销标记')).to_be_enabled()
+                compare.get_by_role('button',name='关闭对比').click()
+                expect(launch).to_contain_text('不同火情')
+            expect(bell).to_contain_text('待签收 2')
+            assert not errors
+            page.close()
         browser.close()
 
 
+def _after_restart():
+    """New backend process, existing PostgreSQL and storage, no pytest fixtures."""
+    from sqlalchemy.engine import make_url
+    from fastapi.testclient import TestClient
+    connection = make_url(os.environ['GA_DATABASE_URL'])
+    assert connection.host == '127.0.0.1' and connection.database.startswith('ga_test_')
+    from generic_agents.api import app
+    wid, path, earlier, later, digest, cookies = json.load(sys.stdin)
+    with TestClient(app, cookies=cookies, headers={'X-Workspace-ID':wid}) as client:
+        base = path+'/tasks/'
+        assert client.get(path+'/alerts').json()['total'] == 2
+        for key, peer in ((earlier,later),(later,earlier)):
+            detail = client.get(base+key).json()
+            assert detail['alert']['waiting']
+            relation, = detail['incident_evidence']['camera_pairs']
+            assert relation['peer'] == peer and relation['decision'] == 'different'
+        result = client.get(base+earlier+'/camera-pairs/'+later).json()
+        assert result['decision'] == 'different'
+        assert [v['task'] for v in result['items']] == [earlier,later]
+        for item in result['items']:
+            img = client.get(base+item['task']+'/frames/'+item['frame'])
+            assert img.status_code == 200
+            assert (sha256(img.content).hexdigest() == digest) == (item['task'] == later)
+
+
 if __name__ == '__main__':
-    if len(sys.argv) == 2:
+    if sys.argv[1:] == ['--after-restart']:
+        _after_restart()
+    elif len(sys.argv) == 2:
         _decode(Path(sys.argv[1]))
     else:
         _browser()
@@ -144,7 +226,9 @@ else:
             alerts = _ok(client.get(url+'/alerts'))
             assert alerts['total'] == len({item['id'] for item in alerts['items']}) == 2
             changed = next(a for a in alerts['items'] if '单独核查' in a['title'])
-            evidence = _ok(client.get(url+'/tasks/'+changed['id']))['incident_evidence']
+            opening = _ok(client.get(url+'/tasks/'+changed['id']))
+            evidence = opening['incident_evidence']
+            assert evidence['camera_pairs'][0]['direction'] == 'previous'
             photo, = [item for item in evidence['items'] if item.get('frame') == row['frame']['signal']]
             assert photo['triggered'] and photo['use'] == '需补充观测'
             assert '摄像头' not in evidence['fusion']['sources']
@@ -161,11 +245,23 @@ else:
                 assert server.started
                 site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
                 monkeypatch.setattr(settings(), 'allowed_origins', site)
-                payload = [site, wid, url.split('/')[-1], account[0], account[1], digest, str(tmp_path)]
+                duty = client if opening['can_handle'] else station[2].staff
+                payload = [site, wid, url.split('/')[-1], account[0], account[1], digest, str(tmp_path),
+                           dict(duty.cookies)]
                 subprocess.run([os.getenv('GA_PLAYWRIGHT_PYTHON', sys.executable), __file__],
-                               input=json.dumps(payload), text=True, check=True, timeout=80)
+                               input=json.dumps(payload), text=True, check=True, timeout=115)
                 engine().dispose()
                 assert current()['requested']
+                fresh = _ok(duty.get(url+'/tasks/'+changed['id']))
+                assert fresh['incident_evidence']['camera_pairs'][0]['decision'] == 'different'
+                assert _ok(duty.get(url+'/alerts'))['total'] == 2
             finally:
                 server.should_exit = True
                 thread.join(5)
+            assert not thread.is_alive()
+            engine().dispose()
+            before = evidence['camera_pairs'][0]['peer']
+            restart = [wid, url, before, changed['id'], digest, dict(duty.cookies)]
+            env = dict(os.environ,GA_STORAGE_DIR=str(settings().storage_dir))
+            subprocess.run([sys.executable,__file__,'--after-restart'],input=json.dumps(restart),
+                           env=env,text=True,check=True,timeout=45)

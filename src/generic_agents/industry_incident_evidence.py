@@ -228,6 +228,8 @@ def attach_evidence(db, p, app, row, result):
     result['incident_evidence'] = dict(items=items, total=len(items), conflict=conflict, changed=changed,
                                        token=basis['token'], message=''.join(messages))
     if opening and origin in alarm_ids and opening.get('app_id') == row.app_id:
+        from .fire_camera_pairs import attach_pairs
+        attach_pairs(db, p, app, row, result['incident_evidence'], origin in frames)
         notice = {
             'outside_view': '已有事件的位置超出视野，请单独核查这次警报。',
             'blocked_view': '该机位的监测方向有遮挡，请从其他机位或现场核查。',

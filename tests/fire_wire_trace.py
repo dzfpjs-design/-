@@ -1,5 +1,6 @@
 """Join actual committed rows, not simulated camera decisions, to sealed replay bytes."""
 from collections import Counter
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 from generic_agents.db import engine
 from generic_agents.industry_automation import IndustryAlarm
 from generic_agents.industry_camera_reports import _ACTION
+from generic_agents.industry_task_models import IndustryTask
 from generic_agents.models import Audit
 from scripts.fire_alert_video import checked,save
 
@@ -41,6 +43,52 @@ def match(batch,index):
         assert (original['primary']>=.5)==v['alarm']
         v['frame']=original['frame']
     return picked
+
+
+def verify_pairs(client, wid, url, subjects, folder):
+    """Read a live snapshot before revoking. Never label two loops as the same fire."""
+    with Session(engine()) as db:
+        created = list(db.execute(select(IndustryTask, Audit.data)
+            .join(Audit, Audit.object_id == IndustryTask.id)
+            .where(IndustryTask.workspace_id == wid, Audit.workspace_id == wid,
+                   Audit.action == 'industry.alert.created')
+            .order_by(IndustryTask.created_at)))
+        photos = {a.object_id:a.data['sha'] for a in db.scalars(
+            select(Audit).filter_by(workspace_id=wid, action=_ACTION))}
+    path = url+'/tasks/'
+    previous = {}
+    checks = []
+    for row, entry in created:
+        key = row.subject
+        signal = entry['signal_id']
+        if key in previous:
+            peer, origin = previous[key]
+            detail = client.get(path+row.id)
+            assert detail.status_code == 200
+            pairs = detail.json()['incident_evidence']['camera_pairs']
+            earlier, = [r for r in pairs if r['direction'] == 'previous']
+            assert earlier['peer'] == peer and not earlier['decision']
+            comparison = client.get(path+row.id+'/camera-pairs/'+peer)
+            assert comparison.status_code == 200
+            frames = comparison.json()['items']
+            identical = photos[origin] == photos[signal]
+            if identical:
+                assert not frames
+            else:
+                assert [(r['task'],r['frame']) for r in frames] == [(peer,origin),(row.id,signal)]
+                for item in frames:
+                    image = client.get(path+item['task']+'/frames/'+item['frame'])
+                    assert image.status_code == 200
+                    assert sha256(image.content).hexdigest() == photos[item['frame']]
+            checks.append(dict(channel=list(subjects).index(key), first=photos[origin], second=photos[signal],
+                               identical=identical, checked=len(frames),
+                               view_changed=[r['view_changed'] for r in frames]))
+        previous[key] = (row.id, signal)
+    assert any(row['checked'] == 2 for row in checks)
+    if len(previous) > 1:
+        left, right = list(previous.values())[:2]
+        assert client.get(path+left[0]+'/camera-pairs/'+right[0]).status_code == 404
+    save(folder/'pairs.json',dict(snapshot=len(created), channels=len(previous), pairs=checks))
 
 
 def verify(wid,channels,clips,tmp_path,folder,payload):

@@ -1,0 +1,41 @@
+.ia-pair-links{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.ia-desk .ia-pair-launch{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  background:#f5f9ff;border-color:#c7dcf4;padding:7px 11px;font-size:14px}
+.ia-pair-launch span{color:#45617c;font-size:13px}
+.ia-desk .ia-pair-dialog{box-sizing:border-box;width:min(960px,96vw);max-width:96vw;max-height:96dvh;
+  overflow:auto;overscroll-behavior:contain;margin:auto;padding:18px;border:0;border-radius:14px;
+  background:white;color:#132f52;box-shadow:0 18px 55px #031b3e40}
+.ia-pair-dialog[open]{display:grid;gap:14px}
+.ia-pair-dialog::backdrop{background:#081e3c99}
+.ia-pair-head,.ia-pair-tools,.ia-pair-caption{display:flex;align-items:center;gap:8px}
+.ia-pair-head{justify-content:space-between}
+.ia-pair-head>div{min-width:0;overflow-wrap:anywhere}
+.ia-pair-head button{flex-shrink:0}
+.ia-pair-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.ia-pair-pane{display:flex;flex-direction:column;justify-content:space-between;gap:6px;min-width:0}
+.ia-pair-caption{font-size:14px;flex-wrap:wrap;row-gap:4px}
+.ia-pair-caption span,.ia-pair-caption strong{padding:2px 6px;border-radius:5px;
+  font-size:13px;font-weight:500;background:#e0eeff;color:#184c97}
+.ia-pair-caption strong{background:#fff0d9;color:#863700}
+.ia-pair-caption time{margin-left:auto;color:#48617c;font-variant-numeric:tabular-nums}
+.ia-pair-pane>.ia-photo{height:clamp(145px,min(32vw,55dvh),330px);border-radius:9px;background:#12273c;
+  color:#fff;place-items:center;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.ia-desk .ia-pair-pane .ia-photo button.ia-thumb{width:100%;height:100%;background:transparent;border:0;padding:0;cursor:zoom-in}
+.ia-pair-pane .ia-thumb img{display:block;object-fit:contain}
+.ia-pair-pane .ia-photo dialog{box-sizing:border-box;background:white;color:#132f52}
+.ia-pair-tools{flex-wrap:wrap;font-size:14px}
+.ia-pair-tools [role=status]{color:#116545}
+.ia-pair-tools [role=alert]{color:#9b370f}
+.ia-pair-tools [role=status]:empty{display:none}
+.ia-pair-tools .ia-pair-open{margin-left:auto}
+.ia-pair-notice{padding:18px 10px;background:#f4f7fc;text-align:center;color:#455d79;border-radius:8px}
+@media(max-width:600px){
+  .ia-desk .ia-pair-dialog{padding:12px;gap:10px}
+  .ia-desk .ia-pair-dialog h2{font-size:17px}
+  .ia-pair-grid{grid-template-columns:minmax(0,1fr);gap:10px}
+  .ia-pair-caption{gap:5px;font-size:13px}
+  .ia-pair-pane>.ia-photo{height:clamp(110px,min(62vw,calc(50dvh - 150px)),290px)}
+  .ia-desk .ia-pair-dialog button{padding:7px 10px;font-size:14px}
+  .ia-pair-tools>.ia-pair-open{margin-left:0}
+  .ia-pair-launch{flex-grow:1}
+}

@@ -3,6 +3,7 @@ import {safePerson, roleName} from './industry-display.mjs';
 import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
 import {IncidentBell, AckStatus, CameraTimes, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
+import IndustryCameraPair from './IndustryCameraPair';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import HeatReview from './IndustryHeatReview';
 import IndustryPermits from './IndustryPermits';
@@ -87,7 +88,7 @@ function useSafeLeave(onRegisterGuard,locked,onBlock) {
   return ()=>{ref.current=false;};
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片',renderPreview}){
+function Photo({url,requestFile,onRemove,locked,label='现场照片',renderPreview,onLoaded,onUnavailable}){
   const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
   const modal=useRef(null);
   const [preview,openPreview]=useState(false);
@@ -101,16 +102,20 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',renderPrevi
     fail(false);setSrc('');
     requestFile(url,{signal:ctrl.signal,cache:'no-store'}).then(res=>res.blob()).then(blob=>{
       if(ok){objectURL=URL.createObjectURL(blob);setSrc(objectURL);}
-    }).catch(()=>{if(ok)fail(true);});
+    }).catch(e=>{
+      if(!ok)return;
+      fail(true);
+      if([401,403,404].includes(e?.status))onUnavailable?.(e.status);
+    });
     return ()=>{ok=false;ctrl.abort();if(objectURL)URL.revokeObjectURL(objectURL);};
-  },[url,requestFile,attempt]);
+  },[url,requestFile,attempt,onUnavailable]);
   return <div className="ia-photo">
-    {failed?<button onClick={()=>retry(attempt+1)}>重试查看</button>:src?
-      <button className="ia-thumb" onClick={()=>{
+    {failed?<button type="button" onClick={()=>retry(attempt+1)}>重试查看</button>:src?
+      <button type="button" className="ia-thumb" onClick={()=>{
         if(renderPreview)openPreview(true);
         modal.current.showModal();
       }} aria-label={'放大查看'+label}>
-        <img src={src} alt={label} onError={()=>fail(true)}/></button>:<span>读取中…</span>}
+        <img src={src} alt={label} onLoad={onLoaded} onError={()=>fail(true)}/></button>:<span>读取中…</span>}
     {onRemove&&<button disabled={locked} onClick={onRemove}>移除</button>}
     <dialog ref={modal} aria-label={label+'大图'} onCancel={e=>e.stopPropagation()}
       onClose={renderPreview?e=>{if(!e.currentTarget.open)openPreview(false);}:undefined}>
@@ -328,6 +333,12 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   const [aircraftPending,hold]=useState(false);
   const [returning,setReturning]=useState(false);
   const finished=task.status==='completed',waiting=task.status==='pending';
+  const cameras=<>
+    <CameraFrames {...{incident,base,requestFile}}/>
+    {!incident.stale&&!incident.error&&requestFile&&incident.evidence?.camera_pairs?.length>0&&
+      <IndustryCameraPair {...{incident,base,requestFile,requestJSON,locked,open,deny,finished}} taskId={task.id}
+        subject={task.subject} Photo={Photo}/>}
+  </>;
   const dest=step?targetFor(biz.steps,step,draft.condition_met===false):null;
   const form=biz.sheet?.fields[biz.steps.indexOf(step)];
   const operation=task.automation;
@@ -371,7 +382,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
             <div><b>{fire.title}</b><p>{fire.reason}</p></div>
             {fire.response_id&&<button type="button" disabled={locked} onClick={()=>open(fire.response_id)}>查看应急处置</button>}
           </div>}
-          <CameraFrames {...{incident,base,requestFile}}/>
+          {cameras}
           <IncidentEvidence {...{incident,locked}}/>
           {operation&&<AgentProgress operation={operation} locked={locked} retry={()=>act('retry',{})}/>}
           {correction&&<div className="ia-return-note" aria-label="退回原因">
@@ -450,7 +461,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
         </>}
       </section>
       <div>
-        {finished&&<><CameraFrames {...{incident,base,requestFile}}/><IncidentEvidence {...{incident,locked}}/></>}
+        {finished&&<>{cameras}<IncidentEvidence {...{incident,locked}}/></>}
         <Coordination task={{...task,coordination:deciding?{...incident.coordination,advice:null}:incident.coordination}} {...{locked,dirty,patch,draft,base,requestJSON,hold}}
         run={(action,routeToken)=>send({version:task.version,step_id:step.id,action,...(routeToken?{route_token:routeToken}:{})},key,null,true)}/>
         {app.execution==='agents'&&['patrol','harvest'].includes(biz.sheet?.code)&&
