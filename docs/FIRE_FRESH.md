@@ -35,3 +35,29 @@ python -m scripts.fire_fresh "$RESEARCH" "$OUT"
 ```
 
 最后一步可离线复核。发现原始画面、几何、时钟或结果摘要变化时须查明原因。truth/provenance.json 记录每个组与既有机位的重合情况，truth/lock.json 固定输入和标签摘要。
+
+## 核对官方事件编号
+
+2026 年 12 月 18 日重新核对这 27 组画面。**新增独立盲测事件 0 起。** 全部画面已经用于回顾评测。缺失烟羽框不代表当时无烟。
+
+使用原图相对秒恢复 [FIgLib 档案零点](https://www.hpwren.ucsd.edu/FIgLib/)，按 UTC 将每组所在日期前后各拓宽一天。合并日期后共 9 段。取回 [WFIGS 火灾登记](https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Incident_Locations/FeatureServer/0) 中 915 条加州野火记录。依照[原有规则](FIRE_INCIDENTS.md)检查前后 6 小时的名称、前后 2 小时的方向和距离。机位来自 [HPWREN 相机目录](https://www.hpwren.ucsd.edu/cameras/)，不能确定拍摄日的实际朝向和遮挡。
+
+27 组中有 14 组存在方向与时间相符的登记，9 组缺少可核对的视野，4 组没有对应线索。18 条候选关系仅涉及 9 个不同的官方编号。与先前 164 组比对时，同时检查已关联和未决的候选。跨机位共用的编号、同一个登记号对应多个 IRWIN 编号、同向多起以及名称不一致都保留待核。只有一组通过这些初筛条件，但其首分钟缺标注。没有将候选数量换算成已确认的起火数量。
+
+| 历史日期 | 首分钟有框 | 核对结论 |
+|---|---|---|
+| 2018-07-18 | 有 | 方向接近 CRUCES，档案没有火情专名 |
+| 2019-09-24 | 有 | 同一方向有两条候选，发现时间分别晚 40 秒与 91 秒 |
+| 2019-10-01 | 有 | 未找到时间和方向都相符的加州登记 |
+| 2020-06-15 | 有 | Rainbow 与 RAINBOW 5 名称有差异，保留编号 |
+| 2021-01-10 | 无 | 一条名称、时间及方向相符的 BORDER 记录。缺少原片与事件的独立关联证据 |
+| 2021-01-13 | 有 | BORDER 3 与档案名有差异，还涉及跨境归属问题 |
+
+复算程序校验清单、701 张原图、标签、地图目录和既有核对结果的摘要。默认读取已保存的查询批次，在每次复算时比较查询摘要和结果。指定新的空输出目录并附加 `--download` 可重取公开历史登记。该请求仅含地区、时间范围、类别和公开登记字段。不得将新获取的批次覆盖到已封存的批次。
+
+```sh
+python -m unittest tests.test_fire_history_links
+python -m scripts.fire_history_links "$SERIES" "$SITES_JS" "$PREVIOUS_CROSSCHECK" "$OUT"
+```
+
+SERIES 指本页新增序列的 hpwren 子目录。SITES_JS 指固定的相机目录快照。PREVIOUS_CROSSCHECK 指前一批 164 组的 crosscheck.json。OUT 下 raw 存放历史登记批次，review.json 记录候选、未决原因及跨镜头对应关系。本批 review.json 的 SHA-256 为 `2887b8e74ae1ac7052ff481f229a708d61aeefb6400fa572b1e69785e7a94eff`。
