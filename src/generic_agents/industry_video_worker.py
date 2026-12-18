@@ -649,8 +649,11 @@ def watch_once(workspace, *, yield_at=None, node=None):
                 with _lock:
                     _handoffs[threading.current_thread()] = deadline
             from .fire_media_clock import Capture, Timeline
+            from . import fire_interval
             from .fire_onset import BeforeAlarm
             timeline=Timeline()
+            interval = (fire_interval.Review() if settings().video_watch_adjacent and
+                        settings().video_watch_interval_review else None)
             before=BeforeAlarm() if row.data.get('retain_before') else None
             serial = 0
             context['_segment'] = dict(segment=digest([workspace,lease,receipt,context['view_id']]),batch=0)
@@ -664,15 +667,21 @@ def watch_once(workspace, *, yield_at=None, node=None):
                 if before is not None and (not isinstance(batch,Capture) or timeline.broken):
                     before.clear()
                 alternate = (dict(context, _segment=dict(context['_segment']))
-                             if isinstance(batch,Capture) and batch.adjacent and not timeline.broken
+                             if isinstance(batch,Capture) and (batch.adjacent or interval) and not timeline.broken
                              and settings().video_watch_adjacent else None)
                 results = infer(batch,context,pins,validate)
                 if isinstance(batch,Capture):
                     timeline.after(batch,results,context['_segment'])
+                    if interval and timeline.broken:
+                        interval.previous = None
                     if alternate:
                         from .fire_adjacent import recover
                         try:
+                            plan = interval.plan(batch,results,context['threshold']) if interval else None
                             stats = recover(batch, results, alternate, pins, validate, infer)
+                            if plan and not any(r['alarm'] for r in results):
+                                checked = fire_interval.recover(plan,batch,results,alternate,pins,validate,infer)
+                                stats = {**(stats or {}),**checked}
                         except HTTPException:
                             raise
                         except Exception as exc:

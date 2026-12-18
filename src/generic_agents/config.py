@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     # Operator setting per process. Does not alter consent or the per-read time limit.
     video_watch_readers: int = Field(default=4, ge=4, le=8)
     video_watch_adjacent: bool = False
+    video_watch_interval_review: bool = False
     media_api_secret_ref: str = ''
     media_rtsp_secret_ref: str = ''
     mqtt_allowed_brokers: str = ''

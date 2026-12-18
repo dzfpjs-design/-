@@ -14,12 +14,12 @@ from .industry_video_inference import runtime
 _MAX_BATCH_WAIT = 1.5
 
 
-def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=None):
+def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=None, interval_review=False):
     """Watch the authority even while the camera stalls. Never silently skip a batch."""
     from .instance_live_video import _read_frame
     from .fire_media_clock import Capture
     from .fire_adjacent import CameraPipe
-    reader = CameraPipe(adjacent,timestamp) if clocked else None
+    reader = CameraPipe(adjacent,timestamp,interval_review=interval_review) if clocked else None
     pending, batch = [], Capture() if clocked else []
     flush_at = deadline
     expiry = time.monotonic()+8
@@ -72,6 +72,8 @@ def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=
                 batch.append((received,raw))
                 if clocked:
                     batch.media.append(stamp)
+                    if reader.interval:
+                        batch.interval[stamp[1]] = reader.interval
                     if earlier:
                         batch.adjacent[stamp[1]] = earlier
                 total += 1
@@ -127,11 +129,14 @@ def read_segment(gateway,channel,deadline,permit,submit):
             guard_task=checks.submit(guard)
             try:
                 adjacent = settings().video_watch_adjacent
+                extended = adjacent and settings().video_watch_interval_review
                 proc.stdin.write(json.dumps(dict(url=stream_url(gateway,channel),adjacent=adjacent,
+                                              interval_review=extended,
                                               parent_pid=os.getpid(),watch=True,deadline=deadline,
                                               segmented=True,media_clock=True)).encode()+b'\n')
                 proc.stdin.close()
-                batches(proc,deadline,submit,clocked=True,adjacent=adjacent,timestamp=permit.stamp)
+                batches(proc,deadline,submit,clocked=True,adjacent=adjacent,timestamp=permit.stamp,
+                        interval_review=extended)
             finally:
                 stopped.set()
                 guard_task.result()

@@ -1,6 +1,7 @@
 """Isolated, bounded RTSP decoder; receives URL on stdin, emits framed JPEGs."""
 import io
 import json
+from collections import deque
 import math
 import signal
 import os
@@ -33,12 +34,13 @@ def picture(frame):
     return data
 
 
-def preceding(skipped, current, clock, last, pts, through):
+def preceding(skipped, current, clock, last, pts, through, *, opening=False):
     if not skipped or through is None or clock-last > 2:
         return None
     frame, tick, epoch = skipped
     prior = media_time(frame)
-    if (through == -(1<<63) or not through < prior < pts or pts-prior > 250000
+    distance = prior-through if opening else pts-prior
+    if (through == -(1<<63) or not through < prior < pts or distance > 250000
             or pts-through > 2000000 or not last < tick < clock
             or (frame.width, frame.height) != (current.width, current.height)):
         return None
@@ -88,11 +90,13 @@ def main():
     import av
     started = time.monotonic()
     previous = 0.
-    through = skipped = None
+    through = opening = None
     previous_frame = None
     unbroken = False
     clocked = request.get('media_clock') is True and request.get('segmented') is True
     adjacent = clocked and request.get('watch') is True and request.get('adjacent') is True
+    extended = adjacent and request.get('interval_review') is True
+    skipped = deque(maxlen=3 if extended else 1)
     interval = .25 if request.get('watch') is True and request.get('segmented') is True else .5
     options = {'rtsp_transport': 'tcp', 'allowed_media_types': 'video',
                'protocol_whitelist': 'rtsp,tcp', 'rw_timeout': '5000000'}
@@ -111,19 +115,29 @@ def main():
                 unbroken = unbroken and valid
             if clock - previous < interval:
                 if adjacent and unbroken:
-                    skipped = frame, clock, round(clock*1_000_000)
+                    record = ordinal, (frame, clock, round(clock*1_000_000))
+                    skipped.append(record)
+                    if extended and ordinal == 2:
+                        opening = record
                 continue
             data = picture(frame)
             if clocked:
                 pts = media_time(frame)
                 if adjacent:
-                    item = preceding(skipped, frame, clock, previous, pts, through) if unbroken else None
-                    if item:
-                        prior, epoch, raw = item
-                        # The parent maps this monotonic decode tick onto database time.
-                        sys.stdout.buffer.write(struct.pack('>qIqI', prior, (ordinal-1) | (1<<31),
-                                                            epoch, len(raw)) + raw)
-                    through, skipped = pts, None
+                    if unbroken and skipped:
+                        items = list(skipped)
+                        if opening and opening[0]<items[0][0]:
+                            items.insert(0,opening)
+                        for number,record in items:
+                            item = preceding(record,frame,clock,previous,pts,through,
+                                             opening=extended and number==2)
+                            if item:
+                                prior, epoch, raw = item
+                                # The parent maps this monotonic tick to database time.
+                                sys.stdout.buffer.write(struct.pack('>qIqI',prior,number | (1<<31),
+                                                                    epoch,len(raw)) + raw)
+                    through, opening = pts, None
+                    skipped.clear()
                     unbroken = pts != -(1<<63)
                 sys.stdout.buffer.write(struct.pack('>qI',pts,ordinal))
             sys.stdout.buffer.write(struct.pack('>I', len(data)) + data)

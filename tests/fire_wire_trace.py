@@ -29,13 +29,21 @@ def match(batch,index):
     for i,v in enumerate(shots):
         if 'adjacent' in v:
             hint = v['adjacent']
-            assert v is picked and v['alarm'] and i+1 < len(shots)
-            trigger = shots[i+1]
-            assert not trigger['alarm'] and .4 <= trigger['p'] < .5
-            assert v['ordinal']+1 == trigger['ordinal'] == hint['trigger_ordinal']
+            side = hint.get('side')
+            assert side in (None,'start','end') and v is picked and v['alarm']
+            if side=='start':
+                assert i==1 and v['ordinal']==2
+                trigger = shots[i-1]
+                assert trigger['ordinal']==1 and 0 < v['pts']-trigger['pts'] <= 250000
+            else:
+                assert i+1 < len(shots)
+                trigger = shots[i+1]
+                assert 1 <= trigger['ordinal']-v['ordinal'] <= (3 if side=='end' else 1)
+                assert 0 < trigger['pts']-v['pts'] <= 250000
+            assert not trigger['alarm'] and (.30 if side=='end' else .40) <= trigger['p'] < .5
+            assert trigger['ordinal']==hint['trigger_ordinal']
             assert trigger['jpeg'] == hint['trigger_sha'] != v['jpeg']
             assert trigger['pts'] == hint['trigger_pts_us']
-            assert 0 < trigger['pts']-v['pts'] <= 250000
             assert hint['trigger_probability'] == trigger['p']
         original=index[v['jpeg']]
         assert abs(original['primary']-v['p'])<=.0001

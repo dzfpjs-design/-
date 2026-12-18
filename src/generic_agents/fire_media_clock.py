@@ -57,6 +57,7 @@ class Capture(list):
         super().__init__()
         self.media=[]
         self.adjacent={}
+        self.interval={}
 
 
 class Timeline:
@@ -104,6 +105,7 @@ class Timeline:
                 part.extend(batch[start:end])
                 part.media=batch.media[start:end]
                 part.adjacent={n:batch.adjacent[n] for _,n in part.media if n in batch.adjacent}
+                part.interval={n:batch.interval[n] for _,n in part.media if n in batch.interval}
                 yield part
             else:
                 yield batch[start:end]

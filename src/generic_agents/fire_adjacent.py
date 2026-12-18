@@ -15,14 +15,16 @@ _FLAG = 1 << 31
 
 class CameraPipe:
     """Consume one bounded chunk per readiness signal so partial frames cannot block a flush."""
-    def __init__(self, adjacent=False, timestamp=None):
+    def __init__(self, adjacent=False, timestamp=None, *, interval_review=False):
         self.timestamp = timestamp
         self.enabled = adjacent
+        self.extended = adjacent and interval_review
+        self.interval = ()
         self.buf = bytearray()
         self.target = HEADER.size
         self.header = None
         self.payload = False
-        self.skipped = None
+        self.skipped = []
         self.last = None
 
     def read(self, stream):
@@ -58,19 +60,35 @@ class CameraPipe:
         self.buf.clear()
         self.target, self.header, self.payload = HEADER.size, None, False
         if prior:
-            if self.skipped:
-                raise ValueError('Two preceding frames for a single sample')
+            if len(self.skipped)>=(4 if self.extended else 1):
+                raise ValueError('Too many preceding frames for a single sample')
             stamp = (self.timestamp(epoch/1_000_000) if self.timestamp else
                      datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(microseconds=epoch))
-            self.skipped = stamp, raw, pts, number
+            self.skipped.append((stamp,raw,pts,number))
             return None
         received = self.timestamp() if self.timestamp else datetime.now().astimezone()
-        earlier, self.skipped = self.skipped, None
+        skipped, self.skipped = self.skipped, []
+        self.interval = ()
+        if self.extended and self.last and skipped:
+            start,image,media,n = self.last
+            if (UNKNOWN<media<pts<=media+2_000_000 and start<received<=start+timedelta(seconds=2)
+                    and all(self._ordered(a,b) for a,b in zip([self.last]+skipped,
+                        skipped+[(received,raw,pts,number)]))):
+                self.interval = tuple(frame for frame in skipped if frame[1] not in (image,raw))
+            else:
+                # A time reversal anywhere in the interval also invalidates
+                # the last skipped image for the single-frame check.
+                skipped = []
+        earlier = skipped[-1] if skipped else None
         if earlier and not self._continuous(earlier, received, raw, pts, number):
             earlier = None
         if self.enabled:
             self.last = received, raw, pts, number
         return received, raw, (pts, number), earlier
+
+    @staticmethod
+    def _ordered(a,b):
+        return a[0]<b[0] and a[2]<b[2] and a[3]<b[3]
 
     def _continuous(self, earlier, received, raw, pts, number):
         if self.last is None:

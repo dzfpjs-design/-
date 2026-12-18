@@ -3,6 +3,7 @@ from datetime import timedelta
 from hashlib import sha256
 import time
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -102,7 +103,9 @@ def _confirm(client, station, images):
     assert _ok(client.get(url+'/alerts'))['total'] == len(images)
 
 
-def test_fifth_camera_rotation_replay_then_one_hot_frame(client, station, monkeypatch):
+@pytest.mark.parametrize('readers, seconds', [(4, 12), (8, 30)])
+def test_fifth_camera_rotation_replay_then_one_hot_frame(client, station, monkeypatch, readers, seconds):
+    monkeypatch.setattr(video.settings(), 'video_watch_readers', readers)
     wid, current, _ = start(client, station)
     target = current()['channel_id']
     fleet = _fleet(client, station)
@@ -144,7 +147,7 @@ def test_fifth_camera_rotation_replay_then_one_hot_frame(client, station, monkey
     assert result['frame']['alarm'] and result['frame']['signal'] != first
     with Session(engine()) as db:
         tickets = db.scalars(select(VideoReadReservation).filter_by(workspace_id=wid)).all()
-        assert len(tickets) == 6 and {t.data['receipt']['request']['seconds'] for t in tickets} == {12}
+        assert len(tickets) == 6 and {t.data['receipt']['request']['seconds'] for t in tickets} == {seconds}
     _confirm(client, station, [red, white])
 
 
