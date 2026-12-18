@@ -133,6 +133,73 @@ def test_legacy_watch_and_camera_timestamp_breaks():
     assert arrival_breaks(dict(data,received_through=(t-timedelta(seconds=2)).isoformat()),frames)=={2,3}
 
 
+@pytest.mark.parametrize('times,lengths', [
+    ([UNKNOWN, 0, 250_000, 500_000], [1, 3]),
+    ([0, UNKNOWN, UNKNOWN, 750_000], [1, 2, 1]),
+    ([0, 250_000, UNKNOWN], [2, 1]),
+    ([UNKNOWN]*5, [5]),
+    ([0, 250_000, 500_000], [3]),
+    ([0, UNKNOWN, 500_000, UNKNOWN, 1_000_000], [1, 1, 1, 1, 1]),
+])
+def test_untimed_runs_preserve_order_but_never_join_neighboring_evidence(times, lengths):
+    clock = Timeline()
+    batch = Capture()
+    start = now()
+    for i, pts in enumerate(times):
+        batch.append((start+timedelta(milliseconds=250*i),bytes([i])))
+        batch.media.append((pts, i+1))
+        if pts != UNKNOWN:
+            batch.adjacent[i+1] = bytes([i])
+    parts = list(clock.sections(batch))
+    assert [len(part) for part in parts] == lengths
+    assert [item for part in parts for item in part] == batch
+    assert [item for part in parts for item in part.media] == batch.media
+    window = {'history': {'old': True}}
+    for i, part in enumerate(parts):
+        assert set(part.adjacent) == {n for pts,n in part.media if pts != UNKNOWN}
+        clock.before(part,window)
+        assert clock.broken == (part.media[0][0] == UNKNOWN)
+        if i or clock.broken:
+            assert 'history' not in window
+        window['history'] = {'batch':i+1}
+        results = [dict(alarm=True) for _ in part]
+        clock.after(part,results,window)
+        assert all(x['alarm'] for x in results)
+        assert ('history' in window) == (not clock.broken)
+    assert clock.data['missing'] == times.count(UNKNOWN)
+    assert clock.data['samples'] == len(times)
+    assert clock.data['resets'] == clock.data['gaps'] == 0
+    assert len(clock.recent) == (0 if times[-1]==UNKNOWN else lengths[-1])
+
+
+def test_only_post_gap_frame_can_corroborate_next_review():
+    from hashlib import sha256
+    start = now()
+    timeline = Timeline()
+    window = {}
+    frames = Capture()
+    for i, pts in enumerate([0, UNKNOWN, 500_000, 750_000, 1_000_000]):
+        frames.append((start+timedelta(milliseconds=i*250),bytes([i])))
+        frames.media.append((pts,i+1))
+    for part in timeline.sections(frames):
+        timeline.before(part,window)
+        timeline.after(part,[{} for _ in part],window)
+    assert len(timeline.recent) == 3
+    batch = Capture()
+    reviews = []
+    for i, old in enumerate((0,1,2)):
+        stamp, image = frames[old]
+        t = 2_500_000+i*250_000
+        batch.append((start+timedelta(microseconds=t), bytes([i+5])))
+        batch.media.append((t,i+6))
+        reviews.append(dict(temporal_review=dict(earlier=stamp.isoformat(),prior_sha=sha256(image).hexdigest())))
+    timeline.before(batch,window)
+    timeline.after(batch,reviews,window)
+    assert ['temporal_review' in r for r in reviews] == [False,False,True]
+    assert reviews[-1]['temporal_review']['media_interval_us'] == 2_500_000
+    assert timeline.data['withheld'] == 2
+
+
 def test_missing_camera_clock_uses_same_known_samples_for_gap_and_maximum():
     t = now()
     frames = Capture()

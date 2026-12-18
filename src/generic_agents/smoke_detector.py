@@ -151,9 +151,14 @@ class _Detector:
         scale = self.size / max(w, h)
         rw, rh = round(w * scale), round(h * scale)
         top, left = (self.size - rh) // 2, (self.size - rw) // 2
-        canvas = np.full((self.size, self.size, 3), 114, np.uint8)
-        canvas[top:top + rh, left:left + rw] = cv2.resize(img, (rw, rh))
-        tensor = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32)
+        if (h, w) == (self.size, self.size):
+            canvas = img
+        else:
+            canvas = np.full((self.size, self.size, 3), 114, np.uint8)
+            cv2.resize(img, (rw, rh), dst=canvas[top:top + rh, left:left + rw])
+        # Convert BGR to planar RGB in one pass. Keep the original float32
+        # division: multiplying by a rounded reciprocal can change scores.
+        tensor = cv2.dnn.blobFromImage(canvas, swapRB=True)
         tensor /= 255
         values = self.model.run(None, {self.name: tensor})[0]
         if (values.ndim != 3 or values.shape[:2] != (1, 5) or not values.shape[2]
@@ -169,6 +174,7 @@ class _Detector:
 
 class SmokeDetector:
     """Reuse once per worker. History contains features and scores, never images."""
+    _features = None
     @classmethod
     def from_env(cls):
         return cls(os.environ['GA_SMOKE_PRIMARY_ONNX'], os.environ['GA_SMOKE_SECONDARY_ONNX'],
@@ -183,20 +189,32 @@ class SmokeDetector:
         self._history = OrderedDict()
         self._lock = Lock()
 
+    def _scores(self, image):
+        score, box = self.primary(image)
+        try:
+            secondary, second_box = self.secondary(image)
+        except Exception:
+            # The caller can surface a degraded detector; a primary alert survives.
+            secondary = second_box = None
+        return score, box, secondary, second_box
+
     def analyze(self, image_bytes: bytes, *, captured_at: datetime, scope_id: str, source_id: str,
                 view_id: str, threshold: float = .5) -> dict:
-        from .smoke_fixed_view import camera_view, comparable_views
+        from .smoke_fixed_view import CameraView, landmarks, comparable_views
 
         if not _unit(threshold) or not threshold:
             raise ValueError('Invalid smoke threshold')
         image = _decode(image_bytes)
         with self._lock:
-            score, box = self.primary(image)
+            # One outstanding feature calculation at most. Only the current
+            # decoded frame is shared, and never with another request.
+            pending = self._features.submit(landmarks, image) if self._features and view_id.strip() else None
             try:
-                secondary, second_box = self.secondary(image)
-            except Exception:
-                # The caller can surface a degraded detector; a primary alert survives.
-                secondary = second_box = None
+                score, box, secondary, second_box = self._scores(image)
+            finally:
+                if pending is not None and not pending.done():
+                    from concurrent.futures import wait
+                    wait([pending])
             frame = SmokeFrame(scope_id, source_id, view_id, sha256(image_bytes).hexdigest(),
                                captured_at, score, box, secondary, second_box)
             if not view_id.strip():
@@ -206,7 +224,8 @@ class SmokeDetector:
             self._history.move_to_end(key)
             if len(self._history) > 32:
                 self._history.popitem(last=False)
-            current = camera_view(frame, image)
+            features = pending.result() if pending is not None else landmarks(image)
+            current = CameraView(frame, **features, details=())
             # Only advance history in acquisition order. Stale frames retain
             # their own independent primary alarm but cannot add corroboration.
             now = captured_at.astimezone(timezone.utc)

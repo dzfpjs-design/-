@@ -50,6 +50,12 @@ def summary(records):
     result = baseline.summarize(records)
     late = [r for r in records if r['done']-r['ready'] > 60]
     result.update(late=len(late),late_alert_frames=sum(r['alerts'] for r in late))
+    if all('alarm_times' in r for r in records):
+        for r in records:
+            require(len(r['alarm_times']) == r['alerts'] and
+                    all(0 <= t <= r['ready'] for t in r['alarm_times']), 'Bad alarm clock')
+        result['alarm_frames_over_30s'] = sum(r['done']-t > 30 for r in records for t in r['alarm_times'])
+        result['batches_over_30s'] = sum(r['done']-r['ready'] > 30 for r in records)
     return result
 
 
@@ -65,7 +71,11 @@ def run(root, out, count):
     require(len(rows)==baseline.SLOTS*baseline.WAVES,'Wrong reference size')
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
     seal = baseline.check.seal
+    from generic_agents import smoke_detector, smoke_fixed_view, fire_compute, fire_visibility
     pin = seal(out/'protocol.json',dict(partitions=count, workers=baseline.WORKERS,
+        pipeline={m.__name__:fingerprint(Path(m.__file__).read_bytes())
+                  for m in (smoke_detector, smoke_fixed_view, fire_compute, fire_visibility)},
+        models=[baseline.check.PRIMARY,baseline.check.SECONDARY],
         code=[fingerprint(Path(p).read_bytes()) for p in (__file__,baseline.__file__)],
         processor='coreml',slots=baseline.SLOTS,waves=baseline.WAVES,reference=REFERENCE,
         inference=baseline.inference_files(),

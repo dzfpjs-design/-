@@ -124,6 +124,73 @@ class SmokePixels(TestCase):
         with self.assertRaisesRegex(RuntimeError, 'primary'):
             self.analyze(1, 3)
 
+    def test_model_inputs_match_reference_bytes_for_both_detectors(self):
+        import cv2
+        import numpy as np
+        rng = np.random.default_rng(13)
+        det = _Detector.__new__(_Detector)
+        det.name, det.model = 'images', Mock()
+        det.model.run.return_value = [np.array([[[320], [320], [80], [80], [.75]]], np.float32)]
+        for size in (1024, 1280):
+            det.size = size
+            # Include unpadded images, odd padding on both axes, tiny thumbnails,
+            # no resizing, and non-contiguous BGR crops from larger frames.
+            for h, w in ((size,size),(709,545),(288,352),(721,1280),(193,128),(960,1921)):
+                image = rng.integers(0,256,size=(h,w+1,3),dtype=np.uint8)[:,:w]
+                original = image.copy()
+                scale = size/max(w,h)
+                rw, rh = round(w*scale), round(h*scale)
+                top, left = (size-rh)//2, (size-rw)//2
+                canvas = np.full((size,size,3),114,np.uint8)
+                canvas[top:top+rh,left:left+rw] = cv2.resize(image,(rw,rh))
+                expected = np.ascontiguousarray(canvas[:,:,::-1].transpose(2,0,1)[None],dtype=np.float32)
+                expected /= 255
+                det(image)
+                actual = det.model.run.call_args.args[1]['images']
+                self.assertEqual(actual.dtype, np.float32)
+                self.assertTrue(actual.flags.c_contiguous)
+                self.assertTrue(np.array_equal(actual, expected), (h,w,size))
+                self.assertTrue(np.array_equal(image,original))
+                det.model.reset_mock()
+
+    def test_parallel_landmarks_finish_before_failure_and_do_not_cross_streams(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from generic_agents.smoke_fixed_view import landmarks
+        started, release, finished = Event(), Event(), Event()
+
+        def slow(image):
+            started.set()
+            self.assertTrue(release.wait(3))
+            try:
+                return landmarks(image)
+            finally:
+                finished.set()
+
+        def fail(_):
+            self.assertTrue(started.wait(3))
+            release.set()
+            raise ValueError('model stopped')
+
+        with ThreadPoolExecutor(1) as executor:
+            self.detector._features = executor
+            with patch('generic_agents.smoke_fixed_view.landmarks', slow):
+                self.detector.primary.side_effect = fail
+                with self.assertRaisesRegex(ValueError, 'model stopped'):
+                    self.analyze(0, 0)
+                self.assertTrue(finished.is_set())
+                self.assertFalse(self.detector._history)
+            self.detector.primary.side_effect = None
+            expected = [self.analyze(i, 2*i, source_id='next') for i in range(3)]
+            self.detector._features = None
+            self.assertEqual(expected, [self.analyze(i, 2*i, source_id='reference') for i in range(3)])
+
+    def test_moving_camera_never_submits_fixed_background_work(self):
+        self.detector._features = Mock()
+        self.analyze(0, 1, view_id='')
+        self.detector._features.submit.assert_not_called()
+        self.assertFalse(self.detector._history)
+
     def test_letterbox_mapping_and_invalid_scores(self):
         import numpy as np
         test = _Detector.__new__(_Detector)

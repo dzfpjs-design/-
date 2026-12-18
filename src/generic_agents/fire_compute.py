@@ -50,4 +50,6 @@ def load_detector(provider='cpu'):
     if provider == 'coreml':
         detector.primary.model = _session(detector.primary, os.environ['GA_SMOKE_PRIMARY_ONNX'])
         detector.secondary.model = _session(detector.secondary, os.environ['GA_SMOKE_SECONDARY_ONNX'])
+        from concurrent.futures import ThreadPoolExecutor
+        detector._features = ThreadPoolExecutor(max_workers=1, thread_name_prefix='camera-landmarks')
     return detector

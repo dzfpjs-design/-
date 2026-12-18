@@ -67,7 +67,16 @@ class Timeline:
 
     def sections(self,batch):
         """An earlier peak must not displace a later alarm across a time break."""
-        cuts = self._changes(batch) if isinstance(batch,Capture) else arrival_breaks({},batch)
+        if isinstance(batch, Capture):
+            cuts = set(self._changes(batch))
+            # An absent PTS cannot corroborate smoke on either side. Still
+            # score the untimed frames, and start fresh with the first valid
+            # one instead of discarding the remainder of this capture batch.
+            for i in range(1, len(batch.media)):
+                if (batch.media[i-1][0] == UNKNOWN) != (batch.media[i][0] == UNKNOWN):
+                    cuts.add(i)
+        else:
+            cuts = arrival_breaks({}, batch)
         start = 0
         for end in sorted(i for i in cuts if i) + [len(batch)]:
             if not start and end==len(batch):

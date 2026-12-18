@@ -36,9 +36,8 @@ def _crops(width, height):
             yield x, y, w, h
 
 
-def camera_view(observation: SmokeFrame, image: np.ndarray, *,
-                detector: Callable[[np.ndarray], tuple[float, Box]] | None = None) -> CameraView:
-    """Use validated pixels from the exact frame used for the signed observation."""
+def landmarks(image: np.ndarray):
+    """Compute scene features without reading detector results or camera history."""
     if (not isinstance(image, np.ndarray) or image.dtype != np.uint8 or image.ndim != 3
             or image.shape[2] != 3 or min(image.shape[:2]) < 128
             or max(image.shape[:2]) > 8192 or image.size > 3 * 24_000_000):
@@ -51,6 +50,15 @@ def camera_view(observation: SmokeFrame, image: np.ndarray, *,
     keypoints, desc = cv2.ORB_create(nfeatures=500, fastThreshold=8).detectAndCompute(
         small[25:335, 30:610], None)
     points = np.asarray([p.pt for p in keypoints], dtype=np.float32).reshape(-1, 2)
+    return dict(shape=(height, width), pixels_sha256=sha256(np.ascontiguousarray(image)).digest(),
+                points=points, descriptors=desc)
+
+
+def camera_view(observation: SmokeFrame, image: np.ndarray, *,
+                detector: Callable[[np.ndarray], tuple[float, Box]] | None = None) -> CameraView:
+    """Use validated pixels from the exact frame used for the signed observation."""
+    features = landmarks(image)
+    height, width = features['shape']
     detections = []
     if detector is not None:
         for x, y, w, h in _crops(width, height):
@@ -67,8 +75,7 @@ def camera_view(observation: SmokeFrame, image: np.ndarray, *,
                       (x + right*w)/width, (y + bottom*h)/height)
             if (mapped[2] - mapped[0]) * (mapped[3] - mapped[1]) <= 0.06:
                 detections.append((score, mapped))
-    pixels = sha256(np.ascontiguousarray(image)).digest()
-    return CameraView(observation, (height, width), pixels, points, desc, tuple(sorted(detections, reverse=True)))
+    return CameraView(observation, **features, details=tuple(sorted(detections, reverse=True)))
 
 
 def same_background(a: CameraView, b: CameraView) -> bool:
