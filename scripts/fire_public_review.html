@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟羽识别对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7f5;color:#153b32;font:15px/1.5 system-ui,sans-serif}
+main{margin:auto;max-width:1720px;padding:16px 3vw}header,nav,section,footer,div,figcaption{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,section,figcaption{justify-content:space-between}h1{margin:0;font-size:22px}
+nav{border-block:1px solid #d0ded8;padding:12px 0;margin:12px 0}button{cursor:pointer;padding:7px 12px;color:inherit;background:white;border:1px solid #bdcec8;border-radius:8px;font:inherit}
+button[aria-pressed=true]{background:#09614c;color:white;border-color:#09614c}
+button:hover:not(:disabled){border-color:#087360}button:disabled{opacity:.42;cursor:default}
+#pos{font-variant-numeric:tabular-nums;min-width:54px;text-align:center}
+article{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+figure{min-width:0;overflow:hidden;border-radius:10px;border:1px solid #d0ded8;background:white;margin:0}
+figcaption{padding:10px 14px}canvas{width:100%;height:clamp(206px,min(35vw,calc(100dvh - 346px)),710px);display:block;background:#152928}
+footer{color:#425f59;font-size:13px}footer span{display:flex;gap:6px;align-items:center}
+i{width:17px;height:13px;border:2px solid #05dcea;background:#244b4a}#truth i{border:2px dashed #ffe747}
+#credit{font-size:12px;color:#526963}#compare[hidden],#truth[hidden]{display:none}
+@media(max-width:980px){nav,section,div{gap:6px}button{padding:5px 7px}body{font-size:14px}main{padding:10px 2vw}}
+@media(max-width:640px){article{grid-template-columns:1fr;gap:8px;margin:8px 0}canvas{height:clamp(146px,calc((100dvh - 390px)/2),55vw)}
+nav{padding:6px 0;margin:6px 0}h1{font-size:17px}figcaption{padding:5px 10px}section{gap:4px}button{font-size:13px}}
+</style>
+<main>
+<header><h1>烟羽识别对照</h1><div><button id="prev">上一张</button><span id="pos"></span><button id="next">下一张</button></div></header>
+<nav aria-label="选择影像"></nav>
+<section><strong id="name" aria-live="polite"></strong>
+<div><button id="compare" aria-pressed="false">对照转码前后</button>
+<button id="zoom">查看全图</button><label><input id="marks" type="checkbox" checked>显示标记</label></div></section>
+<article>
+<figure><figcaption><b></b><span></span></figcaption><canvas aria-label="左侧画面"></canvas></figure>
+<figure><figcaption><b></b><span></span></figcaption><canvas aria-label="右侧画面"></canvas></figure>
+</article>
+<footer><span id="truth"><i></i>档案标注</span><span><i></i>识别位置</span><span id="why"></span></footer>
+<p id="credit"></p>
+</main>
+<script>
+const frames=__FRAMES__, $=id=>document.getElementById(id);
+const titles={added:'新增命中',night:'夜间亮点',different:'新增偏差',silent:'均未提示',hit:'均已命中',offset:'均有偏差',false:'新增误报',minute:'首分钟'};
+let items=[],index=0,detail=true,pair=false,version=0,redraw=()=>{};
+const figures=[...document.querySelectorAll('figure')];
+function matches(a,b){
+ const [x,y,r,s]=a,[u,v,p,q]=b;
+ const overlap=Math.max(0,Math.min(r,p)-Math.max(x,u))*Math.max(0,Math.min(s,q)-Math.max(y,v));
+ return 3*overlap>=(r-x)*(s-y)+(p-u)*(q-v);
+}
+function draw(canvas,img,box,truth,target){
+ const scale=window.devicePixelRatio||1;
+ const w=canvas.width=Math.round(canvas.clientWidth*scale),h=canvas.height=Math.round(canvas.clientHeight*scale);
+ const ctx=canvas.getContext('2d'),iw=img.naturalWidth,ih=img.naturalHeight;
+ let k=Math.min(w/iw,h/ih),x=(w-iw*k)/2,y=(h-ih*k)/2;
+ if(detail&&target){
+  const [l,t,r,b]=target;
+  k=Math.max(k,Math.min(k*8,w/(iw*(r-l)*3.3),h/(ih*(b-t)*3.3)));
+  const center=(n,size,c)=>size<=n?(n-size)/2:Math.max(n-size,Math.min(0,n/2-size*c));
+  x=center(w,iw*k,(l+r)/2);y=center(h,ih*k,(b+t)/2);
+ }
+ ctx.drawImage(img,x,y,iw*k,ih*k);
+ if(!$('marks').checked)return;
+ function outline(rect,color,dashed){
+  const [l,t,r,b]=rect;ctx.strokeStyle=color;ctx.lineWidth=2*scale;
+  ctx.shadowColor='#17242f';ctx.shadowBlur=2*scale;ctx.setLineDash(dashed?[5*scale,4*scale]:[]);
+  ctx.strokeRect(x+l*iw*k,y+t*ih*k,(r-l)*iw*k,(b-t)*ih*k);
+ }
+ if(box)outline(box,'#04f3ff',false);
+ truth.forEach(b=>outline(b,'#ffeb38',true));
+}
+function render(){
+ const row=items[index],ticket=++version,raw=pair&&row.raw;
+ $('pos').textContent=(index+1)+' / '+items.length;$('prev').disabled=!index;$('next').disabled=index+1===items.length;
+ $('name').textContent=row.name;$('zoom').textContent=detail?'查看全图':'放大局部';
+ $('compare').hidden=!row.raw;$('compare').setAttribute('aria-pressed',String(Boolean(raw)));
+ $('truth').hidden=!row.truth.length;
+ $('why').textContent=row.kind==='night'?'标注指向亮点，无法确认烟羽':raw?'两侧均已分区复查':
+ row.kind==='false'?'来源确认无烟':'按标注框重合程度判断位置';
+ $('credit').textContent=row.kind==='minute'?'Data courtesy of HPWREN, University of California San Diego (https://www.hpwren.ucsd.edu/).':
+ row.kind==='false'?'Pyro-SDIS · 历史干扰画面':'Pyro25 与 NEMO · 仅统计筛查后带标注的画面';
+ const boxes=[raw?row.native.box:row.primary,row.extra];
+ let target=row.truth.find(b=>row.extra&&matches(row.extra,b))||row.truth[0]||row.extra;
+ for(const b of boxes)if(b&&target)target=target.map((v,i)=>i<2?Math.min(v,b[i]):Math.max(v,b[i]));
+ const loaded=[];
+ redraw=()=>loaded.forEach((img,i)=>draw(figures[i].querySelector('canvas'),img,boxes[i],row.truth,target));
+ figures.forEach((fig,i)=>{
+  fig.querySelector('b').textContent=raw?['原图','网关转码后'][i]:['主模型','加入分区复查后'][i];
+  const canvas=fig.querySelector('canvas'),note=fig.querySelector('span'),box=boxes[i],img=new Image();
+  canvas.width=1;note.textContent='正在读取';
+  img.onload=()=>{
+   if(ticket!==version)return;
+   loaded[i]=img;redraw();
+   note.textContent=!box?'未提示':!row.truth.length?'误报':row.truth.some(b=>matches(box,b))?'位置吻合':'位置偏差';
+  };
+  img.onerror=()=>{if(ticket===version)note.textContent='影像无法读取'};
+  img.src=raw&&i===0?row.raw:row.image;
+ });
+}
+const nav=document.querySelector('nav');
+for(const [key,title] of Object.entries(titles)){
+ const rows=frames.filter(f=>f.kind===key);
+ if(!rows.length)continue;
+ const button=document.createElement('button');button.textContent=title+' '+rows.length;
+ button.onclick=()=>{for(const b of nav.children)b.setAttribute('aria-pressed',String(button===b));
+  items=rows;index=0;pair=false;render()};
+ nav.append(button);
+}
+$('prev').onclick=()=>{if(index>0){index--;render()}};
+$('next').onclick=()=>{if(index+1<items.length){index++;render()}};
+$('zoom').onclick=()=>{detail=!detail;$('zoom').textContent=detail?'查看全图':'放大局部';redraw()};
+$('marks').onchange=()=>redraw();
+$('compare').onclick=()=>{pair=!pair;render()};
+window.onresize=()=>redraw();
+window.onkeydown=e=>{if(e.key==='ArrowLeft')$('prev').click();if(e.key==='ArrowRight')$('next').click()};
+nav.firstElementChild.click();
+</script>
+</html>
