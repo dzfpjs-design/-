@@ -1,0 +1,85 @@
+"""Join actual committed rows, not simulated camera decisions, to sealed replay bytes."""
+from collections import Counter
+import json
+import os
+from pathlib import Path
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from generic_agents.db import engine
+from generic_agents.industry_automation import IndustryAlarm
+from generic_agents.industry_camera_reports import _ACTION
+from generic_agents.models import Audit
+from scripts.fire_alert_video import checked,save
+
+LOCKS = {
+    'lock-6607a138e43c.json':'0e786b105500f3093da3a02e598ff3aa8e8f8fb7ee2a570608f32c734c4cd08f',
+    'lock-6a6f57e0e29a.json':'8ece5320977918c534722899a0b8824d4140c4037adc62284c54a75880e4570e',
+    'lock-f3ad335103fb.json':'8d31c7320e2ef1f009f769b5d78405a4784c9b4683e0d1b3a31d2d0b47dbcefc',
+}
+
+
+def match(batch,index):
+    shots=batch['frames']
+    picked,=[v for v in shots if v['at']==batch['selected']]
+    assert picked['alarm']==any(v['alarm'] for v in shots)
+    for v in shots:
+        original=index[v['jpeg']]
+        assert abs(original['primary']-v['p'])<=.0001
+        assert abs(original['secondary']-v['s'])<=.0001
+        assert (original['primary']>=.5)==v['alarm']
+        v['frame']=original['frame']
+    return picked
+
+
+def verify(wid,channels,clips,tmp_path,folder,payload):
+    root=Path(os.environ['GA_FIRE_WIRE_ARCHIVE']).resolve()
+    logs=[json.loads(line) for line in (tmp_path/'committed.jsonl').read_text().splitlines()]
+    with Session(engine()) as db:
+        reports={a.object_id:a.data['sha'] for a in db.scalars(
+            select(Audit).filter_by(workspace_id=wid,action=_ACTION))}
+        alarms={a.signal_id:a.task_id for a in db.scalars(
+            select(IndustryAlarm).filter_by(workspace_id=wid))}
+        opened={a.data['signal_id'] for a in db.scalars(
+            select(Audit).filter_by(workspace_id=wid,action='industry.alert.created'))}
+    save(folder/'trace.json',dict(logs=logs,reports=reports,alarms=alarms,created=sorted(opened),
+                                  channels=list(channels.values())))
+    assert set(channels.values())=={r['channel'] for r in logs}
+    assert set(reports)=={r['signal'] for r in logs if r.get('signal')}
+    locks={k:v for f,key in LOCKS.items() for k,v in json.loads(checked(root/f,key)).items()}
+    summary={}
+    for channel,clip,trace in zip(channels.values(),clips,payload['traces'],strict=True):
+        name=clip.name[4:9]
+        key=name+'/relay'
+        r=json.loads(checked(root/key/'result.json',locks[key]))
+        checked(clip,r['key'])
+        index={v['jpeg']:v for v in r['rows']}
+        assert len(index)==len(r['rows'])
+        counts=Counter()
+        records=[]
+        for batch in logs:
+            if batch['channel']!=channel:
+                continue
+            picked=match(batch,index)
+            counts['frames']+=len(batch['frames'])
+            counts['hits']+=sum(v['alarm'] for v in batch['frames'])
+            counts['recovered']+=sum(v['recovered'] for v in batch['frames'])
+            counts['alarm_batches']+=int(picked['alarm'])
+            signal=batch['signal']
+            if signal:
+                assert reports[signal]==picked['jpeg']
+                if signal in alarms:
+                    outcome='opened' if signal in opened else 'linked'
+                else:
+                    outcome='reported'
+            else:
+                outcome='duplicate' if batch['duplicate'] else 'unpublished'
+            if picked['alarm']:
+                counts[outcome]+=1
+            records.append(dict(selected=picked['frame'],clock=picked['at'],outcome=outcome,
+                                frames=batch['frames']))
+        assert counts['opened']==sum(a['new'] for a in trace['alarms'])
+        assert counts['linked']+counts['opened']==len(trace['alarms'])
+        summary[name]=dict(counts=counts,batches=records)
+    save(folder/'matched.json',summary)

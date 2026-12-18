@@ -83,8 +83,13 @@ def sources(root, extended=False):
     return [clips[i] for i in (0,3,1,4,2,5)] + clips[6:]
 
 
-def gateway(stack, clips, directory):
+def gateway(stack, clips, directory, *, encoded=False):
     media = list(clips)
+    if encoded:
+        from scripts.fire_wire_probe import encode
+        for i,clip in enumerate(clips):
+            media[i] = directory/f'wire-{i}.mkv'
+            encode(os.environ['GA_FIRE_ENCODER'],clip,media[i])
     # This legacy AVI cannot seek back at EOF. Remux without re-encoding
     # and verify the decoded frames before permitting continuous playback.
     for i,src in enumerate(media):
@@ -120,9 +125,10 @@ def gateway(stack, clips, directory):
             time.sleep(.1)
     else:
         raise TimeoutError('Loopback relay not ready')
+    from scripts.fire_wire_probe import ENCODER
+    codec = ('-an','-c:v','copy') if encoded else ENCODER
     senders = [launch([os.environ['GA_FIRE_ENCODER'],'-nostdin','-loglevel','error','-re',
-        '-stream_loop','-1','-i',str(source),'-an','-c:v','libx264','-tune','zerolatency',
-        '-g','5','-bf','0','-preset','veryfast','-crf','13','-pix_fmt','yuv420p','-f','rtsp',
+        '-stream_loop','-1','-i',str(source),*codec,'-f','rtsp',
         '-rtsp_transport','tcp',rtsp+'/'+name]) for name,source in zip(names,media,strict=True)]
     time.sleep(1.8)
     assert all(p.poll() is None for p in senders)
@@ -217,9 +223,10 @@ def stop(client, url, channel):
     _ok(client.put(url,json=dict(action='stop',**{k:item[k] for k in ('grant_id','grant_version','version')})))
 
 
-@pytest.mark.skipif(os.getenv('GA_FIRE_RTSP_TRIAL') not in ('1','extended'),reason='Opt in to local camera fleet')
+@pytest.mark.skipif(os.getenv('GA_FIRE_RTSP_TRIAL') not in ('1','extended','trace'),reason='Opt in to local camera fleet')
 def test_loopback_rotation_to_signed_display(client,account,monkeypatch,tmp_path):
-    extended = os.environ['GA_FIRE_RTSP_TRIAL']=='extended'
+    trace = os.environ['GA_FIRE_RTSP_TRIAL']=='trace'
+    extended = trace or os.environ['GA_FIRE_RTSP_TRIAL']=='extended'
     minimum = 7 if extended else 2
     clips = sources((Path(os.environ['GA_FIRE_TEMPORAL'])/'FIRESENSE').resolve(),extended)
     folder = Path(os.environ['GA_FIRE_RTSP_OUTPUT'])
@@ -231,12 +238,12 @@ def test_loopback_rotation_to_signed_display(client,account,monkeypatch,tmp_path
         mapping = dict(islice(devices(client,url),len(clips)))
         assert len(mapping)==len(clips)
         with ExitStack() as stack:
-            api,rtsp,names,pubs = gateway(stack,clips,tmp_path)
+            api,rtsp,names,pubs = gateway(stack,clips,tmp_path,encoded=trace)
             monkeypatch.setenv('GA_MEDIA_ALLOWED_ORIGINS',api+','+rtsp)
             monkeypatch.setattr(settings(),'media_allowed_origins',api+','+rtsp)
             channels = connect(client,url,mapping,names,api,rtsp)
             with _duty_browser(client,account,station,monkeypatch,tmp_path,viewer=__file__) as (_,browser):
-                with runner(wid,tmp_path) as worker:
+                with runner(wid,tmp_path,trace=trace) as worker:
                     began = now()
                     end = time.monotonic()+(136 if extended else 83)
                     while time.monotonic()<end:
@@ -292,6 +299,9 @@ def test_loopback_rotation_to_signed_display(client,account,monkeypatch,tmp_path
                            readers=settings().video_watch_readers,
                            traces=traces,received_cards=int((tmp_path/'visible').read_text()),revoked=True)
             (folder/'delivery.json').write_text(json.dumps(payload,ensure_ascii=False,allow_nan=False))
+            if trace:
+                from tests.fire_wire_trace import verify
+                verify(wid,channels,clips,tmp_path,folder,payload)
             assert all(len(t['segments'])>=minimum for t in traces)
             assert opened, 'No new alarm reached the workbench'
             if len(opened)<=20:

@@ -29,15 +29,16 @@ from tests.test_vertical_slice import manifest, publish
 
 
 @contextmanager
-def runner(workspace, directory):
+def runner(workspace, directory, *, trace=False):
     # Use the normal polling loop and job commits, never an operator's database.
     url = make_url(os.environ['GA_DATABASE_URL'])
     assert url.host == '127.0.0.1' and url.database.startswith('ga_test_')
     assert str(engine().url) == str(url)
     env = dict(os.environ, GA_STORAGE_DIR=str(settings().storage_dir))
     with (directory/'worker.log').open('w') as output:
-        proc = subprocess.Popen([sys.executable, '-m', 'generic_agents.industry_worker',
-                                 '--workspace', workspace], env=env, stdout=output, stderr=output)
+        args = (['tests.fire_wire_capture',workspace,str(directory)] if trace else
+                ['generic_agents.industry_worker','--workspace',workspace])
+        proc = subprocess.Popen([sys.executable, '-m', *args], env=env, stdout=output, stderr=output)
         try:
             yield proc
         finally:

@@ -49,6 +49,8 @@ GA_VIDEO_WATCH_READERS=8 GA_SMOKE_PROVIDER=coreml GA_FIRE_RTSP_TRIAL=extended \
 GA_FIRE_RTSP_OUTPUT="$PRIVATE_RESULTS/eight" python -m pytest -q tests/test_fire_rtsp_duty.py
 ```
 
+两轮八路回放已按实际提交画面逐帧比对。07 号片两次均在取样时错过全部达标画面。详见[烟雾漏检逐帧复核](FIRE_WIRE.md)，两种补查仍未启用。
+
 ## 三项不同的测量
 
 | 范围 | 结果 | 不能据此判断 |
