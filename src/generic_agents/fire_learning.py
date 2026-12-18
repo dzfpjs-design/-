@@ -37,6 +37,44 @@ def _box(value):
     return (value[2]-value[0]) * (value[3]-value[1])
 
 
+def localized(row, region, threshold=.5):
+    """Evaluate the proposed position, never select a box by consulting the reviewer."""
+    if region is None:
+        return True  # Earlier reviews only judged the whole frame.
+    area = _box(region)
+    a, b = row.get('smoke_probability'), row.get('secondary_score')
+    box = row.get('box')
+    if (_number(a) and a < threshold and not row.get('follow_up')
+            and _number(b) and row.get('secondary_box') and (not box or b > a)):
+        box = row['secondary_box']
+    if not box:
+        return False
+    other = _box(box)
+    intersection = max(0., min(region[2],box[2])-max(region[0],box[0])) * max(
+        0., min(region[3],box[3])-max(region[1],box[1]))
+    return intersection > 0 and intersection >= .5*(area+other-intersection)
+
+
+def counts_as_error(report):
+    return bool(report and (report['false'] or report.get('misplaced')))
+
+
+def validate_mark(frame):
+    region = frame.data.get('region')
+    if region is not None and (frame.label != 'smoke' or not _box(region)):
+        raise ValueError('请核对烟羽标记。')
+
+
+def credit(report,frame):
+    """An added review of the wrong area must not pass an independent challenge."""
+    if frame.label == 'clear':
+        report['false'] += 1
+    elif not localized(frame.data['features'],frame.data.get('region'),frame.data['features'].get('threshold',.5)):
+        report['misplaced'] = report.get('misplaced',0)+1
+    else:
+        report['found'] += 1
+
+
 def _inputs(row, models, threshold):
     if not isinstance(row, dict) or _weights(row.get('models')) != models:
         raise ValueError('识别模型版本不同，请重新核对。')
@@ -135,6 +173,7 @@ def train(rows, *, threshold=.5):
     if not _number(threshold) or not threshold:
         raise ValueError('请核对烟雾告警线。')
     training, holdout = {}, {}
+    mismatches = set()
     seen = set()
     models = None
     if rows is None:
@@ -161,9 +200,24 @@ def train(rows, *, threshold=.5):
             seen.add(fingerprint)
         if models is None:
             models = _weights(row.get('models'))
-        groups.setdefault(group, []).append((row['positive'], *_inputs(row, models, threshold)))
+        entry = (row['positive'], *_inputs(row, models, threshold))
+        if row.get('region') is not None:
+            if not row['positive']:
+                raise ValueError('只有确认有烟的画面可以标记烟羽。')
+            if not localized(row,row['region'],threshold):
+                mismatches.add((split,group,len(groups.get(group,()))))
+        groups.setdefault(group, []).append(entry)
 
     report = {}
+    # Keep every held-out event in the denominator. Never teach the ranker
+    # that a distant high-scoring cloud is a true detection of a marked plume.
+    if mismatches:
+        for key in list(training):
+            good = [x for i,x in enumerate(training[key]) if ('train',key,i) not in mismatches]
+            if good:
+                training[key] = good
+            else:
+                del training[key]
     for prefix, batch in [('train', training), ('holdout', holdout)]:
         yes = sum(int(x[0][0]) for x in batch.values())
         report[prefix+'_positive'] = yes
@@ -173,18 +227,25 @@ def train(rows, *, threshold=.5):
     model = _fit(training, models, threshold)
     report.update(baseline_hits=0, candidate_hits=0, baseline_false=0, candidate_false=0,
                   added_true_frames=0, added_false_frames=0)
-    for group in holdout.values():
+    misplaced = 0
+    for key,group in holdout.items():
         label = 'hits' if group[0][0] else 'false'
         original, extended = False, False
-        for positive, x, baseline, eligible in group:
+        for i,(positive, x, baseline, eligible) in enumerate(group):
             added = _infer(model, x, eligible)['follow_up']
+            if ('holdout',key,i) in mismatches:
+                misplaced += int(added)
+                continue
             original |= baseline
             extended |= baseline or added
             if added:
                 report['added_true_frames' if positive else 'added_false_frames'] += 1
         report['baseline_'+label] += int(original)
         report['candidate_'+label] += int(extended)
-    if report['candidate_false'] > report['baseline_false'] or report['added_false_frames']:
+    if misplaced:
+        report['misplaced'] = misplaced
+        reason = '新增补查位置与标记的烟羽不符，保留原方案。'
+    elif report['candidate_false'] > report['baseline_false'] or report['added_false_frames']:
         reason = '新增补查涉及已排除的事件，保留原方案。'
     elif report['candidate_hits'] <= report['baseline_hits']:
         reason = '独立验证没有覆盖更多有烟事件，保留原方案。'

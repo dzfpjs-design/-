@@ -23,7 +23,9 @@ function Candidate({data,blocked,confirm,ask,save}){
   const {candidate,active,note,previous,comparison}=data;
   const learning=data.learning===true;
   const permission=learning?'revoke':'authorize';
-  const canPublish=candidate?.recommended&&!candidate.active&&!data.blocked_by_hint;
+  const canPublish=candidate?.recommended&&!candidate.active&&!data.blocked_by_hint&&!data.blocked_by_sample;
+  const misplaced=(data.blocked_by_hint&&data.hint_check?.misplaced)||
+    (data.blocked_by_sample&&comparison?.misplaced);
   return <section className="ivr-model" aria-label="本机位补查">
     <div className="ia-bar">
     {confirm===permission?<><p>{learning?'撤销后将停用本机位的学习方案，保留复核记录。':
@@ -47,19 +49,20 @@ function Candidate({data,blocked,confirm,ask,save}){
       <table>
         <thead><tr><th>复核事件</th><th>原方案</th><th>补查方案</th></tr></thead>
         <tbody>
-          <tr><th>发现烟雾</th><td>{candidate.baseline_hits} / {candidate.holdout_positive}</td><td>{candidate.candidate_hits} / {candidate.holdout_positive}</td></tr>
+          <tr><th>有烟事件获提示</th><td>{candidate.baseline_hits} / {candidate.holdout_positive}</td><td>{candidate.candidate_hits} / {candidate.holdout_positive}</td></tr>
           <tr><th>无烟误判</th><td>{candidate.baseline_false} / {candidate.holdout_negative}</td><td>{candidate.candidate_false} / {candidate.holdout_negative}</td></tr>
         </tbody>
       </table>
       <small>用于学习的事件　有烟 {candidate.train_positive} 起 · 无烟 {candidate.train_negative} 起</small>
       {comparison&&(comparison.clear+comparison.smoke+comparison.skipped)>0&&
-        <p>未报警画面　可补查有烟 {comparison.found} / {comparison.smoke} 张 · 误判无烟 {comparison.false} / {comparison.clear} 张
+        <p>未报警画面　有烟获提示 {comparison.found} / {comparison.smoke} 张 · 误判无烟 {comparison.false} / {comparison.clear} 张
           {comparison.skipped>0&&' · 无法比对 '+comparison.skipped+' 张'}</p>}
     </details>}
-    {data.blocked_by_hint?<p role="alert">{data.hint_check?.false?
-      '新方案会重复提示已排除的画面，暂不能启用。':'补查记录无法核对，暂不能启用。'}</p>:
-      data.blocked_by_sample?<p role="alert">{comparison?.false?
-      '抽查发现补查方案会误报 '+comparison.false+' 张无烟画面，已暂停启用。':'抽查资料无法核对，暂不能启用。'}</p>:
+    {data.blocked_by_hint||data.blocked_by_sample?<p role="alert">{
+      data.blocked_by_hint&&data.hint_check?.false?'新方案会重复提示已排除的画面，暂不能启用。':
+      data.blocked_by_sample&&comparison?.false?'抽查发现补查方案会误报 '+comparison.false+' 张无烟画面，已暂停启用。':
+      misplaced?'补查位置与标记不符，已暂停启用。':
+      data.blocked_by_hint?'补查记录无法核对，暂不能启用。':'抽查资料无法核对，暂不能启用。'}</p>:
       note&&<small>{note}</small>}
     {['publish','rollback'].includes(confirm)&&<p>{confirm==='publish'?'将新补查方案用于这个机位？':
       previous?'退回上一版补查方案？':'停止使用这个机位的新补查方案？'}</p>}
@@ -75,14 +78,124 @@ function Candidate({data,blocked,confirm,ask,save}){
   </section>;
 }
 
+function regionStyle([x1,y1,x2,y2],scale){
+  // Leave the border thin even on the smallest plume at 4×.
+  return {left:x1*100+'%',top:y1*100+'%',width:(x2-x1)*100*scale+'%',height:(y2-y1)*100*scale+'%',
+    transformOrigin:'top left',transform:'scale('+1/scale+')'};
+}
+
+function viewport(scale,x,y){
+  const limit=n=>Math.max(1-scale,Math.min(0,n));
+  return {scale,x:limit(x),y:limit(y)};
+}
+
+function RegionPreview({src,label,close,region,votes,locked,choose}){
+  const [loaded,load]=useState(false),[failed,fail]=useState(false);
+  const [editing,edit]=useState(false),[draft,draw]=useState(null),[dragging,drag]=useState(false);
+  const [view,show]=useState(()=>viewport(1,0,0)),[moving,pan]=useState(false);
+  const start=useRef(null);
+  const visible=editing?draft:region;
+  const drawing=editing&&!moving, movable=view.scale>1&&!drawing;
+  function zoom(scale){
+    const box=draft||region;
+    const focus=view.scale===1&&box;
+    const cx=focus?(box[0]+box[2])/2:(.5-view.x)/view.scale;
+    const cy=focus?(box[1]+box[3])/2:(.5-view.y)/view.scale;
+    show(viewport(scale,.5-cx*scale,.5-cy*scale));pan(false);
+  }
+  function point(event){
+    const {left,top,width,height}=event.currentTarget.getBoundingClientRect();
+    // The canvas includes offscreen pixels. Stop the selection at the visible edge.
+    const unit=(n,offset)=>Number(Math.min((1-offset)/view.scale,Math.max(-offset/view.scale,n)).toFixed(6));
+    return [unit((event.clientX-left)/width,view.x),unit((event.clientY-top)/height,view.y)];
+  }
+  function begin(e){
+    if((!drawing&&!movable)||locked||e.button!==0||e.isPrimary===false||start.current)return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    drag(true);
+    if(movable){
+      const {width,height}=e.currentTarget.getBoundingClientRect();
+      start.current={id:e.pointerId,view,x:e.clientX,y:e.clientY,w:width/view.scale,h:height/view.scale};
+      return;
+    }
+    const [x,y]=point(e);
+    start.current={id:e.pointerId,x,y,previous:draft};
+    draw(null);
+  }
+  function move(e){
+    const origin=start.current;
+    if(!origin||origin.id!==e.pointerId)return;
+    if(origin.view){
+      show(viewport(origin.view.scale,origin.view.x+(e.clientX-origin.x)/origin.w,
+        origin.view.y+(e.clientY-origin.y)/origin.h));
+      return;
+    }
+    const [x,y]=point(e);
+    const box=[Math.min(origin.x,x),Math.min(origin.y,y),Math.max(origin.x,x),Math.max(origin.y,y)];
+    const {width,height}=e.currentTarget.getBoundingClientRect();
+    if((box[2]-box[0])*width>=2&&(box[3]-box[1])*height>=2)return box;
+    return null;
+  }
+  function finish(e,cancelled){
+    if(!start.current||e.pointerId!==start.current.id)return;
+    if(start.current.view){
+      if(cancelled)show(start.current.view);else move(e);
+    }else draw(cancelled?start.current.previous:move(e)??start.current.previous);
+    start.current=null;drag(false);
+  }
+  function reset(active){
+    start.current=null;drag(false);draw(null);pan(false);edit(active);
+  }
+  function shift(e){
+    const delta={ArrowLeft:[.2,0],ArrowRight:[-.2,0],ArrowUp:[0,.2],ArrowDown:[0,-.2]}[e.key];
+    if(!delta||dragging||view.scale===1)return;
+    e.preventDefault();
+    show(viewport(view.scale,view.x+delta[0],view.y+delta[1]));
+  }
+  return <>
+    {loaded&&<div className="ivr-region-head">
+      <div className="ivr-zoom" role="group" aria-label="画面倍率">
+        {[1,2,4].map(scale=><button key={scale} type="button" disabled={dragging}
+          aria-pressed={view.scale===scale} onClick={()=>zoom(scale)}>{scale===1?'复原':scale+'×'}</button>)}
+      </div>
+      {editing?view.scale>1?
+        <button type="button" disabled={dragging} onClick={()=>pan(!moving)}>{moving?'框选烟羽':'平移画面'}</button>:
+        <span>{draft&&!dragging?'烟羽位置':'拖动框选烟羽'}</span>:
+      <button type="button" disabled={locked} onClick={()=>reset(true)}>{region?'修改位置':'标记烟羽'}</button>}
+    </div>}
+    <div className="ivr-viewport" role="group" tabIndex={view.scale>1?0:undefined} onKeyDown={shift}
+      aria-label={view.scale>1?'放大画面，可用方向键平移':'复核画面'}>
+      <div className="ivr-canvas" data-editing={drawing} data-movable={movable}
+        style={{transform:'translate('+view.x*100+'%,'+view.y*100+'%) scale('+view.scale+')'}}
+        onPointerDown={begin} onPointerMove={e=>{const box=move(e);if(box!==undefined)draw(box);}}
+        onPointerUp={e=>finish(e,false)} onPointerCancel={e=>finish(e,true)}
+        onLostPointerCapture={e=>finish(e,true)}>
+        <img src={src} alt={label+'大图'} draggable={false} onLoad={()=>load(true)} onError={()=>fail(true)}/>
+        {loaded&&visible&&<span className="ivr-region" role="img" aria-label="烟羽位置" style={regionStyle(visible,view.scale)}/>}
+      </div>
+    </div>
+    {failed&&<p role="alert">画面无法打开，请关闭后重试。</p>}
+    {loaded&&(editing?<div className="ivr-vote ivr-mark-actions" role="group" aria-label="标记烟羽">
+      <button type="button" onClick={()=>reset(false)}>取消</button>
+      <button type="button" disabled={!draft||dragging||locked} onClick={()=>reset(true)}>重画</button>
+      <button type="button" className="ia-primary" disabled={!draft||dragging||locked}
+        onClick={()=>{close();choose('smoke',draft);}}>保存为有烟</button>
+    </div>:votes(close))}
+  </>;
+}
+
 function Frame({frame,url,requestFile,Photo,locked,submit}){
   const [ready,allow]=useState(false);
+  const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
+  const choose=(label,box=null)=>submit({action:frame.spot?'spot_label':frame.hint?'hint_label':'label',
+    frame_id:frame.id,label,...(box||region?{region:box}:{})});
   const votes=modal=><div className="ivr-vote" role="group" aria-label="画面判断">
     {Object.entries(labels).map(([label,title])=><button key={label} type="button"
       aria-pressed={label===frame.label} disabled={locked||(!modal&&!ready)||label===frame.label}
       onClick={()=>{
         if(modal)modal();
-        submit({action:frame.spot?'spot_label':frame.hint?'hint_label':'label',frame_id:frame.id,label});
+        choose(label);
       }}>{title}</button>)}
   </div>;
   return <div className="ivr-frame" data-independent={!!(frame.hint||frame.spot)}>
@@ -93,11 +206,12 @@ function Frame({frame,url,requestFile,Photo,locked,submit}){
         if(e.target.matches('img')&&!e.target.closest('.ia-photo > dialog'))allow(false);
       }}>
       <Photo url={url+(frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
-        label={frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'} renderActions={votes}/>
+        label={frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
+        renderPreview={props=><RegionPreview key={props.src} {...props} {...{region,votes,locked,choose}}/>}/>
     </div>
     <div className="ivr-verdict">
       <b>{frame.subject}</b>
-      <time dateTime={frame.at}>{stamp(frame.at)}</time>
+      <time dateTime={frame.at}>{stamp(frame.at)}{region&&<span className="ivr-marked">已标记烟羽</span>}</time>
       {frame.hint&&frame.earlier&&<RecurringArea frame={frame}/>}
       {frame.field&&<p>现场核查　{frame.field}</p>}
       {!frame.spot&&!frame.hint&&<small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>}

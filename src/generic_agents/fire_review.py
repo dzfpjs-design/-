@@ -9,7 +9,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import Field
+from pydantic import Field, field_validator
 from sqlalchemy import DateTime, ForeignKey, String, select
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -23,6 +23,7 @@ from .industry_task_models import IndustryTask
 from .industry_video import _row, _bound, eligible, permission
 from .models import (Base, MediaChannel, MediaGateway, Observation, Payload, Row, Scoped, now)
 from .services import audit, require, scoped
+from .fire_learning import counts_as_error
 from .setup_api import DB, P
 
 router = APIRouter(prefix='/api/industry-apps/{app_id}/video-watch/{grant_id}/review')
@@ -50,7 +51,16 @@ class Change(Contract):
     request_id: UUID
     frame_id: UUID | None = None
     label: Literal['smoke','clear','uncertain'] | None = None
+    region: list[float] | None = None
     version: int = Field(ge=0, strict=True)
+
+    @field_validator('region', mode='before')
+    @classmethod
+    def check_region(cls, value):
+        if value is not None:
+            from .fire_learning import _box
+            _box(value)
+        return value
 
 
 def _scope(row):
@@ -232,20 +242,21 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
         entries=db.execute(query.where(FireFrame.label.is_(None) if view=='pending' else FireFrame.label.is_not(None))
                        .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20))
         extra['frames']=[dict(id=f.id,at=f.observed,subject=t.subject,score=f.data['features']['smoke_probability'],
-                              field=_field(t),label=f.label,reason=f.data['reason']) for f,t in entries]
+                              field=_field(t),label=f.label,reason=f.data['reason'],
+                              **({'region':f.data['region']} if f.data.get('region') else {})) for f,t in entries]
     learning=_allowed(db,book)
     data=book.data if learning else {}
     active=data.get('active')
     candidate=data.get('candidate')
     try:
         comparison=samples.challenge(db,row,candidate)
-        blocked=bool(comparison and comparison['false'])
+        blocked=counts_as_error(comparison)
     except HTTPException:
         comparison=None
         blocked=True
     try:
         lead_check=hints.challenge(db,p,row,grant,candidate)
-        unsafe=bool(lead_check and lead_check['false'])
+        unsafe=counts_as_error(lead_check)
     except HTTPException:
         lead_check=None
         unsafe=True
@@ -283,6 +294,7 @@ def _learn(db,p,grant,row,revision,verify=False):
         day=task.created_at.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
         bucket=digest([row.channel_id,day])
         groups.setdefault(task.id,[]).append(dict(**frame.data['features'],
+            **({'region':frame.data['region']} if frame.data.get('region') else {}),
             frame_sha256=frame.data['sha'],positive=frame.label=='smoke',group=task.id,
             split='holdout' if int(bucket[:8],16)%3==0 else 'train'))
     # An empty landscape and a later plume can legitimately belong to one
@@ -305,12 +317,16 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     fields=body.model_dump(mode='json')
     if body.consent is None:
         fields.pop('consent')
+    if body.region is None:
+        fields.pop('region')
+    elif body.action not in ('label','spot_label','hint_label') or body.label!='smoke':
+        raise HTTPException(422,'只有确认有烟的画面可以标记烟羽。')
     sig=digest([row.id,_scope(row),fields])
     event='industry.fire.review'
     repeat=db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id,action=event,object_id=key))
     if repeat:
         if repeat.actor_id==p.user_id and repeat.data['signature']==sig:
-            if body.action=='hint_label':
+            if body.action=='hint_label' or (body.region and repeat.data.get('previous') and not repeat.data.get('active')):
                 return dict(ok=True, restored=bool(repeat.data.get('previous') and not repeat.data.get('active')))
             return {'ok':True}
         raise HTTPException(409,'复核请求已变化，请刷新后重试。')
@@ -344,12 +360,16 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
             pair=db.execute(_closed(p,grant,row).where(FireFrame.id==str(body.frame_id))).first()
             _image(db,p,pair)
             frame,_=pair
-        correction=frame.label in ('clear','smoke') and frame.label!=body.label
-        if frame.label==body.label:
+        if frame.label==body.label and (not body.region or body.region==frame.data.get('region')):
             raise HTTPException(409,'本次结论已保存，请刷新。')
+        correction=frame.label in ('clear','smoke')
         frame.label=body.label
         frame.version+=1
         frame.data={**frame.data,'reviewer':p.user_id,'reviewed':now().isoformat(),'label_revision':version}
+        if body.region:
+            frame.data['region']=body.region
+        else:
+            frame.data.pop('region',None)
         db.flush()
         if hint:
             data['hint_basis']=hints.basis(db,row,grant)
@@ -357,14 +377,14 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
             data['candidate'],data['note']=_learn(db,p,grant,row,version)
         if hint and previous:
             try:
-                unsafe=hints.challenge(db,p,row,grant,previous)['false']
+                unsafe=counts_as_error(hints.challenge(db,p,row,grant,previous))
             except HTTPException:
                 unsafe=True
             if unsafe:
-                data.update(active=None,history=[],note='新增补查出现误判，已恢复原补查规则。')
+                data.update(active=None,history=[],note='补查结果与复核记录不符，已恢复原补查规则。')
         if spot and previous:
             try:
-                bad=samples.challenge(db,row,previous)['false']
+                bad=counts_as_error(samples.challenge(db,row,previous))
             except HTTPException:
                 bad=True
             if bad:
@@ -387,10 +407,10 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         check,_=_learn(db,p,grant,row,candidate['revision'],verify=True)
         if not check or not check['recommended'] or digest(check)!=digest(candidate):
             raise HTTPException(409,'核验依据已变化，请重新复核。')
-        if samples.challenge(db,row,check,verify=True)['false']:
-            raise HTTPException(409,'补查方案会增加无烟画面的误报，已保留原方案。')
-        if hints.challenge(db,p,row,grant,check,verify=True)['false']:
-            raise HTTPException(409,'补查结果包含已排除的画面，暂不能启用。')
+        if counts_as_error(samples.challenge(db,row,check,verify=True)):
+            raise HTTPException(409,'补查结果与抽查标记不符，已保留原方案。')
+        if counts_as_error(hints.challenge(db,p,row,grant,check,verify=True)):
+            raise HTTPException(409,'补查结果与复核标记不符，暂不能启用。')
         if previous:
             data['history']=[*data.get('history',[]),previous][-5:]
         data.update(active=candidate,note='已启用补查模型。')
@@ -403,8 +423,8 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
             check,_=_learn(db,p,grant,row,target['revision'],verify=True)
             try:
                 safe=(check and digest(check)==digest(target) and hints.intact(db,row,grant,book)
-                      and not samples.challenge(db,row,check,verify=True)['false']
-                      and not hints.challenge(db,p,row,grant,check,verify=True)['false'])
+                      and not counts_as_error(samples.challenge(db,row,check,verify=True))
+                      and not counts_as_error(hints.challenge(db,p,row,grant,check,verify=True)))
             except HTTPException:
                 safe=False
             if not safe:
@@ -414,9 +434,10 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     book.data=data
     audit(db,p,event,key,dict(signature=sig,watch=row.id,version=version,action=body.action,
         frame=str(body.frame_id) if body.frame_id else None,label=body.label,
+        **({'region':body.region} if body.region else {}),
         previous=previous and previous['revision'],active=(data.get('active') or {}).get('revision'),
         basis=(data.get('candidate') or {}).get('training_digest')))
     db.commit()
-    if body.action=='hint_label':
+    if body.action=='hint_label' or (body.region and previous and not data.get('active')):
         return dict(ok=True, restored=bool(previous and not data.get('active')))
     return {'ok':True}

@@ -10,9 +10,25 @@
 .ivr-frame .ia-photo {min-width:0}
 .ia-desk .ivr-frame .ia-photo button.ia-thumb {width:100%;height:auto;aspect-ratio:16/9;background:#142639;border:0;padding:0}
 .ivr-frame .ia-photo .ia-thumb img {object-fit:contain}
-.ivr-frame .ia-photo dialog img {max-height:calc(94dvh - 134px);margin-inline:auto}
+.ivr-frame .ia-photo dialog .ivr-canvas img {display:block;width:auto;height:auto;max-width:calc(96vw - 24px);max-height:calc(96dvh - 130px);margin:0;object-fit:fill}
 .ivr-frame .ia-photo dialog .ivr-vote {margin:10px auto 0;max-width:440px}
-.ivr-frame .ia-photo dialog {min-width:min(310px,96vw)}
+.ivr-frame .ia-photo dialog {box-sizing:border-box;padding:12px;min-width:min(330px,96vw)}
+.ivr-region-head {position:absolute;left:102px;right:12px;top:12px;display:flex;justify-content:space-between;align-items:center;min-height:38px;color:#425c73;font-size:.86rem}
+.ivr-zoom {display:flex;align-items:center}
+.ia-desk .ivr-frame .ia-photo .ivr-zoom button {min-width:40px;padding:0 5px;border-radius:0}
+.ia-desk .ivr-frame .ia-photo .ivr-zoom button:first-child {border-radius:7px 0 0 7px}
+.ia-desk .ivr-frame .ia-photo .ivr-zoom button:last-child {border-radius:0 7px 7px 0}
+.ivr-zoom button+button {margin-left:-1px}
+.ivr-zoom button[aria-pressed=true],.ivr-zoom button:focus-visible {position:relative;z-index:1}
+.ivr-viewport {width:max-content;overflow:clip;margin:10px auto 0}
+.ivr-canvas {position:relative;width:max-content;line-height:0;transform-origin:top left;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.ivr-canvas[data-editing=true] {cursor:crosshair;touch-action:none}
+.ivr-canvas[data-movable=true] {cursor:grab;touch-action:none}
+.ivr-canvas[data-movable=true]:active {cursor:grabbing}
+.ivr-canvas[data-editing=true] img,.ivr-canvas[data-movable=true] img {pointer-events:none}
+.ivr-region {position:absolute;pointer-events:none;box-sizing:border-box;outline:1px solid #163139;box-shadow:inset 0 0 0 2px #ffdf52,inset 0 0 0 3px #403504b0}
+.ivr-marked {display:inline-block;margin-inline-start:8px;border-radius:5px;padding:1px 6px;font-size:.82rem;color:#09614b;background:#e0f4ec}
+.ivr-frame .ia-photo .ivr-mark-actions {grid-template-columns:1fr 1fr 1.45fr}
 .ivr-verdict time,.ivr-review small {color:#425c73;font-size:.86rem;line-height:1.5}
 .ivr-vote {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
 .ia-desk .ivr-vote button {padding:0 4px;min-height:38px}
@@ -25,4 +41,6 @@
   .ivr-review .ia-bar {flex-wrap:wrap}
   .ivr-review .ia-actions {gap:5px}
   .ia-desk .ivr-review button {padding:0 8px;font-size:14px}
+  .ia-desk .ivr-frame .ia-photo .ivr-vote button {min-height:44px;padding-inline:2px}
+  .ivr-region-head {left:88px}
 }

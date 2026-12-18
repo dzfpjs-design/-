@@ -157,6 +157,7 @@ def listing(db, row, grant, view, offset):
                                 'missed':SpotFrame.label=='smoke'}[view])
         for f in db.scalars(filtered.order_by(SpotFrame.observed.desc(),SpotFrame.id).offset(offset).limit(20)):
             frames.append(dict(id=f.id, at=f.observed, subject=grant.data['subject'], label=f.label,
+                               **({'region':f.data['region']} if f.data.get('region') else {}),
                                spot=True, next_alarm=_next_alarm(db,row,grant,f.observed) if f.label=='smoke' else None,
                                window_closed=now() >= f.observed+timedelta(minutes=10)))
         fields['frames'] = frames
@@ -168,7 +169,7 @@ def challenge(db, row, candidate, *, verify=False):
     """Independent veto only. No sample can supply training or release credit."""
     if not candidate:
         return None
-    from .fire_learning import predict
+    from .fire_learning import credit, predict, validate_mark
     query = _frames(row).where(SpotFrame.label.in_(['smoke','clear']))
     if verify:
         query = query.options(undefer(SpotFrame.image))
@@ -178,14 +179,15 @@ def challenge(db, row, candidate, *, verify=False):
             original(f)
         if f.data.get('integrity') != _integrity(f):
             raise HTTPException(409, '无法核对抽查记录。')
-        if f.data['features'].get('secondary_score') is None:
-            report['skipped'] += 1
-            continue
         try:
+            validate_mark(f)
+            if f.data['features'].get('secondary_score') is None:
+                report['skipped'] += 1
+                continue
             added = predict(candidate['model'], f.data['features'])['follow_up']
+            if added:
+                credit(report,f)
         except (TypeError, ValueError, KeyError, OverflowError) as exc:
             raise HTTPException(409, '抽查资料与当前机位不符。') from exc
         report[f.label] += 1
-        if added:
-            report['found' if f.label=='smoke' else 'false'] += 1
     return report

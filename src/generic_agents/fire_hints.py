@@ -68,6 +68,8 @@ def listing(db, row, grant, view, offset):
         for frame in rows:
             item = dict(id=frame.id, at=frame.observed, subject=grant.data['subject'],
                         label=frame.label, hint=True)
+            if frame.data.get('region'):
+                item['region'] = frame.data['region']
             if 'temporal' in frame.data:
                 validate(frame)
                 item['earlier'] = frame.data['temporal']['earlier']
@@ -79,7 +81,9 @@ def listing(db, row, grant, view, offset):
 
 
 def validate(frame):
+    from .fire_learning import validate_mark
     try:
+        validate_mark(frame)
         if frame.data['hint'] == _integrity(frame):
             return
     except (KeyError, TypeError, ValueError):
@@ -104,6 +108,8 @@ def basis(db, row, grant):
     for frame in db.scalars(checked.execution_options(yield_per=64)):
         validate(frame)
         proofs.append([frame.id, frame.data['hint'], frame.label, frame.version])
+        if frame.data.get('region'):
+            proofs[-1].append(frame.data['region'])
     return digest(proofs) if proofs else None
 
 
@@ -121,7 +127,7 @@ def challenge(db, p, row, grant, candidate, *, verify=False):
     """Veto an added false follow-up. No training or positive release credit."""
     if not candidate:
         return None
-    from .fire_learning import predict
+    from .fire_learning import credit, predict
     from .fire_review import FireFrame as f
     report = dict(smoke=0, clear=0, found=0, false=0, skipped=0)
     for frame in db.scalars(_frames(row, grant).where(f.label.in_(['smoke', 'clear']))
@@ -135,9 +141,9 @@ def challenge(db, p, row, grant, candidate, *, verify=False):
             continue
         try:
             added = predict(candidate['model'], feat)['follow_up']
+            if added:
+                credit(report,frame)
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(409, '无法核对补查结果。') from exc
         report[frame.label] += 1
-        if added:
-            report['found' if frame.label == 'smoke' else 'false'] += 1
     return report
