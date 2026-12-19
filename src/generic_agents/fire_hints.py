@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 
 from .contracts import digest
-from . import fire_hint_pair, fire_sampling
+from . import fire_hint_board, fire_hint_pair, fire_sampling
 from .industry_automation import IndustryAlarm
 from .industry_camera_reports import _photo
 from .models import Observation
@@ -24,6 +24,8 @@ def _integrity(frame):
         fields.append({'review_cue':frame.data['review_cue']})
     if 'pair_source' in frame.data:
         fields.append({'pair_source':frame.data['pair_source']})
+    if 'viewing' in frame.data:
+        fields.append({'viewing':frame.data['viewing']})
     return digest(fields)
 
 
@@ -46,6 +48,7 @@ def mark(frame, row, result, extra, *, grant=None):
                 if cue:
                     frame.data['review_cue'] = dict(box=cue, watch=digest([row.id,row.data['activation']]))
         fire_hint_pair.bind(frame,row,grant,result)
+        fire_hint_board.describe(frame,row,grant,result)
         frame.data = {**frame.data, 'hint': _integrity(frame)}
 
 

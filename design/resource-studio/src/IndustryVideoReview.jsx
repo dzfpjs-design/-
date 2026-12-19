@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import './industry-video-review.css';
 import {CompareHints} from './IndustrySmokeFocus';
 import FireOnset from './IndustryFireOnset';
+import HintBoard from './IndustryHintBoard';
 import {cueViewport,viewport} from './industry-review-viewport.mjs';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
@@ -222,7 +223,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue}){
   </>;
 }
 
-function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit}){
+function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null}){
   const [ready,allow]=useState(false);
   const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
   const cue=frame.hint&&!frame.spot&&!frame.label&&frame.review_cue?.length===4?frame.review_cue:null;
@@ -247,7 +248,7 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit}){
         label={frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
         renderPreview={props=><RegionPreview key={props.src} {...props} {...{region,votes,locked,choose,cue}}/>}/>
     </div>
-    <div className="ivr-verdict">
+    {tile?(saved||votes(null)):<div className="ivr-verdict">
       <b>{frame.subject}</b>
       <time dateTime={frame.at}>{stamp(frame.at)}{region&&<span className="ivr-marked">已标记烟羽</span>}</time>
       {frame.hint&&frame.earlier&&<RecurringArea frame={frame}/>}
@@ -258,7 +259,7 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit}){
       {frame.spot&&frame.label==='smoke'&&<small>{frame.next_alarm?
         '同机位下一条警报 '+stamp(frame.next_alarm):frame.window_closed?'此后 10 分钟内未收到同机位警报':'此后暂未收到同机位警报'}</small>}
       {votes(null)}
-    </div>
+    </div>}
   </div>;
 }
 
@@ -295,6 +296,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   const hints=['hints','examined','confirmed'].includes(view);
   const [flagged,flag]=useState(false);
   const [recentSmoke,rememberSmoke]=useState(null);
+  const [anchor,openBoard]=useState(null);
   async function read(tab,requested){
     const generation=++serial.current;
     wait(true);warn('');ask('');retryWith(null);
@@ -370,8 +372,17 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
           hints?{hints:'待核对',examined:'已核对',confirmed:'有烟'}:views).map(([key,label])=><button key={key} type="button" disabled={blocked}
           aria-pressed={key===view} onClick={()=>navigate(key,0)}>{label} {data[key]}</button>)}
       </div>
-      <button type="button" disabled={blocked} onClick={()=>{say('');read(view,index);}}>刷新</button>
+      <div className="ia-actions">
+        {view==='hints'&&count>1&&frame&&<button type="button" disabled={blocked}
+          onClick={()=>openBoard(frame.id)}>多图核对</button>}
+        <button type="button" disabled={blocked} onClick={()=>{say('');read(view,index);}}>刷新</button>
+      </div>
     </div>}
+    {anchor&&<HintBoard {...{anchor,endpoint,requestJSON,requestFile,Photo,Frame,stamp,labels}}
+      canCheck={!!check&&!reading&&!busy} close={(smoke,next,now)=>{
+        openBoard(null);flag(smoke);say('');read('hints',next);
+        if(now&&check)check();
+      }}/>}
     {notice&&<small role="status">{notice}</small>}
     {recentSmoke&&!error&&<div className="ia-actions">
       <small>{recentSmoke.subject} · {stamp(recentSmoke.at)}</small>

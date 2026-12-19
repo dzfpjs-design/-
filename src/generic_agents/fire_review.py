@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import Field, field_validator
 from sqlalchemy import DateTime, ForeignKey, String, select
 from sqlalchemy.orm import Mapped, mapped_column
@@ -201,6 +201,18 @@ def _image(db,p,pair):
         raise HTTPException(404,'未找到可复核的归档画面。')
     frame,_=pair
     return _photo(db,p,frame.data['photo'],frame.data['sha'])
+
+
+@router.get('/hints/board')
+def board(app_id: str, grant_id: UUID, p: P, db: DB, response: Response, request: Request,
+          anchor: UUID|None=None, newer: UUID|None=None, older: UUID|None=None,
+          keep: list[UUID]|None=Query(None,max_length=4)):
+    from .fire_hint_board import board as page
+    response.headers['Cache-Control']='private, no-store'
+    grant,row,book=_access(db,p,app_id,grant_id)
+    if any(len(request.query_params.getlist(k))>1 for k in ('anchor','older','newer')):
+        raise HTTPException(422,'请重新选择要查看的画面。')
+    return page(db,row,grant,book,anchor,newer,older,keep)
 
 
 @router.get('/hint/{frame_id}')
