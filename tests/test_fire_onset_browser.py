@@ -82,9 +82,20 @@ def _browser():
             expect(page.locator('.ivr-frame')).to_have_count(0)
         else:
             press('已复核')
+        onset_requests=[]
+        page.on('request',lambda req:onset_requests.append(req.url) if '/onset/' in req.url else None)
         page.locator('.ifo-open').click()
         dlg=page.locator('dialog.ifo-dialog[open]')
         dlg.wait_for()
+        if phase=='expired':
+            expect(dlg.locator('.ifo-history')).to_contain_text('原图已到期')
+            expect(dlg.locator('.ifo-history')).to_contain_text('仅别处有烟')
+            expect(dlg.locator('.ifo-history')).to_contain_text('已标位置')
+            assert len(onset_requests)==1 and onset_requests[0].endswith('/history')
+            assert dlg.locator('img').count()==0 and dlg.locator('button').count()==1
+            assert not errors
+            browser.close()
+            return
         rail=dlg.locator('.ifo-rail button')
         expect(rail.first).to_be_visible()
         assert 2<=rail.count()<=8
@@ -93,10 +104,25 @@ def _browser():
         votes=dlg.locator('.ifo-votes')
         def vote(label):
             votes.locator('[data-label="'+label+'"]').click()
+        def draw_box():
+            canvas=dlg.locator('.ifo-port').first
+            b=canvas.bounding_box()
+            page.mouse.move(b['x']+.4*b['width'],b['y']+.35*b['height'])
+            page.mouse.down()
+            page.mouse.move(b['x']+.65*b['width'],b['y']+.55*b['height'],steps=6)
+            page.mouse.up()
+            expect(rail.first).to_be_disabled()
+            expect(dlg.get_by_role('button',name='关闭')).to_be_disabled()
         if phase=='mark':
             zoom=dlg.get_by_role('button',name='2×',exact=True)
             zoom.click()
             expect(zoom).to_have_attribute('aria-pressed','true')
+            dlg.get_by_role('button',name='标记烟羽').click()
+            draw_box()
+            dlg.get_by_role('button',name='取消',exact=True).click()
+            expect(dlg.locator('.ifo-box')).to_have_count(0)
+            dlg.get_by_role('button',name='标记烟羽').click()
+            draw_box()
             dlg.get_by_role('button',name='全图',exact=True).click()
             def lose_reply(route):
                 if route.request.method=='POST':
@@ -105,8 +131,11 @@ def _browser():
                 else:
                     route.continue_()
             page.route('**/onset',lose_reply,times=1)
-            vote('smoke')
+            vote('other')
             dlg.get_by_role('button',name='重试保存').click()
+            expect(last).to_have_attribute('data-label','other')
+            expect(dlg.locator('.ifo-box')).to_have_count(1)
+            vote('smoke')
             expect(last).to_have_attribute('data-label','smoke')
             rail.first.click()
             vote('clear')
@@ -114,6 +143,17 @@ def _browser():
         else:
             expect(last).to_have_attribute('data-label','smoke')
             expect(rail.first).to_have_attribute('data-label','clear')
+            box=dlg.locator('.ifo-box')
+            expect(box).to_have_count(1)
+            coords=box.evaluate('el=>[el.style.left,el.style.top,el.style.width,el.style.height].map(parseFloat)')
+            assert len(coords)==4 and all(abs(x-y)<1 for x,y in zip(coords,[45,42.5,12.5,10])),coords
+            dlg.get_by_role('button',name='定位烟羽').click()
+            expect(dlg.get_by_role('button',name='4×')).to_have_attribute('aria-pressed','true')
+            dlg.get_by_role('button',name='全图',exact=True).click()
+            dlg.get_by_role('button',name='修改位置').click()
+            dlg.get_by_role('button',name='仅移除框').click()
+            expect(box).to_have_count(0)
+            expect(last).to_have_attribute('data-label','smoke')
             votes.get_by_role('button',name='撤销标记').click()
             expect(last).to_have_attribute('data-label','none')
             vote('uncertain')
@@ -128,6 +168,11 @@ def _browser():
                 && [...el.querySelectorAll('.ifo-pair img')].every(i=>i.getBoundingClientRect().height>80)"""),(w,h)
             if folder:=os.getenv('GA_FIRE_ONSET_SCREENSHOTS'):
                 page.screenshot(path=str(Path(folder)/f'onset-{w}.png'))
+        if phase=='resume':
+            dlg.get_by_role('button',name='标记烟羽').click()
+            draw_box()
+            vote('other')
+            expect(last).to_have_attribute('data-label','other')
         dlg.get_by_role('button',name='关闭',exact=True).click()
         expect(dlg).to_have_count(0)
         assert not errors
@@ -213,7 +258,16 @@ else:
             engine().dispose()
             res=_ok(client.get(path+'/'+frame['id']+'/onset'))
             assert res['shown_at'] and res['opening']
-            assert res['clear_at']==res['frames'][0]['at'] and res['frames'][-1]['label']=='uncertain'
+            assert res['clear_at']==res['frames'][0]['at'] and res['frames'][-1]['label']=='other'
             assert res['smoke_at']==res['alarm_at']
-            with Session(engine()) as db:
-                assert len(list(db.scalars(select(Audit.id).filter_by(workspace_id=wid,action=EVENT))))==4
+            from generic_agents.fire_onset import expire
+            with Session(engine()) as db, db.begin():
+                assert len(list(db.scalars(select(Audit.id).filter_by(workspace_id=wid,action=EVENT))))==7
+                item=db.scalars(select(FireWindow).filter_by(workspace_id=wid)).one()
+                item.expires_at=now()-timedelta(seconds=1)
+                db.flush()
+                expire(db,wid)
+            root=path+'/'+frame['id']+'/onset'
+            assert client.get(root+'/0').status_code==404 and client.get(root).status_code==404
+            assert _ok(client.get(root+'/history'))==dict(res,archived=True)
+            visit('expired')

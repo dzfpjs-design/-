@@ -330,7 +330,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     from .evidence import save_evidence
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
-    from .fire_review import boost, register
+    from .fire_review import boost, register, _features
     checking = False
     if sequence is not None and recheck.pending(row.data):
         row.data, checking = recheck.due(row.data,batch,media_monitor.clock(db))
@@ -474,6 +474,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             from .fire_alarm_areas import capture as alarm_areas
             repeat = advance(data,sequence,stamp,result,signal) if sequence is not None else None
             audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+                review_features=digest(_features(result,row,grant)),
                 **(dict(picture_issue=issue) if issue else {}),
                 **(dict(supplement_task=requested_view['task_id'], supplement_key=requested_view['key'],
                         supplement_grant=grant.id, supplement_version=grant.version)

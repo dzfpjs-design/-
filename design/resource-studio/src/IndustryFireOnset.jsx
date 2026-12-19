@@ -2,7 +2,10 @@ import React,{useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import './industry-fire-onset.css';
 
-const labels={clear:'未见烟',smoke:'可见烟',uncertain:'看不清'};
+const labels={clear:'未见烟',smoke:'可见烟',uncertain:'看不清',other:'仅别处有烟'};
+const validBox=box=>Array.isArray(box)&&box.length===4&&box.every(x=>Number.isFinite(x)&&x>=0&&x<=1)
+  &&box[0]<box[2]&&box[1]<box[3];
+const equalBox=(a,b)=>a==null?b==null:validBox(b)&&a.every((x,i)=>x===b[i]);
 const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hourCycle:'h23',
   hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3});
 const day=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
@@ -19,7 +22,11 @@ function checked(data,at){
   if(!Number.isSafeInteger(data?.version)||!Array.isArray(data.frames)||!valid(data.alarm_at)
     ||(at&&Date.parse(at)!==Date.parse(data.alarm_at))||!valid(data.smoke_at)
     ||[data.clear_at,data.posted_at,data.shown_at].some(t=>t!=null&&!valid(t))
+    ||(data.alarm_region!=null&&!validBox(data.alarm_region))
     ||data.frames.some(f=>!Number.isSafeInteger(f.index)||f.index<0||!valid(f.at)
+      ||(f.region!=null&&(!validBox(f.region)||!['smoke','other'].includes(f.needs_review?f.previous_label:f.label)))
+      ||(f.needs_review&&(f.label!==null||!['smoke','other'].includes(f.previous_label)))
+      ||((f.label==='other'||f.previous_label==='other')&&!f.region)
       ||Date.parse(f.at)>Date.parse(data.alarm_at)||!(f.label===null||Object.hasOwn(labels,f.label)))
     ||new Set(data.frames.map(f=>f.index)).size!==data.frames.length)throw Error();
   return {...data,frames:[...data.frames].sort((a,b)=>Date.parse(a.at)-Date.parse(b.at)||a.index-b.index)};
@@ -82,13 +89,36 @@ function viewport(k,x=.5,y=.5){
   return {k,x:clamp(x),y:clamp(y)};
 }
 
-function Photo({title,photo,at,alarm,view,move,ready}){
+function Photo({title,photo,at,alarm,view,move,ready,region,draw,other}){
   const drag=useRef(null);
+  const [outline,preview]=useState(null);
   const {k,x,y}=view;
+  function coords(e,rect){
+    const axis=(v,center)=>+Math.max(0,Math.min(1,center+(Math.max(0,Math.min(1,v))-.5)/k)).toFixed(6);
+    return [axis((e.clientX-rect.left)/rect.width,x),axis((e.clientY-rect.top)/rect.height,y)];
+  }
+  function selection(e,d){
+    const [a,b]=d.from,[u,v]=coords(e,d.rect);
+    if(Math.abs(a-u)*d.rect.width*k<3||Math.abs(b-v)*d.rect.height*k<3)return null;
+    return [Math.min(a,u),Math.min(b,v),Math.max(a,u),Math.max(b,v)];
+  }
+  function finish(e,cancel=false){
+    const d=drag.current;
+    if(!d||d.id!==e.pointerId)return;
+    drag.current=null;preview(null);
+    if(!d.from||cancel||!ready||!draw||d.view!==view||d.src!==photo.src)return;
+    const box=selection(e,d);
+    if(box)draw(box);
+  }
   function start(e){
     if(!ready||e.button!==0||!e.isPrimary)return;
     const el=e.currentTarget;
     const rect=el.getBoundingClientRect();
+    if(draw){
+      el.setPointerCapture(e.pointerId);
+      drag.current={id:e.pointerId,from:coords(e,rect),rect,view,src:photo.src};
+      return;
+    }
     if(k===1){
       move(viewport(2,(e.clientX-rect.left)/rect.width,(e.clientY-rect.top)/rect.height));
       return;
@@ -99,6 +129,7 @@ function Photo({title,photo,at,alarm,view,move,ready}){
   function pan(e){
     const d=drag.current;
     if(ready&&d?.id===e.pointerId){
+      if(d.from){if(draw&&d.view===view)preview(selection(e,d));return;}
       move(viewport(k,d.x+(d.startX-e.clientX)/(d.rect.width*k),d.y+(d.startY-e.clientY)/(d.rect.height*k)));
     }
   }
@@ -108,6 +139,7 @@ function Photo({title,photo,at,alarm,view,move,ready}){
     e.preventDefault();
     move(viewport(k,x+delta[0]/(5*k),y+delta[1]/(5*k)));
   }
+  const box=outline||region;
   return <figure>
     <figcaption><b>{title}</b><Time at={at} alarm={alarm}/></figcaption>
     <div className="ifo-viewer">
@@ -115,11 +147,15 @@ function Photo({title,photo,at,alarm,view,move,ready}){
         <>{!photo.ratio&&<span role="status">正在加载画面…</span>}
           {photo.src&&<div className="ifo-port" key={photo.src} tabIndex={ready&&k>1?0:-1}
             style={{'--ratio':photo.ratio||1,visibility:photo.ratio?'visible':'hidden'}}
-            data-zoomed={k>1} onPointerDown={start} onPointerMove={pan}
-            onLostPointerCapture={()=>{drag.current=null;}} onKeyDown={key}>
+            data-zoomed={k>1} data-drawing={!!draw} onPointerDown={start} onPointerMove={pan}
+            onPointerUp={e=>finish(e)} onPointerCancel={e=>finish(e,true)}
+            onLostPointerCapture={e=>finish(e,true)} onKeyDown={key}>
             <img alt={title} src={photo.src} draggable={false}
               onLoad={e=>photo.loaded(e.currentTarget)} onError={e=>photo.loaded(e.currentTarget,true)}
               style={{transform:'translate('+((.5-k*x)*100)+'%,'+((.5-k*y)*100)+'%) scale('+k+')'}}/>
+            {box&&<span className="ifo-box" role="img" aria-label={title+'烟羽位置'} data-other={!!other}
+              style={{left:(.5+k*(box[0]-x))*100+'%',top:(.5+k*(box[1]-y))*100+'%',
+                width:k*(box[2]-box[0])*100+'%',height:k*(box[3]-box[1])*100+'%'}}/>}
           </div>}
         </>}
     </div>
@@ -144,7 +180,7 @@ function Timeline({frames,selected,select,alarm,disabled}){
     <div className="ifo-rail" role="group" aria-label="报警前画面" ref={rail}>
       {frames.map(f=><button type="button" key={f.index} data-index={f.index} data-label={f.label||'none'}
         disabled={disabled} aria-pressed={f===selected} onClick={()=>select(f.index)}>
-        <Time at={f.at} alarm={alarm}/><span>{labels[f.label]||'待判断'}</span>
+        <Time at={f.at} alarm={alarm}/><span>{f.needs_review?'位置待核':labels[f.label]||'待判断'}{f.region&&' ▣'}</span>
       </button>)}
     </div>
     <button type="button" aria-label="下一张报警前画面" disabled={disabled||pos===frames.length-1}
@@ -165,25 +201,32 @@ function Summary({data}){
 
 function Review({frame,original,requestJSON,requestFile,locked,close}){
   const path=original+'/onset';
+  const archived=!!frame.onset_history&&!frame.onset;
   const dialog=useRef(null),request=useRef(null);
   const [data,replace]=useState(null),[index,select]=useState(null);
   const [view,move]=useState(()=>viewport(1));
   const [saving,busy]=useState(false),[retry,remember]=useState(null);
   const [error,warn]=useState(''),[status,tell]=useState('');
+  const [editing,edit]=useState(false),[draft,draw]=useState(null);
   const selected=data?.frames.find(f=>f.index===index);
-  const left=usePhoto(selected?path+'/'+index:null,requestFile);
-  const right=usePhoto(selected?original:null,requestFile);
+  const left=usePhoto(selected&&!archived?path+'/'+index:null,requestFile);
+  const right=usePhoto(selected&&!archived?original:null,requestFile);
   const mismatch=!!(left.ratio&&right.ratio&&Math.abs(left.ratio-right.ratio)>.001);
   const ready=!!(left.ratio&&right.ratio&&!mismatch);
   const blocked=locked||saving||!ready;
+  const target=selected?.region||data?.alarm_region;
+  function editingMode(active){
+    edit(active);draw(null);tell('');
+  }
 
   async function read(message=''){
     if(request.current)return;
     const ctrl=new AbortController();
     request.current=ctrl;
-    replace(null);warn('');tell('');remember(null);
+    replace(null);warn('');editingMode(false);remember(null);
     try{
-      const result=checked(await bounded(ctrl,signal=>requestJSON(path,{signal,cache:'no-store'})),frame.at);
+      const result=checked(await bounded(ctrl,signal=>requestJSON(archived?path+'/history':path,{signal,cache:'no-store'})),frame.at);
+      if(archived!==!!result.archived)throw Error();
       if(ctrl.signal.aborted)return;
       replace(result);
       select(previous=>result.frames.some(f=>f.index===previous)?previous:result.frames.at(-1)?.index);
@@ -214,8 +257,12 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
         method:'POST',body:JSON.stringify(body),signal})),frame.at);
       if(ctrl.signal.aborted)return;
       const saved=reply.frames.find(f=>f.index===body.index);
-      if(!saved||saved.at!==selected.at||saved.label!==body.label||reply.version<=body.version)throw Error();
-      replace(reply);remember(null);tell(body.label?'已保存 · '+labels[body.label]:'已撤销标记');
+      if(!saved||saved.at!==selected.at||reply.version<body.version||saved.needs_review||
+        saved.label!==body.label||!equalBox(body.region,saved.region)||!equalBox(reply.alarm_region,data.alarm_region)){
+        request.current=null;await read('记录已更新，请重新核对。');return;
+      }
+      replace(reply);remember(null);editingMode(false);
+      tell(body.label?'已保存 · '+labels[body.label]:'已撤销标记');
     }catch(e){
       if(ctrl.signal.aborted)return;
       if([401,403,404,409,422].includes(e?.status)){
@@ -229,22 +276,36 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
       if(!ctrl.signal.aborted)busy(false);
     }
   }
-  const vote=label=>save({version:data.version,request_id:crypto.randomUUID(),index,label});
+  const vote=(label,box=null)=>save({version:data.version,request_id:crypto.randomUUID(),index,label,
+    ...(box?{region:box}:{})});
   const choose=next=>{select(next);tell('');};
-  return createPortal(<dialog ref={dialog} className="ifo-dialog" data-loaded={!!selected} aria-label="核对见烟时间"
-    onCancel={e=>{e.stopPropagation();if(saving)e.preventDefault();}}
+  const caption=archived?'见烟复核记录':'核对见烟时间';
+  const preventExit=saving||!!retry||!!draft;
+  return createPortal(<dialog ref={dialog} className="ifo-dialog" data-loaded={!!selected&&!archived} aria-label={caption}
+    onCancel={e=>{e.stopPropagation();if(preventExit)e.preventDefault();}}
     onClose={e=>{if(!e.currentTarget.open)close();}}>
     <header>
-      <div><h2>核对见烟时间</h2><span>{frame.subject} · {data&&date(data.alarm_at)} 服务器收图时间（北京）</span></div>
-      <button type="button" aria-label="关闭" disabled={saving} onClick={()=>dialog.current.close()}>关闭</button>
+      <div><h2>{caption}</h2><span>{frame.subject} · {data&&date(data.alarm_at)} 收图时间（北京）</span></div>
+      <button type="button" aria-label="关闭" disabled={preventExit} onClick={()=>dialog.current.close()}>关闭</button>
     </header>
     {!data?<div className="ifo-state">{error?<><span role="alert">{error}</span>
       <button type="button" onClick={()=>read()}>重试</button></>:<span role="status">正在读取画面…</span>}</div>:
-      !selected?<div className="ifo-state">暂无报警前画面</div>:<>
+      !selected?<div className="ifo-state">暂无报警前画面</div>:archived?<section className="ifo-history">
+        <Summary data={data}/>
+        <h3>报警前复核 · 原图已到期</h3>
+        <ol>{data.frames.map(f=><li key={f.index}>
+          <Time at={f.at} alarm={data.alarm_at}/>
+          <span data-label={f.label}>{f.needs_review?'原判'+labels[f.previous_label]+' · 报警位置已变':
+            labels[f.label]||'未判断'}</span>
+          {f.region&&<span>已标位置</span>}
+        </li>)}</ol>
+      </section>:<>
         <Summary data={data}/>
         <div className="ifo-tools">
-          <b>报警前画面 {data.frames.indexOf(selected)+1} / {data.frames.length}</b>
+          <b>{editing?'拖框标出烟羽':selected.needs_review?'报警位置已变，请重新核对':'报警前画面'} {data.frames.indexOf(selected)+1} / {data.frames.length}</b>
           <div role="group" aria-label="两图同步缩放">
+            {target&&<button type="button" disabled={!ready} onClick={()=>move(viewport(4,
+              (target[0]+target[2])/2,(target[1]+target[3])/2))}>定位烟羽</button>}
             {[1,2,4,8].map(k=><button type="button" key={k} disabled={!ready}
               aria-pressed={view.k===k} onClick={()=>move(viewport(k,view.x,view.y))}>
               {k===1?'全图':k+'×'}
@@ -252,17 +313,30 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
           </div>
         </div>
         <div className="ifo-pair">
-          <Photo title="报警前画面" photo={left} at={selected.at} alarm={data.alarm_at} {...{view,move,ready}}/>
-          <Photo title="报警原图" photo={right} at={data.alarm_at} alarm={data.alarm_at} {...{view,move,ready}}/>
+          <Photo key={index} title="报警前画面" photo={left} at={selected.at} alarm={data.alarm_at}
+            region={draft||selected.region} other={!draft&&(selected.label==='other'||selected.needs_review)}
+            draw={editing&&!blocked&&!retry?draw:null} {...{view,move,ready}}/>
+          <Photo title="报警原图" photo={right} at={data.alarm_at} alarm={data.alarm_at}
+            region={data.alarm_region} {...{view,move,ready}}/>
         </div>
-        <Timeline frames={data.frames} selected={selected} select={choose} alarm={data.alarm_at} disabled={saving||!!retry}/>
+        <Timeline frames={data.frames} selected={selected} select={choose} alarm={data.alarm_at} disabled={editing||saving||!!retry}/>
         <footer>
-          <div className="ifo-votes" role="group" aria-label="报警前画面判断">
-            {Object.entries(labels).map(([key,text])=><button key={key} type="button" data-label={key}
+          {editing?<div className="ifo-votes" role="group" aria-label="烟羽位置判定">
+            <button type="button" disabled={blocked||!!retry||!draft}
+              data-label="smoke" onClick={()=>vote('smoke',draft)}>这处可见烟</button>
+            <button type="button" disabled={blocked||!!retry||!draft}
+              data-label="other" onClick={()=>vote('other',draft)}>仅别处有烟</button>
+            {selected.region&&selected.label==='smoke'&&!draft&&<button type="button" disabled={blocked||!!retry}
+              onClick={()=>vote('smoke')}>仅移除框</button>}
+            <button type="button" disabled={saving||!!retry} onClick={()=>editingMode(false)}>取消</button>
+          </div>:<div className="ifo-votes" role="group" aria-label="报警前画面判断">
+            {['clear','smoke','uncertain'].map(key=><button key={key} type="button" data-label={key}
               aria-pressed={selected.label===key} disabled={blocked||!!retry||selected.label===key}
-              onClick={()=>vote(key)}>{text}</button>)}
-            <button type="button" disabled={blocked||!!retry||!selected.label} onClick={()=>vote(null)}>撤销标记</button>
-          </div>
+              onClick={()=>vote(key,key==='smoke'?selected.region:null)}>{labels[key]}</button>)}
+            <button type="button" disabled={blocked||!!retry} onClick={()=>editingMode(true)}>
+              {selected.region?'修改位置':'标记烟羽'}</button>
+            <button type="button" disabled={blocked||!!retry||(!selected.label&&!selected.needs_review)} onClick={()=>vote(null)}>撤销标记</button>
+          </div>}
           {mismatch?<span role="alert">两张画面比例不一致，无法标记。</span>:
             retry&&!saving?<div className="ifo-retry"><span role="alert">{error}</span>
               <button type="button" disabled={blocked} onClick={()=>save(retry)}>重试保存</button>
@@ -278,7 +352,7 @@ export default function FireOnset({frame,url,requestJSON,requestFile,locked}){
   const original=url+'/'+frame.id;
   return <>
     <button className="ifo-open" type="button" aria-haspopup="dialog" disabled={locked}
-      onClick={()=>setShow(true)}>核对见烟时间</button>
+      onClick={()=>setShow(true)}>{frame.onset_history&&!frame.onset?'见烟复核记录':'核对见烟时间'}</button>
     {show&&<Review key={original} {...{frame,original,requestJSON,requestFile,locked}} close={()=>setShow(false)}/>}
   </>;
 }

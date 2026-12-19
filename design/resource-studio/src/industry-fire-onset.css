@@ -133,3 +133,24 @@
   .ifo-viewer {container-type:size; min-height:84px}
   .ifo-port {width:min(100%,calc(100cqh * var(--ratio)))}
 }
+
+.ifo-dialog .ifo-port[data-drawing=true] {touch-action:none;cursor:crosshair}
+.ifo-box {
+  position:absolute;pointer-events:none;border:2px solid #68ffcd;min-width:3px;min-height:3px;
+  border-radius:2px;box-shadow:0 0 0 1px #182b42, inset 0 0 0 1px #182b42;
+}
+.ifo-box[data-other=true] {border-color:#ffbf44}
+.ifo-dialog [data-label=other] {--ink:#92550a;--paper:#fff3d9}
+.ifo-history {display:grid;gap:12px}
+.ifo-history h3 {font-size:16px;margin:8px 0 0}
+.ifo-history ol {display:grid;list-style:none;margin:0;padding:0}
+.ifo-history li {display:flex;align-items:center;gap:12px;padding:10px 4px;border-top:1px solid #dce6ed}
+.ifo-history li [data-label] {color:var(--ink,var(--muted))}
+.ifo-history li span:last-child:not([data-label]) {font-size:12px;color:var(--muted);margin-left:auto}
+@media (max-width:700px) {
+  .ifo-dialog .ifo-tools {gap:4px}
+  .ifo-tools b {min-width:0;line-height:1.25;font-size:12px}
+  .ifo-tools>div,.ifo-votes {gap:4px}
+  .ifo-tools button {font-size:12px;padding:6px}
+  .ifo-votes button {font-size:12px;padding:9px 2px}
+}

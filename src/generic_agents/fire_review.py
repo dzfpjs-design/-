@@ -273,9 +273,11 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
                        .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20)).all()
         from .fire_onset import availability
         available=availability(db,row,grant,entries)
+        history=availability(db,row,grant,entries,history=True) if view=='reviewed' else set()
         extra['frames']=[dict(id=f.id,at=f.observed,subject=t.subject,score=f.data['features']['smoke_probability'],
                               field=_field(t),label=f.label,reason=f.data['reason'],
                               **({'onset':True} if f.signal in available else {}),
+                              **({'onset_history':True} if f.signal in history and f.label=='smoke' else {}),
                               **({'region':f.data['region']} if f.data.get('region') else {})) for f,t in entries]
     learning=_allowed(db,book)
     data=partition.usable(book.data) if learning else {}
@@ -312,15 +314,22 @@ def _example(frame):
 
 def _learn(db,p,grant,row,revision,verify=False):
     from .fire_learning import train
+    from .fire_review_source import capture
     s=samples.SpotFrame
     duplicate=select(s.id).where(s.workspace_id==p.workspace_id,s.scope==_scope(row),
                                 s.sha==FireFrame.data['sha'].as_string()).exists()
     query=_closed(p,grant,row).where(FireFrame.label.in_(['smoke','clear']),~duplicate)
     records=[]
     challenges=[]
-    query=query.add_columns(Observation.observed_at).order_by(FireFrame.observed,FireFrame.id)
-    for frame,task,stamp in db.execute(query):
+    origins=[]
+    omitted=0
+    query=query.add_columns(Observation).order_by(FireFrame.observed,FireFrame.id)
+    for frame,task,observation in db.execute(query):
         if frame.data['features'].get('secondary_score') is None:
+            continue
+        origin=capture(db,p,row,grant,observation,frame)
+        if origin is None:
+            omitted+=1
             continue
         if verify:
             try:
@@ -328,7 +337,7 @@ def _learn(db,p,grant,row,revision,verify=False):
             except (HTTPException,OSError):
                 return None,'部分原图不可用，请先核对归档资料。'
         try:
-            day=partition.capture_day(frame.observed,stamp)
+            day=partition.capture_day(frame.observed,observation.observed_at)
         except ValueError as exc:
             return None,str(exc)
         example=_example(frame)
@@ -336,6 +345,8 @@ def _learn(db,p,grant,row,revision,verify=False):
         challenges.append(example)
         if frame.data.get('label_revision',0)<=revision:
             records.append((task.id,day,example))
+            origins.append(origin)
+    note=f'有 {omitted} 张画面无法核实采集来源，已排除。' if omitted else ''
     try:
         examples=partition.examples(row.channel_id,records,partition.links(db,p.workspace_id,grant))
         candidate=train(examples,threshold=grant.data['threshold'])
@@ -343,10 +354,10 @@ def _learn(db,p,grant,row,revision,verify=False):
         if reason:
             candidate.update(recommended=False,reason=reason)
     except ValueError as exc:
-        return None,str(exc)
+        return None,note+str(exc)
     candidate.update(revision=revision,partition=partition.POLICY,
-                     training_digest=digest([partition.POLICY,records,examples]))
-    return candidate,candidate['reason']
+                     training_digest=digest([partition.POLICY,origins,records,examples]))
+    return candidate,note+candidate['reason']
 
 
 @router.post('')

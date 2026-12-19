@@ -11,15 +11,14 @@ from sqlalchemy.orm import Session
 from generic_agents import industry_video_worker as worker
 from generic_agents.contracts import digest
 from generic_agents.db import engine
-from generic_agents.evidence import save_evidence
-from generic_agents.fire_review import FireFrame, FireBook, boost, register
+from generic_agents.fire_review import FireBook, boost
 from generic_agents.industry_observation import IndustryObservationGrant
 from generic_agents.industry_task_models import IndustryTask
 from generic_agents.industry_video import IndustryVideoWatch
-from generic_agents.models import Observation, now
+from generic_agents.models import now
 from generic_agents.security import Principal
 from tests.test_fire_learning import _frame
-from tests.test_industry_video import station, process
+from tests.test_industry_video import station, process  # noqa: F401
 from tests.test_setup_trial import _ok
 
 
@@ -50,7 +49,7 @@ def _change(client,endpoint,action,**values):
     return _ok(client.get(endpoint))
 
 
-def test_pending_review_revisit_and_revocation(client,station,monkeypatch):
+def test_pending_review_revisit_and_revocation(client,station,monkeypatch):  # noqa: F811
     wid,url,current,change,_=station
     path=_endpoint(url,current)
     assert worker.watch_once(wid)
@@ -93,6 +92,7 @@ def test_pending_review_revisit_and_revocation(client,station,monkeypatch):
 def _seed(db,wid):
     """Enough independent, labelled groups to exercise release mechanics only."""
     from generic_agents.industry_preview import load_app
+    from tests.fire_learning_source_fixture import historical_frame
     row=db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
     grant=db.get(IndustryObservationGrant,row.grant_id)
     original=db.scalar(select(IndustryTask).filter_by(workspace_id=wid))
@@ -102,9 +102,11 @@ def _seed(db,wid):
     field=next(key for key,stage in stages.items() if stage=='field')
     remaining={True:[True,False,True,False],False:[True,False,True,False,True]}
     labels=[]
+    # Keep separate camera days even if processing these photos spans midnight.
+    today=now().astimezone(ZoneInfo('Asia/Shanghai')).replace(hour=12,minute=0,second=0,microsecond=0)
     for day in range(1,500):
-        stamp=now()-timedelta(days=day)
-        local=stamp.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+        stamp=today-timedelta(days=day)
+        local=stamp.date().isoformat()
         split=int(digest([row.channel_id,local])[:8],16)%3==0
         if not remaining[split]:
             continue
@@ -114,16 +116,9 @@ def _seed(db,wid):
             business_key=original.business_key,urgent=True)
         _archive(task)
         task.history[0]['step_id']=field
-        observation=Observation(workspace_id=wid,entity_id=grant.entity_id,source_id=grant.source_id,
-            status='processed',source_record_id=str(uuid4()),processing_version='1',observed_at=stamp)
-        db.add_all([task,observation])
-        photo=save_evidence(db,p,_media(len(labels)+1),'image/jpeg')
-        db.flush()
-        register(db,row,grant,observation.id,stamp,photo,
-                 dict(_frame(smoke=smoke),reason='复查'),{'task_id':task.id})
-        db.flush()
-        frame=db.scalar(select(FireFrame).filter_by(signal=observation.id))
-        labels.append(dict(frame_id=frame.id,label='smoke' if smoke else 'clear',
+        db.add(task)
+        frame_id=historical_frame(db,p,app,row,grant,task,stamp,_media(len(labels)+1),_frame(smoke=smoke))
+        labels.append(dict(frame_id=frame_id,label='smoke' if smoke else 'clear',
                            reserve=not split and not remaining[split]))
         if len(labels)==9:
             return sorted(labels, key=lambda item:item.pop('reserve'))
@@ -140,7 +135,7 @@ def _check_model(wid,revision):
         assert not entries[1].get('learned') and entries[1]['alarm']
 
 
-def test_learning_opt_in_refresh_rollback_correction_and_withdrawal(client,station):
+def test_learning_opt_in_refresh_rollback_correction_and_withdrawal(client,station):  # noqa: F811
     wid,url,current,_,_=station
     assert worker.watch_once(wid)
     process(wid)

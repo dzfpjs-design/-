@@ -8,7 +8,7 @@ from sqlalchemy import select
 from .contracts import digest
 from .models import Audit
 
-POLICY = 'observed-shanghai-linked-v1'
+POLICY = 'observed-shanghai-linked-origin-v2'
 LOCAL = ZoneInfo('Asia/Shanghai')
 
 

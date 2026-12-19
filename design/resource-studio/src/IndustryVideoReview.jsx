@@ -257,7 +257,7 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
       {frame.hint&&frame.earlier&&<RecurringArea frame={frame}/>}
       {frame.hint&&frame.comparison&&<CompareHints {...{frame,url,requestFile,stamp,locked}}/>}
       {frame.field&&<p>现场核查　{frame.field}</p>}
-      {frame.onset&&frame.label==='smoke'&&<FireOnset {...{frame,url,requestFile,requestJSON,locked}}/>}
+      {(frame.onset||frame.onset_history)&&frame.label==='smoke'&&<FireOnset {...{frame,url,requestFile,requestJSON,locked}}/>}
       {!frame.spot&&!frame.hint&&<small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>}
       {frame.spot&&frame.label==='smoke'&&<small>{frame.next_alarm?
         '同机位下一条警报 '+stamp(frame.next_alarm):frame.window_closed?'此后 10 分钟内未收到同机位警报':'此后暂未收到同机位警报'}</small>}

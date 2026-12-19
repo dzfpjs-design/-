@@ -10,7 +10,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
 from sqlalchemy import DateTime, ForeignKey, LargeBinary, String, func, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -58,7 +58,23 @@ class Mark(Contract):
     version: int = Field(strict=True,ge=1)
     request_id: UUID
     index: int = Field(strict=True,ge=0,lt=LIMIT)
-    label: Literal['clear','smoke','uncertain'] | None
+    label: Literal['clear','smoke','other','uncertain'] | None
+    region: list[float] | None = None
+
+    @field_validator('region', mode='before')
+    @classmethod
+    def check_region(cls, value):
+        from .fire_learning import _box
+        _box(value)
+        return value
+
+    @model_validator(mode='after')
+    def check_label(self):
+        if self.region is not None and self.label not in ('smoke','other'):
+            raise ValueError('仅见烟画面可标记烟羽位置。')
+        if self.label == 'other' and self.region is None:
+            raise ValueError('请标出另一处烟羽。')
+        return self
 
 
 def _seconds(a,b):
@@ -165,15 +181,18 @@ def retain(db,p,row,grant,signal,selection):
     db.flush()
 
 
-def availability(db,row,grant,frames):
+def availability(db,row,grant,frames,*,history=False):
     if not row.data.get('retain_before'):
         return set()
     keys = [f.signal for f,t in frames if f.label in (None,'smoke') and not f.task_id]
     if not keys:
         return set()
+    active = FireWindow.expires_at>now()
+    selection = active if not history else (
+        (FireWindow.expires_at.is_(None) | ~active) & (FireWindow.version>1))
     return set(db.scalars(select(FireWindow.signal).where(
         FireWindow.workspace_id==row.workspace_id,FireWindow.scope==_scope(row),
-        FireWindow.watch_id==row.id,FireWindow.expires_at>now(),
+        FireWindow.watch_id==row.id,selection,
         FireWindow.data['info']['marker'].as_string()==marker(row,grant),
         FireWindow.signal.in_(keys))))
 
@@ -205,7 +224,25 @@ def _verify_images(window):
     return parts
 
 
-def _load(db,p,app_id,grant_id,frame_id,write=False):
+def _review_proof(entry):
+    return digest([entry.id,entry.signal,entry.version,entry.data['marks'],entry.data['locations']])
+
+
+def _check_review(db,entry,frame):
+    # Find the latest recorded revision independently of the mutable snapshot.
+    # Old label-only windows have no position receipt.
+    receipts = select(Audit).filter_by(workspace_id=entry.workspace_id,action=EVENT).where(
+        Audit.data['frame'].as_string()==frame.id,Audit.data['review_proof'].as_string().is_not(None))
+    proof = db.scalar(receipts.order_by(Audit.data['version'].as_integer().desc(),
+                                        Audit.created_at.desc()).limit(1))
+    if proof is None:
+        _check('locations' not in entry.data and 'review_receipt' not in entry.data)
+    else:
+        _check(proof.data['review_proof']==_review_proof(entry)
+               and proof.data['version']==entry.version and proof.object_id==entry.data['review_receipt'])
+
+
+def _load(db,p,app_id,grant_id,frame_id,write=False,*,history=False):
     from .industry_observation import _reading
     from .industry_incidents import _frame_audit
     from .industry_camera_reports import _ACTION
@@ -218,7 +255,12 @@ def _load(db,p,app_id,grant_id,frame_id,write=False):
         raise HTTPException(404,'未找到可核对的报警记录。')
     frame,task = pair
     query = select(FireWindow).filter_by(workspace_id=p.workspace_id,watch_id=watch.id,
-                       scope=frame.scope,signal=frame.signal).where(FireWindow.expires_at>now())
+                       scope=frame.scope,signal=frame.signal)
+    if history and not write:
+        query = query.where(FireWindow.version>1,
+                            FireWindow.expires_at.is_(None) | (FireWindow.expires_at<=now()))
+    else:
+        query = query.where(FireWindow.expires_at>now())
     entry = db.scalar(query.with_for_update() if write else query)
     if not entry:
         raise HTTPException(404,'没有可核对的报警前画面。')
@@ -242,7 +284,8 @@ def _load(db,p,app_id,grant_id,frame_id,write=False):
                and frame.data['photo']==photo['image'] and frame.data['sha']==photo['sha']==stamp['sha'])
         reading = _reading(db,p,grant,obs)
         _check(reading and authenticated(db,p,dict(id=app_id,release_id=grant.release_id),grant,obs,reading))
-        parts = _verify_images(entry)
+        _check_review(db,entry,frame)
+        parts = [] if history else _verify_images(entry)
     except (KeyError,TypeError,ValueError,AttributeError,OverflowError,OSError) as exc:
         raise HTTPException(409,'画面或来源记录不完整，请核对后重试。') from exc
     return entry,frame,alarm,parts
@@ -255,11 +298,23 @@ def _summary(db,entry,frame,alarm):
             Audit.data['signal_id'].as_string()==frame.signal))
     receipt = display_receipt(db,entry.workspace_id,alarm.task_id,frame.signal) if opened else None
     marks = entry.data['marks']
-    rows = [dict(index=i,at=r['at'],label=marks.get(str(i)))
-            for i,r in enumerate(entry.data['info']['frames'])]
+    target = frame.data.get('region')
+    locations = entry.data.get('locations',{})
+    rows = []
+    for i, item in enumerate(entry.data['info']['frames']):
+        key = str(i)
+        label = marks.get(key)
+        row = dict(index=i,at=item['at'],label=label)
+        detail = locations.get(key)
+        if label in ('smoke','other') and (detail or {}).get('target') != target:
+            # Keep the earlier annotation, but never silently apply it to a moved target.
+            row.update(label=None,previous_label=label,needs_review=True)
+        if detail and detail['region']:
+            row['region'] = detail['region']
+        rows.append(row)
     first = next((r['index'] for r in rows if r['label']=='smoke'),len(rows))
     last = next((r['at'] for r in reversed(rows[:first]) if r['label']=='clear'),None)
-    return dict(version=entry.version+frame.version,frames=rows,clear_at=last,
+    return dict(version=entry.version+frame.version,frames=rows,clear_at=last,alarm_region=target,
                 smoke_at=rows[first]['at'] if first<len(rows) else frame.observed,alarm_at=frame.observed,
                 posted_at=alarm.created_at,opening=bool(opened),shown_at=receipt.created_at if receipt else None,
                 display_role=receipt.data.get('viewer') if receipt else None)
@@ -270,6 +325,13 @@ def overview(app_id:str,grant_id:UUID,frame_id:UUID,p:P,db:DB,response:Response)
     response.headers['Cache-Control']='private, no-store'
     entry,frame,alarm,_ = _load(db,p,app_id,grant_id,frame_id)
     return _summary(db,entry,frame,alarm)
+
+
+@router.get('/history')
+def history(app_id:str,grant_id:UUID,frame_id:UUID,p:P,db:DB,response:Response):
+    response.headers['Cache-Control']='private, no-store'
+    entry,frame,alarm,_ = _load(db,p,app_id,grant_id,frame_id,history=True)
+    return dict(_summary(db,entry,frame,alarm),archived=True)
 
 
 @router.get('/{index}')
@@ -288,7 +350,10 @@ def mark(app_id:str,grant_id:UUID,frame_id:UUID,body:Mark,p:P,db:DB,response:Res
     if body.index>=len(parts):
         raise HTTPException(422,'请选择报警前的画面。')
     key = str(body.request_id)
-    signature = digest([entry.id,frame.id,p.user_id,body.model_dump(mode='json')])
+    fields = body.model_dump(mode='json')
+    if body.region is None:
+        fields.pop('region')
+    signature = digest([entry.id,frame.id,p.user_id,fields])
     repeated = db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id,action=EVENT,object_id=key))
     if repeated:
         if repeated.actor_id!=p.user_id or repeated.data.get('signature')!=signature:
@@ -297,16 +362,23 @@ def mark(app_id:str,grant_id:UUID,frame_id:UUID,body:Mark,p:P,db:DB,response:Res
     if body.version!=frame.version+entry.version:
         raise HTTPException(409,'已有新的复核记录，请刷新。')
     marks = dict(entry.data['marks'])
+    locations = dict(entry.data.get('locations',{}))
     position = str(body.index)
     before = marks.pop(position,None)
+    previous_location = locations.pop(position,None)
     if body.label is not None:
         marks[position] = body.label
-    if before!=body.label:
-        entry.data = {**entry.data,'marks':marks}
+    if body.label in ('smoke','other'):
+        locations[position] = dict(region=body.region,target=frame.data.get('region'))
+    changed = before!=body.label or previous_location!=locations.get(position)
+    if changed:
+        entry.data = {**entry.data,'marks':marks,'locations':locations,'review_receipt':key}
         entry.version += 1
     audit(db,p,EVENT,key,dict(signature=signature,frame=frame.id,task=alarm.task_id,
         position=body.index,sha=entry.data['info']['frames'][body.index]['sha'],
-        previous=before,label=body.label,version=entry.version,anchor_version=frame.version))
+        previous=before,label=body.label,version=entry.version,anchor_version=frame.version,
+        previous_location=previous_location,location=locations.get(position),
+        review_proof=_review_proof(entry) if changed else None))
     db.flush()
     result = _summary(db,entry,frame,alarm)
     db.commit()
