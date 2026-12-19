@@ -3,7 +3,7 @@ import unittest
 
 try:
     import numpy as np
-    from scripts.fire_archive_groups import check_unique, conflicts, groups
+    from scripts.fire_archive_groups import check_unique, conflicts, context, context_pairs, groups
     from scripts.fire_camera_band import fold,rectangles,restore
     from scripts.fire_camera_band_score import inside
     from scripts.fire_camera_resolution import convert,regions
@@ -86,3 +86,53 @@ class Separation(unittest.TestCase):
         for bad in (dict(field_evidence=True),dict(first_visible=0),dict(visible_smoke=False),dict(hold=['late'])):
             with self.assertRaises(ValueError):
                 check_unique([{**left,**bad}])
+
+
+class RegistryContext(unittest.TestCase):
+    def setUp(self):
+        self.row = dict(irwin='primary',official_id='P',reported=100000,
+                        station_lat=35,station_lon=-120,lat=35.1,lon=-120,
+                        center_deg=359,hfov=90,distance_km=11.119,bearing=0)
+        self.times = list(range(99400,100601,60))
+        self.main = dict(InitialLatitude=35.1,InitialLongitude=-120,
+                         FireDiscoveryDateTime=100000000,UniqueFireIdentifier='P')
+
+    def evaluate(self,**extra):
+        return context(self.row,self.times,{'primary':self.main,**extra})
+
+    def test_wraparound_range_prior_unknown_end_and_boundaries(self):
+        event = self.main
+        left = self.times[0]
+        result = self.evaluate(
+            first={**event,'FireDiscoveryDateTime':1000*left},
+            last={**event,'FireDiscoveryDateTime':1000*self.times[-1]},
+            late={**event,'FireDiscoveryDateTime':1000*self.times[-1]+1},
+            prior={**event,'FireDiscoveryDateTime':1000*(left-86400)},
+            older={**event,'FireDiscoveryDateTime':1000*(left-86400)-1},
+            out={**event,'FireDiscoveryDateTime':1000*(left-1),'FireOutDateTime':1000*left-1},
+            edge={**event,'FireDiscoveryDateTime':1000*(left-1),'FireOutDateTime':1000*left},
+            missing={**event,'InitialLatitude':None},zero={**event,'InitialLongitude':0},
+            behind={**event,'InitialLatitude':34.9},far={**event,'InitialLatitude':36})
+        self.assertEqual([(h['id'],h['prior']) for h in result['other']],
+                         [('edge',True),('first',False),('last',False),('prior',True)])
+        self.assertEqual(result['unplaced'],['missing','zero'])
+        self.assertTrue(result['other'][-1]['missing_end'])
+        self.assertEqual(result['other'][0]['offset'],1)
+        self.assertEqual((result['over_minute'],result['max_gap']),(0,60))
+
+    def test_coverage_keeps_gaps_but_rejects_mismatched_registry(self):
+        self.times[1] += 1
+        result = self.evaluate()
+        self.assertEqual((result['over_minute'],result['max_gap']),(1,61))
+        for key,value in [('FireDiscoveryDateTime',100001000),('UniqueFireIdentifier','Q'),
+                          ('InitialLatitude',35.2)]:
+            with self.assertRaises(ValueError):
+                self.evaluate(primary={**self.main,key:value})
+
+    def test_shared_third_fire_never_splits_across_dates(self):
+        def sample(*ids):
+            return dict(other=[dict(id=k) for k in ids])
+        pairs = context_pairs(dict(a=sample('ext'),b=sample('ext','c'),c=sample(),d=sample()))
+        self.assertEqual(pairs,[dict(left='a',right='b'),dict(left='b',right='c')])
+        self.assertEqual(groups([dict(irwin=k,day=k) for k in 'abcd'],pairs),
+                         dict(a='a',b='a',c='a',d='d'))
