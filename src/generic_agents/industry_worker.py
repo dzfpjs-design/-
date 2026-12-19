@@ -78,7 +78,7 @@ def _alarms(db, p, app):
                     db, p, app, business['key'], sign):
                 association = 'earlier_frame'
             prefix = {'outside_view': '单独核查 · ', 'blocked_view': '单独核查 · ',
-                      'earlier_frame': '较早拍摄 · ',
+                      'other_camera': '单独核查 · ', 'earlier_frame': '较早拍摄 · ',
                       'changed_view': '单独核查 · ', 'separate': '再次报警 · '}.get(association, '')
             row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
                 business_key=business['key'],created_by=p.user_id,
@@ -99,7 +99,7 @@ def _alarms(db, p, app):
             audit(db,p,'industry.alert.delayed',row.id,
                   dict(signal_id=key,observed_at=sign['observed_at'],app_id=app['id']))
         audit(db,p,'industry.alert.created' if new else 'industry.alert.linked',row.id,
-              dict(app_id=app['id'],signal_id=key,association=association))
+              dict(app_id=app['id'],signal_id=key,association=association,source_kind=sign['source']))
         old.add(key)
         created += 1
         if created>=20:

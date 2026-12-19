@@ -179,19 +179,36 @@ def test_first_camera_cannot_absorb_an_unrelated_fire(client, account, monkeypat
         assert len(cases) == 1 and links == [origin]
 
 
-def test_two_cameras_keep_distinct_intakes_after_first_dispatch(client, account, monkeypatch):
+@pytest.mark.parametrize('metric,mode,located,view,notice', [
+    ('smoke_probability', 'automatic', True, {**VIEW, 'heading':180}, '超出视野'),
+    ('smoke_detected', 'manual', True, {**VIEW, 'obstruction':'blocked'}, '有遮挡'),
+    ('smoke_probability', 'automatic', True, VIEW, '另一机位'),
+    ('smoke_probability', 'automatic', False, VIEW, '另一机位'),
+    ('smoke_probability', 'manual', True, None, '另一机位'),
+    ('smoke_detected', 'automatic', True, VIEW, '另一机位'),
+])
+def test_two_cameras_keep_distinct_intakes_after_first_dispatch(
+        client, account, monkeypatch, metric, mode, located, view, notice):
     from generic_agents.industry_automation import IndustryAlarm
+    from tests.test_industry_multisource import _camera
+    monkeypatch.setattr('tests.test_industry_supplement._camera',
+                        lambda client, sensor: dict(_camera(client, sensor), camera_view=VIEW))
     _, api, camera, task = _dispatch(client,account,monkeypatch,camera_first=True)
-    place(client, task)
-    source = publish(client, manifest('source',name='south_facing',description='南向机位',
+    if located:
+        place(client, task)
+    source = publish(client, manifest('source',name='second_camera',description='第二机位',
         allowed_agent_roles=['perception'],execution={'adapter':'upload'},
         specification={'source_type':'camera','timezone':'UTC'}))
-    other = dict(camera, source_id=source['id'], camera_view={**VIEW,'heading':180})
+    other = dict(camera, source_id=source['id'], metric=metric, camera_view=view)
+    if metric == 'smoke_detected':
+        other['threshold'] = None
     _ok(client.put(api,json=other))
-    second = _ingest(client,other,{'smoke_probability':.98},age=0,scoped=True)
+    second = _ingest(client, other, {metric: True if metric == 'smoke_detected' else .98},
+                     age=0, mode=mode, scoped=True)
     base, first = task.rsplit('/',1)
     rows = _ok(client.get(base))['items']
     new, = [r for r in rows if r['id'] != first]
+    assert new['urgent'] and new['title'].startswith('单独核查')
     with Session(engine()) as db:
         links = list(db.execute(select(IndustryAlarm.task_id, IndustryAlarm.signal_id).where(
             IndustryAlarm.task_id.in_([first,new['id']]))))
@@ -200,4 +217,4 @@ def test_two_cameras_keep_distinct_intakes_after_first_dispatch(client, account,
         items = _ok(client.get(path))['incident_evidence']['items']
         assert len([s for s in items if s['triggered']])==1
     assert 'location_notice' not in _ok(client.get(task))['incident_evidence']
-    assert '超出视野' in _ok(client.get(base+'/'+new['id']))['incident_evidence']['location_notice']
+    assert notice in _ok(client.get(base+'/'+new['id']))['incident_evidence']['location_notice']

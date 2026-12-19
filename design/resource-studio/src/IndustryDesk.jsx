@@ -90,7 +90,9 @@ function useSafeLeave(onRegisterGuard,locked,onBlock) {
   return ()=>{ref.current=false;};
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片',renderPreview,onLoaded,onUnavailable}){
+function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,renderPreview:custom,onLoaded,onUnavailable}){
+  const regions=smokeRegions(smoke);
+  const renderPreview=regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}/>:custom;
   const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
   const modal=useRef(null);
   const [preview,openPreview]=useState(false);
@@ -185,7 +187,7 @@ function CameraObservation({current,base,requestFile,peer=false,children}){
     current.supplement?(current.triggered?'补拍画面 · 关联告警':'补拍画面'):current.triggered?'报警画面':'摄像头画面';
   return <div className="ia-camera-frame" data-view={current.origin?'origin':current.supplement?'supplement':'other'}>
     <Photo key={url} url={url} requestFile={requestFile} label={label}
-      renderPreview={regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}/>:undefined}/>
+      smoke={regions}/>
     <div>
       <b>{title}</b>
       {current.camera_name&&<span className="ia-camera-name">{current.camera_name}</span>}

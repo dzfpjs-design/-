@@ -196,6 +196,31 @@ def _view_conflict(db, p, app, row, sign):
     return {'outside':'outside_view', 'blocked':'blocked_view'}.get(state)
 
 
+def _other_camera_alarm(db, p, row, sign):
+    """An independent camera report is not proof that two fires are the same."""
+    from sqlalchemy import and_, func
+    from .industry_automation import IndustryAlarm
+    from .industry_observation import IndustryObservationGrant as Grant
+    from .models import Audit, Observation
+
+    # Keep the source kind at intake. Older receipts predate this field, so
+    # consult their exact binding, including withdrawn grants, without reading images.
+    return db.scalar(select(IndustryAlarm.id)
+        .join(Observation, Observation.id == IndustryAlarm.signal_id)
+        .outerjoin(Audit, and_(Audit.workspace_id == p.workspace_id, Audit.object_id == row.id,
+                   Audit.action.in_(('industry.alert.created', 'industry.alert.linked')),
+                   Audit.data['signal_id'].as_string() == IndustryAlarm.signal_id))
+        .outerjoin(Grant, and_(Grant.workspace_id == p.workspace_id, Grant.app_id == row.app_id,
+                   Grant.release_id == row.release_id, Grant.entity_id == Observation.entity_id,
+                   Grant.source_id == Observation.source_id,
+                   Grant.extractor_id == Observation.data['extractor_id'].as_string()))
+        .where(IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.task_id == row.id,
+               IndustryAlarm.release_id == row.release_id, Observation.workspace_id == p.workspace_id,
+               Observation.source_id != sign['source_id'],
+               func.coalesce(Audit.data['source_kind'].as_string(), Grant.data['source'].as_string()) == 'camera')
+        .limit(1)) is not None
+
+
 def match_alarm(db, p, app, key, sign):
     match, association = _match_alarm(db, p, app, key, sign)
     request = sign.get('supplement_request')
@@ -240,6 +265,8 @@ def _match_alarm(db, p, app, key, sign):
             conflict = _view_conflict(db, p, app, row, sign)
             if conflict:
                 return None, conflict
+            if not sign.get('supplement_request') and _other_camera_alarm(db, p, row, sign):
+                return None, 'other_camera'
     if sign['startup_mode'] != 'automatic' or sign['metric'] != 'smoke_probability':
         return match, None
     if match:

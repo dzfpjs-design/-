@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import aliased
 
 from .contracts import Contract, digest
@@ -80,6 +80,29 @@ def _neighbours(db, p, app, row):
         if timedelta(0) < delta <= MERGE_WINDOW:
             yield earlier, later
 
+    # Also offer adjacent, independent camera intakes. Use intake order for
+    # stable ownership; cameras can report simultaneously or arrive out of order.
+    # Do not skip over an intervening alarm or replace same-camera neighbours.
+    if not signal.entity_id or not signal.observed_at or frame.get('supplement_task'):
+        return
+    nearby = query.where(Observation.entity_id == signal.entity_id,
+                          IndustryTask.created_at.between(row.created_at-MERGE_WINDOW,row.created_at+MERGE_WINDOW))
+    at = tuple_(IndustryTask.created_at,IndustryTask.id)
+    here = (row.created_at,row.id)
+    for previous in (True,False):
+        order = [k.desc() if previous else k.asc() for k in (IndustryTask.created_at,IndustryTask.id)]
+        other = db.execute(nearby.where(at<here if previous else at>here).order_by(*order).limit(1)).first()
+        if not other:
+            continue
+        _,peer,video = other
+        if (peer.source_id==signal.source_id or not peer.observed_at
+                or abs(signal.observed_at-peer.observed_at)>MERGE_WINDOW
+                or video.get('signal_missing') or video.get('supplement_task')
+                or any(not frame.get(k) or not video.get(k) or frame[k]==video[k]
+                       for k in ('endpoint','watch','alarm_grant'))):
+            continue
+        yield (other,own[0]) if previous else (own[0],other)
+
 
 def _last(db, p, earlier, later):
     return db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id, object_id=later.id, action=_ACTION)
@@ -96,16 +119,25 @@ def _available(db, p, app, first, second):
     """Light check for the shortcut. Reading and writing both recheck the actual pictures."""
     from .industry_video import _row
 
-    grant = db.scalar(_grants(p, app).filter_by(id=first.video['alarm_grant'], bound=True))
-    if not grant or first[0].status == 'completed' or second[0].status == 'completed':
+    if first[0].status == 'completed' or second[0].status == 'completed':
         return False
-    watch = _row(db, p, grant)
     at = now()
-    return (watch and watch.enabled and watch.id == first.video['watch']
-            and marker(watch, grant) == first.video['alarm_watch']
-            and grant.enabled_at <= first[1].observed_at
-            and at - timedelta(seconds=grant.data['max_age_seconds']) <= first[1].observed_at
-            and second[1].observed_at <= at)
+    checked = {}
+    for _,obs,frame in (first,second):
+        grant_id = frame['alarm_grant']
+        if grant_id not in checked:
+            grant = db.scalar(_grants(p, app).filter_by(id=grant_id,bound=True))
+            if not grant:
+                return False
+            checked[grant_id] = grant,_row(db,p,grant)
+        grant,watch = checked[grant_id]
+        if not (watch and watch.enabled and watch.id==frame['watch']
+                and grant.source_id==obs.source_id and grant.entity_id==obs.entity_id
+                and marker(watch,grant)==frame['alarm_watch']
+                and grant.enabled_at<=obs.observed_at<=at
+                and at-obs.observed_at<=timedelta(seconds=grant.data['max_age_seconds'])):
+            return False
+    return True
 
 
 def attach_pairs(db, p, app, row, result, has_picture):
@@ -120,7 +152,8 @@ def attach_pairs(db, p, app, row, result, has_picture):
                 continue
             pairs.append(dict(peer=(first if previous else second)[0].id,
                               direction='previous' if previous else 'next', decision=saved,
-                              seconds=round((second[1].observed_at-first[1].observed_at).total_seconds())))
+                              **({'cross_camera':True} if first[1].source_id!=second[1].source_id else {}),
+                              seconds=round(abs(second[1].observed_at-first[1].observed_at).total_seconds())))
     except HTTPException as exc:
         if exc.status_code != 403:
             raise
@@ -146,12 +179,20 @@ def _picture(db, p, app, entry):
     photo = references(db, p, task, [item]).get(obs.id)
     if not photo or photo.get('signal_missing'):
         return
+    # The receipt above has verified this specific watch, image and source.
+    # Keep only the regions signed for this frame, never a later camera result.
+    from .fire_alarm_areas import checked
+    from .industry_video import _row
+    watch = _row(db,p,grant)
+    regions = checked(watch,grant,obs.id,photo,video) if watch and watch.enabled else []
     return (dict(task=task.id, frame=obs.id, observed_at=item['observed_at'],
+                 **({'smoke_regions':regions} if regions else {}),
                  view_changed=bool(video.get('view_changed'))), photo['sha'])
 
 
 def _view(db, p, app, first, second, current, pictures=None):
     older, newer = first[0], second[0]
+    cross = first[1].source_id!=second[1].source_id
     last = _last(db, p, older, newer)
     decision = _decision(last)
     items, hashes = [], []
@@ -160,6 +201,14 @@ def _view(db, p, app, first, second, current, pictures=None):
             a, b = _picture(db, p, app, first), _picture(db, p, app, second)
             if a and b and a[1] != b[1]:
                 items, hashes = [a[0], b[0]], [a[1], b[1]]
+                if cross:
+                    from .industry_supplement import _camera_name
+                    from .models import Capability
+                    for item,entry in zip(items,(first,second),strict=True):
+                        source = scoped(db,Capability,entry[1].source_id,p)
+                        name = _camera_name(source.data.get('description'))
+                        if name!='同一地块的摄像头':
+                            item['camera_name'] = name
         except CHECK_ERRORS + (OverflowError, AttributeError):
             # An unavailable receipt blocks a new judgement, not either alarm.
             pass
@@ -170,20 +219,25 @@ def _view(db, p, app, first, second, current, pictures=None):
     token = digest([p.workspace_id, p.user_id, app['id'], newer.release_id, older.id, newer.id,
                     older.version, newer.version, first[1].id, second[1].id, items, hashes, last.id if last else None])
     return (dict(items=items, token=token, decision=decision, can_edit=editable,
+                 **({'cross_camera':True} if cross else {}),
                  decided_at=last.created_at.astimezone(timezone.utc).isoformat() if decision else None),
             (items, hashes))
 
 
-def _lock_source(db, p, video):
+def _lock_source(db, p, *videos):
     # Stopping a watch intentionally does not need the application lock.
     # Use the same order as the reader; reload any cached objects before checking.
     from .industry_video import IndustryVideoWatch
-    grant = scoped(db, IndustryObservationGrant, video['alarm_grant'], p, True)
-    watch = scoped(db, IndustryVideoWatch, video['watch'], p, True)
-    if watch.grant_id != grant.id or not watch.enabled:
-        raise HTTPException(409, _STALE)
-    channel = scoped(db, MediaChannel, watch.channel_id, p, True)
-    scoped(db, MediaGateway, channel.gateway_id, p, True)
+    def lock(model,ids):
+        return {key:scoped(db,model,key,p,True) for key in sorted(set(ids))}
+    grants = lock(IndustryObservationGrant,[v['alarm_grant'] for v in videos])
+    watches = lock(IndustryVideoWatch,[v['watch'] for v in videos])
+    for video in videos:
+        watch = watches[video['watch']]
+        if watch.grant_id!=grants[video['alarm_grant']].id or not watch.enabled:
+            raise HTTPException(409, _STALE)
+    channels = lock(MediaChannel,[w.channel_id for w in watches.values()])
+    lock(MediaGateway,[c.gateway_id for c in channels.values()])
 
 
 def compare(db, p, app, task, peer, current, body=None):
@@ -195,7 +249,7 @@ def compare(db, p, app, task, peer, current, body=None):
     else:
         raise HTTPException(404, '未找到可对比的报警。')
     if body and body.decision != 'undo':
-        _lock_source(db, p, first.video)
+        _lock_source(db, p, first.video, second.video)
     view, pictures = _view(db, p, app, first, second, current)
     if body is None:
         return view
@@ -208,7 +262,7 @@ def compare(db, p, app, task, peer, current, body=None):
             raise HTTPException(409, _STALE)
         return view
     if not view['can_edit']:
-        raise HTTPException(403, '请由后一次报警的当前负责人核对。')
+        raise HTTPException(403, '请由后接警任务的当前负责人核对。')
     if (body.token != view['token'] or (body.decision == 'undo') != bool(view['decision'])):
         raise HTTPException(409, _STALE)
     if body.decision != 'undo' and (not view['items'] or not _available(db, p, app, first, second)):
