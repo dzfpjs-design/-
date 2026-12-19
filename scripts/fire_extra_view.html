@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file:; base-uri 'none'; form-action 'none'">
+<title>首烟核对 · 历史影像</title>
+<style>
+*{box-sizing:border-box}
+:root{font:14px system-ui,sans-serif;color:#dcece8;background:#0f1c21;color-scheme:dark;--jade:#7de7c0}
+body{margin:auto;max-width:1500px;padding:14px 2vw}
+h1{font-size:19px;margin:0 auto 0 0;white-space:nowrap}
+small,footer{color:#adc0c7;font-size:12px}
+header,nav,.bar,.heads,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+nav{margin:12px 0}
+button,select,a{font:inherit;color:inherit}
+button,select{background:#21353c;border:1px solid #3a5159;border-radius:7px;padding:7px 11px;cursor:pointer}
+button:hover,select:hover{border-color:var(--jade)}
+button.active{background:var(--jade);border-color:transparent;color:#102922;font-weight:bold}
+button:disabled{opacity:.46;cursor:default}
+select{width:min(355px,100%)}
+#alert{margin-left:auto;font-weight:bold;color:#ffce81}
+#alert.hot{color:#ff8476}
+main{display:grid;grid-template-columns:minmax(0,1fr) 25%;gap:14px;height:clamp(230px,calc(100svh - 270px),830px)}
+#full{display:grid;place-items:center;overflow:hidden;background:#081316;border-radius:9px;position:relative}
+#scene{position:relative;cursor:crosshair}
+#whole{display:block;width:100%;height:100%}
+#marker{position:absolute;border:2px solid var(--jade);box-shadow:0 0 0 1px #132829,0 0 0 5000px #03191c22;pointer-events:none}
+#where{position:absolute;bottom:8px;left:12px;background:#071519d9;padding:4px 8px;border-radius:5px;pointer-events:none}
+aside{display:grid;grid-template-rows:repeat(3,minmax(0,1fr));gap:6px}
+.crop{position:relative;overflow:hidden;padding:0;border:1px solid #456069;background:#0a1417}
+.crop:nth-child(2){border:2px solid var(--jade)}
+.crop img{display:block;position:absolute;max-width:none}
+.crop span{position:absolute;left:6px;top:6px;border-radius:4px;background:#07171eca;padding:3px 7px;font-size:12px}
+.heads{margin:11px 0;font-variant-numeric:tabular-nums}
+.heads button{font-size:13px}
+#temporal{margin-left:auto}
+.bar{gap:6px}
+input{accent-color:var(--jade);flex:1;min-width:70px;cursor:pointer}
+output{min-width:68px;text-align:center;font-weight:bold}
+footer{justify-content:space-between;margin-top:12px}
+[hidden]{display:none!important}
+#failure{color:#ffa391}
+@media(max-width:1020px){header,nav,.heads,.bar{gap:6px}body{padding:10px}button,select{padding:6px 8px}main{gap:7px}#temporal{font-size:12px}}
+@media(max-width:730px){main{height:auto;grid-template-columns:1fr}#full{aspect-ratio:3/2}aside{grid-template-columns:repeat(3,1fr);grid-template-rows:95px}.crop span{padding:2px 4px;top:3px;left:3px}select{width:100%}#alert{margin-left:0}#temporal{margin:0}.heads button{font-size:12px}.bar button{font-size:12px}#where{font-size:12px}header,footer{gap:5px}footer span{line-height:1.6}}
+</style>
+<header><h1>首烟核对　<small>历史影像</small></h1><select id="views" aria-label="选择日期与机位"></select></header>
+<nav aria-label="典型片段"><button>提前提示</button><button>持续报警</button><button>延迟报警</button>
+<button id="nextHint">首分钟疑点 ↗</button><button id="work">值守对照 ↗</button><span id="alert" role="status"></span></nav>
+<main>
+ <section id="full">
+  <div id="scene"><img id="whole" alt="机位原图，点击任意位置查看同一位置前后变化"><i id="marker"></i></div>
+  <span id="where"></span><span id="failure" role="alert" hidden>原图读取失败，请检查本地影像文件。</span>
+ </section>
+ <aside aria-label="同一位置的前后对照">
+  <button class="crop"><img alt="较早"><span></span></button>
+  <div class="crop"><img alt="当前局部"><span></span></div>
+  <button class="crop"><img alt="较晚"><span></span></button>
+ </aside>
+</main>
+<div class="heads" aria-label="切换到各模型关注的位置">
+ <small>定位</small><button></button><button></button><button></button><button id="later" hidden></button><span id="temporal"></span>
+</div>
+<div class="bar">
+ <button id="prev" aria-label="上一帧">←</button><output id="time"></output>
+ <input id="step" type="range" min="0" value="0" aria-label="逐帧查看">
+ <button id="next" aria-label="下一帧">→</button><button id="zero">档案起点</button><button id="first">首次报警</button>
+</div>
+<footer><span><span id="origin"></span>模型得分仅供比较。点击画面可放大同一位置。</span>
+<a href="https://www.hpwren.ucsd.edu/FIgLib/" rel="noreferrer">HPWREN · UC San Diego · FIgLib</a></footer>
+<small lang="en">HPWREN data are not intended to be used as a decision-making tool, or as a replacement for such tools.</small>
+<script>
+'use strict';
+const data=__VIEWS__, $=id=>document.getElementById(id);
+const menu=$('views'), step=$('step'), whole=$('whole'), scene=$('scene'), marker=$('marker');
+const crops=[...document.querySelectorAll('.crop')], heads=[...document.querySelectorAll('.heads button:not(#later)')];
+const quick=[...document.querySelectorAll('nav button')].slice(0,3);
+const relative=t=>(t>0?'+':'')+t+' 秒';
+let pos=0, n=0, point, model=-1;
+data.forEach((v,i)=>{
+ menu.add(new Option(v.label,i));
+ if(v.case) quick[v.case[0]].onclick=()=>select(i,v.rows.findIndex(r=>r.t===v.case[1]));
+});
+const clamp=(x,lo,hi)=>Math.max(lo,Math.min(hi,x));
+function layout(){
+ if(!whole.naturalWidth||scene.hidden||!point)return;
+ const ratio=whole.naturalWidth/whole.naturalHeight, panel=$('full');
+ const w=Math.min(panel.clientWidth,panel.clientHeight*ratio);
+ Object.assign(scene.style,{width:w+'px',height:w/ratio+'px'});
+ const width=.14, height=width*ratio*crops[1].clientHeight/crops[1].clientWidth;
+ const x=clamp(point[0]-width/2,0,1-width), y=clamp(point[1]-height/2,0,1-height);
+ Object.assign(marker.style,{left:x*100+'%',top:y*100+'%',width:width*100+'%',height:height*100+'%'});
+ crops.forEach(c=>Object.assign(c.firstElementChild.style,{
+    width:100/width+'%',height:100/height+'%',left:-100*x/width+'%',top:-100*y/height+'%'}));
+}
+function setFocus(k){
+ const box=data[pos].rows[n].boxes[k];
+ model=k;
+ if(box)point=[(box[0]+box[2])/2,(box[1]+box[3])/2];
+ if(!point)point=[.5,.5];
+ const focus=point.map(x=>Math.round(x*10000)).join('-');
+ try{history.replaceState(null,'','#'+pos+'-'+n+'-'+focus)}catch{}
+ heads.forEach((el,i)=>{el.classList.toggle('active',i===model);el.setAttribute('aria-pressed',i===model)});
+ const rows=data[pos].rows, [x,y]=point;
+ const next=rows.findIndex(r=>r.t>rows[n].t&&r.t-rows[n].t<=300&&r.alarm&&r.boxes[0]&&
+   r.boxes[0][0]<=x&&x<=r.boxes[0][2]&&r.boxes[0][1]<=y&&y<=r.boxes[0][3]);
+ $('later').hidden=next<0;
+ if(next>=0){
+   $('later').textContent='该处 '+(rows[next].t-rows[n].t)+' 秒后报警';
+   $('later').onclick=()=>show(next);
+ }
+ layout();
+}
+scene.onclick=e=>{
+ const rect=scene.getBoundingClientRect();
+ point=[(e.clientX-rect.x)/rect.width,(e.clientY-rect.y)/rect.height];setFocus(-1);
+};
+function show(i,reset=false){
+ const rows=data[pos].rows;
+ n=clamp(i,0,rows.length-1); const r=rows[n];
+ step.max=rows.length-1;step.value=n;
+ $('time').value=relative(r.t);$('where').textContent=r.time+'　'+(n+1)+' / '+rows.length;
+ $('prev').disabled=!n;$('next').disabled=n===rows.length-1;
+ const first=rows.findIndex(x=>x.alarm);
+ $('first').disabled=first<0;
+ $('first').textContent=first<0?'本段无报警':'首次报警';
+ $('first').onclick=()=>show(first,true);
+ $('zero').onclick=()=>show(rows.findIndex(x=>x.t>=0),true);
+ const note=r.alarm?(!data[pos].control&&r.t>=0&&rows.some(x=>x.t< -1&&x.alarm)?'报警 · 起点前已有报警':'主模型报警'):
+   r.screened?'小范围疑点 · 未报警':r.existing?'已有复核提示':!r.good?'画面质量受限':'无报警';
+ $('alert').textContent=note;$('alert').classList.toggle('hot',r.alarm);
+ heads.forEach((el,k)=>{
+    el.textContent=['主模型','辅助模型','YOLO11s'][k]+' '+r.scores[k].toFixed(1)+'%';
+    el.disabled=!r.boxes[k];el.onclick=()=>setFocus(k);
+ });
+ $('temporal').textContent='时序模型 · '+(r.temporal?'有响应':'无响应');
+ scene.hidden=true;$('failure').hidden=true;
+ whole.onload=()=>{scene.hidden=false;layout()};
+ whole.onerror=()=>{$('failure').hidden=false;scene.hidden=true};
+ whole.src=r.src;
+ crops.forEach((c,k)=>{
+   const j=n+k-1, frame=rows[j], img=c.firstElementChild, tag=c.lastElementChild;
+   if(k!==1){c.disabled=!frame;c.onclick=()=>show(j)}
+   img.hidden=true;tag.textContent=frame?relative(frame.t):'无相邻帧';
+   if(frame){img.onload=()=>{img.hidden=false};img.onerror=()=>{tag.textContent='画面缺失'};img.src=frame.src}
+ });
+ if(reset){point=null;setFocus(r.boxes[0]?0:1)}
+ else setFocus(-1);
+}
+function select(i,j){
+ pos=i;menu.value=i;
+ const control=data[i].control;
+ $('origin').textContent=control?'值守对照以提示时刻为零，火情未核实。':'秒数相对档案起点，未核定首烟时刻。';
+ $('zero').textContent=control?'提示时刻':'档案起点';
+ $('work').classList.toggle('active',!!control);
+ quick.forEach((el,k)=>el.classList.toggle('active',data[i].case?.[0]===k));
+ show(j??data[i].rows.findIndex(r=>r.t>=0),true);
+}
+menu.onchange=()=>select(+menu.value);
+step.oninput=()=>show(+step.value);
+$('prev').onclick=()=>show(n-1);$('next').onclick=()=>show(n+1);
+$('nextHint').onclick=()=>{
+ const all=data.flatMap((v,i)=>v.rows.flatMap((r,j)=>!v.control&&r.screened&&r.t>=0&&r.t<=60?[[i,j]]:[]));
+ select(...(all.find(([i,j])=>i>pos||i===pos&&j>n)||all[0]));
+};
+$('work').onclick=()=>{
+ const i=data.findIndex((v,k)=>v.control&&k>pos);
+ select(i<0?data.findIndex(v=>v.control):i);
+};
+document.onkeydown=e=>{
+ if(e.target===menu||e.target===step||e.altKey||e.ctrlKey||e.metaKey)return;
+ if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();show(n+(e.key==='ArrowLeft'?-1:1))}
+};
+window.addEventListener('resize',layout);
+const loc=/^#(\d+)-(\d+)(?:-(\d{1,5})-(\d{1,5}))?$/.exec(location.hash);
+if(loc&&data[+loc[1]]?.rows[+loc[2]]){
+ select(+loc[1],+loc[2]);
+ if(loc[3]&&+loc[3]<=10000&&+loc[4]<=10000){
+   point=[loc[3]/10000,loc[4]/10000];
+   const same=model>=0&&point.every((x,i)=>Math.abs(x-((data[pos].rows[n].boxes[model][i]+data[pos].rows[n].boxes[model][i+2])/2))<.0001);
+   setFocus(same?model:-1);
+ }
+}else quick[0].click();
+</script>
+</html>
