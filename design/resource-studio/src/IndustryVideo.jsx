@@ -19,7 +19,7 @@ function saveProblem(action,error){
   return task+'请求未能确认，请核对状态后重试。';
 }
 
-function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,checkError,openTask}){
+function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJSON,setBusy,checkError,openTask}){
   const [chosen,select]=useState(null),[pending,ask]=useState(null);
   const [streamChannel,stream]=useState(null);
   const [keepFor,keep]=useState(null);
@@ -32,7 +32,7 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,c
   const canStream=!!selected?.continuous_consent&&seconds>0;
   const retainBefore=!!(continuous&&selected?.history_consent&&keepFor===selected.history_consent);
   const consent=retainBefore?selected.history_consent:continuous?selected?.continuous_consent:selected?.monitoring_consent;
-  const canStart=ready&&selected&&consent&&(!continuous||canStream);
+  const canStart=!stale&&ready&&selected&&consent&&(!continuous||canStream);
   // Never confirm a changed channel, duration or authorization after a refresh.
   const confirmation=JSON.stringify([active,row.channel_id,row.version,row.grant_version,
     selected?.id,selected?.name,continuous,seconds,consent]);
@@ -40,7 +40,7 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,c
   useEffect(()=>{if(!asking)ask(null);},[asking]);
   useEffect(()=>{if(active||!canStream)stream(null);},[active,canStream]);
   useEffect(()=>{if(active||!continuous||!retainBefore)keep(null);},[active,continuous,retainBefore]);
-  const currentImage=frame&&latest?.signal&&frame.signal===latest.signal;
+  const currentImage=!stale&&frame&&latest?.signal&&frame.signal===latest.signal;
   const limited=latest?.visibility==='limited';
   const unclear=latest?.visibility==='unknown';
   const missing=latest?.signal_status==='missing';
@@ -57,26 +57,27 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,c
     lower?'清晰细节集中在画面下部，请调看其他机位。':
     limited?'画面细节不足，请调看其他机位。':unclear?'画面质量检查失败，请复查。':
     latest?.visibility==='partial'?'部分画面细节不足。':'';
-  const status=!active?'未开启':!current?'待核对':row.overdue?'值守中断':
+  const status=stale?'状态待更新':!active?'未开启':!current?'待核对':row.overdue?'值守中断':
     row.issue?'等候重试':missing?'信号中断':returning?'恢复确认中':stillChanged?'视野待核':
     changed?'视野曾变化':limited?'视野受限':unclear?'画面待核':detail?'视野部分受限':
       row.streaming?'正在取流':row.reading?'正在分析':continuous?'等待读取':!latest?'等待画面':'值守中';
   const act=async action=>{
-    if(action==='start'&&(!asking||!canStart))return false;
+    if((stale&&action==='check')||(action==='start'&&(!asking||!canStart)))return false;
     const ok=await save({grant_id:row.grant_id,grant_version:row.grant_version,version:row.version,
       action,...(action==='start'?{channel_id:selected.id,monitoring_consent:consent,
         ...(continuous?{continuous:true}:{}),...(retainBefore?{retain_before:true}:{})}:{})});
     if(ok)ask(null);
     return ok;
   };
-  return <article className="iv-camera">
+  return <article className="iv-camera" tabIndex={-1} id={'iv-row-'+row.grant_id}>
     <div className="ia-bar"><strong>{row.subject} · {row.name}</strong>
-      <b className={current&&!row.issue&&!row.overdue&&!detail?'iv-ok':''}>{status}</b></div>
+      <b className={!stale&&current&&!row.issue&&!row.overdue&&!detail?'iv-ok':''}>{status}</b></div>
     <div className="iv-meta">{active&&selected&&<span>{selected.name}</span>}
       {active&&<span>{continuous?'连续值守 · 每段最长 '+seconds+' 秒':'按需轮询'}</span>}
       {row.retain_before&&<span>报警前留图</span>}
       <span>烟雾告警线 {pct(row.threshold)}</span><span>{row.has_view?'已登记视野':'未登记视野，无法按位置补查'}</span></div>
-    {!active&&(row.channels.length?<div className="iv-setup"><label>视频通道
+    {row.choose_channel&&<div className="ia-actions"><button disabled={busy||stale} onClick={()=>choose(row.grant_id)}>选择视频通道</button></div>}
+    {!active&&!row.choose_channel&&(row.channels.length?<div className="iv-setup"><label>视频通道
       <select disabled={busy||asking} value={selected?.id||''} onChange={e=>{select(e.target.value);stream(null);}}>
         <option value="">选择对应机位</option>
         {row.channels.map(c=><option key={c.id} value={c.id}>{c.gateway} · {c.name}</option>)}
@@ -95,7 +96,7 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,c
           onChange={e=>keep(e.target.checked?selected.history_consent:null)}/>
         保留报警前画面（每次最多 8 张）</label>}
       {selected&&!canStream&&<small>该机位仅支持按需轮询。</small>}
-    </div>:<p>请先在视频网关授权可用通道。</p>)}
+    </div>:<p>{row.all_in_use?'已授权的通道均在值守，请先停止原机位值守或授权新通道。':'请先在视频网关授权可用通道。'}</p>)}
     {active&&!current&&<p className="ia-warn">授权或办理设置已变化，请停止后重新核对。</p>}
     {current&&row.overdue&&<p role="alert">未收到新的值守结果，请检查采集服务。</p>}
     {row.issue&&<p className="ia-warn">{row.issue} · {time(row.due)} 后重试</p>}
@@ -129,11 +130,11 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,c
         <button className="ia-primary" disabled={busy||(!active&&!canStart)} onClick={()=>act(active?'stop':'start')}>
           {active?'确认停止':'确认开启'}</button></>:active?
         <><button disabled={busy} onClick={()=>ask(confirmation)}>停止值守</button>
-          {current&&<button disabled={busy||reading} onClick={()=>act('check')}>
+          {current&&<button disabled={stale||busy||reading} onClick={()=>act('check')}>
             {checking?'复查已安排':'立即复查'}</button>}</>:
         <button disabled={busy||!canStart} className="ia-primary" onClick={()=>ask(confirmation)}>开启值守</button>}
     </div>
-    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading,checkError,openTask}}
+    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading:reading||stale,checkError,openTask}}
       check={()=>act('check')}/>}
   </article>;
 }
@@ -141,16 +142,53 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,c
 export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,setBusy,sources,settings,openTask}){
   const [info,set]=useState(null),[error,warn]=useState(''),[retry,refresh]=useState(0),[note,say]=useState('');
   const [failure,fail]=useState(null);
+  const [channelFor,choose]=useState('');
+  const stopped=useRef('');
+  const [updated,mark]=useState(null);
+  const [query,search]=useState('');
+  const [offset,move]=useState(0);
+  const stale=!!(info&&error);
+  const items=info?.rows||[],large=items.length>12;
+  const matching=large&&query.trim()?items.filter(row=>{
+    const device=row.channels.find(c=>c.id===row.channel_id);
+    return [row.subject,row.name,device?.name,device?.gateway].filter(Boolean)
+      .some(v=>v.toLowerCase().includes(query.trim().toLowerCase()));
+  }):items;
+  const issues=items.filter(r=>r.active&&(!r.current||r.issue||r.overdue||r.pending_hints||
+    r.window_error||r.latest?.alarm||r.latest?.view_changed||
+    ['missing','returning'].includes(r.latest?.signal_status)||
+    ['limited','unknown','partial'].includes(r.latest?.visibility)));
+  const size=12,count=Math.ceil(matching.length/size),page=Math.min(offset,Math.max(count-1,0));
+  const visible=matching.slice(page*size,(page+1)*size);
+  function locate(id){
+    const index=items.findIndex(row=>row.grant_id===id);
+    if(index<0)return;
+    search('');move(Math.floor(index/size));
+    requestAnimationFrame(()=>document.getElementById('iv-row-'+id)?.focus());
+  }
   const generation=useRef(0),url=base+'/video-watch';
   useEffect(()=>{
     const n=++generation.current;
-    let timer;
+    let timer,deadline,readController;
+    const api=url+'?compact=true'+(channelFor?'&select_for='+encodeURIComponent(channelFor):'');
     const read=async()=>{
       if(n!==generation.current)return;
+      const ctrl=new AbortController();
+      readController=ctrl;
+      deadline=setTimeout(()=>ctrl.abort(),12000);
       try{
-        const result=await requestJSON(url,{cache:'no-store'});
+        const result=await requestJSON(api,{cache:'no-store',signal:ctrl.signal});
         if(n===generation.current){
-          set(result);warn('');
+          set(result);warn('');mark(Date.now());
+          if(stopped.current){
+            const id=stopped.current;
+            stopped.current='';
+            const index=result.rows.findIndex(r=>r.grant_id===id);
+            if(index>=0){
+              search('');move(Math.floor(index/size));
+              requestAnimationFrame(()=>document.getElementById('iv-row-'+id)?.focus());
+            }
+          }
           fail(previous=>{
             if(!previous)return null;
             const row=result.rows.find(item=>item.grant_id===previous.id);
@@ -164,20 +202,21 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
       }catch(e){
         if(n===generation.current){
           if([401,403,404,409].includes(e?.status)){
-            set(null);fail(null);say('');
+            stopped.current='';set(null);fail(null);say('');
             warn(e.status===401?'登录已过期，请重新登录。':'值守权限或机位已变化，请刷新状态。');
             return;
           }
-          warn('暂时无法读取值守状态，正在重试。');
+          warn('值守状态更新失败，正在重试');
           timer=setTimeout(read,5000);
         }
       }
+      finally{clearTimeout(deadline);}
     };
     read();
-    return ()=>{generation.current++;clearTimeout(timer);};
-  },[url,requestJSON,retry]);
+    return ()=>{generation.current++;clearTimeout(timer);clearTimeout(deadline);readController?.abort();};
+  },[url,requestJSON,retry,channelFor]);
   async function save(body){
-    generation.current++;setBusy(true);warn('');say('');fail(null);
+    generation.current++;setBusy(true);say('');fail(null);
     try{
       await requestJSON(url,{method:'PUT',body:JSON.stringify(body)});
       if(body.action==='check'){
@@ -185,6 +224,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
           {...row,requested:true,recheck:null}:row)}));
       }else{
         if(body.action==='stop'){
+          if(large){stopped.current=body.grant_id;choose(body.grant_id);}
           set(prev=>({...prev,rows:prev.rows.filter(row=>row.grant_id!==body.grant_id)}));
         }
         say(body.action==='start'?'已开启值守':'已停止值守');
@@ -202,7 +242,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
   }
   return <section className="iv-watch">
     <div className="ia-bar"><h3>烟雾监测</h3><button disabled={busy} onClick={()=>{say('');refresh(v=>v+1);}}>刷新状态</button></div>
-    {error&&<p role="alert">{error}</p>}
+    {error&&<p role="alert">{error}{stale&&updated?' · 上次更新 '+time(updated):''}</p>}
     {failure&&failure.action!=='check'&&<p role="alert">{failure.text}</p>}
     {note&&<small role="status">{note}</small>}
     {!info&&!error&&<p role="status">正在读取机位…</p>}
@@ -211,9 +251,22 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
       <button disabled={busy} onClick={sources}>设置监测来源</button></div>:<>
       {!info.enabled&&<button disabled={busy} onClick={settings}>去开启智能体办理</button>}
       {!info.ready&&<p className="ia-warn">本地烟雾识别服务未就绪</p>}
-      {info.rows.map(row=><Camera key={row.grant_id+':'+(row.review_scope||row.version)} ready={info.ready&&info.enabled}
+      {large&&<div className="iv-fleet">
+        <input type="search" aria-label="查找机位" placeholder="查找监测对象、机位或通道" value={query}
+          disabled={busy} onChange={e=>{search(e.target.value);move(0);}}/>
+        {!stale&&!!issues.length&&<select aria-label="定位需关注机位" value="" disabled={busy} onChange={e=>locate(e.target.value)}>
+          <option value="">需关注 {issues.length} 路</option>
+          {issues.map(r=><option key={r.grant_id} value={r.grant_id}>{r.subject} · {r.channels[0]?.name||r.name}</option>)}
+        </select>}
+        <div className="iv-pages">
+          <span role="status">{matching.length?matching.length+' 路'+(count>1?' · 第 '+(page+1)+' / '+count+' 页':''):'未找到机位'}</span>
+          {count>1&&<><button disabled={busy||!page} onClick={()=>move(page-1)}>上一页</button>
+            <button disabled={busy||page+1>=count} onClick={()=>move(page+1)}>下一页</button></>}
+        </div>
+      </div>}
+      {visible.map(row=><Camera key={row.grant_id+':'+(row.review_scope||row.version)} ready={info.ready&&info.enabled}
         checkError={failure?.action==='check'&&failure.id===row.grant_id?failure.text:''}
-        {...{row,busy,save,url,Photo,requestFile,requestJSON,setBusy,openTask}}/>)}
+        {...{row,stale,choose,busy,save,url,Photo,requestFile,requestJSON,setBusy,openTask}}/>)}
     </>)}
   </section>;
 }

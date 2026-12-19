@@ -66,20 +66,27 @@ def eligible(db, p, app, grant):
             and extractor['adapter'] == 'builtin' and extractor.get('handler') == 'numeric_rules')
 
 
-def permission(db, p, app, grant, channel, gateway):
+def _channel_proof(db, p, channel, gateway):
     for origin in (channel.data, gateway.data):
         spec = origin.get('specification',{})
         if _excluded(origin) or (isinstance(spec,dict) and _excluded(spec)):
             raise HTTPException(409,'公开参考或回放通道不能用于现场值守。')
     if channel.status not in ('confirmed', 'validated'):
         raise HTTPException(409, '通道尚未确认。')
-    proof = authority(db, p, channel, gateway, 'automatic')
+    return authority(db, p, channel, gateway, 'automatic')
+
+
+def _permit(app, grant, proof):
     if proof['scope'] == 'published_instance':
         names = {b['name'] for b in app['businesses'] if b['key'] in _recipients(app, grant.data)}
         if (proof['entity_id'] != grant.entity_id or proof['business_name'] not in names
                 or (proof['max_read_seconds'] is not None and proof['max_read_seconds'] < SECONDS)):
             raise HTTPException(409, '所选通道的监测对象、业务或读取时长与本次值守不符。')
     return proof
+
+
+def permission(db, p, app, grant, channel, gateway):
+    return _permit(app, grant, _channel_proof(db, p, channel, gateway))
 
 
 def _row(db, p, grant, lock=False):
@@ -111,7 +118,8 @@ def _bound(row, grant, opt, pins):
 
 
 @router.get('')
-def overview(app_id: str, p: P, db: DB, response: Response):
+def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = False,
+             select_for: UUID | None = None):
     from . import fire_hints
     from .fire_review import _scope
     from .fire_sampling import pending_counts
@@ -127,17 +135,48 @@ def overview(app_id: str, p: P, db: DB, response: Response):
         MediaChannel.workspace_id == p.workspace_id, MediaGateway.workspace_id == p.workspace_id,
         MediaChannel.status.in_(('confirmed', 'validated')), MediaGateway.status == 'ready')
         .order_by(MediaChannel.created_at)))
+    channels = {c.id:(c,g) for c,g in devices}
+    # Keep this snapshot strictly request-local. Starting or reading always checks again.
+    proofs = {}
+    grants = list(db.scalars(_grants(p,app).order_by(IndustryObservationGrant.created_at,
+                                                   IndustryObservationGrant.id)))
+    # Read concrete watch records only. An absent watch has no signed payload.
+    watches = {w.grant_id:w for w in db.scalars(select(IndustryVideoWatch).where(
+        IndustryVideoWatch.workspace_id==p.workspace_id,
+        IndustryVideoWatch.grant_id.in_([g.id for g in grants])))}
+    on_demand = compact and len(grants)>12 and len(devices)>12
+    occupied = {w.data.get('endpoint') for w in watches.values() if compact and w.enabled}
     rows,scopes = [],{}
-    for grant in db.scalars(_grants(p, app).order_by(IndustryObservationGrant.created_at)):
-        row = _row(db, p, grant)
+    for grant in grants:
+        row = watches.get(grant.id)
         ok = eligible(db, p, app, grant)
         if not ok and not (row and row.enabled):
             continue
-        choices, approved = [], False
-        for channel, gateway in devices if ok else []:
+        choices, approved, in_use = [], False, False
+        active = bool(row and row.enabled)
+        deferred = bool(on_demand and not active and str(select_for)!=grant.id)
+        if not ok or deferred:
+            candidates = ()
+        elif active:
+            # An active watch cannot be rebound until stopped. A missing channel
+            # must remain unapproved, never pick another device by name or order.
+            candidates = (channels[row.channel_id],) if row.channel_id in channels else ()
+        else:
+            candidates = devices
+        for channel, gateway in candidates:
+            if channel.id not in proofs:
+                try:
+                    proofs[channel.id] = _channel_proof(db,p,channel,gateway)
+                except HTTPException:
+                    proofs[channel.id] = None
+            if proofs[channel.id] is None:
+                continue
             try:
-                proof = permission(db, p, app, grant, channel, gateway)
+                proof = _permit(app,grant,proofs[channel.id])
             except HTTPException:
+                continue
+            if not active and proof['source_key'] in occupied:
+                in_use = True
                 continue
             choices.append(dict(id=channel.id, name=channel.data['name'], gateway=gateway.data['name'],
                                 monitoring_consent=_consent(grant,proof),
@@ -146,7 +185,6 @@ def overview(app_id: str, p: P, db: DB, response: Response):
                                 continuous_seconds=min(CONTINUOUS_SECONDS,proof['max_read_seconds'] or CONTINUOUS_SECONDS)))
             if row and row.channel_id == channel.id and consent_matches(row,grant,proof):
                 approved = True
-        active = bool(row and row.enabled)
         current = bool(active and approved and _bound(row, grant, opt, pins))
         if current:
             scopes[grant.id] = _scope(row)
@@ -158,6 +196,8 @@ def overview(app_id: str, p: P, db: DB, response: Response):
         review = recheck.status(data,at,lost)
         rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
             subject=grant.data['subject'], name=scoped(db, Capability, grant.source_id, p).data['description'][:120],
+            **({'choose_channel':True} if deferred else {}),
+            **({'all_in_use':True} if in_use and not choices else {}),
             channels=choices, channel_id=row.channel_id if row else None, active=active, current=current,
             continuous=bool(active and row.data.get('continuous')),
             retain_before=bool(current and data.get('retain_before')),

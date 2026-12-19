@@ -132,7 +132,7 @@ def _browser():
             button('视频值守').click()
             button('查看复查画面',result).click()
             check_image(result.locator('.ia-thumb img'), digests[0])
-            page.route('**/video-watch', lambda r:r.fulfill(status=403,json={'detail':'权限已变更'}))
+            page.route(re.compile(r'/video-watch(?:\?.*)?$'), lambda r:r.fulfill(status=403,json={'detail':'权限已变更'}))
             button('刷新状态', page.locator('.iv-watch')).click()
             expect(page.locator('.iv-watch')).to_contain_text('值守权限或机位已变化')
             expect(card).to_have_count(0)
@@ -249,11 +249,11 @@ else:
     from generic_agents.models import now
     from tests.test_fire_continuous_watch import picture
     from tests.test_fire_hint_priority import _prediction, _raise_blocked
-    from tests.test_industry_video import engine, process, station, worker, _station
+    from tests.test_industry_video import engine, process, station, worker, _station  # noqa: F401
     from tests.test_setup_trial import _ok
 
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Needs browser and built workbench')
-    def test_weak_then_stronger_hint_survive_relogin(client, station, account, monkeypatch, tmp_path):
+    def test_weak_then_stronger_hint_survive_relogin(client, station, account, monkeypatch, tmp_path):  # noqa: F811
         weak, quiet, stronger = (picture(color)[0][1] for color in ('gold', 'gray', 'blue'))
         predictions = {
             weak: _prediction(smoke_probability=.12, secondary_score=.82),
