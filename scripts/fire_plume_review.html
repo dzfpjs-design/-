@@ -21,13 +21,51 @@ a{color:#076e61;font-weight:500;text-decoration:none;font-size:14px}a:hover{text
 i.reference{z-index:1;border-style:dashed;box-shadow:none;outline:1px solid #15212580}
 i.detected{border-color:#26e5ff}.legend span{display:inline-flex;gap:7px;align-items:center}.legend span:before{content:"";width:10px;height:10px;background:#ffdf27;border:1px solid #977b11}
 .legend span:last-child:before{background:#26e5ff;border-color:#02899b}.legend{gap:22px;font-size:14px}
-.note{color:#d7e8e6}.frame[hidden],a[hidden]{display:none}
+.note{color:#d7e8e6}
+#variants{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+#variants:empty{display:none}
+#origin{font-size:14px}
+.frame[hidden],a[hidden]{display:none}
 footer{margin-top:18px}input{accent-color:#086b59;vertical-align:middle;width:16px;height:16px}label{white-space:nowrap}
 @media(max-width:740px){main{padding-top:12px}.pair{grid-template-columns:1fr;gap:10px}button{font-size:14px;padding:6px 10px}h1{font-size:20px}nav{margin:10px 0;gap:8px}.tools{gap:6px}figcaption{padding:6px 10px}}
+
+#compact,.review-tag{display:none}
+.comparison .review-tag{display:inline-block;margin-right:9px;vertical-align:middle;font-size:13px;padding:3px 8px;border-radius:6px;color:#335974;background:#e2eaf3}
+@media(min-width:741px) and (max-height:760px){
+ .comparison main{padding:12px 3vw}
+ .comparison #variants{margin-top:6px}
+ .comparison nav{padding-bottom:7px;margin:8px 0;gap:7px}
+ .comparison .pair{margin:7px 0}
+ .comparison button{font-size:14px;padding:6px 10px}
+ .comparison footer{margin-top:8px}
+ .comparison .window{max-height:calc(100svh - 300px);min-height:150px}
+ .comparison figcaption{padding:7px 11px}
+}
+@media(max-width:740px){
+ .comparison #variants,.comparison #filters{display:none}
+ .comparison #compact{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:9px}
+ .comparison select{width:100%;min-width:0;background:white;color:#085b54;border:1px solid #a9c4bf;border-radius:8px;padding:7px;font-size:15px}
+ .comparison .pager{gap:4px}
+ .comparison .pager button{padding:6px 8px}
+ .comparison #counter{min-width:40px;font-size:13px}
+ .comparison h1{font-size:clamp(15px,4.5vw,20px)}
+ .comparison h2{font-size:16px}
+ .comparison section{gap:3px;font-size:13px}
+ .comparison nav{padding-bottom:8px;margin:8px 0}
+ .comparison .window{max-height:clamp(134px,calc((100svh - 320px)/2),280px)}
+ .comparison .review-tag{display:none}
+ .comparison footer{font-size:12px}
+ .comparison main{padding-bottom:5px}
+ .comparison .pair{margin:8px 0}
+ .comparison .legend{gap:15px}
+ .comparison footer{margin-top:9px;overflow-wrap:anywhere}
+}
 </style>
 <main>
 <header><h1>首分钟烟羽复查</h1><div class="pager">
 <button id="prev">上张</button><b id="counter" aria-live="polite"></b><button id="next">下张</button></div></header>
+<div id="variants" role="group" aria-label="识别方案"></div>
+<div id="compact"><select id="method" aria-label="识别方案"></select><select id="category" aria-label="复查范围"></select></div>
 <nav><div class="tools" id="filters"></div><div class="tools"><label><input id="show" type="checkbox" checked>显示标记</label><button id="zoom" aria-pressed="false">放大局部</button><button id="focus" hidden>转到提示</button></div></nav>
 <section><h2 id="result"></h2><span id="stamp"></span></section>
 <div class="pair">
@@ -40,23 +78,46 @@ footer{margin-top:18px}input{accent-color:#086b59;vertical-align:middle;width:16
 <footer>HPWREN 历史影像 · 美国加州当地时间 · 按 ← → 切换<br>Data courtesy of HPWREN, University of California San Diego (https://www.hpwren.ucsd.edu/).</footer>
 </main>
 <script>
-const cases=__FROZEN_CASES__;
+const input=__FROZEN_CASES__;
+const compare=!Array.isArray(input);
 const el=id=>document.getElementById(id);
 const categories={hit:'定位命中',offset:'位置偏离',miss:'未提示',before:'零点前新增',control:'连续观测新增'};
 let rows=[],index=0,zoomed=false,focusHint=false,version=0;
-for(const [kind,label] of Object.entries(categories)){
+function bookmark(){
+ if(!compare||!rows.length)return;
+ const pos=input.rows.findIndex(item=>item.current===rows[index].current);
+ const target=[el('method').selectedIndex,pos,Number(zoomed),Number(el('show').checked),Number(focusHint)].join('.');
+ if(location.hash.slice(1)!==target)history.replaceState(null,'','#'+target);
+}
+function choose(cases,keep){
+ el('filters').replaceChildren();
+ el('category').replaceChildren();
+ let selected=null;
+ for(const [kind,label] of Object.entries(categories)){
  const button=document.createElement('button'),values=cases.filter(c=>c.kind===kind);
+ if(compare&&(kind==='before'||kind==='control'))values.sort((a,b)=>Number(!!b.signal)-Number(!!a.signal));
  if(!values.length)continue;
- button.textContent=label+' '+values.length;button.dataset.kind=kind;
+ const pool=compare&&(kind==='before'||kind==='control');
+ const count=pool?values.filter(c=>c.signal).length+' / '+input.totals[kind]:values.length;
+ button.textContent=label+' '+count;button.dataset.kind=kind;
  button.onclick=()=>{
   for(const b of el('filters').children)b.setAttribute('aria-pressed',String(b===button));
   rows=values;index=0;render();
  };
  el('filters').append(button);
+ if(compare)el('category').add(new Option(button.textContent,kind));
+ const at=values.findIndex(c=>c.current===keep);
+ if(at!==-1)selected={button,values,at};
+ }
+ if(!selected){el('filters').firstElementChild.click();return}
+ rows=selected.values;index=selected.at;
+ for(const b of el('filters').children)b.setAttribute('aria-pressed',String(b===selected.button));
+ render();
 }
 function fit(){
- const row=rows[index],box=focusHint?row.signal:(row.boxes[0]||row.signal);
+ const row=rows[index],box=focusHint?row.signal:(row.boxes[0]||row.signal||row.focus);
  const [l,t,r,b]=box;
+ bookmark();
  const factor=zoomed?Math.max(1.5,Math.min(8,.45/Math.max(b-t,r-l))):1;
  const clip=x=>Math.min(0,Math.max(1-factor,.5-x*factor));
  for(const frame of document.querySelectorAll('.frame')){
@@ -87,12 +148,14 @@ function mark(box,style){
 function render(){
  const row=rows[index],thisVersion=++version;
  focusHint=false;
- el('counter').textContent=(index+1)+' / '+rows.length;
+ if(compare)el('category').value=row.kind;
+ const background=compare&&(row.kind==='control'||row.kind==='before');
+ el('counter').textContent=(background?'对照 ':'')+(index+1)+' / '+rows.length;
  el('prev').disabled=index===0;el('next').disabled=index===rows.length-1;
  const prefix=row.offset==null?'连续观测':row.offset<0?'档案零点前 '+(-row.offset)+' 秒':row.offset===0?'档案零点':'档案零点后 '+row.offset+' 秒';
  el('result').textContent=prefix+' · '+categories[row.kind];
  el('stamp').textContent=row.date+'　'+row.view;
- el('origin').textContent=row.base?'原双模型提示':row.signal?'联合方案补充提示':'';
+ el('origin').textContent=row.caption??(row.base?'原双模型提示':row.signal?'联合方案补充提示':'');
  el('lag').textContent=row.past?row.lag+' 秒前':'无相邻画面';
  el('marks').replaceChildren();
  for(const box of row.boxes)mark(box,'reference');
@@ -115,6 +178,32 @@ el('zoom').onclick=()=>{zoomed=!zoomed;focusHint=false;fit()};
 el('prev').onclick=()=>{if(index>0){index--;render()}};
 el('next').onclick=()=>{if(index+1<rows.length){index++;render()}};
 window.addEventListener('resize',fit);
-window.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')el('prev').click();if(e.key==='ArrowRight')el('next').click()});
-el('filters').firstElementChild.click();
+window.addEventListener('keydown',e=>{if(e.target.tagName==='SELECT')return;if(e.key==='ArrowLeft')el('prev').click();if(e.key==='ArrowRight')el('next').click()});
+if(compare){
+ document.body.classList.add('comparison');
+ const tag=document.createElement('span');
+ tag.className='review-tag';tag.textContent='历史回放';
+ document.querySelector('h1').prepend(tag);
+ const saved=location.hash.slice(1).split('.').map(Number);
+ const resume=saved.length===5&&saved.every(Number.isInteger)&&input.options[saved[0]]&&input.rows[saved[1]];
+ const start=resume?input.rows[saved[1]].current:null;
+ if(resume){zoomed=saved[2]===1;el('show').checked=saved[3]===1}
+ el('method').onchange=()=>el('variants').children[el('method').selectedIndex].click();
+ el('category').onchange=()=>el('filters').children[el('category').selectedIndex].click();
+ Object.assign(categories,{hit:'位置吻合',miss:'未标出位置',before:'烟前新增',control:'整日新增'});
+ for(const item of input.options){
+  const button=document.createElement('button');
+  button.textContent=item.name;
+  el('method').add(new Option(item.name,item.key));
+  button.onclick=()=>{
+   const keep=rows[index]?.current||start;
+   el('method').value=item.key;
+   for(const b of el('variants').children)b.setAttribute('aria-pressed',String(b===button));
+   choose(input.rows.map(r=>({...r,...r.choices[item.key]})),keep);
+  };
+  el('variants').append(button);
+ }
+ el('variants').children[resume?saved[0]:1].click();
+ if(resume&&saved[4]===1&&rows[index].kind==='offset'){focusHint=true;fit()}
+}else choose(input);
 </script></html>
