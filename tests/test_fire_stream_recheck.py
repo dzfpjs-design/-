@@ -103,7 +103,10 @@ def test_pending_survives_buffered_batch_and_photo_survives_later_alarm(client,s
         selected.extend(picture('blue')[0])
         submit([tuple(selected)])
         image = _ready(client,url,current,selected,False)
-        assert _active_read(wid)==ticket and change('check').status_code==409
+        assert _active_read(wid)==ticket and 0<current()['recheck_wait_ms']<=10000
+        rejected = change('check')
+        assert rejected.status_code==409 and rejected.json()['detail']=='复查间隔未到，请稍候。'
+        assert not current()['requested']
         submit(picture('red'))
         later = current()
         assert later['frame']['alarm'] and later['frame']['signal']!=later['recheck']['signal']

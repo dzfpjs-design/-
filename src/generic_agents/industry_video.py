@@ -21,6 +21,15 @@ from .video_read_boundary import authority, stop_read
 from .video_reader_lease import live_readers
 
 router = APIRouter(prefix='/api/industry-apps/{app_id}/video-watch')
+
+
+def _recheck_delay(data,at):
+    if not data.get('checked'):
+        return 0
+    wait = datetime.fromisoformat(data['checked'])+timedelta(seconds=10)-at
+    return max(0,min(10000,(wait+timedelta(microseconds=999))//timedelta(milliseconds=1)))
+
+
 SECONDS = 12
 CONTINUOUS_SECONDS = 60
 
@@ -224,7 +233,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
                            and data.get('stream_until') and data['stream_until'] > at.timestamp()),
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
             review_scope=scopes.get(grant.id),requested=review['state']=='pending' if review else bool(data.get('requested')),
-            recheck=review,
+            recheck=review, recheck_wait_ms=_recheck_delay(data,at),
             latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'),
             issue='视频中断，等待重新连接' if lost else data.get('issue'),
             due=due, last_received=received, overdue=delayed or bool(current and at-due>timedelta(seconds=60)),
@@ -301,9 +310,10 @@ def change(app_id: str, body: Command, p: P, db: DB):
         if data.get('lease') and (row.due > at or streaming) and not live_check:
             raise HTTPException(409, '正在读取画面，请稍候。')
         pending = recheck.status(data,at)
-        if ((pending['state']=='pending' if pending else data.get('requested'))
-                or (data.get('checked') and at-datetime.fromisoformat(data['checked']) < timedelta(seconds=10))):
+        if (pending['state']=='pending' if pending else data.get('requested')):
             raise HTTPException(409, '已安排复查，请稍候。')
+        if _recheck_delay(data,at):
+            raise HTTPException(409, '复查间隔未到，请稍候。')
         channel = scoped(db, MediaChannel, row.channel_id, p, True)
         proof = permission(db,p,app,grant,channel,scoped(db, MediaGateway, channel.gateway_id, p, True))
         if (not _bound(row,grant,settings_for(db,app,p.workspace_id),models())

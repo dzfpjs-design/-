@@ -14,7 +14,7 @@ SPLITS = ('valid','timeline','days')
 CHUNK = 24
 
 
-def archive(root,encoded):
+def archive(root,encoded,*,training=False):
     from scripts.fire_ridge_proposals import datasets,source
     from scripts.fire_codec_baseline import ARCHIVE
     captures = root/'连续视频/网关逐帧复核/stills'
@@ -26,7 +26,7 @@ def archive(root,encoded):
             paths[item['digest']] = '样本库/'+item['file']
     groups = datasets(root,encoded)
     return {name:[dict(file=paths[row['digest']],**{k:row[k] for k in ('digest','watch','packet','plain')})
-                  for row in groups[name][1]] for name in SPLITS}
+                  for row in groups[name][1]] for name in (('train',) if training else SPLITS)}
 
 
 def decode(root,dest,row):
@@ -50,13 +50,15 @@ def blocks(items):
         yield f'{start:04}.json',items[start:start+CHUNK]
 
 
-def build(root,dest,manifest,workers):
+def build(root,dest,manifest,workers,*,training=False):
     import av
     require(av.__version__=='16.1.0' and 1<=workers<=8)
     start = monotonic()
     rows = json.loads(checked(dest/'input.json',manifest))
+    splits = ('train',) if training else SPLITS
+    require(set(rows)==set(splits))
     with ThreadPoolExecutor(workers) as pool:
-        for name in SPLITS:
+        for name in splits:
             index = {}
             for num,(file,part) in enumerate(blocks(rows[name])):
                 card = dest/name/file
@@ -79,9 +81,10 @@ if __name__=='__main__':
     for k in ('root','encoded','dest'):
         p.add_argument(k,type=Path)
     p.add_argument('--input')
+    p.add_argument('--training-only',action='store_true')
     p.add_argument('--workers',default=4,type=int)
     a = p.parse_args()
     if a.input:
-        build(a.root.resolve(),a.dest,a.input,a.workers)
+        build(a.root.resolve(),a.dest,a.input,a.workers,training=a.training_only)
     else:
-        print(seal(a.dest/'input.json',archive(a.root.resolve(),a.encoded)))
+        print(seal(a.dest/'input.json',archive(a.root.resolve(),a.encoded,training=a.training_only)))

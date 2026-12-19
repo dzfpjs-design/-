@@ -120,6 +120,8 @@ def _browser():
             expect(button('复查已安排',card)).to_be_disabled()
             (Path(destination)/'waiting').touch()
             expect(result).to_have_attribute('data-state','ready',timeout=18000)
+            expect(card.get_by_role('button',name=re.compile(r'^\d+ 秒后可复查$'))).to_be_disabled()
+            expect(button('复查已安排',card)).to_have_count(0)
             button('查看复查画面',result).click()
             check_image(result.locator('.ia-thumb img'), digests[0])
             page.screenshot(path=str(Path(destination)/'recheck.png'))

@@ -362,7 +362,7 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
 
 
 def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence, *,
-                   multiple=False, plume=None, matched=False, extra=None, requested_view=None):
+                   multiple=False, plume=None, matched=False, extra=None, requested_view=None, single=False):
     """Keep each alarm on the same authenticated path, including its original and review."""
     from .evidence import save_evidence
     from .fire_repeat import advance
@@ -385,6 +385,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
         plume['last'] = signal
     from .fire_notice import marker
     from .fire_alarm_areas import capture as alarm_areas
+    from .fire_sparse import sample as sparse_sample
     repeat = advance(data,sequence,stamp,result,signal) if sequence is not None and not multiple else None
     audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
         review_features=digest(_features(result,row,grant)),
@@ -397,6 +398,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
         **(dict(view_changed=True) if changed else {}),
         **(dict(repeat_of=repeat) if repeat else {}),
         **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
+        **(sparse_sample(signal,data['receipt'],sequence,result,sha) if single else {}),
         **(dict(segment_batch=sequence) if sequence is not None else {}),
         **(dict(media_clock=result['media_clock']) if 'media_clock' in result else {}),
         **(dict(adjacent=result['adjacent']) if 'adjacent' in result else {}),
@@ -617,7 +619,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         else:
             if not signals:
                 signals[index] = _publish_photo(db,p,row,grant,app,data,stamp,image,result,sequence,
-                    plume=plume, matched=matched, extra=extra, requested_view=requested_view)
+                    plume=plume, matched=matched, extra=extra, requested_view=requested_view,
+                    single=bool(sequence and len(batch)==1 and not (manual or checking or others or requested_view)))
             item['signal'] = signal = signals[index]
             if result.get('learned') and not alarm:
                 item['reason'] = '与已核实的烟雾画面特征相似，已保存画面，请复核。'

@@ -73,6 +73,15 @@ def browser():
         image.click()
         dialog = result.get_by_role('dialog', name='值守画面大图')
         expect(dialog.locator('img')).to_be_visible()
+        if limited:
+            expect(dialog.locator('.iv-focus-box')).to_have_count(0)
+            expect(dialog.get_by_role('button', name='放大疑点')).to_have_count(0)
+            dialog.get_by_role('button', name='放大画面').click()
+            expect(dialog.locator('.iv-focus')).to_have_attribute('data-scale', '2')
+            expect(dialog.locator('.iv-focus-box')).to_have_count(0)
+            expect(dialog.locator('.iv-watch-caption')).to_be_in_viewport()
+            assert dialog.locator('img').get_attribute('src') == image.get_attribute('src')
+            page.screenshot(path=str(Path(folder) / 'manual.png'))
         dialog.get_by_role('button', name='关闭大图').click()
         assert not errors
         chrome.close()

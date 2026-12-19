@@ -274,6 +274,9 @@ def _match_alarm(db, p, app, key, sign):
             from .fire_repeat import pending_repeat
             if pending_repeat(db,p,app,row,sign,previous):
                 return match, 'same_read'
+            from .fire_sparse import pending
+            if pending(db,p,app,row,sign,previous):
+                return match, 'same_camera_area'
         if not previous:
             # Do not reassign another camera's ongoing track to the newest
             # case merely because two dispatches share the same place name.

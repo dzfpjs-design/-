@@ -19,8 +19,9 @@ import IndustryImprovement from './IndustryImprovement.jsx';
 import {useLocalDraft,discardDraft} from './IndustryLocalDraft.jsx';
 import {Directory, Due, Entry, RecordFields, Related} from './ForestWorkspace';
 
-const stamp = str => str ? new Date(str).toLocaleString('zh-CN', {
-  timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false
+const stamp = (str,precise=false) => str ? new Date(str).toLocaleString('zh-CN', {
+  timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false,
+  ...(precise?{second:'2-digit'}:{})
 }) : '';
 const status = {pending:'待签收', in_progress:'办理中', completed:'已归档'};
 function permittedApp(item,account){
@@ -227,7 +228,7 @@ function CameraObservation({current,base,requestFile,peer=false,children}){
       <b>{title}</b>
       {current.camera_name&&<span className="ia-camera-name">{current.camera_name}</span>}
       {regions.length>1&&<small className="ia-smoke-count">画面标有 {regions.length} 处</small>}
-      <small>{current.camera_received_at?<CameraTimes entry={current}/>:stamp(current.observed_at)}</small>
+      <small>{current.camera_received_at?<CameraTimes entry={current}/>:<time dateTime={current.observed_at}>{stamp(current.observed_at,true)}</time>}</small>
       {current.review_only&&<small className="ia-camera-issue">{current.review_only}</small>}
       <span>{cameraSummary(current.summary)}</span>
       {current.assessment&&<small>{current.assessment}</small>}
@@ -263,7 +264,8 @@ function CameraFrames({incident,base,requestFile}){
         ||Date.parse(b.observed_at)-Date.parse(a.observed_at)))
       ||Number(!!b.triggered)-Number(!!a.triggered)
       ||Number(!!b.delayed)-Number(!!a.delayed)
-      ||Number(b.coverage==='inside')-Number(a.coverage==='inside'))
+      ||Number(b.coverage==='inside')-Number(a.coverage==='inside')
+      ||(a.triggered&&b.triggered&&!a.supplement&&Date.parse(a.observed_at)-Date.parse(b.observed_at)))
     .filter(item=>{
       if(seen.has(item.frame))return false;
       seen.add(item.frame);

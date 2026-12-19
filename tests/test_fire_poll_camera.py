@@ -9,7 +9,7 @@ def inspect_camera():
     desk,login,password,output,digest,late = json.load(sys.stdin)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        page = browser.new_page(viewport={'width':390 if late else 1100,'height':860},locale='zh-CN')
+        page = browser.new_page(viewport={'width':390 if late else 1100,'height':860},has_touch=late,locale='zh-CN')
         page.set_default_timeout(16000)
         errors = []
         page.on('pageerror',lambda e:errors.append(type(e).__name__))
@@ -40,6 +40,66 @@ def inspect_camera():
         card.scroll_into_view_if_needed()
         assert card.evaluate('x=>x.scrollWidth<=x.clientWidth+1')
         page.screenshot(path=str(Path(output)/('late.png' if late else 'interrupted.png')))
+        assert not errors
+        # Use the saved alarm image for manual inspection away from the reported position.
+        image.click()
+        popup = card.locator('dialog[open]')
+        viewport = popup.locator('.iv-focus')
+        expect(viewport).to_have_attribute('data-scale','1')
+        expect(popup.locator('.iv-focus-box')).to_have_count(1)
+        popup.get_by_role('button',name='隐藏标记').click()
+        expect(popup.locator('.iv-focus-box')).to_have_count(0)
+        expect(popup.locator('.iv-watch-caption')).to_contain_text('上次报警画面' if late else '值守画面')
+        assert popup.locator('img').get_attribute('src') == image.get_attribute('src')
+        def button(name):
+            return popup.get_by_role('button',name=name,exact=True)
+        def point(x,y):
+            bounds = viewport.bounding_box()
+            return bounds['x']+x*bounds['width'],bounds['y']+y*bounds['height']
+        expect(button('关闭大图')).to_be_in_viewport(ratio=.99)
+        expect(viewport).to_be_in_viewport(ratio=.99)
+        assert popup.evaluate('el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1')
+        if late:
+            page.touchscreen.tap(*point(.6,.5))
+        else:
+            page.mouse.click(*point(.6,.5))
+        expect(viewport).to_have_attribute('data-scale','2')
+        scaled = viewport.locator('img')
+        before = scaled.bounding_box()
+        x,y = point(.5,.5)
+        a,b = point(.7,.5)
+        if late:
+            session = page.context.new_cdp_session(page)
+            for op,points in [('Start',[dict(x=x,y=y)]),('Move',[dict(x=a,y=b)]),('End',[])]:
+                session.send('Input.dispatchTouchEvent',dict(type='touch'+op,touchPoints=points))
+            session.detach()
+        else:
+            page.mouse.move(x,y)
+            page.mouse.down()
+            page.mouse.move(a,b,steps=5)
+            page.mouse.up()
+        page.wait_for_function('([img,x])=>img.getBoundingClientRect().left>x+8',
+                               arg=[scaled.element_handle(),before['x']])
+        button('放大画面').click()
+        button('放大画面').click()
+        expect(button('放大画面')).to_be_disabled()
+        expect(viewport).to_have_attribute('data-scale','8')
+        button('缩小画面').click()
+        expect(viewport).to_have_attribute('data-scale','4')
+        viewport.focus()
+        last = scaled.bounding_box()['x']
+        page.keyboard.press('ArrowRight')
+        page.wait_for_function('([img,x])=>img.getBoundingClientRect().left!==x',arg=[scaled.element_handle(),last])
+        page.screenshot(path=str(Path(output)/('touch.png' if late else 'zoom.png')))
+        button('恢复全图').click()
+        expect(viewport).to_have_attribute('data-scale','1')
+        expect(button('缩小画面')).to_be_disabled()
+        button('放大画面').click()
+        button('关闭大图').click()
+        image.click()
+        expect(viewport).to_have_attribute('data-scale','1')
+        button('关闭大图').click()
+        expect(popup).to_have_count(0)
         assert not errors
         browser.close()
 

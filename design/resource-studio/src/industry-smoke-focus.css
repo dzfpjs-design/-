@@ -13,6 +13,32 @@
   position:absolute;box-sizing:border-box;border:2px solid #ffbd42;box-shadow:0 0 0 1px #24180090;
   pointer-events:none;
 }
+.iv-camera .ia-photo dialog[open]:has(.iv-watch-tools) {
+  display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:8px;align-items:start;
+  width:max-content;min-width:min(96vw,490px);
+}
+.iv-watch-tools,.iv-watch-scale {display:flex;align-items:center}
+.iv-watch-tools {flex-wrap:wrap;gap:6px}
+.iv-watch-marks {display:flex;gap:inherit}
+.iv-watch-tools button {white-space:nowrap}
+.iv-watch-scale output {width:40px;text-align:center;font-size:14px;font-variant-numeric:tabular-nums}
+.ia-desk .iv-camera .ia-photo dialog .iv-watch-scale button {width:36px;padding:0;font-size:19px}
+.iv-focus[data-scale] {
+  grid-column:1/-1;cursor:grab;touch-action:none;user-select:none;-webkit-touch-callout:none;
+}
+.iv-focus[data-scale]:active {cursor:grabbing}
+.iv-focus[data-scale="1"] {cursor:zoom-in}
+.iv-focus[data-scale]:focus-visible {outline:2px solid #1670d5;outline-offset:2px}
+.iv-camera dialog .iv-focus[data-scale] img {
+  max-height:calc(96dvh - 112px);
+}
+.iv-watch-caption {grid-column:1/-1;line-height:20px;margin-top:6px;text-align:center;font-size:13px}
+@media(max-width:540px){
+  .iv-watch-tools {gap:4px}
+  .iv-watch-marks {flex-basis:100%}
+  .iv-watch-marks button {flex:1}
+  .iv-camera dialog .iv-focus[data-scale] img {max-height:calc(96dvh - 154px)}
+}
 .iv-pair {display:flex;gap:12px;margin:12px 0 0}
 .iv-pair figure {margin:0}
 .iv-pair figcaption {font-weight:600;line-height:1.4;font-size:.95rem}
