@@ -60,19 +60,42 @@ footer{margin-top:18px}input{accent-color:#086b59;vertical-align:middle;width:16
  .comparison .legend{gap:15px}
  .comparison footer{margin-top:9px;overflow-wrap:anywhere}
 }
+.recheck #variants,.recheck #filters{display:none}
+.recheck #compact{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:9px;margin:10px 0}
+.recheck select{min-width:0;border:1px solid #b8ccd2;color:#07594e;background:white;border-radius:7px;padding:7px;font:inherit}
+.recheck #earlier{font-size:14px;max-width:73%;padding:4px}
+.recheck #earlier[hidden]{display:none}
+#pastMarks{position:absolute;pointer-events:none}
+.context{padding:6px 10px;font-size:14px;color:#24454a;background:white}
+.context:empty{display:none}
+.recheck figcaption{height:43px;gap:4px}
+.recheck #earlier{width:70%}
+.recheck figcaption a{margin-left:auto}
+#quality[hidden]{display:none}
+.recheck .window{width:100%;max-height:clamp(150px,calc(100svh - 324px),740px)}
+@media(max-width:740px){
+ .recheck .window{max-height:clamp(140px,calc((100svh - 466px)/2),350px)}
+ .recheck .context{padding:4px 9px;font-size:13px}
+ .recheck figcaption{height:35px}
+ .recheck #quality{font-size:14px}
+ .recheck #stamp{font-size:12px}
+ .recheck .tools{flex-wrap:wrap}
+}
+.recheck nav{margin:6px 0}
+@media(max-width:740px){.recheck select{font-size:14px}.recheck #earlier{width:auto}.recheck #compact{margin:5px 0}}
 </style>
 <main>
 <header><h1>首分钟烟羽复查</h1><div class="pager">
 <button id="prev">上张</button><b id="counter" aria-live="polite"></b><button id="next">下张</button></div></header>
 <div id="variants" role="group" aria-label="识别方案"></div>
 <div id="compact"><select id="method" aria-label="识别方案"></select><select id="category" aria-label="复查范围"></select></div>
-<nav><div class="tools" id="filters"></div><div class="tools"><label><input id="show" type="checkbox" checked>显示标记</label><button id="zoom" aria-pressed="false">放大局部</button><button id="focus" hidden>转到提示</button></div></nav>
+<nav><div class="tools" id="filters"></div><div class="tools"><label id="quality" hidden><input id="full" type="checkbox" checked>高清</label><label><input id="show" type="checkbox" checked>显示标记</label><button id="zoom" aria-pressed="false">放大局部</button><button id="focus" hidden>转到提示</button></div></nav>
 <section><h2 id="result"></h2><span id="stamp"></span></section>
 <div class="pair">
-<figure><figcaption><span id="lag">上一张</span><a target="_blank" rel="noopener">打开原图</a></figcaption>
-<div class="window"><span class="note"></span><div class="frame"><img alt="上一张观测"></div></div></figure>
+<figure><figcaption><span id="lag">上一张</span><select id="earlier" hidden aria-label="同机位较早画面"></select><a target="_blank" rel="noopener">打开原图</a></figcaption>
+<div class="window"><span class="note"></span><div class="frame"><img alt="上一张观测"></div><div id="pastMarks" hidden></div></div><div class="context"></div></figure>
 <figure><figcaption>当前画面<a target="_blank" rel="noopener">打开原图</a></figcaption>
-<div class="window"><span class="note"></span><div class="frame"><img alt="当前观测"></div><div id="marks"></div></div></figure>
+<div class="window"><span class="note"></span><div class="frame"><img alt="当前观测"></div><div id="marks"></div></div><div class="context"></div></figure>
 </div>
 <section><div class="legend"><span>档案标注</span><span>提示位置</span></div><span id="origin"></span></section>
 <footer>HPWREN 历史影像 · 美国加州当地时间 · 按 ← → 切换<br>Data courtesy of HPWREN, University of California San Diego (https://www.hpwren.ucsd.edu/).</footer>
@@ -82,11 +105,13 @@ const input=__FROZEN_CASES__;
 const compare=!Array.isArray(input);
 const el=id=>document.getElementById(id);
 const categories={hit:'定位命中',offset:'位置偏离',miss:'未提示',before:'零点前新增',control:'连续观测新增'};
-let rows=[],index=0,zoomed=false,focusHint=false,version=0;
+let earlier=0,rows=[],index=0,zoomed=false,focusHint=false,version=0;
 function bookmark(){
  if(!compare||!rows.length)return;
  const pos=input.rows.findIndex(item=>item.current===rows[index].current);
- const target=[el('method').selectedIndex,pos,Number(zoomed),Number(el('show').checked),Number(focusHint)].join('.');
+ const parts=[el('method').selectedIndex,pos,Number(zoomed),Number(el('show').checked),Number(focusHint)];
+ if(input.recheck)parts.push(earlier,Number(el('full').checked));
+ const target=parts.join('.');
  if(location.hash.slice(1)!==target)history.replaceState(null,'','#'+target);
 }
 function choose(cases,keep){
@@ -116,36 +141,38 @@ function choose(cases,keep){
 }
 function fit(){
  const row=rows[index],box=focusHint?row.signal:(row.boxes[0]||row.signal||row.focus);
- const [l,t,r,b]=box;
  bookmark();
- const factor=zoomed?Math.max(1.5,Math.min(8,.45/Math.max(b-t,r-l))):1;
- const clip=x=>Math.min(0,Math.max(1-factor,.5-x*factor));
  for(const frame of document.querySelectorAll('.frame')){
+   const [l,t,r,b]=earlier&&frame.closest('figure')===document.querySelector('figure')?row.trail[earlier-1].box:box;
+   const factor=zoomed?Math.max(1.5,Math.min(8,.45/Math.max(b-t,r-l))):1;
+   const clip=x=>Math.min(0,Math.max(1-factor,.5-x*factor));
    const img=frame.querySelector('img'),area=frame.parentElement;
    if(!img.naturalWidth||frame.hidden)continue;
    const width=Math.min(area.clientWidth,area.clientHeight*img.naturalWidth/img.naturalHeight);
    frame.style.width=width+'px';frame.style.left=(area.clientWidth-width)/2+'px';
    frame.style.transform='translate('+clip((l+r)/2)*100+'%,'+clip((b+t)/2)*100+'%) scale('+factor+')';
  }
- const frame=document.querySelector('figure:last-child .frame'),marks=el('marks');
- marks.hidden=frame.hidden||!el('show').checked;
- if(!marks.hidden){
-    const area=frame.parentElement.getBoundingClientRect(),img=frame.getBoundingClientRect();
-    Object.assign(marks.style,{left:img.left-area.left+'px',top:img.top-area.top+'px',
+ document.querySelectorAll('figure').forEach((fig,i)=>{
+   const frame=fig.querySelector('.frame'),marks=el(i?'marks':'pastMarks');
+   marks.hidden=frame.hidden||!el('show').checked||(!i&&!earlier);
+   if(!marks.hidden){
+     const area=frame.parentElement.getBoundingClientRect(),img=frame.getBoundingClientRect();
+     Object.assign(marks.style,{left:img.left-area.left+'px',top:img.top-area.top+'px',
       width:img.width+'px',height:img.height+'px'});
- }
+   }
+ });
  el('focus').hidden=!zoomed||row.kind!=='offset';
  el('focus').textContent=focusHint?'转到标注':'转到提示';
  el('zoom').textContent=zoomed?'还原全图':'放大局部';
  el('zoom').setAttribute('aria-pressed',String(zoomed));
 }
-function mark(box,style){
+function mark(box,style,layer='marks'){
  const [l,t,r,b]=box,node=document.createElement('i');
  node.className=style;
  Object.assign(node.style,{left:l*100+'%',top:t*100+'%',width:(r-l)*100+'%',height:(b-t)*100+'%'});
- el('marks').append(node);
+ el(layer).append(node);
 }
-function render(){
+function render(at=0){
  const row=rows[index],thisVersion=++version;
  focusHint=false;
  if(compare)el('category').value=row.kind;
@@ -157,21 +184,46 @@ function render(){
  el('stamp').textContent=row.date+'　'+row.view;
  el('origin').textContent=row.caption??(row.base?'原双模型提示':row.signal?'联合方案补充提示':'');
  el('lag').textContent=row.past?row.lag+' 秒前':'无相邻画面';
+ const historyPicker=el('earlier'),track=row.trail||[];
+ earlier=at>=1&&at<=track.length?at:0;
+ historyPicker.hidden=!track.length;
+ el('lag').hidden=!!track.length;
+ historyPicker.replaceChildren();
+ if(track.length){
+   historyPicker.add(new Option((row.past?row.lag+' 秒前':'无相邻画面')+' · 此前提示 '+track.length+' 张','0'));
+   track.forEach((t,i)=>historyPicker.add(new Option(t.time+' · '+(i+1)+' / '+track.length+' 张',String(i+1))));
+   historyPicker.value=String(earlier);
+ }
+ el('pastMarks').replaceChildren();
+ if(earlier)mark(track[earlier-1].box,'detected','pastMarks');
  el('marks').replaceChildren();
  for(const box of row.boxes)mark(box,'reference');
  if(row.signal)mark(row.signal,'detected');
  document.querySelectorAll('figure').forEach((fig,i)=>{
-  const src=i?row.current:row.past;
+  const url=i?row.current:earlier?track[earlier-1].photo:row.past;
+  const source=input.media?.[url],air=source?.air;
+  const full=source&&el('full').checked,src=full?source.full:url;
+  const context=fig.querySelector('.context');
+  context.textContent=air?'风速 '+air.wind_m_s+' m/s　相对湿度 '+air.humidity_pct+'%':source?'暂无同期气象记录':'';
+  context.title=air?'风速采样距拍摄 '+air.wind_age+' 秒，湿度采样距拍摄 '+air.humidity_age+' 秒':'';
   const img=fig.querySelector('img'),link=fig.querySelector('a'),msg=fig.querySelector('.note');
+  if(input.media)link.textContent=full?'打开高清图':'打开值守图';
   img.parentElement.hidden=true;link.hidden=!src;
   msg.textContent=src?'正在读取画面':'相邻观测缺失';
   if(!src){link.removeAttribute('href');img.removeAttribute('src');return}
   link.href=src;
   img.onload=()=>{if(thisVersion===version){msg.textContent='';img.parentElement.hidden=false;fit()}};
-  img.onerror=()=>{if(thisVersion===version)msg.textContent='画面无法读取，请检查原图'};
+  img.onerror=()=>{
+    if(thisVersion!==version)return;
+    const retry=document.createElement('button');retry.textContent='重新读取';
+    retry.onclick=()=>render(earlier);
+    msg.replaceChildren('画面无法读取　',retry);
+  };
   img.src=src;
  });fit();
 }
+el('full').onchange=()=>{const hint=focusHint;render(earlier);focusHint=hint;fit()};
+el('earlier').onchange=()=>render(Number(el('earlier').value));
 el('show').onchange=fit;
 el('focus').onclick=()=>{focusHint=!focusHint;fit()};
 el('zoom').onclick=()=>{zoomed=!zoomed;focusHint=false;fit()};
@@ -181,12 +233,15 @@ window.addEventListener('resize',fit);
 window.addEventListener('keydown',e=>{if(e.target.tagName==='SELECT')return;if(e.key==='ArrowLeft')el('prev').click();if(e.key==='ArrowRight')el('next').click()});
 if(compare){
  document.body.classList.add('comparison');
+ if(input.recheck)document.body.classList.add('recheck');
  const tag=document.createElement('span');
  tag.className='review-tag';tag.textContent='历史回放';
  document.querySelector('h1').prepend(tag);
  const saved=location.hash.slice(1).split('.').map(Number);
- const resume=saved.length===5&&saved.every(Number.isInteger)&&input.options[saved[0]]&&input.rows[saved[1]];
+ const resume=saved.length===(input.recheck?7:5)&&saved.every(Number.isInteger)&&input.options[saved[0]]&&input.rows[saved[1]];
  const start=resume?input.rows[saved[1]].current:null;
+ el('quality').hidden=!input.media;
+ if(resume&&input.recheck)el('full').checked=saved[6]===1;
  if(resume){zoomed=saved[2]===1;el('show').checked=saved[3]===1}
  el('method').onchange=()=>el('variants').children[el('method').selectedIndex].click();
  el('category').onchange=()=>el('filters').children[el('category').selectedIndex].click();
@@ -204,6 +259,7 @@ if(compare){
   el('variants').append(button);
  }
  el('variants').children[resume?saved[0]:1].click();
+ if(resume&&input.recheck&&saved[5])render(saved[5]);
  if(resume&&saved[4]===1&&rows[index].kind==='offset'){focusHint=true;fit()}
 }else choose(input);
 </script></html>

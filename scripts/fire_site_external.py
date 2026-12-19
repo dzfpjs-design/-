@@ -7,6 +7,7 @@ from io import BytesIO
 from itertools import groupby
 import json
 from pathlib import Path
+from typing import Optional
 
 from PIL import Image
 
@@ -42,7 +43,7 @@ def unique(rows):
             previous = item
 
 
-def packet(folder, dest, group):
+def packet(folder, dest, group, native_dir: Optional[Path] = None, *, native_rows=None):
     import av
     from generic_agents.instance_live_video_runner import picture
 
@@ -69,25 +70,36 @@ def packet(folder, dest, group):
         with Image.open(BytesIO(raw)) as image:
             size = list(image.size)
         pin = store(dest / (row["digest"] + ".watch.jpg"), raw)
+        packet_id = checksum(bytes(encoded))
+        if native_dir is not None:
+            full = decoded.to_image()
+            require(full.mode == "RGB" and full.size == (decoded.width, decoded.height))
+            rgb = store(native_dir / (packet_id + ".rgb"), full.tobytes())
+            if native_rows is not None:
+                native_rows.append(dict(packet=packet_id, rgb=rgb, size=list(full.size)))
         yield dict(
             group=row["group"],
             stamp=frame.pts,
             digest=row["digest"],
             watch=pin,
             size=size,
-            packet=checksum(bytes(encoded)),
+            packet=packet_id,
         )
     require(not codec.encode(None) and not decoder.decode(None))
 
 
-def prepare(folder, dest):
+def prepare(folder, dest, native_dir: Optional[Path] = None):
     seq = list(unique(json.loads(checked(folder / "inputs.json", INPUT))))
     require(len(seq) == 111 and len({r["group"] for r in seq}) == 8)
-    images = [
-        row for _, group in groupby(seq, key=lambda r: r["group"]) for row in packet(folder, dest, group)
-    ]
+    images, native_rows = [], []
+    for _, group in groupby(seq, key=lambda r: r["group"]):
+        images.extend(packet(folder, dest, group, native_dir, native_rows=native_rows))
     require(len({item["watch"] for item in images}) == len(seq))
-    return seal(dest / "decoded.json", dict(inputs=INPUT, rows=images))
+    pin = seal(dest / "decoded.json", dict(inputs=INPUT, rows=images))
+    if native_dir is not None:
+        require([r["packet"] for r in native_rows] == [r["packet"] for r in images])
+        seal(native_dir / "index.json", native_rows)
+    return pin
 
 
 def baseline(dest, pin):
@@ -113,6 +125,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
     parser.add_argument("dest", type=Path)
-    parser.add_argument("--input")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--input")
+    mode.add_argument("--native-dir", type=Path)
     args = parser.parse_args()
-    print(baseline(args.dest, args.input) if args.input else prepare(args.folder, args.dest))
+    print(baseline(args.dest, args.input) if args.input else prepare(args.folder, args.dest, args.native_dir))
