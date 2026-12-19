@@ -105,11 +105,24 @@ def aircraft(db, p, app, row):
     if (value['revision']!=link.revision or not _allowed(db,app,link,service) or order.data['pin']!=service.pin
             or value['receipt'] not in order.data['receipts']):
         return None
+    from .industry_automation import settings_for
+    revision = settings_for(db, app, link.workspace_id).revision
+    if order.data.get('airborne_automation', order.data.get('automation')) != revision:
+        # A new return/finish command can update the order's current settings.
+        # Keep the takeoff scope fixed even if the same gateway is enabled again.
+        return dict(verdict='unknown', at=value['at'], aligned=False, superseded=True,
+                    pin=digest([value, 'superseded', revision]))
     point=task_point(db,p,row)
     aligned=bool(point and order.data.get('manifest') and
                  digest([point,order.data['manifest']])==value['route'])
-    return dict(verdict=value['finding'], at=value['at'], aligned=aligned,
-                pin=digest([value,aligned]))
+    flight = dict(verdict=value['finding'], at=value['at'], aligned=aligned,
+                  pin=digest([value,aligned]))
+    if value.get('prior_alarm'):
+        flight['prior_alarm'] = True
+    if aligned and value.get('images') and service.paired_images and row.status != 'completed':
+        from .fire_aircraft_pair import summary
+        flight['images'] = summary(value)
+    return flight
 
 
 def combine(readings, records, flight, *, has_location):
@@ -169,14 +182,18 @@ def combine(readings, records, flight, *, has_location):
         reasons.append('固定热源附近出现额外升温，请核查周边是否有新火点')
     if weather:
         reasons.append('同期有低湿或较强风记录')
-    if flight:
-        advisory=flight['verdict']=='alarm'
-        if flight['aligned'] and advisory:
+    if flight and flight.get('superseded'):
+        reasons.append('无人机授权配置已变化，请重新核查')
+    elif flight:
+        advisory=flight['verdict']=='alarm' or bool(flight.get('prior_alarm'))
+        if flight['aligned'] and flight['verdict']=='alarm':
             sources.add('无人机')
         label={'alarm':'发现异常','clear':'未见异常，仍需地面核实','unknown':'画面无法判明'}[flight['verdict']]
         if not flight['aligned']:
             label+='，航线与当前位置尚未核对'
         reasons.append('无人机回报'+label)
+        if flight.get('prior_alarm'):
+            reasons.append('飞行中曾报告异常，与降落回报不一致，请重新核查')
     field=next((r['findings']['field'] for r in reversed(records) if r.get('findings',{}).get('field')),None)
     if field:
         reasons.append('现场反馈'+{'alarm':'发现异常','clear':'未见异常','unknown':'暂无法判断'}[field])

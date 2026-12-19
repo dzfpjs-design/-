@@ -14,11 +14,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import Field, StrictBool, ValidationError
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
+from . import fire_aircraft_pair as pairs
 from .industry_air_route import Conditions, Corridor, evaluate, unavailable
 from .industry_automation import settings_for
 from .industry_camera import task_point
@@ -74,6 +76,7 @@ class Service(Contract):
     name: str = Field(pattern=r'^[\u4e00-\u9fa5A-Za-z0-9 _-]{1,48}$')
     token_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     corridor: Corridor | None = None
+    paired_images: StrictBool | None = None
 
     @property
     def pin(self):
@@ -399,7 +402,7 @@ def durable_provider(db, p, app):
     return None
 
 
-def _authenticate(db, request, service_id):
+def _identity(request, service_id):
     # No browser cookies or ambient user authorization. A distinct high-entropy
     # key per gateway is required even when the API is on a loopback interface.
     local = (request.client and request.client.host in {'127.0.0.1', '::1'}
@@ -410,6 +413,11 @@ def _authenticate(db, request, service_id):
            and 'cookie' not in request.headers and re.fullmatch(r'Bearer [A-Za-z0-9_-]{43,128}', token)
            and hmac.compare_digest(hashlib.sha256(token[7:].encode()).hexdigest(), service.token_sha256),
            '飞行服务身份未通过核验。', 401)
+    return service
+
+
+def _authenticate(db, request, service_id):
+    service = _identity(request, service_id)
     workspace, app_id, release = str(service.workspace_id), str(service.app_id), str(service.release_id)
     instance = db.scalar(select(DomainInstance).filter_by(workspace_id=workspace, id=app_id)
                          .with_for_update().execution_options(populate_existing=True))
@@ -453,12 +461,12 @@ def _can_deliver(db, link, service, order, row):
         return False
 
 
-def _event(db, link, order, event):
+def _event(db, link, order, event, *, proof=None):
     owner = Principal(link.actor_id, link.workspace_id, 'admin', '')
     audit(db, owner, 'industry.gateway.' + event, order.task_id, dict(
         service=link.data['pin'], request_id=order.request_id, action=order.action,
         status=order.status, release_id=link.release_id, state=digest(order.data),
-        evidence_digest=order.data.get('evidence_digest') if event == 'receipt' else None))
+        evidence_digest=order.data.get('evidence_digest') if event == 'receipt' else proof))
 
 
 @router.post('/industry-aircraft/{service_id}/receive')
@@ -541,6 +549,8 @@ def receipt(service_id: UUID, body: ServiceReceipt, request: Request, db: DB):
         if body.status == 'flying':
             _check(order.status == 'claimed' and order.action == 'start'
                    and _can_deliver(db, link, service, order, row))
+            data['airborne_at'] = now().isoformat()
+            data['airborne_automation'] = data['automation']
         elif body.status == 'landed':
             _check(order.status == 'flying' or
                    (order.status == 'claimed' and order.action in {'start', 'return'}))
@@ -549,15 +559,98 @@ def receipt(service_id: UUID, body: ServiceReceipt, request: Request, db: DB):
             # device can confirm a safe terminal state for this pinned request.
             _check(order.status in {'claimed', 'cancelled', 'planned', 'flying', 'landed'})
     if body.finding:
+        previous = data.get('flight_observation', {})
         data['finding'] = body.finding
         data['flight_observation'] = dict(finding=body.finding, at=now().isoformat(),
             route=data.get('route_digest'), receipt=signature, revision=link.revision)
+        # A later report cannot attach a different interpretation to earlier
+        # pictures or silently retract an alarm already seen by the dispatcher.
+        if previous.get('images') and previous['finding'] == 'alarm' and body.finding != 'alarm':
+            data['flight_observation']['prior_alarm'] = True
     data.update(evidence_digest=body.evidence_digest, receipts=[*data['receipts'], signature])
     order.data, order.status = data, body.status
     link.last_seen = now()
     _event(db, link, order, 'receipt')
     db.commit()
     return {'saved': True}
+
+
+class AirborneObservation(Contract):
+    status: Literal['observed']
+    task_id: UUID
+    request_id: UUID
+    device_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')
+    route_digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+    finding: Literal['alarm', 'clear', 'unknown']
+    evidence_digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class FlightUpload(Contract):
+    receipt: ServiceReceipt | AirborneObservation = Field(discriminator='status')
+    images: pairs.Images
+
+
+def _save_images(db, request, service_id, content):
+    try:
+        upload = FlightUpload.model_validate_json(content)
+    except ValidationError:
+        raise HTTPException(422, '请核对飞行回执和两张画面。') from None
+    body = upload.receipt
+    _check(body.status == 'observed' or
+           (body.status == 'landed' and body.grounded and body.finding and body.route_digest))
+    decoded = upload.images.decode()
+    _check(body.evidence_digest == pairs.evidence_digest(body, decoded[2]), '画面与回执不一致。')
+    # Authenticate again after reading the body. Hold no DB locks during upload.
+    link, service = _authenticate(db, request, service_id)
+    owner = Principal(link.actor_id, link.workspace_id, 'admin', '')
+    app = load_app(db, owner, link.app_id)
+    _check(service.paired_images and service.corridor and _allowed(db, app, link, service),
+           '当前服务未获画面回传授权。', 403)
+    order = db.scalar(_orders(link).filter_by(task_id=str(body.task_id)).with_for_update())
+    _check(order and order.data['pin'] == service.pin and body.device_id == service.device_id
+           and order.data.get('airborne_automation') == settings_for(db, app, link.workspace_id).revision)
+    signature = digest(body.model_dump(mode='json'))
+    observation = order.data.get('flight_observation')
+    first = body.status == 'observed' and not observation
+    if first:
+        _check(order.status == 'flying' and order.action == 'start'
+               and str(body.request_id) == order.request_id and body.route_digest == order.data.get('route_digest'))
+    else:
+        _check(observation and observation['revision'] == link.revision
+               and observation['receipt'] == signature and signature in order.data['receipts'])
+    row = db.scalar(select(IndustryTask).filter_by(workspace_id=link.workspace_id, id=order.task_id,
+        app_id=link.app_id, release_id=link.release_id).with_for_update())
+    from .industry_fire import response_flow
+    _check(row and row.status != 'completed' and is_smoke(app, row.business_key) and response_flow(app))
+    point = task_point(db, owner, row)
+    _check(point and order.data.get('manifest') and
+           digest([point, order.data['manifest']]) == body.route_digest, '请核对本次航线与事件位置。')
+    if first:
+        # Only the observation changes. This is not a command acknowledgement
+        # and cannot advance the flight state or refresh the safety heartbeat.
+        observation = dict(finding=body.finding, at=now().isoformat(), route=body.route_digest,
+                           receipt=signature, revision=link.revision)
+        order.data = dict(order.data, flight_observation=observation, finding=body.finding,
+                          receipts=[*order.data['receipts'], signature])
+    if pairs.save(db, order, signature, decoded):
+        _event(db, link, order, 'flight_images', proof=body.evidence_digest)
+        db.commit()
+    return {'saved': True}
+
+
+@router.post('/industry-aircraft/{service_id}/flight-images')
+async def flight_images(service_id: UUID, request: Request, db: DB):
+    # A failed image upload must never block a landing receipt or a safe return.
+    service = await run_in_threadpool(_identity, request, service_id)
+    _check(service.paired_images and service.corridor, '当前服务未获画面回传授权。', 403)
+    if request.headers.get('content-type', '').split(';')[0].strip().lower() != 'application/json':
+        raise HTTPException(415, '请使用 JSON 提交画面。')
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(content) + len(chunk) > pairs.MAX_BODY:
+            raise HTTPException(413, '回传画面过大。')
+        content.extend(chunk)
+    return await run_in_threadpool(_save_images, db, request, service_id, content)
 
 
 @router.post('/industry-aircraft/{service_id}/conditions')

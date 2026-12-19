@@ -378,7 +378,10 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
   const {alert,evidence,stale,busy,error,reload,needsReview,reviewed,confirm}=incident;
   const reports=alert?.reports||[];
   const entries=evidence?.items||[];
-  if(!entries.length&&!reports.length&&!evidence?.fusion&&!error&&!stale&&!needsReview&&!evidence?.message&&!evidence?.token)return null;
+  const pair=evidence?.flight_images;
+  const showPair=!stale&&!error&&Photo&&requestFile&&pair?.id&&
+    [pair.visible_at,pair.thermal_at].every(at=>Number.isFinite(Date.parse(at)));
+  if(!entries.length&&!reports.length&&!showPair&&!evidence?.fusion&&!error&&!stale&&!needsReview&&!evidence?.message&&!evidence?.token)return null;
   return <section className="ia-incident-evidence" aria-label="核查依据">
     <div className="ia-bar"><b>核查依据</b>
       {alert?.stage!=='archived'&&<button disabled={busy||locked} type="button" onClick={reload}>
@@ -391,9 +394,17 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
       {evidence.fusion.sources.length>0&&<small>异常来源　{evidence.fusion.sources.join('、')}</small>}
       {evidence.fusion.reasons.length>0&&<span>{evidence.fusion.reasons.join('。')}</span>}
     </div>}
-    {!stale&&!error&&!entries.length&&!reports.length&&!evidence?.message&&!evidence?.fusion&&<small>暂无可核对的观测</small>}
+    {!stale&&!error&&!entries.length&&!reports.length&&!showPair&&!evidence?.message&&!evidence?.fusion&&<small>暂无可核对的观测</small>}
     {!stale&&evidence?.message&&<p className={evidence.conflict||evidence.changed?'ia-incident-conflict':''}>{evidence.message}</p>}
     {!stale&&evidence?.conflict&&!evidence.message&&<p className="ia-incident-conflict">观测结果有分歧，需核对原始记录。</p>}
+    {showPair&&<section className="ia-flight-pair" aria-label="无人机回传" key={pair.id}>
+      <div className="ia-bar"><b>无人机回传</b><small>北京时间</small></div>
+      {[['visible','可见光',pair.visible_at],['thermal','热红外',pair.thermal_at]].map(([channel,label,at])=>
+        <figure key={channel}>
+          <Photo label={label} requestFile={requestFile} url={base+'/flight-images/'+encodeURIComponent(pair.id)+'/'+channel}/>
+          <figcaption>{label}<time dateTime={at}>{cameraClock.format(new Date(at))}</time></figcaption>
+        </figure>)}
+    </section>}
     {reports.length>0&&<details open={reports.length===1}>
       <summary>人工上报 · {reports.length} 条</summary>
       {reports.map((entry,i)=><div className="ia-report" key={i}>

@@ -491,6 +491,13 @@ def report_photo(app_id: str, task_id: UUID, frame_id: UUID, db: DB, p: P):
                     headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
 
 
+@router.get('/{app_id}/tasks/{task_id}/flight-images/{pair_id}/{channel}')
+def read_flight_image(app_id: str, task_id: UUID, pair_id: UUID, channel: str, p: P, db: DB):
+    from .fire_aircraft_pair import photograph
+    app = load_task_app(db, p, app_id, str(task_id))
+    return photograph(db, p, app, _one(db, app, p, str(task_id)), str(pair_id), channel)
+
+
 @router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}')
 def read_camera(app_id: str, task_id: str, observation_id: UUID, p: P, db: DB):
     app = load_task_app(db, p, app_id, task_id)

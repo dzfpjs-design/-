@@ -96,7 +96,7 @@ def instruction(db, p, app, row, readings, conflict, changed, token):
                 (not signed or datetime.fromisoformat(r['observed_at']) > signed) for r in readings)
     from .fire_fusion import aircraft
     flight = aircraft(db,p,app,row)
-    later_flight = flight and flight['verdict']=='alarm' and (
+    later_flight = flight and (flight['verdict']=='alarm' or flight.get('prior_alarm')) and (
         not signed or datetime.fromisoformat(flight['at'])>signed)
     later_hotspot = any(r.get('context_alert') and
         (not signed or datetime.fromisoformat(r['observed_at'])>signed) for r in readings)

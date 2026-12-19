@@ -144,8 +144,9 @@ def _check(db, p, app, row):
 
 def _conflict(db, row, readings, basis):
     _, stats = _summary({'observations': readings, 'records': reasoning_records(db, row)})
-    context_alarm = any(item.get('context_alert') for item in readings) or (
-        basis.get('links',{}).get('aircraft',{}).get('verdict') == 'alarm')
+    flight = basis.get('links', {}).get('aircraft', {})
+    context_alarm = (any(item.get('context_alert') for item in readings) or
+                     flight.get('verdict') == 'alarm' or bool(flight.get('prior_alarm')))
     return stats['conflict'] or bool(basis['renewed']) or (context_alarm and stats['field']=='clear')
 
 
@@ -260,6 +261,8 @@ def attach_evidence(db, p, app, row, result):
                      if allowed[v['observation_id']].get('signal_missing') else '请立即重新核查现场。'))
             for v in delayed if v['observation_id'] in allowed]
     from .fire_fusion import combine
+    if row.status != 'completed' and (images := basis['links'].get('aircraft', {}).get('images')):
+        result['incident_evidence']['flight_images'] = images
     if not closed and (fusion := combine(readings,reasoning_records(db,row),basis['links'].get('aircraft'),
                                          has_location=bool(basis['links'].get('location')))):
         result['incident_evidence']['fusion'] = fusion

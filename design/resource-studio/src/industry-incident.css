@@ -25,6 +25,14 @@
 .ia-incident-evidence .ia-bar>button{padding:3px 8px;min-height:28px;font-size:13px}
 .ia-incident-evidence summary,.ia-incident-trail summary{color:#1858a9;font-weight:500}
 .ia-incident-evidence details{margin-top:8px}
+.ia-flight-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;margin:10px 0}
+.ia-flight-pair>.ia-bar{grid-column:1/-1}
+.ia-flight-pair figure{margin:0}
+.ia-flight-pair figcaption{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 6px;margin-top:4px}
+.ia-flight-pair time{color:#4e6782;font-size:13px;font-variant-numeric:tabular-nums}
+.ia-desk .ia-flight-pair .ia-photo button.ia-thumb{width:100%;height:auto;aspect-ratio:4/3;max-height:208px;background:#142639;border:0}
+.ia-flight-pair .ia-photo .ia-thumb img{object-fit:contain}
+.ia-flight-pair .ia-photo dialog img{width:min(86vw,1040px);height:min(74dvh,780px)}
 .ia-incident-trail{margin:0 0 12px;background:white;border:1px solid #dbe4ee}
 .ia-report,.ia-incident-trail>div{display:flex;gap:4px 10px;align-items:baseline;flex-wrap:wrap;padding:8px 0;border-top:1px solid #d4e0ec;margin-top:6px}
 .ia-incident-trail>div{padding-block:6px 0;margin-top:6px}
