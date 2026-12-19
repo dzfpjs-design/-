@@ -295,7 +295,23 @@ def _match_alarm(db, p, app, key, sign):
     verified = continuing_video(db, p, app, key, sign, within=match)
     if verified:
         return verified, 'continuation'
+    if previous and _different_picture_region(db, p, previous, sign['signal_id']):
+        return None, 'different_region'
     return None, 'separate' if match else None
+
+
+def _different_picture_region(db, p, previous, current):
+    """Distinguish image locations, never infer two physical fires from two boxes."""
+    from .fire_alarm_areas import distinct
+    from .smoke_sequence import _box
+    try:
+        a, b = (_frame_audit(db, p, key, 'industry.video.frame') for key in (previous, current))
+    except ValueError:
+        return False
+    return (all(a.get(k) and a[k] == b.get(k) for k in ('watch', 'alarm_watch', 'alarm_grant'))
+            and all(frame.get('category') in ('alert', 'broad') and not frame.get('view_changed')
+                    and not frame.get('signal_missing') for frame in (a, b))
+            and distinct(_box(a.get('box')), _box(b.get('box'))))
 
 
 def _on_active_track(db, p, watch, signal, first):

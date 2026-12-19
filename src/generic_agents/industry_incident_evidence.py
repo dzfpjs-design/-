@@ -247,6 +247,7 @@ def attach_evidence(db, p, app, row, result):
             'outside_view': '已有事件的位置超出视野，请单独核查这次警报。',
             'blocked_view': '该机位的监测方向有遮挡，请从其他机位或现场核查。',
             'other_camera': '另一机位也有报警，请核实是否为同一火情。',
+            'different_region': '同一摄像头在画面另一处发现疑似烟雾，请单独核查。',
             'changed_view': '报警时无法确认原监测区域，请调看其他机位或安排现场核查。',
         }.get(opening.get('association'))
         if notice:

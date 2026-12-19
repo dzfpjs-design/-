@@ -267,11 +267,41 @@ def _temporal(result):
 
 
 def _alarm_box(result):
+    """A primary box can prove separation even when it is too wide for continuity."""
     from .smoke_sequence import _box
-    if result['alarm'] and result['category']=='alert':
-        box=_box(result.get('follow_up_box'))
-        if box and (box[2]-box[0])*(box[3]-box[1])<.15:
-            return box
+    if result['alarm'] and result['category'] in ('alert', 'broad') and not result.get('signal_missing'):
+        return _box(result.get('follow_up_box'))
+
+
+def _last_alarm(db, p, row, grant, results):
+    """Older watches retained broad positions on the published frame only."""
+    last = row.data.get('sent')
+    if not (last and last.get('alarm') and 'box' not in last and last.get('signal')
+            and not last.get('signal_missing') and any(_alarm_box(r) for r in results)):
+        return last
+    from .industry_incidents import _frame_audit
+    from .fire_notice import marker, authorized_frame
+    from .models import VideoReadReservation
+    from .observation_integrity import CHECK_ERRORS
+    from .smoke_sequence import _box
+    from .video_read_boundary import checked
+    try:
+        frame = _frame_audit(db, p, last['signal'], 'industry.video.frame')
+        if (frame.get('category') != 'broad' or frame.get('watch') != row.id
+                or frame.get('alarm_grant') != grant.id or frame.get('signal_missing')
+                or frame.get('alarm_watch') != marker(row, grant) or not (box := _box(frame.get('box')))):
+            return last
+        # Each new read has a different receipt. Check the one that produced the old photo.
+        receipt = checked(scoped(db, VideoReadReservation, frame['receipt'], p))
+        proof = receipt.data['receipt']['authority']
+        if (receipt.actor_id == row.actor_id and receipt.channel_id == row.channel_id
+                and receipt.request_key.startswith('watch:') and digest(proof) == row.data['proof']
+                and receipt.data['receipt']['request']['mode'] == 'automatic'
+                and authorized_frame(row, grant, proof, datetime.fromisoformat(last['at']), receipt, frame)):
+            return {**last, 'box': list(box)}
+    except CHECK_ERRORS + (AttributeError, OverflowError):
+        return last
+    return last
 
 
 def _new_location(last, result):
@@ -279,6 +309,30 @@ def _new_location(last, result):
     if last and last.get('alarm') and (old:=_box(last.get('box'))) and (box:=_alarm_box(result)):
         return not _aligned(old,box,0)
     return False
+
+
+def _wide_pair(last, results, end, seconds):
+    """Recognize two already reported regions only while both remain in view."""
+    from .smoke_sequence import _aligned, _box
+    if not last or not last.get('alarm') or len(results) < 2:
+        return None
+    pair = last.get('other_wide')
+    try:
+        if not pair or not 0 < (end-datetime.fromisoformat(pair['at'])).total_seconds() < seconds:
+            return None
+        here, other = _box(last['box']), _box(pair['box'])
+        if not here or not other or _aligned(here, other, 0):
+            return None
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    if all(_wide_present(box, results) for box in (here, other)):
+        return other
+
+
+def _wide_present(box, results):
+    from .smoke_sequence import _aligned
+    return any(r['category'] == 'broad' and (b := _alarm_box(r)) and _aligned(b, box, .5)
+               for r in results)
 
 
 def _secondary_repeat(result):
@@ -289,7 +343,8 @@ def _secondary_repeat(result):
             and result.get('visibility') not in ('limited', 'unknown'))
 
 
-def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None, supplement=False):
+def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None, supplement=False,
+                  paired=None):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
     def tier(r):
         # A second detector can flag smoke while the primary is nearly silent.
@@ -307,7 +362,12 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
         # Keep this tie-break outside tier(): a duplicate close-up must
         # still yield to an unseen photo of equal urgency.
         detail = weak_detail(r, threshold) if not requested else None
-        return (alarm, live, fit, _new_location(last,r), *kind, not r.get('view_changed'),
+        # No alarm is vetoed here. When both wide regions persist, avoid
+        # alternating their priority on each read. A third location wins.
+        location = 2 if _new_location(last, r) else 1
+        if paired and location == 2 and _wide_present(paired, (r,)):
+            location = 0
+        return (alarm, live, fit, location, *kind, not r.get('view_changed'),
                 detail == 'localized', r['smoke_probability'], i)
     ranked = sorted(usable or range(len(batch)), key=priority, reverse=True)
     first = ranked[0]
@@ -339,11 +399,18 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     from .fire_sampling import hide_suggestions
     rank_weak = not (manual or checking or any(hide_suggestions(row,t) for t,_ in batch))
     threshold = grant.data['threshold'] if rank_weak else None
-    index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'),
-                          threshold=threshold, supplement=bool(extra))
+    last = _last_alarm(db, p, row, grant, results)
+    cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
+    window = min(180, grant.data['max_age_seconds']*.8)
+    comparable = (not manual and not cuts and not row.data.get('issue')
+                  and not row.data.get('alarm_interrupted')
+                  and all(r['alarm'] and not r.get('view_changed') and not r.get('signal_missing')
+                          for r in results))
+    paired = _wide_pair(last, results, batch[-1][0], window) if comparable else None
+    index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), last,
+                          threshold=threshold, supplement=bool(extra), paired=paired)
     # A scheduled rotation or a clock jump can break continuity without
     # reporting a camera failure. Keep the last photo and its byte deduplication.
-    cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
     if any(i <= index for i in cuts):
         row.data = break_track(row.data)
     stamp, image = batch[index]
@@ -376,7 +443,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if alarm != result['alarm']:
         raise ValueError('threshold mismatch')
     needs = alarm or result['follow_up'] or result.get('learned') or result['category'] == 'weak'
-    last = data.get('sent')
+    if last and not paired and 'other_wide' in last:
+        last = {k: v for k, v in last.items() if k != 'other_wide'}
+    if last is not None and last is not data.get('sent'):
+        data['sent'] = last
     # A pending recheck becomes manual only once a usable, non-alarm answer
     # exists. Do not charge this photo against the next autonomous match.
     available = not (view_break or any(r.get('signal_missing') for r in results)
@@ -410,7 +480,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                          last.get('since') == data.get('signal_outage', {}).get('since'))
     publish = restarted or extra or row.data.get('requested') or (needs and (
         not last or (alarm and not last['alarm']) or
-        (stamp-datetime.fromisoformat(last['at'])).total_seconds() >= min(180, grant.data['max_age_seconds']*.8)))
+        (stamp-datetime.fromisoformat(last['at'])).total_seconds() >= window))
     if matched:
         # One extra review opportunity after an isolated weak frame. A recent
         # alarm keeps its own clock. Repeated matches cannot flood the inbox.
@@ -522,6 +592,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                     data['sent']['view_changed'] = True
                 if (location:=_alarm_box(result)):
                     data['sent']['box'] = list(location)
+                    if (comparable and result['category'] == 'broad' and _new_location(last, result)
+                            and _wide_present(last['box'], results)):
+                        data['sent']['other_wide'] = dict(at=last['at'], box=last['box'])
             else:
                 # The evidence viewer follows the new image, while sent.at
                 # still controls alarm throttling independently.

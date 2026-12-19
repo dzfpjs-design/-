@@ -27,18 +27,19 @@ def preview():
         bell = page.locator('.ia-alert-toggle')
         expect(bell).to_contain_text('待签收 1', timeout=60000)
         for width, height in [(1280, 840), (390, 680)]:
+            count = page.locator('.ia-smoke-count')
             if width == 390:
+                # The task URL survives reload. The bell can load first and
+                # briefly expand, then close when the task is restored.
+                task_url = page.url
+                assert 'task=' in task_url
                 page.set_viewport_size(dict(width=width, height=height))
                 page.reload()
                 expect(bell).to_contain_text('待签收 1', timeout=12000)
-            # On reload the desk may restore the selected task and fold
-            # the alert list once loading is complete.
-            count = page.locator('.ia-smoke-count')
-            ready = page.locator('section.ia-inbox button.ia-alert-item:enabled')
-            expect(count.or_(ready).first).to_be_visible(timeout=12000)
-            if not count.is_visible():
-                expect(card).to_have_count(1)
-                ready.click(timeout=6000)
+                expect(page).to_have_url(task_url)
+            else:
+                expect(card).to_have_count(1, timeout=12000)
+                card.click(timeout=6000)
             expect(count).to_be_visible(timeout=12000)
             page.get_by_role('button', name='放大查看摄像头画面', exact=True).click()
             dialog = page.get_by_role('dialog', name='摄像头画面大图')
