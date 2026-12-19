@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>历史火情与观测核对</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f5;font:15px/1.55 system-ui,sans-serif;color:#163534}
+header{background:#113c38;color:#fff;display:flex;align-items:center;gap:15px;padding:13px max(4%,16px)}
+h1,h2,h3,p{margin:0}h1{font-size:20px;margin-right:auto}h2{font-size:21px}h3{font-size:16px}
+button,select,input{border:1px solid #bccfcf;border-radius:8px;padding:8px 12px;background:#fff;color:#163534;font:inherit;max-width:100%}
+button{cursor:pointer}button:hover,button[aria-pressed=true]{background:#d6f6e9;border-color:#29936f}button:disabled{opacity:.46;cursor:default}
+header button{background:transparent;border:1px solid #c8efdd52;color:white}header button:is(:hover,[aria-pressed=true]){color:#113c38}
+main{max-width:1210px;margin:auto;padding:18px 22px}.row,.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.bar{margin-bottom:14px}
+#pick{flex:1;min-width:155px}.grid{display:grid;grid-template-columns:minmax(0,1.28fr) minmax(0,1fr);gap:16px}
+section,article{background:white;border:1px solid #dee9e7;padding:17px;border-radius:14px;min-width:0}
+.view{position:relative;margin:12px auto;max-width:540px;background:#0b2420}.view>img{width:100%;display:block}.view>img+img,.view>svg{position:absolute;inset:0}
+.view>svg{width:100%;height:100%}.view>svg rect{fill:none;stroke:#ffe570;stroke-width:.004}
+.muted,footer{color:#536f70;font-size:13px}b{font-variant-numeric:tabular-nums}.time{color:#075442;font-weight:600}.flag{color:#8a4a00;background:#fff4de;border-radius:6px;padding:4px 8px;font-size:14px}
+dt{color:#536f70}dd{margin:0;text-align:right}dl{display:grid;grid-template-columns:auto 1fr;gap:9px;padding:0 0 12px;border-bottom:1px solid #deebe6}
+.note{padding:10px 13px;background:#eaf7f2;color:#075544;border-radius:8px;margin:10px 0}#list{max-height:216px;overflow:auto}#list button{width:100%;text-align:left;margin-top:5px;font-size:14px}
+.legend{font-size:13px;display:flex;flex-wrap:wrap;gap:5px 14px}.legend i{font-style:normal;font-size:16px}
+#cameras .grid{grid-template-columns:1fr 1fr}.right{margin-left:auto}footer{margin-top:13px}
+#photos dl{border:0;margin-bottom:0;padding-bottom:0}summary{cursor:pointer}section[hidden],div[hidden]{display:none}
+@media(max-width:790px){.grid,#cameras .grid{grid-template-columns:1fr}main{padding:12px}.grid{gap:10px}section,article{padding:12px}
+header{gap:8px;flex-wrap:wrap}h1{font-size:18px;width:100%}button,select{padding:7px 9px}#pick{order:4;flex-basis:100%}.view{margin:9px auto}.bar{gap:7px}dl{font-size:14px}}
+@media(max-width:790px){
+ .bar{display:grid;grid-template-columns:minmax(0,1fr) auto auto}
+ #filter{width:100%;min-width:0}#pick{grid-column:1/-1;width:100%}
+ #filter,#prev,#next{padding:7px;font-size:14px}
+}
+</style>
+<header><h1>历史火情与观测核对</h1><button id="forest">卫星火点</button><button id="smoke">双机位烟雾</button></header>
+<main>
+<div id="heat">
+<div class="bar"><select aria-label="筛选火情" id="filter"></select>
+<select aria-label="选择火情" id="pick"></select><button id="prev">上一处</button><button id="next">下一处</button></div>
+<div class="grid">
+<section><div class="row"><h2 id="name"></h2><span class="right muted" id="num"></span></div>
+<div class="view"><img id="image" alt="哨兵二号双波段合成图"><img id="edge" alt="最终周界"><svg id="marks" viewBox="0 0 512 512"></svg></div>
+<div class="row"><button id="pre">火前</button><button id="post">火后</button><button id="layer" class="right">显示周界</button></div>
+<p class="muted" id="caption"></p></section>
+<section><div class="row"><h3>发现与观测时间</h3><span class="right muted">UTC</span></div>
+<dl id="summary"></dl><div id="note" class="note"></div><div id="list"></div><p id="offset" class="muted" style="margin:8px 0 16px"></p>
+<div class="row"><h3>位置核对</h3><span class="right muted">距最终周界</span></div>
+<dl id="position"></dl><p id="notice" class="muted"></p></section>
+</div>
+<footer>美国历史火场 · 来源 MTBS、NIFC WFIGS、NASA FIRMS、Copernicus Sentinel-2（2022–2025 年影像经处理）。火点按卫星像元中心落入最终周界筛选，未匹配到记录不能排除火情。火前火后底图与热观测的采集时间不同。</footer>
+</div>
+<div id="cameras" hidden>
+<h2>94 号公路附近 · 2019 年 5 月 29 日</h2>
+<p id="angle" class="note"></p><div id="photos" class="grid"></div>
+<footer>历史回放 · HPWREN FIgLib 与美国林务局 FPA FOD 第七版。黄框为模型首次报警位置。角度按公开水平视角估算，缺少拍摄时的镜头标定。各机位独立计时。<br>Data courtesy of HPWREN, University of California San Diego (https://www.hpwren.ucsd.edu/). Copyright © The Regents of the University of California.</footer>
+</div>
+</main>
+<script>
+const data=/*DATA*/null;
+const el=id=>document.getElementById(id), text=(id,v)=>el(id).textContent=v;
+function tag(parent,kind,words){const n=document.createElement(kind);n.textContent=words;parent.append(n);return n}
+function table(parent,rows){parent.replaceChildren();for(const [k,v] of rows){tag(parent,'dt',k);tag(parent,'dd',v)}}
+function press(id,yes){el(id).setAttribute('aria-pressed',String(yes))}
+const stamp=t=>new Date(t*1000).toISOString().slice(0,16).replace('T',' ');
+const groups=[['独立编号 · 排除复合火场',c=>!c.parent],['发现后 15 分钟内有火点',c=>!c.parent&&c.early],['发现后有火点记录',c=>!c.parent&&c.active],['发现后未匹配到火点',c=>!c.parent&&!c.active],['初报点在周界外',c=>!c.parent&&c.gap>0],['缺少初报位置',c=>!c.parent&&!c.initial],['复合火场成员',c=>c.parent],['发现前 15 分钟内有火点',c=>!c.parent&&c.prior]];
+let current,visible=[],slot=0,before=false,outline=true;
+groups.forEach(([label,fn],i)=>{let n=data.cases.filter(fn).length;let o=new Option(label+' · '+n,i);o.disabled=n===0;el('filter').add(o)});
+function init(idx,key){
+ el('filter').value=idx;visible=data.cases.filter(groups[idx][1]);
+ el('pick').replaceChildren(...visible.map(c=>new Option(stamp(c.start).slice(0,10)+' · '+c.name+' · '+c.ref.slice(5,7),c.key)));
+ show(Math.max(0,visible.findIndex(c=>c.key===key)));
+}
+function go(cameras){
+ el('heat').hidden=cameras;el('cameras').hidden=!cameras;
+ press('forest',!cameras);press('smoke',cameras);
+ history.replaceState(null,'','#'+[cameras?'camera':'fire',el('filter').value,current.key].join('/'));
+}
+function mark(xy,shape,color){
+ if(!xy||xy.some(x=>x<0||x>512))return;
+ const s=document.createElementNS('http://www.w3.org/2000/svg','path');
+ const [x,y]=xy;
+ s.setAttribute('d','M'+x+' '+y+' '+shape);s.setAttribute('fill',color);s.setAttribute('stroke','#102e33');
+ s.setAttribute('stroke-width',1.5);el('marks').append(s);
+}
+function image(){
+ const c=current;el('marks').replaceChildren();
+ el('image').src='evidence/'+c.key+(before?'-0':'-1')+'.webp';el('edge').src='evidence/'+c.key+'.png';
+ el('edge').style.display=outline?'block':'none';press('layer',outline);press('pre',before);press('post',!before);
+ if(!before){
+  mark(c.initial,'m-7 0h14m-7 -7v14','none');
+  if(el('marks').lastChild){el('marks').lastChild.setAttribute('stroke','#fff');el('marks').lastChild.setAttribute('stroke-width','3')}
+  mark(c.mapped,'m0 -7l7 7 -7 7 -7 -7z','#76e7ff');
+  for(const h of c.heat.filter(x=>x.t===slot))mark(h.xy,'m-5 0a5 5 0 1 0 10 0a5 5 0 1 0 -10 0','#ff9d36');
+ }
+ text('caption','底图 '+c.dates[before?0:1]+(before?' · 火前对照':' · 橙点为所选时刻火点，白十字为初报点，蓝菱形为登记图点')+(outline?' · 绿线为最终周界':''));
+}
+function distance(gap,xy){
+ if(gap===null)return '无记录';
+ return (gap===0?'周界内':gap<1000?gap+' 米':(gap/1000).toFixed(1)+' 公里')+(xy.some(x=>x<0||x>512)?'（图外）':'');
+}
+function show(i){
+ current=visible[i];const c=current;before=false;el('pick').value=c.key;
+ el('prev').disabled=i===0;el('next').disabled=i===visible.length-1;
+ text('name',c.name);text('num',(i+1)+' / '+visible.length);
+ const reason={ContainmentDateTime:'火势受限',ControlDateTime:'火势受控',FireOutDateTime:'扑灭',post_scene:'火后影像采集',week:'满七天'};
+ table(el('summary'),[['事件编号',c.ref],['发现时间',stamp(c.start)],['核对截止',stamp(c.end)+' · '+reason[c.cutoff]]]);
+ const times=[...new Set(c.heat.map(x=>x.t))];
+ text('note',(c.prior?'发现前 15 分钟内有记录。':'')+(c.active?(c.early?'发现后 15 分钟内有火点':'发现后 15 分钟内未确认火点'):'发现后未匹配到火点'));
+ const list=el('list');list.replaceChildren();
+ function choose(t){
+  slot=t;before=false;
+  const pp=c.heat.filter(x=>x.t===slot).sort((a,b)=>a.distance-b.distance);
+  const closest=pp[0];
+  text('offset',!closest?'':(t<c.start?'发现前的过境记录，送达时间未知。':'')+(closest.distance===null?'缺少初报坐标。':'最近火点距初报点 '+closest.distance+' 米，估算像元半径 '+Math.round(closest.radius)+' 米。'));
+  [...list.children].forEach((b,j)=>b.setAttribute('aria-pressed',String(times[j]===t)));image();
+ }
+ for(const t of times){
+  const points=c.heat.filter(h=>h.t===t);
+  const b=tag(list,'button',(t<c.start?'发现前 · ':'')+stamp(t)+' · '+[...new Set(points.map(h=>h.platform))].join(' / ')+' · '+points.length+' 点');
+  b.onclick=()=>choose(t);
+ }
+ list.scrollTop=0;
+ table(el('position'),[['初报点',distance(c.gap,c.initial)],['登记图点',distance(c.currentGap,c.mapped)]]);
+ text('notice',(c.parent?'复合火场成员，单独列示。':'')+(c.initial?(c.priorAdvisory.initial?'发现前有热观测覆盖初报点。':'')+(c.advisory.initial?'发现后 15 分钟内有热观测覆盖初报点。':'发现后 15 分钟内未确认热观测覆盖初报点。'):'缺少初报点，无法核对早期位置。')+'登记图点仅供回顾。');
+ choose(times[0]);go(false);
+}
+function pair(){
+ const a=data.pair;
+ text('angle','方向相符，位置待核。两条报警视线的交角仅 '+a.intersection_angle.alarm+'°，无法可靠确定交点。');
+ for(const [name,v] of Object.entries(a.views)){
+  const article=tag(el('photos'),'article','');
+  tag(article,'h3',(name.startsWith('lp')?'Lyons Peak · 南向':'Otay Mountain · 北向')+'　'+v.time+' UTC');
+  const frame=tag(article,'div','');frame.className='view';
+  const img=tag(frame,'img','');img.src='evidence/'+v.watch+'.jpg';img.alt='报警时的观测画面';
+  const [x,y,r,b]=v.box;const box=tag(frame,'div','');
+  Object.assign(box.style,{position:'absolute',border:'2px solid #ffe444',left:(100*x)+'%',top:(100*y)+'%',width:100*(r-x)+'%',height:100*(b-y)+'%'});
+  const zoom=tag(article,'button','放大烟雾区域');
+  frame.style.overflow='hidden';
+  for(const n of [img,box])n.style.transformOrigin='center';
+  zoom.onclick=()=>{
+   const expand=zoom.getAttribute('aria-pressed')!=='true';
+   zoom.setAttribute('aria-pressed',String(expand));zoom.textContent=expand?'还原画面':'放大烟雾区域';
+   img.style.transform=expand?'scale(5) translate('+(50-50*(x+r))+'%,'+(50-50*(y+b))+'%)':'';
+   box.style.display=expand?'none':'block';
+  };
+  tag(article,'p','首次标注至报警 '+(v.alarm-v.first)+' 秒 · 报警方位 '+v.directions.alarm+'°');
+  const rows=v.candidates.slice().sort((x,y)=>x.errors.alarm-y.errors.alarm).map(r=>[r.name,'偏差 '+r.errors.alarm+'° · '+r.km+' 公里']);
+  table(tag(article,'dl',''),rows);
+ }
+}
+el('filter').onchange=()=>init(+el('filter').value);
+el('pick').onchange=()=>show(el('pick').selectedIndex);
+el('prev').onclick=()=>show(visible.indexOf(current)-1);
+el('next').onclick=()=>show(visible.indexOf(current)+1);
+el('pre').onclick=()=>{before=true;image()};el('post').onclick=()=>{before=false;image()};
+el('layer').onclick=()=>{outline=!outline;image()};
+el('smoke').onclick=()=>go(true);el('forest').onclick=()=>go(false);
+const [tab,group,key]=location.hash.slice(1).split('/');
+pair();init(groups[+group]&&data.cases.some(groups[+group][1])?+group:0,key);go(tab==='camera');
+</script></html>
