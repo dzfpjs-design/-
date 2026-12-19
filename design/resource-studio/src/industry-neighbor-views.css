@@ -1,0 +1,20 @@
+.ia-neighbors {
+  margin:10px 0;padding:10px;background:#f3f7fc;border:1px solid #d5e1ed;
+  border-radius:10px;container-type:inline-size;
+}
+.ia-desk .ia-neighbors>.ia-bar {gap:6px 10px}
+.ia-neighbors .ia-neighbor-card {
+  margin:7px 0 0;padding:0;display:grid;grid-template-columns:minmax(0,46%) minmax(0,1fr);
+}
+.ia-neighbor-card>div:last-child {grid-column:-2/-1;min-width:0}
+.ia-neighbor-card time,.ia-neighbor-actions span {font-variant-numeric:tabular-nums}
+.ia-neighbor-card [role=status] {font-size:14px;color:#264f7c}
+.ia-neighbor-actions {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.ia-neighbor-actions [role=alert] {width:100%;color:#92400e}
+.ia-desk .ia-neighbor-actions button {font-size:14px;padding:6px 10px;min-width:38px}
+.ia-desk .ia-neighbors>.ia-bar button[aria-label] {font-size:20px;line-height:1}
+@container (max-width:460px){
+  .ia-neighbors .ia-neighbor-card {grid-template-columns:minmax(0,1fr);gap:6px}
+  .ia-neighbor-card>div:last-child {gap:5px}
+  .ia-desk .ia-neighbor-actions button {min-height:42px}
+}

@@ -74,7 +74,9 @@ def evidence_basis(db, p, app, row, readings, *, renewed=None, revisions_at_clos
         renewed = _renewed_alerts(db, app, row)
     from .industry_fire import revisions
     links = revisions(db, p, app, row) if revisions_at_close is None else revisions_at_close
-    basis = digest({**links, 'task': row.id, 'release': row.release_id, 'measurements': pins,
+    from .fire_neighbor_review import revision
+    extra = revision(db, row, pins)
+    basis = digest({**({'neighbor_revision': extra} if extra else {}), **links, 'task': row.id, 'release': row.release_id, 'measurements': pins,
                     'reports': reports_for(db, row), 'renewed': renewed})
     return dict(token=basis, pins=pins, renewed=renewed, links=links)
 
@@ -281,6 +283,8 @@ def attach_evidence(db, p, app, row, result):
                         '观测或现场反馈不一致，请比对时间、位置和覆盖范围。')
     result['incident_evidence'] = dict(items=items, total=len(items), conflict=conflict, changed=changed,
                                        token=basis['token'], message=''.join(messages))
+    from .fire_neighbor_review import attach as attach_neighbors
+    attach_neighbors(db, p, app, row, result)
     if waiting := waiting_cameras(db,p,app,row):
         result['incident_evidence']['supplement_waiting'] = waiting
     if opening and origin in alarm_ids and opening.get('app_id') == row.app_id:

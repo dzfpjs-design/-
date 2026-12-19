@@ -440,7 +440,7 @@ def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, p
     return saved
 
 
-def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None):
+def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None, neighbors=None):
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
     from .fire_review import boost
@@ -755,6 +755,27 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             logger.warning('alarm image context unavailable (%s)',type(exc).__name__)
             data['window_full'] = False
             data['window_error'] = True
+    if neighbors is not None:
+        from .fire_neighbor import advance as advance_neighbors
+        track = neighbors.pop('track', None)
+        previous = neighbors.setdefault('previous',set())
+        if (stable and rank_weak and not (others or cuts or requested_view or failed or view_break)
+                and not (publish and not signals)):
+            try:
+                with db.begin_nested():
+                    neighbors['track'] = advance_neighbors(
+                        db,p,row,grant,track,batch,results,sequence,signals,data.get('sent'),previous)
+            except Exception as exc:
+                # The primary signal and its receipt survive a failed optional save.
+                neighbors.pop('track',None)
+                if track and not signals:
+                    neighbors['track'] = dict(track,cursor=None)
+                logger.warning('additional camera view unavailable (%s)',type(exc).__name__)
+                item['quality'] = '另一处疑点画面未能保存，请调看摄像头。'
+                audit(db,p,'industry.fire.neighbor.unavailable',row.id,
+                      dict(receipt=data['receipt'], error=type(exc).__name__))
+        previous.update(hashlib.sha256(jpeg).hexdigest() for (_,jpeg),outcome in zip(batch,results)
+                        if outcome.get('alarm'))
     # Selected evidence can precede the last frame by several seconds. Keep
     # the receipt clock separate from the evidence and scheduler clocks.
     data['analyzed_through'] = batch[-1][0].isoformat()
@@ -880,6 +901,7 @@ def watch_once(workspace, *, yield_at=None, node=None):
             from . import fire_interval
             from .fire_onset import BeforeAlarm
             timeline=Timeline()
+            neighbors = {}
             interval = (fire_interval.Review() if settings().video_watch_adjacent and
                         settings().video_watch_interval_review else None)
             before=BeforeAlarm() if row.data.get('retain_before') else None
@@ -927,6 +949,10 @@ def watch_once(workspace, *, yield_at=None, node=None):
                         raise HTTPException(409)
                     supplement = _supplement(db,p,grant,row.data)
                     kwargs = {'before':before} if before is not None and isinstance(batch,Capture) and not timeline.broken else {}
+                    if isinstance(batch,Capture) and not timeline.broken:
+                        kwargs['neighbors'] = neighbors
+                    else:
+                        neighbors.clear()
                     _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1,**kwargs)
                     if isinstance(batch,Capture):
                         row.data = {**row.data,'capture':dict(timeline.data,receipt=receipt)}

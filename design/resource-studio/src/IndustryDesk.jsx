@@ -4,6 +4,7 @@ import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
 import {IncidentBell, AckStatus, CameraTimes, cameraSummary, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
 import IndustryCameraPair from './IndustryCameraPair';
+import IndustryNeighborViews from './IndustryNeighborViews';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import HeatReview from './IndustryHeatReview';
 import IndustryPermits from './IndustryPermits';
@@ -99,7 +100,7 @@ function pictureZone([l,t,r,b]){
     horizontal?horizontal+'侧':vertical?vertical+'方':'中部');
 }
 
-function AlarmThumbnail({src,label,regions,failed,onLoaded}){
+function AlarmThumbnail({src,label,regions,failed,onLoaded,neighbor}){
   const [size,measure]=useState(null);
   return <>
     <img src={src} alt={label} onError={failed} onLoad={e=>{
@@ -109,6 +110,12 @@ function AlarmThumbnail({src,label,regions,failed,onLoaded}){
     }}/>
     {size&&<svg className="ia-thumb-regions" aria-hidden="true"
         viewBox={`0 0 ${size[0]} ${size[1]}`} preserveAspectRatio="xMidYMid meet">
+      {neighbor&&regions.map(({box:[l,t,r,b]},i)=>{
+        const unit=Math.min(...size);
+        if(Math.max((r-l)*size[0],(b-t)*size[1])>unit*.12)return null;
+        return <circle key={'focus'+i} cx={(l+r)*size[0]/2} cy={(t+b)*size[1]/2}
+          r={unit*.09} stroke="white" strokeWidth="1.5" vectorEffect="non-scaling-stroke"/>;
+      })}
       {regions.map(({kind,box:[l,t,r,b]},i)=>
         <rect key={i} data-kind={kind} x={l*size[0]} y={t*size[1]}
           width={(r-l)*size[0]} height={(b-t)*size[1]} vectorEffect="non-scaling-stroke"/>)}
@@ -116,9 +123,9 @@ function AlarmThumbnail({src,label,regions,failed,onLoaded}){
   </>;
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable}){
-  const regions=smokeRegions(smoke);
-  const renderPreview=regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}/>:custom;
+function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState}){
+  const regions=smokeRegions(smoke,neighbor);
+  const renderPreview=regions.length?props=><SmokePreview key={props.src} {...props} regions={regions} neighbor={neighbor}/>:custom;
   const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
   const modal=useRef(null);
   const [preview,openPreview]=useState(false);
@@ -129,16 +136,18 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markT
   useEffect(()=>{
     let ok=true,objectURL;
     const ctrl=new AbortController();
-    fail(false);setSrc('');
+    fail(false);setSrc('');onImageState?.('loading');
     requestFile(url,{signal:ctrl.signal,cache:'no-store'}).then(res=>res.blob()).then(blob=>{
       if(ok){objectURL=URL.createObjectURL(blob);setSrc(objectURL);}
     }).catch(e=>{
       if(!ok)return;
-      fail(true);
+      fail(true);onImageState?.('failed');
       if([401,403,404].includes(e?.status))onUnavailable?.(e.status);
     });
     return ()=>{ok=false;ctrl.abort();if(objectURL)URL.revokeObjectURL(objectURL);};
-  },[url,requestFile,attempt,onUnavailable]);
+  },[url,requestFile,attempt,onUnavailable,onImageState]);
+  function decoded(event){onImageState?.('ready');onLoaded?.(event);}
+  function unreadable(){fail(true);onImageState?.('failed');}
   return <div className="ia-photo">
     {markThumbnail&&regions.length>0&&src&&!failed&&
       <strong className="ia-photo-zone">{regions[1]?.kind==='primary'?'多处疑似烟雾':pictureZone(regions[0].box)}</strong>}
@@ -148,8 +157,8 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markT
         modal.current.showModal();
       }} aria-label={'放大查看'+label}>
         {markThumbnail&&regions.length>0?
-          <AlarmThumbnail key={src} {...{src,label,regions,onLoaded}} failed={()=>fail(true)}/>:
-          <img src={src} alt={label} onLoad={onLoaded} onError={()=>fail(true)}/>}
+          <AlarmThumbnail key={src} {...{src,label,regions,neighbor}} onLoaded={decoded} failed={unreadable}/>:
+          <img src={src} alt={label} onLoad={decoded} onError={unreadable}/>}
       </button>:<span>读取中…</span>}
     {onRemove&&<button disabled={locked} onClick={onRemove}>移除</button>}
     <dialog ref={modal} aria-label={label+'大图'} onCancel={e=>e.stopPropagation()}
@@ -159,12 +168,12 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markT
     </dialog>
   </div>;
 }
-function smokeRegions(value){
+function smokeRegions(value,neighbor=false){
   if(!Array.isArray(value)||!value.length||value.length>5)return [];
   const result=[];
   for(const region of value){
     if(region?.kind==='secondary'){
-      if(!result.length||region!==value.at(-1))return [];
+      if((!result.length&&!neighbor)||region!==value.at(-1))return [];
     }else if(region?.kind!=='primary'||result.length>=4)return [];
     const box=region?.box;
     if(!Array.isArray(box)||box.length!==4||!box.every(Number.isFinite))return [];
@@ -185,7 +194,7 @@ function smokeView(region){
   return {scale,x:shift((l+r)/2),y:shift((t+b)/2)};
 }
 
-function SmokePreview({src,label,regions}){
+function SmokePreview({src,label,regions,neighbor}){
   const [marked,mark]=useState(true);
   const [state,setState]=useState('loading');
   const [focus,choose]=useState(null);
@@ -210,7 +219,7 @@ function SmokePreview({src,label,regions}){
     {state==='ready'&&<div className="ia-smoke-legend">
       {regions.map(({kind},i)=><button type="button" key={i} data-kind={kind} aria-pressed={focus===i}
         onClick={()=>choose(focus===i?null:i)}>
-        {kind==='primary'?(numbered?'报警位置 '+(i+1):'报警位置'):'另一处疑点'}</button>)}
+        {neighbor?'疑点位置':kind==='primary'?(numbered?'报警位置 '+(i+1):'报警位置'):'另一处疑点'}</button>)}
     </div>}
   </>;
 }
@@ -536,6 +545,9 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   const finished=task.status==='completed',waiting=task.status==='pending';
   const cameras=<>
     <CameraFrames {...{incident,base,requestFile}}/>
+    {!incident.stale&&!incident.error&&requestFile&&incident.evidence?.neighbor_views?.length>0&&
+      <IndustryNeighborViews key={task.id} {...{incident,base,requestFile,requestJSON,locked,deny,finished,task}}
+        setBusy={uploading} Photo={Photo} stamp={stamp}/>}
     {!incident.stale&&!incident.error&&requestFile&&incident.evidence?.camera_pairs?.length>0&&
       <IndustryCameraPair {...{incident,base,requestFile,requestJSON,locked,open,deny,finished}} taskId={task.id}
         subject={task.subject} Photo={Photo}/>}

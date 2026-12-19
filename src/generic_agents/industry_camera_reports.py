@@ -85,12 +85,18 @@ def gateway_authorized(db, p, app, grant, obs, receipt):
     return photo.data.get('uploaded_by') == receipt.actor_id
 
 
-def lock_photos(db, p, hashes):
+def lock_photos(db, p, hashes, *, wait=True):
     # The watch may publish several photos in a single transaction. Acquire
     # the same per-workspace locks in a fixed order across camera grants.
     for sha in sorted(set(hashes)):
         lock = digest({'camera': sha, 'workspace': p.workspace_id})
-        db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key':int(lock[:15], 16)})
+        params = {'key':int(lock[:15], 16)}
+        if wait:
+            db.execute(text('SELECT pg_advisory_xact_lock(:key)'), params)
+        elif not db.scalar(text('SELECT pg_try_advisory_xact_lock(:key)'), params):
+            # Optional later images must not wait while a primary alarm holds a lock.
+            return False
+    return True
 
 
 def receive(db, p, app_id, body, *, worker_app=None):

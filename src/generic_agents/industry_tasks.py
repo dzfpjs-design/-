@@ -11,6 +11,7 @@ from .contracts import Contract, digest
 from .db import session
 from .industry_alert_display import DisplayReceipt, offer_displays, record_display
 from .industry_camera_reports import CameraReport, frame, receive
+from .fire_neighbor_review import NeighborReview, access as neighbor_access
 from .fire_camera_pairs import CameraComparison, compare
 from .industry_incidents import (alert_details, alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
@@ -500,6 +501,20 @@ def read_flight_image(app_id: str, task_id: UUID, pair_id: UUID, channel: str, p
 def read_camera(app_id: str, task_id: str, observation_id: UUID, p: P, db: DB):
     app = load_task_app(db, p, app_id, task_id)
     return frame(db, p, app, _one(db, app, p, task_id), str(observation_id))
+
+
+@router.get('/{app_id}/tasks/{task_id}/neighbor-views/{view_id}/image')
+def neighbor_image(app_id: str, task_id: UUID, view_id: UUID, p: P, db: DB):
+    app = load_task_app(db, p, app_id, str(task_id))
+    return neighbor_access(db, p, app, _one(db, app, p, str(task_id)), str(view_id), _current)
+
+
+@router.post('/{app_id}/tasks/{task_id}/neighbor-views/{view_id}')
+def neighbor_review(app_id: str, task_id: UUID, view_id: UUID, body: NeighborReview,
+                    p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    app = load_task_app(db, p, app_id, str(task_id), for_write=True, task_only=True)
+    return neighbor_access(db, p, app, _one(db, app, p, str(task_id), lock=True), str(view_id), _current, body)
 
 
 @router.get('/{app_id}/tasks/{task_id}/camera-pairs/{peer_id}')
