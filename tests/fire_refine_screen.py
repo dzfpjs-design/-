@@ -105,9 +105,23 @@ def inspect(folder):
         assert ready() == frame
         assert page.locator(".context").last.text_content() == air[1]
         assert click("#next") != frame and click("#prev") == frame
+        # A correct location can have different lead-in work under each policy.
+        # Count the visible choices while holding the very same frame fixed.
+        prior = {}
         for name in counts:
             page.select_option("#method", name)
             assert ready() == frame
+            picker = page.locator("#earlier")
+            prior[name] = (
+                picker.locator("option").count() - 1 if picker.is_visible() else 0
+            )
+            expected = page.evaluate(
+                "(name) => input.rows.find(r => r.current === rows[index].current).choices[name].trail.length",
+                name,
+            )
+            assert prior[name] == expected
+        assert prior["monitor_fill"] >= max(prior["history"], prior["monitor_joint"])
+        print("Prior pictures by policy", prior)
         page.select_option("#method", "monitor_joint")
         page.select_option("#earlier", "1")
         ready()
