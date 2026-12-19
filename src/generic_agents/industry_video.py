@@ -275,7 +275,7 @@ def _display_frame(data):
     latest = data.get('latest') or {}
     if review and (not latest.get('alarm') or latest.get('signal') == review.get('signal')):
         return review
-    return {k:v for k,v in retained.items() if k not in ('isolated_hint','repeated_hint')} if retained else None
+    return {k:v for k,v in retained.items() if k not in ('isolated_hint','repeated_hint','needs_detail')} if retained else None
 
 
 @router.get('/{grant_id}/frame/{signal_id}')

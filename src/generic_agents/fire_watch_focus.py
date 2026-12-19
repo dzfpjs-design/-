@@ -38,6 +38,29 @@ def location(result, threshold, temporal=None):
         return auxiliary(result.get('secondary_score'),result.get('secondary_box'),threshold)
 
 
+def weak_detail(result, threshold):
+    """Classify isolated weak photos only. Never promote a score to a smoke alarm."""
+    if (threshold != .5 or result.get('category') != 'weak' or result.get('alarm')
+            or result.get('follow_up') or result.get('learned') or result.get('temporal_review')
+            or result.get('support_count', 0) >= 2 or result.get('signal_missing')
+            or result.get('view_changed') or result.get('comparison_failed')):
+        return None
+    if result.get('visibility') == 'limited':
+        return 'obscured'
+    if (result.get('visibility') != 'detail'
+            or result.get('observation_issue') not in (None, 'single_frame')):
+        return None
+    p, s = result.get('smoke_probability'), result.get('secondary_score')
+    if not (_unit(p) and p < threshold and _unit(s)):
+        return None
+    if location(result, threshold) or review_cue(dict(result, threshold=threshold)):
+        return 'localized'
+    boxes = [_box(result.get(k)) for k, hit in (('box', p >= .2), ('secondary_box', s >= .5)) if hit]
+    if boxes and all(box and not compact(box) for box in boxes):
+        return 'wide'
+    return None
+
+
 def comparable(a,b):
     """Two different pending photos, one watch, nearby times and overlapping image regions."""
     if a is None or b is None or a.scope!=b.scope or a.workspace_id!=b.workspace_id:

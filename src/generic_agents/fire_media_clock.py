@@ -43,7 +43,7 @@ def arrival_breaks(data, batch):
         # Old watches do not have a reliable last frame timestamp. Their
         # selected alarm photo may have preceded the end of a batch.
         previous = None
-        if data.get('sent') or data.get('plume'):
+        if data.get('sent') or data.get('review_photo') or data.get('plume'):
             cuts.add(0)
     for i,(stamp,_) in enumerate(batch):
         if previous is not None and not timedelta(0) < stamp-previous <= MAX_INTERVAL:

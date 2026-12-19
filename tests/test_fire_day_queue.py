@@ -53,16 +53,21 @@ def test_full_two_day_hint_workload(client, account, monkeypatch, tmp_path):
 def test_retained_board(client, account, monkeypatch, tmp_path):
     """Revisit the full replay's retained photos only. No alert-rate inference here."""
     root = Path(os.environ['GA_FIRE_DAY_REPLAY'])
+    hints = _baseline(root)['hints']
+    _replay(root,client,account,monkeypatch,tmp_path,retained=hints)
+
+
+def _baseline(root):
     data = (root.parent/'值守入库.json').read_bytes()
     assert sha256(data).hexdigest()=='47f5ccc056f840191477be7f7f46e81299ecefa4caddc4f5765c09e2e5debc4f'
     baseline = json.loads(data)
     assert baseline['archives']==ARCHIVES and baseline['frames']==2880
     hints = baseline['hints']
     assert len(hints)==66 and hints==sorted(set(hints),reverse=True)
-    _replay(root,client,account,monkeypatch,tmp_path,retained=hints)
+    return baseline
 
 
-def _check_board(client, path, photos, retained):
+def _check_board(client, path, photos, retained, added=0):
     params = {}
     counts = Counter()
     seen = []
@@ -76,8 +81,8 @@ def _check_board(client, path, photos, retained):
         assert page['older']==len(retained)-len(seen)
         counts.update(f['condition'] for f in frames)
         params = {'older':frames[-1]['id']}
-    assert len(set(seen))==len(seen)==66
-    assert counts=={'limited':31,'wide':19,'local':16}
+    assert len(set(seen))==len(seen)==66+added
+    assert counts=={'limited':31,'wide':19,'local':16+added}
 
 
 def _replay(root,client,account,monkeypatch,tmp_path,retained=None):
@@ -158,6 +163,12 @@ def _replay(root,client,account,monkeypatch,tmp_path,retained=None):
         if retained is not None:
             assert hints==retained and not alarms
             _check_board(client,path,photos,retained)
+        else:
+            baseline = _baseline(root)
+            assert sorted(alarms)==baseline['alarms']
+            assert hints==sorted([*baseline['hints'],2121,2127],reverse=True)
+            assert sorted(photos.values())==sorted([*baseline['originals'],2121,2127])
+            _check_board(client,path,photos,hints,added=2)
         result=dict(archives=ARCHIVES,frames=reads,signals=list(pending.values()),
                     originals=sorted(photos.values()),alarms=sorted(alarms),hints=hints)
         (tmp_path/'queue.json').write_text(json.dumps(result,sort_keys=True))

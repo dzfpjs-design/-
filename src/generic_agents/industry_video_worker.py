@@ -14,7 +14,7 @@ from .config import settings
 from .db import engine
 from .fire_visibility import visibility_status
 from .fire_media_clock import ReadPermit, arrival_breaks
-from .fire_watch_focus import location as watch_location
+from .fire_watch_focus import location as watch_location, weak_detail
 from .fire_signal import interrupted as break_track, update as signal_update
 from .industry_automation import IndustryAlarm, IndustryAutomation
 from .industry_camera import coverage, task_point
@@ -284,7 +284,7 @@ def _secondary_repeat(result):
             and result.get('visibility') not in ('limited', 'unknown'))
 
 
-def _select_frame(db, p, batch, results, requested, last=None):
+def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
     def tier(r):
         # A second detector can flag smoke while the primary is nearly silent.
@@ -298,7 +298,11 @@ def _select_frame(db, p, batch, results, requested, last=None):
     def priority(i):
         r = results[i]
         alarm, live, *kind = tier(r)
-        return (alarm, live, _new_location(last,r), *kind, not r.get('view_changed'), r['smoke_probability'], i)
+        # Keep this tie-break outside tier(): a duplicate close-up must
+        # still yield to an unseen photo of equal urgency.
+        detail = weak_detail(r, threshold) if not requested else None
+        return (alarm, live, _new_location(last,r), *kind, not r.get('view_changed'),
+                detail == 'localized', r['smoke_probability'], i)
     ranked = sorted(usable or range(len(batch)), key=priority, reverse=True)
     first = ranked[0]
     if len(ranked) == 1 or not (requested or results[first]['alarm'] or results[first]['follow_up']
@@ -326,7 +330,11 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         row.data, checking = recheck.due(row.data,batch,media_monitor.clock(db))
     manual = bool(extra or row.data.get('requested'))
     boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not r.get('view_changed')])
-    index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'))
+    from .fire_sampling import hide_suggestions
+    rank_weak = not (manual or checking or any(hide_suggestions(row,t) for t,_ in batch))
+    threshold = grant.data['threshold'] if rank_weak else None
+    index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'),
+                          threshold=threshold)
     # A scheduled rotation or a clock jump can break continuity without
     # reporting a camera failure. Keep the last photo and its byte deduplication.
     cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
@@ -361,7 +369,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         raise ValueError('threshold mismatch')
     needs = alarm or result['follow_up'] or result.get('learned') or result['category'] == 'weak'
     last = data.get('sent')
-    matched = (sequence is not None and not missing and not extra and not row.data.get('requested') and _temporal(result))
+    # A pending recheck becomes manual only once a usable, non-alarm answer
+    # exists. Do not charge this photo against the next autonomous match.
+    available = not (view_break or any(r.get('signal_missing') for r in results)
+                     or result.get('observation_issue') in ('stale','frozen','low_detail','auxiliary_unavailable'))
+    answer = checking and available and not alarm and not extra
+    matched = (sequence is not None and not missing and not extra and not answer
+               and not row.data.get('requested') and _temporal(result))
     if matched:
         result = {**result, 'reason':'同一位置多次出现疑点，请核对画面。'}
     elif (not alarm and not missing and result['category']=='weak' and not result['follow_up']
@@ -403,15 +417,21 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         # Keep one stronger photo immediately. This replaces only a weak
         # reminder, never a primary alarm or another promoted review.
         publish = True
+    # A wide or obscured photo can be followed by one localizable view.
+    # Preserve both originals and the original deadline for the next reminder.
+    detail = weak_detail(result, threshold)
+    clearer = bool(not publish and not matched and last and last.get('isolated_hint')
+                   and last.get('needs_detail') and not last['alarm'] and detail == 'localized'
+                   and stamp > datetime.fromisoformat(last['at']))
+    if clearer:
+        publish = True
     if missing and not alarm:
         publish = False
     # Retain one new non-alarm batch, outside autonomous learning and spot
     # sampling. Leave alarms, alarm context and task supplements unchanged.
     # A gap before a new segment breaks plume continuity, but the first
     # independently usable image is still a valid answer to a fresh request.
-    available = not (view_break or any(r.get('signal_missing') for r in results)
-                     or result.get('observation_issue') in ('stale','frozen','low_detail','auxiliary_unavailable'))
-    if checking and available and not alarm and not extra:
+    if answer:
         publish = True
         row.data = {**row.data, 'requested':True}
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
@@ -467,12 +487,21 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                 item['reason'] = '与已核实的烟雾画面特征相似，已保存画面，请复核。'
             if matched:
                 data['last_temporal'] = stamp.isoformat()
-            if not matched or not last:
+            if not alarm and (manual or row.data.get('requested')):
+                # Keep the requested photo accessible without starting, resetting
+                # or erasing the autonomous clock and its pending upgrades.
+                data['review_photo'] = dict(at=stamp.isoformat(), alarm=False, signal=signal)
+            elif clearer:
+                data['review_photo'] = dict(at=stamp.isoformat(), alarm=False, signal=signal)
+                data['sent'] = {k:v for k,v in last.items() if k!='needs_detail'}
+            elif not matched or not last:
                 data.pop('review_photo', None)
                 data['sent'] = dict(at=stamp.isoformat(), alarm=alarm, signal=signal)
                 if (not alarm and not matched and not missing and not changed and not extra and not row.data.get('requested')
                         and result['category']=='weak' and not result['follow_up'] and not result.get('learned')):
                     data['sent']['repeated_hint' if _secondary_repeat(result) else 'isolated_hint'] = True
+                    if detail in ('wide', 'obscured'):
+                        data['sent']['needs_detail'] = True
                 if missing:
                     data['sent'].update(signal_missing=True, since=data.get('signal_outage', {}).get('since'))
                 if changed:
@@ -483,8 +512,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                 # The evidence viewer follows the new image, while sent.at
                 # still controls alarm throttling independently.
                 data['review_photo'] = dict(at=stamp.isoformat(), alarm=False, signal=signal)
-                data['sent'] = {k:v for k,v in last.items() if k not in ('isolated_hint','repeated_hint')}
-            from .fire_sampling import hide_suggestions
+                data['sent'] = {k:v for k,v in last.items() if k not in ('isolated_hint','repeated_hint','needs_detail')}
             if not (missing or changed or extra or row.data.get('requested') or hide_suggestions(row,stamp)):
                 focus = watch_location(result,grant.data['threshold'],
                                        result.get('temporal_review') if matched else None)
