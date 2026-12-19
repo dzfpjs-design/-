@@ -1,0 +1,979 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>烟羽复核</title>
+<style>
+:root{color-scheme:light;--ink:#142f32;--muted:#556c70;--edge:#d7e2e2;--green:#006d5a;--mint:#e3f5ee;--danger:#a33715;font:15px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft Yahei",sans-serif;color:var(--ink);background:#edf3f3}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body,h1,h2,p,figure{margin:0}
+body{min-width:300px}
+h1{font-size:19px;letter-spacing:.05em}
+h2{font-size:16px}
+button,input,textarea,select{font:inherit;color:inherit;border:1px solid var(--edge);border-radius:8px;background:white;min-width:0}
+button,input,select{padding:7px 11px;min-height:36px}
+button,select{cursor:pointer;white-space:nowrap}
+button{font-weight:550}
+button:disabled{cursor:default;opacity:.45}
+button:not(:disabled):hover,button[aria-pressed=true],label:has(input[type=radio]:checked){border-color:var(--green);background:var(--mint);color:var(--green)}
+:is(input,button,select,textarea):focus-visible,label:has(:focus-visible){outline:3px solid #279ce6;outline-offset:2px}
+button.primary{color:white;background:var(--green);border-color:var(--green)}
+button.primary:not(:disabled):hover{color:white;background:#004e40}
+button.text{border-color:transparent;background:none;color:var(--green);padding:4px}
+button.square{padding:4px;width:36px;font-size:19px;line-height:1}
+.row{display:flex;align-items:center;gap:8px}
+.spread{justify-content:space-between}
+.grow{flex:1;min-width:0}
+.stack{display:grid;gap:10px}
+.muted{font-size:13px;color:var(--muted)}
+.num{font-variant-numeric:tabular-nums}
+header{padding:10px 20px;background:#fff;border-bottom:1px solid var(--edge);flex-wrap:wrap}
+.logo{width:27px;height:27px;fill:var(--green)}
+#role{background:var(--mint);color:var(--green);font-size:13px;border-radius:5px;padding:3px 7px}
+#gate,#empty{display:grid;place-items:center;min-height:75vh;padding:20px}
+#signIn,dialog{width:min(380px,100%);border-radius:15px;background:white;padding:26px;box-shadow:0 8px 30px #12383910;border:1px solid var(--edge)}
+#signIn input,#signIn button{width:100%;min-height:44px}
+#loginError,#error,#hint{color:var(--danger);font-size:14px;overflow-wrap:anywhere}
+#hint{color:var(--muted)}
+#work{display:flex;flex-direction:column;height:100vh;height:100dvh}
+#cases{width:165px}
+#count{font-size:14px}
+progress{display:block;height:6px;width:100%;accent-color:var(--green)}
+main{padding:14px;display:grid;grid-template-columns:minmax(0,1fr) clamp(300px,26vw,375px);gap:14px;flex:1;min-height:0}
+figure,aside{background:white;border:1px solid var(--edge);border-radius:13px;overflow:hidden;min-width:0}
+figure{display:flex;flex-direction:column;min-height:0}
+figcaption,.transport{padding:10px 14px}
+figcaption{flex-wrap:wrap}
+#zoom{min-width:3em;text-align:center}
+#views{background:#101f26;display:flex;flex:1;min-height:0;gap:2px}
+.viewport{overflow:hidden;position:relative;flex:1;isolation:isolate;touch-action:none;user-select:none;background:#122429}
+.viewport.draw{cursor:crosshair}
+.viewport.pan{cursor:grab}
+.viewport.pan:active{cursor:grabbing}
+.plane,.plane img,.plane svg{position:absolute;display:block;inset:0;width:100%;height:100%;pointer-events:none}
+.plane{inset:auto}
+.plane img{pointer-events:auto}
+.plane rect{stroke:#ffe351;stroke-width:2.4px;vector-effect:non-scaling-stroke;fill:#ffcb300a;filter:drop-shadow(0 0 1px #452908)}
+#rubber{stroke-dasharray:5 3}
+.tag{position:absolute;top:9px;left:9px;font-size:13px;pointer-events:none;color:white;background:#10242cd9;padding:4px 8px;border-radius:6px}
+.notice{color:#f3f6f7;font-size:14px;text-align:center;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%)}
+.notice button{color:var(--ink)}
+#seek{width:100%;accent-color:var(--green);padding:0;margin:0;cursor:pointer;min-height:24px}
+.transport .row{justify-content:center}
+#play{min-width:84px}
+aside{display:flex;flex-direction:column}
+#form{overflow:auto;min-height:0;flex:1}
+section,footer{padding:14px 16px}
+section+section,footer{border-top:1px solid var(--edge)}
+.options{display:flex;gap:5px}
+.options label{cursor:pointer;text-align:center;flex:1;padding:9px 1px;border:1px solid var(--edge);border-radius:8px;position:relative;font-size:14px}
+.options input{position:absolute;inset:0;opacity:0;cursor:pointer;margin:0;width:100%;height:100%}
+.options label:has(input:disabled){cursor:default}
+.pin{background:#f4f8f8;padding:8px;border-radius:9px}
+.pin strong{font-size:14px}
+.pin button{font-size:14px}
+.pin button.text{display:block;padding:0;min-height:22px;font-variant-numeric:tabular-nums}
+textarea{width:100%;padding:10px;resize:vertical;display:block;min-height:64px}
+#opinions article{padding:10px;background:#f4f8f8;border-radius:9px;font-size:14px;overflow-wrap:anywhere;white-space:pre-wrap}
+#status{color:var(--green);font-size:14px}
+#submit{width:100%;min-height:44px;font-size:16px}
+#hint:empty,#error:empty{display:none}
+dialog{color:var(--ink);max-width:95vw}
+dialog::backdrop{background:#07212775}
+dialog p{white-space:pre-line;margin:16px 0}
+dialog .row{justify-content:flex-end}
+@media(max-width:1020px){
+ main{gap:8px;padding:8px;grid-template-columns:minmax(0,1fr) 276px}
+ header{padding:8px 10px}
+ #cases{width:136px}
+ figcaption,.transport,section,footer{padding:9px 10px}
+ .row{gap:6px}
+ button{padding:6px 8px}
+ #views:has(#referenceView:not([hidden])){flex-direction:column}
+}
+@media(max-width:740px){
+ body{font-size:14px}
+ #work{height:auto;min-height:100dvh}
+ h1{font-size:17px}
+ #nav{order:2;width:100%}
+ #cases{flex:1;width:auto}
+ header{padding:6px 10px}
+ main{display:flex;flex-direction:column;gap:6px;padding:6px}
+ figure{height:clamp(279px,min(39dvh,56.25vw + 125px),530px);flex-shrink:0}
+ aside{flex:1}
+ #form{overflow:visible}
+ .stack{gap:7px}
+ figcaption,.transport,section,footer{padding:6px 9px}
+ figcaption{font-size:13px}
+ #zoom{display:none}
+ #framePos{display:block}
+ #seenCount{font-size:12px}
+ #views:has(#referenceView:not([hidden])){flex-direction:row}
+ figure:has(#referenceView:not([hidden])){height:65dvh}
+ .pin{padding:6px}
+ #decisions{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+ #decisions>.row,#decisions>#hint{grid-column:1/-1}
+ #decisions>.pin{grid-column:auto;align-items:start;flex-wrap:wrap}
+ #decisions>.pin>.grow{min-width:60px}
+ #decisions>.pin button{padding:4px;font-size:13px}
+ #decisions>.pin button.text{padding:0}
+ .options label{padding:7px 0}
+ #form section:last-child{display:flex;align-items:center}
+ #note{flex:1;min-height:39px;height:39px;resize:none;padding:8px}
+ #note:focus,#note:disabled{height:74px}
+ footer.stack{grid-template-columns:auto 1fr;align-items:center}
+ footer.stack:has(#error:not(:empty)){grid-template-columns:1fr}
+ #submit{min-height:40px}
+}
+@media(max-width:540px){
+ #views:has(#referenceView:not([hidden])){flex-direction:column}
+}
+@media(max-width:380px){
+ #decisions{display:flex;flex-direction:column}
+ .row{gap:4px}
+}
+@media(min-width:741px) and (max-height:500px){#work{min-height:480px}}
+</style>
+</head>
+<body>
+<div id="gate">
+<form id="signIn" class="stack">
+ <h1>烟羽复核</h1>
+ <label for="key">复核口令</label>
+ <input type="password" id="key" autocomplete="current-password" required>
+ <p id="loginError" role="alert"></p>
+ <button id="login" class="primary">登录</button>
+ <button id="reconnect" type="button" hidden>重新连接</button>
+</form>
+</div>
+<div id="work" hidden>
+<header class="row spread">
+ <div class="row"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M14 2 3 18h5L1 27h11v3h4v-3h9l-6-9h5zM27 6l-4 7 5 7h-4l5 7h3l-3-9h3z"/></svg><h1>烟羽复核</h1><span id="role"></span></div>
+ <nav id="nav" class="row">
+  <button id="prevCase" aria-label="上一项" class="square">‹</button>
+  <select id="cases" aria-label="复核列表"></select>
+  <button id="nextCase" aria-label="下一项" class="square">›</button>
+  <div><span id="count" class="num"></span><progress id="progress" aria-label="已完成"></progress></div>
+ </nav>
+ <button id="logout" class="text">退出</button>
+</header>
+<div id="empty" hidden><div class="stack"><h2 id="emptyTitle"></h2><button id="retryCase">重新加载</button></div></div>
+<main id="review">
+<figure>
+ <figcaption class="row spread">
+  <div class="num"><strong id="time"></strong> <span id="framePos" class="muted"></span> <span id="seenCount" class="muted"></span></div>
+  <div class="row">
+   <button id="zoomOut" class="square" aria-label="缩小">−</button><span id="zoom" class="num">1×</span>
+   <button id="zoomIn" class="square" aria-label="放大">+</button><button id="fit">全图</button>
+   <button id="compare" aria-pressed="false">对照</button>
+  </div>
+ </figcaption>
+ <div id="views">
+  <div id="referenceView" class="viewport" hidden>
+   <div class="plane" hidden><img id="reference" draggable="false" alt="最后未见烟雾"></div>
+   <span id="refTag" class="tag"></span>
+   <div class="notice"></div>
+  </div>
+  <div id="view" class="viewport">
+   <div class="plane" hidden>
+    <img id="frame" draggable="false" alt="当前画面">
+    <svg viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true"><g id="boxes"></g><rect id="rubber" hidden/></svg>
+   </div>
+   <span id="tag" class="tag" hidden></span>
+   <div class="notice"></div>
+  </div>
+ </div>
+ <div class="transport">
+  <input id="seek" type="range" min="0" value="0" step="1" aria-label="跳转画面">
+  <div class="row"><button id="back" title="方向键左">上一帧</button><button id="play" title="空格键">播放</button><button id="forward" title="方向键右">下一帧</button></div>
+ </div>
+</figure>
+<aside>
+ <div id="form">
+  <section id="opinions" class="stack" hidden></section>
+  <section class="stack">
+   <h2>判断结果</h2>
+   <div class="options">
+    <label><input type="radio" name="verdict" value="smoke">可见烟雾</label>
+    <label><input type="radio" name="verdict" value="clear">未见烟雾</label>
+    <label><input type="radio" name="verdict" value="uncertain">无法判断</label>
+   </div>
+  </section>
+  <section class="stack" id="decisions">
+   <div class="row spread"><h2>烟雾出现时间</h2><button class="text" id="resetPins">清除标记</button></div>
+   <div class="row pin">
+    <div class="grow"><strong>最后未见</strong><button class="text" id="gotoLast">可选</button></div>
+    <button id="last">标为最后未见</button>
+   </div>
+   <div class="row pin">
+    <div class="grow"><strong>首次可见</strong><button class="text" id="gotoFirst">未标记</button></div>
+    <button id="first">标为首次可见</button>
+   </div>
+   <div class="row"><button class="grow" id="draw" aria-pressed="false">框选烟羽</button><span id="boxCount" class="muted"></span><button id="undo">撤销</button></div>
+   <p id="hint" role="status"></p>
+  </section>
+  <section class="stack">
+   <label for="note"><b>备注</b> <span class="muted">选填</span></label>
+   <textarea id="note" maxlength="500" rows="2"></textarea>
+  </section>
+ </div>
+ <footer class="stack">
+  <div class="row spread">
+   <span id="status" role="status"></span>
+   <button class="text" id="retry" hidden>重试保存</button>
+   <button class="text" id="reload" hidden>读取最新版本</button>
+  </div>
+  <p id="error" role="alert"></p>
+  <button id="submit" class="primary">提交复核</button>
+ </footer>
+</aside>
+</main>
+</div>
+<dialog id="modal" aria-labelledby="promptTitle">
+ <h2 id="promptTitle"></h2><p id="promptBody"></p>
+ <div class="row"><button id="cancel">取消</button><button id="confirm" class="primary">确认提交</button></div>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const verdicts = [...document.getElementsByName('verdict')];
+const labels = {pending:'待判断', smoke:'可见烟雾', clear:'未见烟雾', uncertain:'无法判断'};
+const states = {new:'待复核', draft:'草稿', done:'已提交'};
+const roleNames = {a:'独立复核', b:'独立复核', judge:'分歧裁定'};
+const path = id => '/api/cases/' + encodeURIComponent(id);
+const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('fire-review-session') : null;
+let epoch = 0, queue, item, index = 0, answer, locked = false;
+let writing, failure, dirty = false, saveTimer;
+let playing = false, playTimer, playLimit, comparison = false, drawing = false, gesture;
+let scale = 1, center = [.5,.5];
+const frozen = () => locked || !item || item.state === 'done' || !!failure;
+const valid = () => answer.verdict !== 'pending' && (answer.verdict !== 'smoke' ||
+  (answer.first !== null && answer.boxes.length && (answer.last_clear === null || answer.last_clear < answer.first)));
+const fresh = () => ({frame:0,seen:[],verdict:'pending',first:null,last_clear:null,boxes:[],note:''});
+function time(n) {
+  if (n === null) return '';
+  const sec = item.times[n], pad = x => String(Math.floor(x)).padStart(2,'0');
+  return (sec >= 3600 ? pad(sec/3600) + ':' : '') + pad(sec/60%60) + ':' + pad(sec%60)
+    + (sec % 1 ? String(sec%1).slice(1,4) : '');
+}
+function summary(a) {
+  const lines = [labels[a.verdict]];
+  if (a.last_clear !== null) lines.push('最后未见 ' + time(a.last_clear));
+  if (a.first !== null) lines.push('首次可见 ' + time(a.first) + ' · ' + a.boxes.length + ' 个烟羽框');
+  if (a.note) lines.push(a.note);
+  return lines.join('\n');
+}
+let confirmAction;
+function ask(title, text, action, yes) {
+  stop();
+  $('promptTitle').textContent = title;
+  $('promptBody').textContent = text;
+  $('confirm').textContent = action;
+  confirmAction = yes;
+  $('modal').showModal();
+}
+$('confirm').onclick = () => {
+  const action = confirmAction;
+  confirmAction = null;
+  $('modal').close();
+  action?.();
+};
+$('cancel').onclick = () => $('modal').close();
+$('modal').onclose = () => {
+  if (!$('modal').open) {confirmAction = null; watchFrame();}
+};
+
+async function api(url, data) {
+  const headers = {};
+  if (queue) headers['X-Review-Role'] = queue.role;
+  if (data) Object.assign(headers, {'Content-Type':'application/json','X-Review':'1'});
+  let resp;
+  try {
+    resp = await fetch(url, {method:data ? 'POST' : 'GET',headers,body:JSON.stringify(data),
+      cache:'no-store', mode:'same-origin',signal:AbortSignal.timeout(15000)});
+  } catch {
+    throw Error('连接中断，请重试。');
+  }
+  const result = await resp.json().catch(() => null);
+  if (!resp.ok || !result) {
+    const detail = result?.detail;
+    throw Object.assign(Error(typeof detail === 'string' ? detail : '暂时无法读取，请重试。'), {status:resp.status});
+  }
+  return result;
+}
+function wipeCase() {
+  epoch++;
+  stop(false);
+  cancelGesture();
+  clearTimeout(saveTimer);
+  item = answer = writing = failure = null;
+  dirty = drawing = comparison = false;
+  for (const id of ['view','referenceView']) {
+    const view = $(id), img = view.querySelector('img');
+    img.onload = img.onerror = null;
+    img.removeAttribute('src');
+    view.querySelector('.plane').hidden = true;
+    view.querySelector('.notice').replaceChildren();
+  }
+  $('referenceView').hidden = $('tag').hidden = true;
+  $('boxes').replaceChildren();
+  $('opinions').replaceChildren();
+  $('note').value = '';
+  for (const radio of verdicts) radio.checked = false;
+  for (const id of ['time','framePos','seenCount','gotoFirst','gotoLast','refTag','status','hint','error','boxCount','promptBody']) $(id).textContent = '';
+  confirmAction = null;
+  $('modal').close();
+  $('review').hidden = true;
+}
+function signOut(reason = '') {
+  wipeCase();
+  queue = null;
+  locked = false;
+  $('work').hidden = true;
+  $('cases').replaceChildren();
+  $('gate').hidden = false;
+  $('key').value = '';
+  $('loginError').textContent = reason;
+  $('login').disabled = false;
+  $('reconnect').hidden = true;
+  $('key').focus();
+}
+if (channel) channel.onmessage = () => signOut('登录状态已变更，请重新登录。');
+function expired(err) {
+  if (err.status !== 401) return false;
+  signOut('登录已失效，请重新登录。');
+  return true;
+}
+function nav() {
+  $('cases').value = String(index);
+  $('cases').disabled = locked || !!failure || !queue.items.length;
+  $('prevCase').disabled = locked || !!failure || !index;
+  $('nextCase').disabled = locked || !!failure || index+1 >= queue.items.length;
+  $('logout').disabled = locked;
+  $('count').textContent = '已完成 ' + queue.done + ' / ' + queue.total;
+  $('progress').max = Math.max(1,queue.total);
+  $('progress').value = queue.done;
+}
+function title(i) {
+  return '第 ' + (i+1) + ' 项 · ' + states[queue.items[i].state];
+}
+async function enter(key) {
+  const stamp = epoch;
+  $('login').disabled = true;
+  $('loginError').textContent = '';
+  $('reconnect').hidden = true;
+  try {
+    if (key !== undefined) {
+      await api('/api/login',{key});
+      if (stamp !== epoch) return;
+      channel?.postMessage('login');
+    }
+    const result = await api('/api/queue');
+    if (stamp !== epoch) return;
+    queue = result;
+    $('key').value = '';
+    $('gate').hidden = true;
+    $('work').hidden = false;
+    $('role').textContent = roleNames[queue.role];
+    $('cases').replaceChildren(...queue.items.map((c,i) => new Option(title(i), String(i))));
+    if (!queue.items.length) {
+      nav();
+      $('empty').hidden = false;
+      $('emptyTitle').textContent = '暂无待复核画面';
+      $('review').hidden = true;
+      $('retryCase').onclick = () => location.reload();
+      return;
+    }
+    let start = queue.items.findIndex(c => c.state === 'draft');
+    if (start < 0) start = queue.items.findIndex(c => c.state === 'new');
+    try {
+      const saved = sessionStorage.getItem('review.'+queue.role);
+      const previous = queue.items.findIndex(c => c.id === saved);
+      if (previous >= 0 && queue.items[previous].state !== 'done') start = previous;
+    } catch {}
+    loadCase(Math.max(0,start));
+  } catch (err) {
+    if (stamp !== epoch) return;
+    signOut(err.status === 401 ? (key === undefined ? '' : '口令不正确，请重试。') : err.message);
+    $('reconnect').hidden = err.status === 401;
+  }
+}
+$('signIn').onsubmit = e => {e.preventDefault(); enter($('key').value)};
+$('reconnect').onclick = () => enter();
+function sync(result) {
+  item = result;
+  queue.items[index].state = item.state;
+  queue.done = queue.items.filter(c => c.state === 'done').length;
+  $('cases').options[index].textContent = title(index);
+  nav();
+}
+async function loadCase(i) {
+  wipeCase();
+  const stamp = epoch;
+  locked = true;
+  index = i;
+  nav();
+  $('empty').hidden = false;
+  $('emptyTitle').textContent = '正在读取画面…';
+  $('retryCase').hidden = true;
+  try {
+    const result = await api(path(queue.items[i].id));
+    if (stamp !== epoch) return;
+    locked = false;
+    sync(result);
+    answer = structuredClone(item.answer || fresh());
+    answer.seen ??= [];
+    $('empty').hidden = true;
+    $('review').hidden = false;
+    $('form').scrollTop = 0;
+    $('note').value = answer.note;
+    $('seek').max = item.times.length-1;
+    $('opinions').hidden = queue.role !== 'judge' || !item.opinions?.length;
+    if (!$('opinions').hidden) {
+      const heading = document.createElement('h2');
+      heading.textContent = '复核意见';
+      $('opinions').append(heading);
+      item.opinions.forEach((a,n) => {
+        const block = document.createElement('article');
+        block.textContent = (n+1) + ' · ' + summary(a);
+        if (a.first !== null) {
+          const btn = document.createElement('button');
+          btn.className = 'text';
+          btn.textContent = '查看标记';
+          btn.onclick = () => jump(a.first,a.boxes);
+          block.append(document.createElement('br'),btn);
+        }
+        $('opinions').append(block);
+      });
+    }
+    fit();
+    showFrame(answer.frame);
+    try { sessionStorage.setItem('review.'+queue.role,item.id); } catch {}
+  } catch (err) {
+    if (stamp !== epoch || expired(err)) return;
+    locked = false;
+    nav();
+    $('emptyTitle').textContent = err.message;
+    $('retryCase').hidden = false;
+    $('retryCase').onclick = () => loadCase(i);
+  }
+}
+
+// One write at a time. Keep the original request intact if its acknowledgement is lost.
+function changed() {
+  if (frozen()) return;
+  dirty = true;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => flush(),350);
+  paint();
+}
+async function write(payload) {
+  const stamp = epoch;
+  try {
+    const response = await api(path(item.id),payload);
+    if (stamp !== epoch) return false;
+    sync(response);
+    return true;
+  } catch (err) {
+    if (stamp !== epoch || expired(err)) return false;
+    stop(false);
+    cancelGesture();
+    failure = {payload,err};
+    nav();
+    return false;
+  } finally {
+    if (stamp === epoch) {
+      writing = null;
+      paint();
+    }
+  }
+}
+function send(payload) {
+  writing = write(payload);
+  paint();
+  return writing;
+}
+async function flush() {
+  const stamp = epoch;
+  clearTimeout(saveTimer);
+  while (item && stamp === epoch && !failure) {
+    if (!writing) {
+      if (!dirty) return true;
+      dirty = false;
+      send(request(false));
+    }
+    if (!await writing) return false;
+  }
+  return !item && stamp === epoch;
+}
+function request(submit) {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return {version:item.version,request_id:[...bytes].map(x => x.toString(16).padStart(2,'0')).join(''),
+    answer:structuredClone(answer),submit};
+}
+function advance() {
+  const next = queue.items.findIndex((c,i) => i > index && c.state !== 'done');
+  const target = next >= 0 ? next : queue.items.findIndex(c => c.state !== 'done');
+  if (target >= 0) loadCase(target);
+  else {
+    locked = false;
+    nav();
+    paint();
+  }
+}
+async function afterSave(action) {
+  if (locked) return;
+  stop();
+  cancelGesture();
+  const stamp = epoch;
+  locked = true;
+  nav();
+  if (item) paint();
+  if (await flush()) await action();
+  if (stamp === epoch) {
+    locked = false;
+    nav();
+    if (item) paint();
+  }
+}
+$('retry').onclick = async () => {
+  if (locked || !failure) return;
+  const {payload,err} = failure, stamp = epoch;
+  failure = null;
+  if (err.status === 422 || err.status === 400) {
+    dirty = true;
+    nav();
+    paint();
+    return;
+  }
+  locked = true;
+  nav();
+  if (await send(payload)) {
+    if (payload.submit) return advance();
+    await flush();
+  }
+  if (stamp === epoch) { locked = false; nav(); paint(); watchFrame(); }
+};
+$('reload').onclick = () => ask('读取最新版本？','本页未保存的修改将被替换。','读取最新版本',() => loadCase(index));
+$('cases').onchange = () => {
+  const target = Number($('cases').value);
+  $('cases').value = String(index);
+  afterSave(() => loadCase(target));
+};
+$('prevCase').onclick = () => afterSave(() => loadCase(index-1));
+$('nextCase').onclick = () => afterSave(() => loadCase(index+1));
+async function logout() {
+  const stamp = epoch;
+  try {
+    await api('/api/logout',{});
+    if (epoch !== stamp) return;
+    channel?.postMessage('logout');
+    signOut();
+  } catch(err) {
+    if (epoch !== stamp || expired(err)) return;
+    const msg = item ? $('error') : $('emptyTitle');
+    msg.textContent = '退出失败，请重试。';
+  }
+}
+$('logout').onclick = () => failure
+  ? ask('退出登录？','退出后本页未保存的修改将丢失。','退出登录',logout)
+  : afterSave(logout);
+$('submit').onclick = () => {
+  if (frozen() || !valid()) return;
+  const gap = firstMissing();
+  if (gap !== null) {
+    jump(gap);
+    $('view').scrollIntoView({block:'nearest'});
+    playing = true;
+    playLimit = requiredEnd();
+    paint();
+    return;
+  }
+  ask('提交第 ' + (index+1) + ' 项？', summary(answer) + '\n\n提交后无法修改。','确认提交',
+    () => afterSave(async () => { if (await send(request(true))) advance(); }));
+};
+window.addEventListener('beforeunload',e => {
+  if (dirty || writing || failure) { e.preventDefault(); e.returnValue = ''; }
+});
+document.addEventListener('visibilitychange',() => {
+  if (document.hidden) { stop(); if (dirty) flush(); }
+  else watchFrame();
+});
+window.addEventListener('pagehide',() => signOut());
+window.addEventListener('pageshow',e => { if (e.persisted) enter(); });
+
+let opinionBoxes = null;
+const loaded = id => !$(id).querySelector('.plane').hidden;
+function requiredEnd() {
+  return answer.verdict === 'smoke' ? answer.first : item.times.length-1;
+}
+function firstMissing() {
+  const end = requiredEnd();
+  if (answer.verdict === 'pending' || end === null) return null;
+  const seen = new Set(answer.seen);
+  for (let n=0; n<=end; n++) if (!seen.has(n)) return n;
+  return null;
+}
+// Count only a displayed main frame. Loading, comparison and opinion overlays never count.
+function watchFrame() {
+  if (!item || frozen() || document.hidden || comparison || opinionBoxes || !loaded('view')) return;
+  const stamp = epoch, img = $('frame'), n = answer.frame;
+  if (answer.seen.includes(n)) return;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (stamp !== epoch || frozen() || document.hidden || $('modal').open || comparison || opinionBoxes ||
+        $('frame') !== img || !img.complete || !img.naturalWidth || !loaded('view') ||
+        answer.frame !== n || answer.seen.includes(n)) return;
+    const rect = $('view').getBoundingClientRect(), image = img.getBoundingClientRect();
+    const visibleHeight = Math.min(rect.bottom,image.bottom,innerHeight)-Math.max(rect.top,image.top,0);
+    if (!rect.width || !rect.height || visibleHeight < Math.min(rect.height,image.height)/2) return;
+    answer.seen.push(n);
+    answer.seen.sort((a,b) => a-b);
+    if (playing && answer.seen.length % 5) { dirty = true; paint(); }
+    else changed();
+  }));
+}
+new IntersectionObserver(watchFrame,{threshold:[0,.5,1]}).observe($('view'));
+function paint() {
+  if (!item) return;
+  const a = answer, ready = loaded('view'), canEdit = !frozen(), paused = locked || !!failure;
+  const done = item.state === 'done', blocked = !canEdit || !ready || playing || !!opinionBoxes;
+  const visible = a.first !== null, before = a.last_clear !== null;
+  const atFirst = a.frame === a.first;
+  const n = a.boxes.length;
+  $('seek').value = a.frame;
+  $('seek').disabled = paused;
+  $('time').textContent = time(a.frame);
+  $('framePos').textContent = '第 ' + (a.frame+1) + ' / ' + item.times.length + ' 帧';
+  $('seenCount').textContent = done ? '' : '已看 ' + a.seen.length + ' 帧';
+  $('back').disabled = paused || a.frame === 0;
+  $('forward').disabled = paused || a.frame === item.times.length-1;
+  $('play').textContent = playing ? '暂停' : '播放';
+  $('play').disabled = paused || item.times.length < 2 || (!ready && !playing);
+  $('zoom').textContent = scale + '×';
+  $('zoomIn').disabled = scale >= 8 || !ready;
+  $('zoomOut').disabled = $('fit').disabled = scale <= 1;
+  $('compare').disabled = paused || !before || !visible;
+  $('compare').setAttribute('aria-pressed',comparison);
+  $('compare').textContent = comparison ? '退出对照' : '对照';
+  $('tag').hidden = !comparison && !opinionBoxes;
+  $('tag').textContent = opinionBoxes ? '复核意见标记 · 点击画面返回' : '首次可见 ' + time(a.first);
+  for (const radio of verdicts) {
+    radio.checked = radio.value === a.verdict;
+    radio.disabled = !canEdit;
+  }
+  $('note').readOnly = !canEdit;
+  $('decisions').hidden = ['clear','uncertain'].includes(a.verdict);
+  $('gotoLast').textContent = before ? time(a.last_clear) : '可选';
+  $('gotoFirst').textContent = visible ? time(a.first) : '未标记';
+  $('gotoLast').disabled = paused || !before;
+  $('gotoFirst').disabled = paused || !visible;
+  $('first').disabled = blocked || atFirst;
+  $('last').disabled = blocked;
+  $('last').textContent = a.frame === a.last_clear ? '取消标记' : '标为最后未见';
+  $('resetPins').disabled = !canEdit || (!visible && !before);
+  $('boxCount').textContent = n + ' / 8';
+  if (!canEdit || playing || !atFirst || n === 8 || opinionBoxes) drawing = false;
+  $('draw').disabled = !canEdit || !visible || n >= 8;
+  $('draw').setAttribute('aria-pressed',drawing);
+  $('draw').textContent = drawing ? '结束框选' : '框选烟羽';
+  $('undo').disabled = !canEdit || !n;
+  for (const id of ['first','last','resetPins','draw','undo','boxCount']) $(id).hidden = done;
+  $('view').classList.toggle('draw',drawing);
+  $('view').classList.toggle('pan',!drawing && scale > 1);
+  $('referenceView').classList.toggle('pan',scale > 1);
+  $('hint').textContent = done ? '' : opinionBoxes ? '点击画面返回自己的标记。'
+    : drawing ? '在画面上拖动，框出可见烟羽。'
+    : a.verdict === 'smoke' && !visible ? '请标记首次可见的画面。'
+    : a.verdict === 'smoke' && !n ? '请在首次可见画面框选烟羽。' : '';
+  $('submit').textContent = firstMissing() !== null ? '查看漏看画面' : '提交复核';
+  $('submit').disabled = !canEdit || !valid() || !ready || playing || !!opinionBoxes || (comparison && !loaded('referenceView'));
+  $('submit').hidden = done;
+  $('status').textContent = failure ? '未保存' : writing ? '保存中…' : dirty ? '等待保存'
+    : done ? (queue.done === queue.total ? '已提交 · 全部完成' : '已提交') : item.state === 'draft' ? '已保存' : '待复核';
+  $('retry').hidden = !failure || failure.err.status === 409;
+  $('retry').textContent = [400,422].includes(failure?.err.status) ? '继续修改' : '重试保存';
+  $('reload').hidden = !failure || failure.err.status !== 409;
+  $('error').textContent = !failure ? '' : failure.err.status === 409 ? '此项已在其他页面更新，未覆盖已有结果。' : failure.err.message;
+  const boxes = opinionBoxes || (atFirst ? a.boxes : []);
+  $('boxes').replaceChildren(...boxes.map(coords => {
+    const rect = document.createElementNS('http://www.w3.org/2000/svg','rect');
+    outline(rect,coords);
+    return rect;
+  }));
+}
+function outline(rect,[l,t,r,b]) {
+  rect.setAttribute('x',l);
+  rect.setAttribute('y',t);
+  rect.setAttribute('width',r-l);
+  rect.setAttribute('height',b-t);
+}
+function say(text) { $('hint').textContent = text; }
+function clearPins() {
+  answer.first = answer.last_clear = null;
+  answer.boxes = [];
+  drawing = false;
+  closeComparison();
+}
+function edit(action) {
+  if (frozen()) return;
+  stop();
+  cancelGesture();
+  opinionBoxes = null;
+  action();
+  changed();
+}
+for (const radio of verdicts) {
+  radio.onchange = () => {
+    const value = radio.value;
+    const set = () => edit(() => {
+      if (value !== 'smoke') clearPins();
+      answer.verdict = value;
+    });
+    if (value !== 'smoke' && (answer.first !== null || answer.last_clear !== null)) {
+      paint();
+      ask('改为“' + labels[value] + '”？','将一并移除当前时间标记和烟羽框。','更改判断',set);
+    } else set();
+  };
+}
+$('note').oninput = () => {
+  if (frozen()) return;
+  answer.note = $('note').value;
+  changed();
+};
+$('resetPins').onclick = () => ask('清除时间标记？','两个时间标记和烟羽框会一并移除。','清除标记',() => edit(clearPins));
+$('last').onclick = () => {
+  if (answer.first !== null && answer.frame >= answer.first) {
+    say('最后未见应早于首次可见。请切换到更早的画面。');
+    return;
+  }
+  edit(() => { answer.last_clear = answer.frame === answer.last_clear ? null : answer.frame; });
+};
+$('first').onclick = () => {
+  if (answer.last_clear !== null && answer.frame <= answer.last_clear) {
+    say('首次可见应晚于最后未见。请切换到更晚的画面。');
+    return;
+  }
+  const set = () => edit(() => {
+    answer.first = answer.frame;
+    answer.verdict = 'smoke';
+    answer.boxes = [];
+    drawing = true;
+  });
+  if (answer.boxes.length) ask('更改首次可见时间？','需要在新画面重新框选烟羽。','更改时间',set);
+  else set();
+};
+$('gotoLast').onclick = () => jump(answer.last_clear);
+$('gotoFirst').onclick = () => jump(answer.first);
+$('draw').onclick = () => {
+  if (answer.frame !== answer.first || opinionBoxes) jump(answer.first);
+  stop();
+  drawing = !drawing;
+  paint();
+};
+$('undo').onclick = () => {
+  if (answer.frame !== answer.first || opinionBoxes) jump(answer.first);
+  edit(() => { answer.boxes.pop(); drawing = true; });
+};
+
+function readImage(viewId, n) {
+  const view = $(viewId), plane = view.querySelector('.plane'), notice = view.querySelector('.notice');
+  const previous = view.querySelector('img');
+  previous.onload = previous.onerror = null;
+  const img = document.createElement('img');
+  img.id = previous.id;
+  img.alt = previous.alt;
+  img.draggable = false;
+  previous.replaceWith(img);
+  plane.hidden = true;
+  notice.textContent = '读取中…';
+  img.onload = () => {
+    notice.replaceChildren();
+    plane.hidden = false;
+    layout(view);
+    paint();
+    if (viewId === 'view') {
+      watchFrame();
+      if (playing) schedule();
+    }
+  };
+  img.onerror = () => {
+    stop();
+    const btn = document.createElement('button');
+    btn.textContent = '重新加载';
+    btn.onclick = async () => {
+      const stamp = epoch;
+      try {
+        await api('/api/queue');
+        if (stamp === epoch && view.contains(img)) { readImage(viewId,n); paint(); }
+      } catch (err) {
+        if (stamp === epoch && !expired(err)) btn.textContent = '连接失败，重试';
+      }
+    };
+    notice.replaceChildren('画面读取失败',document.createElement('br'),btn);
+  };
+  img.src = path(item.id) + '/frames/' + n;
+}
+function showFrame(n, boxes = null) {
+  if (!item || n === null || n < 0 || n >= item.times.length) return;
+  cancelGesture();
+  drawing = false;
+  opinionBoxes = boxes;
+  const moved = n !== answer.frame;
+  answer.frame = n;
+  readImage('view',n);
+  if (moved && !frozen()) {
+    dirty = true;
+    if (!playing) changed();
+  }
+  paint();
+}
+function closeComparison() {
+  comparison = false;
+  $('referenceView').hidden = true;
+  watchFrame();
+}
+function jump(n, boxes = null) {
+  if (locked || failure || !item) return;
+  stop();
+  closeComparison();
+  showFrame(n,boxes);
+}
+$('compare').onclick = () => {
+  stop();
+  if (comparison) closeComparison();
+  else {
+    comparison = true;
+    $('referenceView').hidden = false;
+    $('refTag').textContent = '最后未见 ' + time(answer.last_clear);
+    readImage('referenceView',answer.last_clear);
+    showFrame(answer.first);
+  }
+  paint();
+};
+$('back').onclick = () => jump(answer.frame-1);
+$('forward').onclick = () => jump(answer.frame+1);
+$('seek').oninput = () => jump(Number($('seek').value));
+function stop(save = true) {
+  clearTimeout(playTimer);
+  if (!playing) return;
+  playing = false;
+  if (save && dirty) changed();
+  else paint();
+}
+function schedule() {
+  clearTimeout(playTimer);
+  playTimer = setTimeout(() => {
+    if (!playing) return;
+    if (answer.frame >= playLimit) stop();
+    else showFrame(answer.frame+1);
+  },500);
+}
+$('play').onclick = () => {
+  if (playing) {stop();return;}
+  closeComparison();
+  playing = true;
+  playLimit = item.times.length-1;
+  drawing = false;
+  opinionBoxes = null;
+  if (answer.frame === item.times.length-1) showFrame(0);
+  else {paint();watchFrame();schedule();}
+};
+document.addEventListener('keydown',e => {
+  if (!item || locked || $('modal').open || e.altKey || e.metaKey || e.ctrlKey ||
+      e.target.closest('input,select,textarea')) return;
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    e.preventDefault();
+    $(e.key === 'ArrowLeft' ? 'back' : 'forward').click();
+  } else if (e.key === ' ' && !e.target.closest('button')) {
+    e.preventDefault();
+    $('play').click();
+  } else if (e.key === 'Escape') {
+    cancelGesture();
+    drawing = false;
+    opinionBoxes = null;
+    closeComparison();
+    paint();
+  }
+});
+
+const clamp = (n,lo,hi) => Math.max(lo,Math.min(n,hi));
+function layout(view) {
+  const plane = view.querySelector('.plane'), img = view.querySelector('img');
+  if (plane.hidden || view.hidden || !img.naturalWidth) return;
+  const w = view.clientWidth, h = view.clientHeight;
+  const fitRatio = Math.min(w/img.naturalWidth,h/img.naturalHeight)*scale;
+  const width = fitRatio*img.naturalWidth, height = fitRatio*img.naturalHeight;
+  const offset = (space,size,c) => size <= space ? (space-size)/2 : clamp(space/2-c*size,space-size,0);
+  plane.style.width = width+'px';
+  plane.style.height = height+'px';
+  plane.style.left = offset(w,width,center[0])+'px';
+  plane.style.top = offset(h,height,center[1])+'px';
+}
+function layoutAll() { layout($('view')); layout($('referenceView')); }
+function fit() { center = [.5,.5]; scale = 1; layoutAll(); paint(); }
+$('fit').onclick = fit;
+$('zoomIn').onclick = () => { scale *= 2; layoutAll(); paint(); };
+$('zoomOut').onclick = () => { scale /= 2; if (scale === 1) fit(); else { layoutAll(); paint(); } };
+function cancelGesture() {
+  if (gesture?.view.hasPointerCapture(gesture.pointer)) gesture.view.releasePointerCapture(gesture.pointer);
+  gesture = null;
+  $('rubber').setAttribute('hidden','');
+}
+function relative(rect,e) {
+  return [(e.clientX-rect.left)/rect.width,(e.clientY-rect.top)/rect.height];
+}
+function dragBox(e) {
+  const [x,y] = gesture.start;
+  const [u,v] = relative(gesture.rect,e).map(t => clamp(t,0,1));
+  return [Math.min(x,u),Math.min(y,v),Math.max(x,u),Math.max(y,v)];
+}
+for (const id of ['view','referenceView']) {
+  const view = $(id);
+  new ResizeObserver(() => layout(view)).observe(view);
+  view.onpointerdown = e => {
+    if (locked || gesture || !e.isPrimary || e.button !== 0 || !loaded(id) || !item) return;
+    stop();
+    if (opinionBoxes) { opinionBoxes = null; paint(); watchFrame(); return; }
+    const draw = id === 'view' && drawing && !frozen() && answer.first === answer.frame;
+    if (!draw && scale === 1) return;
+    const rect = view.querySelector('img').getBoundingClientRect();
+    const start = relative(rect,e);
+    if (draw && start.some(t => t<0 || t>1)) return;
+    const bounds = view.getBoundingClientRect();
+    const current = [(bounds.left+bounds.width/2-rect.left)/rect.width,(bounds.top+bounds.height/2-rect.top)/rect.height];
+    view.setPointerCapture(e.pointerId);
+    gesture = {view,pointer:e.pointerId,draw,start,rect,current};
+  };
+  view.onpointermove = e => {
+    if (gesture?.pointer !== e.pointerId) return;
+    if (gesture.draw) {
+      outline($('rubber'),dragBox(e));
+      $('rubber').removeAttribute('hidden');
+    } else {
+      const point = relative(gesture.rect,e);
+      center = point.map((n,i) => clamp(gesture.current[i]+gesture.start[i]-n,0,1));
+      layoutAll();
+    }
+  };
+  view.onpointerup = e => {
+    if (gesture?.pointer !== e.pointerId) return;
+    if (gesture.draw && !frozen() && answer.boxes.length < 8) {
+      const box = dragBox(e);
+      if ((box[2]-box[0])*gesture.rect.width >= 3 && (box[3]-box[1])*gesture.rect.height >= 3) {
+        answer.boxes.push(box);
+        changed();
+      } else say('请按住并拖动，框出烟羽。');
+    }
+    cancelGesture();
+  };
+  view.onpointercancel = view.onlostpointercapture = e => {
+    if (gesture?.pointer === e.pointerId) cancelGesture();
+  };
+}
+enter();
+</script>
+</body>
+</html>
