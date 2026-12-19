@@ -12,14 +12,14 @@ from .db import session
 from .industry_alert_display import DisplayReceipt, offer_displays, record_display
 from .industry_camera_reports import CameraReport, frame, receive
 from .fire_camera_pairs import CameraComparison, compare
-from .industry_incidents import (alert_view, correlate, is_smoke, linked_report, pending_alerts,
+from .industry_incidents import (alert_details, alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
 from .industry_preview import load_app, load_task_app
 from . import industry_objects as objects
 from .industry_automation import IndustryWork, describe_work, enqueue, gate, is_agent
 from .industry_sheets import _query, Answers, prepare_sheet, record_answers, sheet_view, store_sheet, submitted
 from .industry_coordination import _create_coordination, _record, classify, coordinated_view
-from .industry_task_models import IndustryIncident, IndustryTask, IndustryTaskRequest
+from .industry_task_models import IndustryTask, IndustryTaskRequest
 from .models import now
 from .security import Principal, authenticated
 from .services import audit
@@ -432,9 +432,7 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
         IndustryTask.completed_at.desc().nulls_last(), IndustryTask.created_at, IndustryTask.id
     ).offset(offset).limit(limit + 1)).all()
     smoke_ids = [r.id for r in rows[:limit] if is_smoke(versions[r.release_id], r.business_key)]
-    notices = {item.task_id: item for item in db.scalars(select(IndustryIncident).where(
-        IndustryIncident.workspace_id == p.workspace_id, IndustryIncident.task_id.in_(smoke_ids)
-    ))} if smoke_ids else {}
+    notices = alert_details(db, p.workspace_id, app_id, smoke_ids)
     return {'items': [_view(db, versions[r.release_id], p, r, notices=notices) for r in rows[:limit]],
             'has_more': len(rows) > limit}
 

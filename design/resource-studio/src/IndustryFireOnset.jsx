@@ -21,7 +21,7 @@ function Time({at,alarm}){
 function checked(data,at){
   if(!Number.isSafeInteger(data?.version)||!Array.isArray(data.frames)||!valid(data.alarm_at)
     ||(at&&Date.parse(at)!==Date.parse(data.alarm_at))||!valid(data.smoke_at)
-    ||[data.clear_at,data.posted_at,data.shown_at].some(t=>t!=null&&!valid(t))
+    ||[data.clear_at,data.posted_at,data.shown_at,data.assigned_shown_at,data.admin_shown_at].some(t=>t!=null&&!valid(t))
     ||(data.alarm_region!=null&&!validBox(data.alarm_region))
     ||data.frames.some(f=>!Number.isSafeInteger(f.index)||f.index<0||!valid(f.at)
       ||(f.region!=null&&(!validBox(f.region)||!['smoke','other'].includes(f.needs_review?f.previous_label:f.label)))
@@ -190,12 +190,16 @@ function Timeline({frames,selected,select,alarm,disabled}){
 
 function Summary({data}){
   const time=at=><Time at={at} alarm={data.alarm_at}/>;
+  const duty=data.assigned_shown_at??(data.display_role==='assigned'?data.shown_at:null);
+  const admin=data.admin_shown_at??(data.display_role==='admin'?data.shown_at:null);
   return <dl className="ifo-summary">
     <div><dt>{data.clear_at?'未见烟至可见烟':'最早可见烟画面'}</dt><dd>{data.clear_at&&<>{time(data.clear_at)} 至 </>}{time(data.smoke_at)}</dd></div>
     <div><dt>报警画面时间</dt><dd>{time(data.alarm_at)}</dd></div>
     <div><dt>{data.opening?'报警登记时间':'并入事件时间'}</dt><dd>{time(data.posted_at)}</dd></div>
-    {data.opening&&<div><dt>首次显示回执{data.display_role==='admin'?' · 管理员':data.display_role==='assigned'?' · 值班人':''}</dt>
-      <dd>{time(data.shown_at)}</dd></div>}
+    {data.opening&&<div>
+      <dt>值班页面首次显示</dt><dd>{time(duty)}</dd>
+      {admin&&<><dt>管理页面首次显示</dt><dd>{time(admin)}</dd></>}
+    </div>}
   </dl>;
 }
 

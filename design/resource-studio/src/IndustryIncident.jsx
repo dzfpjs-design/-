@@ -50,6 +50,7 @@ export function AckStatus({alert}){
   return <span className="ia-ack">{alert.role&&alert.role+' · '}{label}</span>;
 }
 
+const exactTime=value=>value&&Number.isFinite(Date.parse(value))?cameraClock.format(new Date(value)):'';
 const alertTime=item=>item.alert.escalated_at||item.alert.started_at;
 const alertKey=item=>item&&[item.id,item.alert.stage,item.alert.escalated,alertTime(item)].join(':');
 
@@ -152,16 +153,28 @@ function useScene(root){
   return scene;
 }
 
+// Keep the queue in sync with this authorized response. Never keep titles
+// or receipt tokens from a previous page, handoff or permission scope.
+function noticeItems(data){
+  const items=new Map();
+  for(const item of [data.recent||data.items[0],data.also_pending,...data.items]){
+    if(item)items.set(alertKey(item),item);
+  }
+  return [...items.values()].sort((a,b)=>Number(b.alert.escalated)-Number(a.alert.escalated));
+}
+
+function alertCaption(item){
+  return item.title+(item.subject&&!item.title.includes(item.subject)?' · '+item.subject:'');
+}
+
 // Include the latest alert outside the displayed page. Keep a high-water
 // mark when items leave the queue so going back a page cannot replay them.
 function arrivals(tracker,items,latest){
-  const keys=new Map();
-  for(const item of [...items,latest])if(item)keys.set(alertKey(item),item);
   const seen=tracker.seen;
   const fresh=[];
-  for(const [key,item] of keys){
-    const time=Date.parse(alertTime(item));
-    if(tracker.ready&&!seen.has(key)&&(!Number.isFinite(time)||time>=tracker.time))fresh.push(item);
+  for(const item of items){
+    const key=alertKey(item),time=Date.parse(alertTime(item));
+    if(tracker.ready&&!seen.has(key)&&(item.display_token||!Number.isFinite(time)||time>=tracker.time))fresh.push(item);
     seen.add(key);
   }
   const time=latest&&Date.parse(alertTime(latest));
@@ -171,11 +184,12 @@ function arrivals(tracker,items,latest){
   return fresh;
 }
 
-export function IncidentBell({path,requestJSON,currentId,version,locked,open,quiet,deny}){
+export function IncidentBell({path,requestJSON,currentId,version,locked,open,quiet,deny,onArrival}){
   const [feed,setFeed]=useState(null),[failed,fail]=useState(false);
   const show=useDisplayReceipt(path,requestJSON,failed);
   const [expanded,expand]=useState(false),[reload,retry]=useState(0);
-  const [offset,page]=useState(0),[arrival,notify]=useState(null);
+  const [offset,page]=useState(0),[reminders,notify]=useState([]);
+  const deferred=useRef(new Set());
   const root=useRef(null);
   const {state,play,controls}=useAlertSound(path);
   const scene=useScene(root);
@@ -205,14 +219,21 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
         if(disposed)return;
         if(!Array.isArray(data?.items)||!Number.isInteger(data.total))throw Error();
         const latest=data.recent||data.items[0],last=tracker.current.ready;
-        const incoming=arrivals(tracker.current,data.items,latest);
+        const titles=noticeItems(data),incoming=arrivals(tracker.current,titles,latest);
         // One short cue per delivery, even if the same incident is also
         // present in "recent". An escalation is a distinct delivery.
-        if(incoming.length)play(incoming.some(item=>item.alert.escalated));
-        const fresh=latest&&(!last||incoming.some(item=>alertKey(item)===alertKey(latest)));
-        if(fresh&&!quiet)expand(true);
-        notify(old=>quiet&&latest&&latest.id!==currentId&&
-          ((last&&fresh)||old===alertKey(latest))?alertKey(latest):null);
+        if(incoming.length){
+          play(incoming.some(item=>item.alert.escalated));
+          if(scene)onArrival?.(n=>n+1);
+        }
+        if(latest&&(!last||incoming.length)&&!quiet&&!scene)expand(true);
+        const incomingKeys=new Set(incoming.map(alertKey));
+        const offered=titles.filter(item=>item.id!==currentId&&!deferred.current.has(alertKey(item)));
+        // Keep siblings until handled or no longer authorized. First-display
+        // offers can arrive out of order, even behind the current list page.
+        notify(old=>!quiet&&!scene?[]:offered.filter(item=>item.display_token||
+          incomingKeys.has(alertKey(item))||old.includes(alertKey(item))||
+          (scene&&item.id===latest?.id)).map(alertKey));
         if(data.offset!=null&&data.offset!==offset)page(data.offset);
         setFeed(data);fail(false);
       }catch(e){
@@ -236,7 +257,7 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
       window.removeEventListener('focus',focus);
       document.removeEventListener('visibilitychange',focus);
     };
-  },[path,currentId,version,quiet,reload,requestJSON,deny,offset,play]);
+  },[path,currentId,version,quiet,reload,requestJSON,deny,offset,play,scene,onArrival]);
   useEffect(()=>{
     if(!expanded)return;
     const outside=e=>{if(!root.current?.contains(e.target))expand(false);};
@@ -250,39 +271,61 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
   const extra=feed?.also_pending;
   const pinned=latest&&(extra||!feed.items.some(item=>item.id===latest.id)
     ||(!start&&feed.items.length>1&&feed.items[0].id!==latest.id));
-  const sceneKey=failed?'failed':alertKey(latest)||state;
+  const queue=feed&&!failed?noticeItems(feed).filter(item=>
+    item.id!==currentId&&reminders.includes(alertKey(item))):[];
+  // Reserve space for both the newest alarm and the next unseen camera.
+  // Three old escalations must not hide all subsequent deliveries.
+  const pinnedKeys=new Set([alertKey(latest),alertKey(extra)]);
+  const shown=queue.length>3
+    ? [...queue].sort((a,b)=>Number(pinnedKeys.has(alertKey(b)))-Number(pinnedKeys.has(alertKey(a)))).slice(0,3)
+    : queue;
+  const remaining=queue.length-shown.length;
+  function defer(item){
+    const key=alertKey(item);
+    deferred.current.add(key);
+    if(deferred.current.size>512)deferred.current.delete(deferred.current.values().next().value);
+    notify(old=>old.filter(k=>k!==key));
+  }
   function view(item){
-    expand(false);notify(null);
+    expand(false);defer(item);
     if(currentId!==item.id)open(item.id);
   }
   const entry=item=><button key={item.id} className="ia-alert-item" disabled={locked} onClick={()=>view(item)}>
     <AlertTitle as="b" item={item} show={show}>{item.title}</AlertTitle>
-    <small>{displayTime(item.alert.started_at)} {item.subject} · {item.can_handle?'待我签收':item.current_step_name}</small>
+    <small>{exactTime(item.alert.started_at)} {item.subject} · {item.can_handle?'待我签收':item.current_step_name}</small>
     <AckStatus alert={item.alert}/>
   </button>;
   return <div ref={root} className="ia-alerts">
     <button type="button" className="ia-alert-toggle" aria-expanded={expanded} aria-live="polite"
       data-notice={!!feed?.total||failed||state==='failed'}
-      onClick={()=>{notify(null);expand(!expanded);}}>
+      onClick={()=>expand(!expanded)}>
       {failed?'告警连接中断'+(feed?.total?' · 待签收 '+feed.total:''):feed?.total?(escalated?'已升级 · ':'紧急 · ')+'待签收 '+feed.total:'告警提醒'}
       {state==='on'&&<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor"
         strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" role="img" aria-label="提示音已开启">
         <path d="M2 7h3l5-4v14l-5-4H2z M13 7q3 3 0 6 M16 4q5 6 0 12"/></svg>}
       {state==='failed'&&' · 提示音不可用'}
     </button>
-    {scene&&(failed||latest||state==='failed')&&hidden!==sceneKey&&createPortal(
+    {scene&&(shown.length>0||((failed||state==='failed')&&hidden!==(failed?'failed':state)))&&createPortal(
       <div className="ia-scene-alert" role="alert">
-        <AlertTitle as="span" item={latest} show={show}>{failed?'告警连接中断，正在重试':latest?
-          (latest.alert.escalated?'告警升级':'待签收')+' · '+latest.title:'提示音不可用'}</AlertTitle>
-        <button type="button" onClick={()=>hide(sceneKey)}>收起提醒</button>
+        {shown.length?shown.map(item=><div className="ia-scene-row" key={alertKey(item)}>
+          <AlertTitle as="span" item={item} show={show}>
+            {item.alert.escalated?'告警升级':'待签收'} {exactTime(item.alert.started_at).slice(-8)} · {alertCaption(item)}
+          </AlertTitle>
+          <button type="button" onClick={()=>defer(item)}>收起提醒</button>
+        </div>):<div className="ia-scene-row">
+          <span>{failed?'告警连接中断，正在重试':'提示音不可用'}</span>
+          <button type="button" onClick={()=>hide(failed?'failed':state)}>收起提醒</button>
+        </div>}
+        {remaining>0&&<small>另有 {remaining} 条提醒</small>}
       </div>,scene)}
-    {!expanded&&!failed&&arrival&&latest&&<section className="ia-inbox ia-arrival" role="alert">
-      <b>{latest.alert.escalated?'告警升级':'新告警'} · {displayTime(alertTime(latest))}</b>
-      <AlertTitle as="p" item={latest} show={show}>
-        {latest.title}{latest.subject&&!latest.title.includes(latest.subject)&&' · '+latest.subject}
-      </AlertTitle>
-      <div><button type="button" onClick={()=>notify(null)}>稍后</button>
-        <button type="button" disabled={locked} onClick={()=>view(latest)}>查看告警</button></div>
+    {!scene&&!expanded&&shown.length>0&&<section className="ia-inbox ia-arrival" role="alert">
+      {shown.map(item=><article key={alertKey(item)}>
+        <b>{item.alert.escalated?'告警升级':'新告警'} · {exactTime(item.alert.started_at)}</b>
+        <AlertTitle as="p" item={item} show={show}>{alertCaption(item)}</AlertTitle>
+        <button type="button" onClick={()=>defer(item)}>稍后</button>
+        <button type="button" disabled={locked} onClick={()=>view(item)}>查看告警</button>
+      </article>)}
+      {remaining>0&&<small>另有 {remaining} 条提醒</small>}
     </section>}
     {expanded&&<section className="ia-inbox" aria-label="紧急告警">
       <div className="ia-bar">
@@ -441,7 +484,7 @@ export function IncidentTrail({alert}){
   return <details className="ia-incident-trail">
     <summary>响应记录</summary>
     {alert.timeline.map((item,i)=><div key={i}>
-      <span>{item.label}{item.role&&' · '+item.role}</span><time dateTime={item.at}>{displayTime(item.at)}</time>
+      <span>{item.label}{item.role&&' · '+item.role}</span><time dateTime={item.at}>{exactTime(item.at)}</time>
     </div>)}
   </details>;
 }

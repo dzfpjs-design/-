@@ -1428,3 +1428,70 @@ test('late evidence is viewable without becoming a live reading',async t=>{
   assert.equal(h.photos[0],path+'/frames/'+frame);
   assert.doesNotMatch(h.find('.ia-case').textContent,/烟雾分值 0.93/);
 });
+
+test('a busy officer sees sibling alarms and can defer just one while keeping the draft',async t=>{
+  let data=emptyAlerts;
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return data;
+    if(url.startsWith(base+'/tasks?'))return {items:[]};
+  },{application:emergencyApp,direct:false});
+  await h.click('发起任务');
+  await h.change('.ia-new textarea','核实中，护林员已到达北坡');
+  const older={...dispatchNotice,id:'earlier',title:'林区北门',display_token:'earlier'};
+  const second={...dispatchNotice,id:'second',title:'水库东侧',display_token:'sibling'};
+  const newest={...dispatchNotice,id:'third',title:'林区西侧',display_token:'latest'};
+  data={items:[second,newest],total:3,also_pending:older,recent:newest};
+  await bellFocus();
+  const group=()=>h.find('.ia-arrival');
+  const titles=()=>[...group().querySelectorAll('p')].map(n=>n.textContent);
+  for(const item of [older,second,newest]){
+    assert.equal(titles().filter(s=>s.includes(item.title)).length,1,item.title);
+  }
+  const item=[...group().querySelectorAll('p')].find(p=>p.textContent.includes(older.title));
+  await h.click(item.parentElement.querySelector('button'));
+  await bellFocus();
+  assert.ok(!group().textContent.includes(older.title));
+  assert.equal(titles().length,2);
+  const promoted={...older,alert:{...older.alert,escalated:true,escalated_at:'2026-04-02T12:00:10Z'}};
+  data={items:[second,promoted,newest],total:3,recent:promoted};
+  await bellFocus();
+  assert.match(group().textContent,/告警升级/);
+  assert.match(titles()[0],/林区北门/);
+  data=noticeList(newest);await bellFocus();
+  assert.equal(titles().length,1);
+  assert.match(titles()[0],/林区西侧/);
+  const late={...second,alert:{...second.alert,started_at:'2020-02-01T12:30:00Z'}};
+  data={items:[newest,late],total:2,recent:newest,also_pending:late};
+  await bellFocus();
+  assert.match(group().textContent,/水库东侧/);
+  data=emptyAlerts;await bellFocus();
+  assert.equal(group(),null);
+  assert.equal(h.find('.ia-new textarea').value,'核实中，护林员已到达北坡');
+  assert.ok(h.calls.every(c=>c.method==='GET'));
+});
+
+test('several camera notices remain accessible together in the map without leaving it',async t=>{
+  const modal=window.HTMLDialogElement.prototype,show=modal.showModal,close=modal.close;
+  modal.showModal=function(){this.open=true;};modal.close=function(){this.open=false;};
+  t.after(()=>{modal.showModal=show;modal.close=close;});
+  let data=emptyAlerts;
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return data;
+    if(url.startsWith(base+'/tasks?'))return {items:[]};
+    if(url.startsWith(base+'/situation?'))return {items:[],maps:[]};
+  },{application:emergencyApp,direct:false});
+  await h.click('态势地图');await h.click('全屏');
+  const older={...dispatchNotice,id:'map-sibling',title:'东坡有烟',display_token:'earlier'};
+  data={items:[older,dispatchNotice],total:2,recent:dispatchNotice,also_pending:older};
+  await bellFocus();
+  const banner=()=>h.find('.fx-large .ia-scene-alert');
+  assert.match(banner().textContent,/东坡有烟/);
+  assert.match(banner().textContent,/一号林班/);
+  await h.click(banner().querySelector('button'));await bellFocus();
+  assert.match(banner().textContent,/东坡有烟/);
+  assert.doesNotMatch(banner().textContent,/一号林班/);
+  await h.click(banner().querySelector('button'));await bellFocus();
+  assert.equal(banner(),null);
+  assert.ok(h.find('.fx-large'));
+  await h.click('关闭');
+});

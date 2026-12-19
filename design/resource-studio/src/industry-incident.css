@@ -1,6 +1,12 @@
 .ia-alerts{position:relative}
-.ia-alerts .ia-arrival p{margin:6px 0 10px;color:#19324d;overflow-wrap:anywhere}
-.ia-alerts .ia-arrival>div,.ia-alerts .ia-alert-pages{display:flex;align-items:center;justify-content:flex-end;gap:8px}
+.ia-alerts .ia-arrival article{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 9px;align-items:center}
+.ia-alerts .ia-arrival article+article,.ia-scene-row+.ia-scene-row{border-top:1px solid #f0cace;padding-top:8px;margin-top:8px}
+.ia-arrival article b{grid-column:1;grid-row:1;font-size:13px;font-variant-numeric:tabular-nums}
+.ia-alerts .ia-arrival article p{grid-column:1;grid-row:2;margin:0;color:#19324d;overflow-wrap:anywhere}
+.ia-desk .ia-alerts .ia-arrival article button{grid-column:2;padding:5px 9px;min-height:34px}
+.ia-alerts .ia-arrival article button:first-of-type{grid-row:1}
+.ia-alerts .ia-arrival article button:last-child{grid-row:2}
+.ia-alerts .ia-alert-pages{display:flex;align-items:center;justify-content:flex-end;gap:8px}
 .ia-alerts .ia-alert-pages{justify-content:space-between;margin:8px 0}
 .ia-alerts .ia-latest{border-bottom:1px solid #ecacb4;padding:4px 0 9px;font-size:13px}
 .ia-desk .ia-alerts .ia-arrival button:last-child{color:white;background:#ad1928;border-color:#ad1928}
@@ -62,9 +68,10 @@
 .ia-desk .ia-alerts .ia-sound button{font-size:14px;padding:5px 9px;min-height:34px}
 .ia-alerts .ia-inbox>p{font-size:14px;color:#51677f}
 .ia-desk dialog.fx-scene .ia-scene-alert{
-  display:flex;align-items:center;gap:8px;position:absolute;right:10px;top:70px;
+  display:block;position:absolute;right:10px;top:70px;max-height:calc(100% - 86px);overflow:auto;border-radius:10px;
   z-index:6;max-width:min(420px,calc(100% - 20px));padding:8px 10px;margin:0;
   color:#981f30;border:1px solid #ecacb4;background:#fff3f4;box-shadow:0 4px 14px #58102a19
 }
+.ia-scene-row{display:flex;align-items:center;justify-content:space-between;gap:8px;overflow-wrap:anywhere}
 .ia-scene-alert span{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
 .ia-scene-alert button{flex:none}

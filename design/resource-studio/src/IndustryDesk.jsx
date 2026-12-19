@@ -641,6 +641,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
   const [pending,setPending]=useState(()=>readLocal(pendingKey));
   const [more,expandMenu]=useState(false);
   const [panel,setPanel]=useState('');
+  const [alertRevision,bumpAlerts]=useState(0);
   const [askLeave,setAskLeave]=useState(null);
   const [recheck,refreshEvidence]=useState(0);
   const deny=useCallback(()=>{
@@ -824,7 +825,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <div className="ia-actions">
         {app?.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke'&&app.coordination?.[b.key])&&
           <IncidentBell key={scope} {...{path,requestJSON,locked,deny}} quiet={!!(task||creating)} currentId={task?.id}
-            version={task?.version} open={id=>leave(()=>read(id))}/>}
+            version={task?.version} onArrival={bumpAlerts} open={id=>leave(()=>read(id))}/>}
         {app?.execution==='agents'&&!creating&&<>
           {app.businesses.some(b=>b.sheet?.code==='risk')&&
             <button disabled={locked} onClick={()=>setPanel('risk')}>火险巡护</button>}
@@ -857,7 +858,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <IndustryRisk {...{app,path,requestJSON}} onClose={()=>setPanel('')} open={id=>{setPanel('');leave(()=>read(id));}}/>:
       panel==='improve'?
       <IndustryImprovement {...{path,requestJSON}} onClose={()=>setPanel('')} open={id=>leave(()=>read(id))}/>:
-      <IndustryScene {...{task,path,requestJSON,requestFile}} mode={panel} onClose={()=>setPanel('')}
+      <IndustryScene {...{task,path,requestJSON,requestFile,alertRevision}} mode={panel} onClose={()=>setPanel('')}
         open={id=>{if(task?.id!==id)leave(()=>read(id));}}/>)}
     {app&&(creating?<StartTask {...{app,scope,locked,path,requestJSON,setDirty}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>leave(()=>setCreating(false))}/>:
       task?<CaseDetail key={task.id+':'+task.version+':'+flightRead} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError,deny,recheck}}

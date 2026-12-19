@@ -55,7 +55,7 @@ async function watch(t){
       {id:'c3',gateway:'山顶',name:'三号机位',monitoring_consent:'poll3'}]};
   const base='/industry-apps/app';
   async function requestJSON(url,init){
-    assert.equal(url,base+'/video-watch');
+    assert.equal(url,base+'/video-watch'+(init.method==='PUT'?'':'?compact=true'));
     if(init.method==='PUT'){
       const body=JSON.parse(init.body);
       calls.push(body);

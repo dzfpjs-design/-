@@ -1,8 +1,9 @@
 """A visible title has a first receipt of its own, independent of dispatch and signing."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -13,7 +14,8 @@ from generic_agents.db import engine
 from generic_agents.industry_task_models import IndustryTask
 from generic_agents.models import Audit, Membership, now
 from tests.test_fire_continuity import stream
-from tests.test_industry_tasks import _post
+from tests.test_industry_handover import _role
+from tests.test_industry_tasks import _operator, _post
 from tests.test_industry_video import process, station, worker
 from tests.test_setup_trial import _ok
 
@@ -134,3 +136,93 @@ def test_later_camera_frame_cannot_claim_the_opening_display(client, station, st
         assert linked.data['signal_id'] == later
         assert display.shown_at(db, wid, task, original)
         assert display.shown_at(db, wid, task, later) is None
+    # A damaged legacy row for another frame or another opening must neither
+    # populate this timeline nor prevent the real duty page from reporting.
+    staff = station[2].staff
+    actor = _ok(staff.get('/api/me'))['user_id']
+    with Session(engine()) as db, db.begin():
+        receipt = display.display_receipt(db, wid, task, original)
+        for wrong in ({'signal_id': later}, {'opening_id': linked.id}, {'release_id': str(uuid4())}):
+            db.add(Audit(workspace_id=wid, actor_id=actor, action=receipt.action, object_id=task,
+                         data=dict(receipt.data, viewer='assigned', **wrong)))
+    path = url + '/tasks/' + task
+    assert not any(i['label'] == '值班页面首次显示' for i in _ok(staff.get(path))['alert']['timeline'])
+    _ok(staff.post(url + '/alerts/shown', json=_first(staff, url)))
+    assert sum(i['label'] == '值班页面首次显示' for i in _ok(staff.get(path))['alert']['timeline']) == 1
+
+
+@pytest.mark.parametrize('admin_first', [True, False])
+def test_assigned_and_admin_displays_are_independent(client, station, admin_first):
+    wid, url, current, _, _ = station
+    assert worker.watch_once(wid)
+    signal = current()['frame']['signal']
+    process(wid)
+    staff = current.staff
+    first, second = (client, staff) if admin_first else (staff, client)
+    one, two = _first(first, url), _first(second, url)
+    task = one['task_id']
+    path, endpoint = url + '/tasks/' + task, url + '/alerts/shown'
+    assert two['task_id'] == task and one != two
+    assert not _ok(client.get(path))['can_handle'] and _ok(staff.get(path))['can_handle']
+    assert second.post(endpoint, json=one).status_code == 409
+    assert first.post(endpoint, json=two).status_code == 409
+    labels = {'assigned': '值班页面首次显示', 'admin': '管理页面首次显示'}
+    viewers = ['admin', 'assigned'] if admin_first else ['assigned', 'admin']
+    for index, (actor, body) in enumerate(((first, one), (second, two)), 1):
+        if index == 2:
+            assert _first(actor, url)['task_id'] == task
+        for _ in range(2):
+            assert _ok(actor.post(endpoint, json=body)) == {'ok': True}
+        assert 'display_token' not in _ok(actor.get(url + '/alerts'))['recent']
+        alert = _ok(actor.get(path))['alert']
+        assert alert['waiting'] and not alert['received_at']
+        assert [item['label'] for item in alert['timeline']] == [
+            '警报登记', *(labels[v] for v in viewers[:index])]
+    engine().dispose()
+    raw = _ok(staff.get(path))
+    timeline = raw['alert']['timeline']
+    listed = next(item for item in _ok(client.get(url + '/tasks'))['items'] if item['id'] == task)
+    assert listed['alert']['timeline'] == timeline
+    assert timeline[0]['at'] == raw['alert']['reported_at']
+    with Session(engine()) as db:
+        receipts = db.scalars(select(Audit).filter_by(workspace_id=wid, object_id=task,
+            action='industry.alert.shown').order_by(Audit.created_at)).all()
+        assert [r.data['viewer'] for r in receipts] == viewers
+        assert [r.actor_id for r in receipts] == [_ok(a.get('/api/me'))['user_id'] for a in (first, second)]
+        assert [r.created_at for r in receipts] == [datetime.fromisoformat(i['at']) for i in timeline[1:]]
+        assert display.display_receipt(db, wid, task, signal).id == receipts[0].id
+    signed = _post(staff, path, raw, 'accept')['alert']
+    assert signed['received_at'] and signed['timeline'][:-1] == timeline
+    assert signed['timeline'][-1]['label'] == '接警签收'
+    assert first.post(endpoint, json=one).status_code == second.post(endpoint, json=two).status_code == 409
+
+
+def test_pending_transfer_cannot_create_an_opening_display(client, station):
+    wid, url, current, change, _ = station
+    assert worker.watch_once(wid)
+    process(wid)
+    body = _first(client, url)
+    task = body['task_id']
+    original = _ok(current.staff.get('/api/me'))['user_id']
+    _ok(change('stop'))
+    grants = url + '/observation-grants'
+    options = _ok(client.get(grants))
+    for source in options['grants']:
+        fields = ('entity_id', 'source_id', 'extractor_id', 'source', 'metric', 'threshold', 'version', 'max_age_seconds')
+        binding = {key: source[key] for key in fields}
+        _ok(client.put(grants, json=dict(binding, bound=False, release_id=options['release_id'])))
+    handovers = url + '/handovers'
+    with TestClient(app) as replacement:
+        target, _, _ = _operator(replacement, wid)
+        _role(wid, original, 'viewer')
+        duty, = (d for d in _ok(client.get(handovers))['duties'] if d['open'])
+        _ok(client.post(handovers, json=dict(to=target, request_id=str(uuid4()), role=duty['role'],
+                                             token=duty['token'], reason='调整值守分工')))
+        assert client.post(url + '/alerts/shown', json=body).status_code == 409
+        for actor in (client, replacement):
+            item = _ok(actor.get(url + '/alerts'))['recent']
+            assert item['id'] == task and 'display_token' not in item
+        with Session(engine()) as db:
+            assert db.get(IndustryTask, task).status == 'pending'
+            assert not db.scalar(select(Audit.id).filter_by(workspace_id=wid, object_id=task,
+                action='industry.alert.shown'))

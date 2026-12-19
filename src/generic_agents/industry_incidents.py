@@ -537,6 +537,18 @@ def escalate(db, p, app):
     return sent
 
 
+def alert_details(db, workspace, app_id, ids):
+    """Fetch the same incident and receipt history for one task or a whole page."""
+    from .industry_alert_display import first_displays
+
+    if not ids:
+        return {}, {}
+    entries = {item.task_id: item for item in db.scalars(select(IndustryIncident).where(
+        IndustryIncident.workspace_id == workspace, IndustryIncident.task_id.in_(ids)
+    ))}
+    return entries, first_displays(db, workspace, app_id, ids)
+
+
 def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None, show_hints=False):
     if not is_smoke(app, row.business_key):
         return None
@@ -545,7 +557,10 @@ def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None, sho
     started = _started(row)
     waiting = _waiting(app, row)
     if detail:
-        entry = _incident(db, row) if notices is None else notices.get(row.id)
+        if notices is None:
+            notices = alert_details(db, row.workspace_id, row.app_id, [row.id])
+        entries, displays = notices
+        entry = entries.get(row.id)
     notices = entry.escalations if entry else {}
     notice = notices.get(_notice_key(row), {})
     history = {stages.get(r['step_id']): r for r in row.history}
@@ -561,7 +576,11 @@ def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None, sho
     if not detail:
         return result
     result['reports'] = _project_reports(db, entry, show_hints)
-    events = [dict(label='收到警报', at=result['reported_at'], role='')]
+    events = [dict(label='警报登记', at=result['reported_at'], role='')]
+    first = displays.get(row.id, {})
+    for viewer, label in (('assigned', '值班页面首次显示'), ('admin', '管理页面首次显示')):
+        if viewer in first:
+            events.append(dict(label=label, at=_iso(first[viewer]), role=''))
     for item in row.history:
         label = _LABELS[stages[item['step_id']]]
         if item.get('accepted_at') and not item.get('agent'):

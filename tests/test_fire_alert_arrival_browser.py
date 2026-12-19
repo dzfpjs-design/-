@@ -13,6 +13,7 @@ from uuid import uuid4
 
 
 def observe():
+    import re
     from playwright.sync_api import expect, sync_playwright
     url, user, password, directory, late, subjects = json.load(sys.stdin)
     folder = Path(directory)
@@ -29,6 +30,8 @@ def observe():
         assert initial.value.json()['total'] == 0
         bell = page.locator('.ia-alert-toggle')
         expect(bell).to_have_attribute('aria-expanded','false')
+        shown = []
+        page.on('response',lambda r: shown.append(r.ok) if r.url.endswith('/alerts/shown') else None)
         (folder/'ready').touch()
         # Do not reload, click, focus, change filters or trigger a manual poll.
         card = page.locator('section.ia-inbox[aria-label="紧急告警"] button.ia-alert-item')
@@ -52,7 +55,21 @@ def observe():
         expect(bell).to_contain_text('待签收 1')
         expect(card).to_contain_text('待我签收')
         page.locator('.ia-inbox').screenshot(path=folder/'arrival.png')
+        if os.getenv('GA_EXPECT_ALARM_PHOTO'):
+            deadline = time.monotonic()+6
+            while not shown and time.monotonic()<deadline:
+                page.wait_for_timeout(100)
+            assert shown==[True]
         card.click()
+        if os.getenv('GA_EXPECT_ALARM_PHOTO'):
+            image = page.locator('.ia-camera-frame .ia-thumb img').first
+            expect(image).to_be_visible()
+            blob = image.evaluate("""async img => {
+                await img.decode();
+                return Array.from(new Uint8Array(await (await fetch(img.src)).arrayBuffer()));
+            }""")
+            assert sha256(bytes(blob)).hexdigest()==os.environ['GA_EXPECT_ALARM_PHOTO']
+            page.locator('.ia-camera-frame').first.screenshot(path=folder/'opening.png')
         if late:
             frame = page.locator('.ia-camera-frame').filter(has_text='延迟报警 · 历史画面')
             expect(frame).to_be_visible()
@@ -80,6 +97,11 @@ def observe():
             entry.click()
         expect(signed).to_be_visible()
         signed.screenshot(path=folder/'reloaded.png')
+        if os.getenv('GA_EXPECT_ALARM_PHOTO'):
+            trail = page.locator('.ia-incident-trail')
+            trail.locator('summary').click()
+            expect(trail.locator('span')).to_have_text(['警报登记','值班页面首次显示',re.compile('接警签收.*')])
+            trail.screenshot(path=folder/'timeline.png')
         assert not errors
         browser.close()
 
@@ -148,6 +170,78 @@ else:
         finally:
             server.should_exit=True
             thread.join(5)
+
+    @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_TEMPORAL','GA_PLAYWRIGHT_PYTHON')),
+                        reason='Requires pinned public video frames, smoke runtime and browser')
+    def test_camera_opening_straddles_batches(client,account,monkeypatch,tmp_path):
+        """Replay the pos13 relay phase that loses frame 3 when frame 2 ends a batch."""
+        from fractions import Fraction
+        from generic_agents.evidence import evidence_bytes
+        from generic_agents.industry_camera_reports import _ACTION
+        from generic_agents.models import Audit, Observation
+        from scripts.fire_alert_video import checked
+
+        folder = Path(os.environ['GA_FIRE_TEMPORAL'])/'网关逐帧复核/pos13/relay'
+        ledger = 'ff9cfc4e2ef9789066b2cce03c50e530500b77dc09e4d3d3b4a9f750cd946d8e'
+        rows = json.loads(checked(folder/'result.json', ledger))['rows']
+        frames = {i:checked(folder/f'{i:06d}.jpg',rows[i]['jpeg']) for i in (2,3,7,8,9,10)}
+        assert .40 <= rows[2]['primary'] < .50 <= rows[3]['primary'] and rows[10]['primary'] < .5
+        monkeypatch.setenv('GA_EXPECT_ALARM_PHOTO', rows[3]['jpeg'])
+        monkeypatch.setattr(settings(),'video_watch_adjacent',True)
+        monkeypatch.setattr(settings(),'video_watch_interval_review',True)
+        for station in _station(client,account):
+            wid,current,_ = start(client,station)
+
+            def replay(gateway,channel,deadline,validate,submit):
+                began = now()
+
+                def sample(i):
+                    pts = round(Fraction(100_000_000,2997)*(rows[i]['pts']-rows[2]['pts']))
+                    return began+timedelta(microseconds=pts),frames[i],pts,i-1
+
+                for i in (2,10):
+                    stamp,raw,pts,ordinal = sample(i)
+                    batch = Capture()
+                    batch.append((stamp,raw))
+                    batch.media.append((pts,ordinal))
+                    if i==10:
+                        batch.interval[ordinal] = [sample(j) for j in (3,7,8,9)]
+                        batch.adjacent[ordinal] = sample(9)
+                    time.sleep(max(0,(stamp-now()).total_seconds()))
+                    validate()
+                    submit(batch)
+
+            monkeypatch.setattr(worker,'read_segment',replay)
+            with _duty_browser(client,account,station,monkeypatch,tmp_path) as (actor,proc):
+                assert worker.watch_once(wid) and not current()['issue']
+                assert current()['latest'].get('signal') and current()['latest']['alarm']
+                # A weak first sample may queue its own observation before the alarm.
+                for _ in range(2):
+                    process(wid)
+                    with Session(engine()) as db:
+                        if db.scalar(select(IndustryAlarm).filter_by(workspace_id=wid)):
+                            break
+                else:
+                    pytest.fail('No alarm for the recovered opening frame')
+            engine().dispose()
+            with Session(engine()) as db:
+                event, = db.scalars(select(IndustryAlarm).filter_by(workspace_id=wid))
+                task = db.get(IndustryTask,event.task_id)
+                assert task.status=='in_progress' and task.accepted_by==actor
+                records = {r.action:r.data for r in db.scalars(select(Audit).filter_by(
+                    workspace_id=wid,object_id=event.signal_id))}
+                photo,meta = records[_ACTION],records['industry.video.frame']
+                hint = meta['adjacent']
+                assert hint['side']=='start' and hint['trigger_ordinal']==1
+                assert hint['trigger_sha']==rows[2]['jpeg'] and meta['media_clock']['ordinal']==2
+                assert abs(hint['trigger_probability']-rows[2]['primary']) < .0001
+                observed = db.get(Observation,event.signal_id)
+                assert abs(observed.data['attributes']['smoke_probability']-rows[3]['primary']) < .0001
+                _,raw = evidence_bytes(db, Principal(actor,wid,'operator',''), photo['image'])
+                assert raw==frames[3] and photo['sha']==rows[3]['jpeg']
+                receipt, = db.scalars(select(Audit).filter_by(workspace_id=wid,object_id=task.id,
+                    action='industry.alert.shown'))
+                assert receipt.data['viewer']=='assigned' and receipt.created_at<=task.accepted_at
 
     @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_BACKDROP_ROOT','GA_PLAYWRIGHT_PYTHON')),
                         reason='Requires private vehicle footage, local vision runtime and browser')

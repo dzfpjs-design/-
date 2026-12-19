@@ -103,11 +103,13 @@ def test_alarm_photos_and_labels_survive_reconnect_then_block_on_revocation(clie
     process(wid)
     body = _first(client,url)
     _ok(client.post(url+'/alerts/shown',json=body))
+    _ok(current.staff.post(url+'/alerts/shown',json=_first(current.staff,url)))
     path,identity,root = _book(client,url,current,body['task_id'])
     assert current.staff.get(root).status_code==403
     assert current.staff.get(root+'/0').status_code==403
     data = _ok(client.get(root))
-    assert data['opening'] and data['display_role'] in ('assigned','admin')
+    assert data['opening'] and data['display_role']=='admin'
+    assert data['admin_shown_at']==data['shown_at'] < data['assigned_shown_at']
     assert data['shown_at'] and data['posted_at'] and data['clear_at'] is None
     assert data['alarm_at']==data['smoke_at'] and len(data['frames'])==4
     for i in range(4):

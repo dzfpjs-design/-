@@ -37,17 +37,17 @@ def display_receipt(db, workspace_id, task_id, signal_id):
         Audit.data['signal_id'].as_string() == signal_id).order_by(Audit.created_at).limit(1))
 
 
-def _openings(db, workspace, app_id, ids):
+def _openings(db, workspace, app_id, ids, *, pending=True):
     """Only the camera signal that opened the task, never a later linked frame."""
     photo = aliased(Audit)
-    rows = db.execute(select(IndustryTask.id, IndustryTask.version, IndustryTask.release_id,
+    query = (select(IndustryTask.id, IndustryTask.version, IndustryTask.release_id,
                              IndustryAlarm.signal_id, Audit.id)
         .join_from(IndustryTask, IndustryAlarm, IndustryAlarm.task_id == IndustryTask.id)
         .join(Audit, Audit.object_id == IndustryTask.id)
         .join(Observation, Observation.id == IndustryAlarm.signal_id)
         .join(photo, photo.object_id == Observation.id)
         .where(IndustryTask.id.in_(ids), IndustryTask.workspace_id == workspace, IndustryTask.app_id == app_id,
-               IndustryTask.status == 'pending', IndustryTask.urgent.is_(True), IndustryTask.history == [],
+               IndustryTask.urgent.is_(True),
                IndustryAlarm.workspace_id == workspace, IndustryAlarm.release_id == IndustryTask.release_id,
                Audit.workspace_id == workspace, Audit.action == 'industry.alert.created',
                Audit.data['app_id'].as_string() == app_id,
@@ -55,11 +55,43 @@ def _openings(db, workspace, app_id, ids):
                Observation.workspace_id == workspace, photo.workspace_id == workspace, photo.action == CAMERA_REPORT,
                photo.data['app'].as_string() == app_id, photo.data['release'].as_string() == IndustryTask.release_id,
                photo.data['input_hash'].as_string() == Observation.data['input_hash'].as_string()))
+    if pending:
+        # Reassignments can reset a task to pending, even if it was already
+        # signed for. The same guard applies when issuing and consuming a token.
+        prior = aliased(Audit)
+        closed = select(prior.id).where(prior.workspace_id == workspace,
+            prior.object_id == IndustryTask.id,
+            prior.action.in_(('industry.task.accept', 'industry.task.handover'))).exists()
+        query = query.where(IndustryTask.status == 'pending', IndustryTask.history == [],
+                            IndustryTask.accepted_at.is_(None), ~closed)
     origins = {}
-    for task, version, release, signal, opening in rows:
+    for task, version, release, signal, opening in db.execute(query):
         # An ambiguous opening or duplicated camera report cannot establish a first display.
         origins[task] = None if task in origins else (version, release, signal, opening)
     return origins
+
+
+def first_displays(db, workspace, app_id, ids, *, origins=None):
+    """First visible title per duty/management surface, bound to the opening camera frame."""
+    if not ids:
+        return {}
+    if origins is None:
+        origins = _openings(db, workspace, app_id, ids, pending=False)
+    if not origins:
+        return {}
+    receipts = db.execute(select(Audit.object_id, Audit.created_at, Audit.data).where(
+        Audit.workspace_id == workspace, Audit.object_id.in_(origins.keys()),
+        Audit.action == _ACTION, Audit.data['app_id'].as_string() == app_id
+    ).order_by(Audit.created_at, Audit.id))
+    result = {}
+    for task, at, data in receipts:
+        origin = origins[task]
+        if not origin or (data.get('release_id'), data.get('signal_id'), data.get('opening_id')) != origin[1:]:
+            continue
+        viewer = data.get('viewer')
+        if viewer in ('assigned', 'admin'):
+            result.setdefault(task, {}).setdefault(viewer, at)
+    return result
 
 
 def _token(p, app_id, task_id, origin, issued):
@@ -74,15 +106,13 @@ def offer_displays(db, p, app_id, feed, allowed):
     page = {v['id']: v for v in allowed if v['alert']['stage'] == 'intake'}
     if not page:
         return feed
-    # Never attribute a reassignment to the original duty officer, even if the
-    # handover put an already accepted task back in the waiting queue.
-    recorded = set(db.scalars(select(Audit.object_id).where(Audit.workspace_id == p.workspace_id,
-        Audit.action.in_((_ACTION, 'industry.task.accept')), Audit.object_id.in_(page))))
-    waiting = page.keys() - recorded
-    if waiting:
+    origins = _openings(db, p.workspace_id, app_id, page.keys())
+    if origins:
+        recorded = first_displays(db, p.workspace_id, app_id, page, origins=origins)
         issued = int(now().timestamp())
-        for task, origin in _openings(db, p.workspace_id, app_id, waiting).items():
-            if origin and page[task]['version'] == origin[0]:
+        for task, origin in origins.items():
+            viewer = 'assigned' if page[task]['can_handle'] else 'admin'
+            if origin and page[task]['version'] == origin[0] and viewer not in recorded.get(task, {}):
                 page[task]['display_token'] = _token(p, app_id, task, origin, issued)
         # Keep the existing order, including escalation priority, and offer
         # only one extra title. Polls cannot advance it without a real receipt.
@@ -115,9 +145,11 @@ def record_display(db, p, app_id, body, current):
     if not origin or not hmac.compare_digest(body.display_token, _token(p, app_id, task_id, origin, issued)):
         raise stale
     version, release, signal, opening = origin
-    if shown_at(db, p.workspace_id, task_id, signal) is None:
+    viewer = 'assigned' if assigned else 'admin'
+    recorded = first_displays(db, p.workspace_id, app_id, [task_id], origins={task_id: origin})
+    if viewer not in recorded.get(task_id, {}):
         audit(db, p, _ACTION, task_id, dict(app_id=app_id, release_id=release, signal_id=signal,
-                                          viewer='assigned' if assigned else 'admin',
+                                          viewer=viewer,
                                           opening_id=opening, version=version, step_id=row.current_step_id))
     db.commit()
     return {'ok': True}

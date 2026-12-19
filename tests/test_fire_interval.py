@@ -118,6 +118,98 @@ def test_previous_interval_survives_batch_but_not_a_split_clock():
     assert gap.Review().plan(b,[row(.35)],.5) is None
 
 
+def split_opening():
+    # The first flush expires before the next routine sample is received.
+    first,second=Capture(),Capture()
+    first.append((AT,b'opening'))
+    first.media=[(0,1)]
+    second.append((AT+timedelta(milliseconds=1700),b'latest'))
+    second.media=[(1700000,3)]
+    second.interval[3]=[(AT+timedelta(milliseconds=100),b'candidate',100000,2)]
+    return first,second
+
+
+def test_split_opening_rescores_original_pair_and_inserts_only_the_skipped_frame():
+    first,second=split_opening()
+    first_rows=[row(.43)]
+    rows=[row(.1,box=[.6,.6,.9,.9])]
+    review=gap.Review()
+    assert review.plan(first,first_rows,.5) is None
+    plan=review.plan(second,rows,.5)
+    assert plan is not None and review.previous is None
+    candidate=second.interval[3][0][:2]
+    checks=[]
+    def infer(pair,context,pins,validate):
+        assert pair==[(AT,b'opening'),candidate] and context['_check_pairs']
+        checks.append('infer')
+        return [row(.41,pair_aligned=True),row(.58)]
+    stats=gap.recover(plan,second,rows,dict(threshold=.5),[],lambda:checks.append('validate'),infer)
+    assert checks==['validate','infer','validate']
+    assert stats==dict(interval_checked=1,interval_confirmed=1)
+    assert first==[(AT,b'opening')] and first_rows==[row(.43)]
+    assert second==[candidate,(AT+timedelta(milliseconds=1700),b'latest')]
+    assert second.media==[(100000,2),(1700000,3)]
+    assert rows[0]['alarm'] and not rows[1]['alarm']
+    assert rows[0]['media_clock']==dict(pts_us=100000,ordinal=2)
+    assert rows[0]['adjacent']==dict(side='start',trigger_ordinal=1,trigger_pts_us=0,
+        trigger_sha=sha256(b'opening').hexdigest(),trigger_probability=.43)
+    assert review.plan(*group(),.5) is None
+
+
+@pytest.mark.parametrize('problem',['missing clock','media gap','receive gap','late frame',
+                                    'media reversal','receive reversal','different view','broken timeline',
+                                    'new source','primary alarm','weak'])
+def test_split_opening_never_bypasses_clock_or_signal_checks(problem):
+    first,second=split_opening()
+    opening=row(.39 if problem=='weak' else .43,view_changed=problem=='different view')
+    if problem=='missing clock':
+        first.media[0]=(UNKNOWN,1)
+    if problem=='media gap':
+        second.media[0]=(2000001,3)
+    if problem=='receive gap':
+        second[0]=(AT+timedelta(seconds=2,microseconds=1),b'latest')
+    if problem=='media reversal':
+        second.media[0]=(-1,3)
+    if problem=='receive reversal':
+        second[0]=(AT-timedelta(microseconds=1),b'latest')
+    if problem=='late frame':
+        second.interval[3][0]=(AT+timedelta(milliseconds=251),b'candidate',250001,2)
+    review=gap.Review()
+    assert review.plan(first,[opening],.5) is None
+    if problem=='broken timeline':
+        review.previous=None
+    if problem=='new source':
+        review=gap.Review()
+    assert review.plan(second,[row(.65 if problem=='primary alarm' else .1)],.5) is None
+    assert not review.spent and (review.previous is None or review.previous.raw is None)
+
+
+def test_split_opening_revocation_after_rescore_keeps_history_unchanged():
+    first,second=split_opening()
+    rows=[row(.1)]
+    review=gap.Review()
+    review.plan(first,[row(.43)],.5)
+    plan=review.plan(second,rows,.5)
+    assert plan is not None
+    permissions=iter([True,False])
+    def validate():
+        if not next(permissions):
+            raise HTTPException(403)
+    with pytest.raises(HTTPException):
+        gap.recover(plan,second,rows,dict(threshold=.5),[],validate,
+                    lambda *_:[row(.43,pair_aligned=True),row(.58)])
+    assert rows==[row(.1)] and len(second)==1 and second.media==[(1700000,3)]
+
+
+def test_split_opening_keeps_end_check_if_successor_is_unavailable():
+    first,second=split_opening()
+    second.media[0]=(1700000,5)
+    second.interval={5:[(AT+timedelta(milliseconds=1600),b'tail',1600000,4)]}
+    review=gap.Review()
+    review.plan(first,[row(.43)],.5)
+    assert review.plan(second,[row(.33)],.5)[1]=='end'
+
+
 def packet(number,tick,skipped=False):
     frame=b'\xff\xd8'+bytes([number])+b'\xff\xd9'
     if skipped:
@@ -125,20 +217,45 @@ def packet(number,tick,skipped=False):
     return struct.pack('>qII',tick,number,len(frame))+frame
 
 
-def read_gap(gap_ticks,extended):
+def wire_batches(gap_ticks,extended,last_tick):
     src,dst=os.pipe()
-    t=iter([0,300000])
+    t=iter([0,last_tick])
     pipe=CameraPipe(True,lambda tick=None: AT+timedelta(microseconds=next(t) if tick is None else int(tick*1e6)),
                     interval_review=extended)
     with os.fdopen(dst,'wb') as out:
         out.write(packet(1,0))
         for i,v in enumerate(gap_ticks):
             out.write(packet(i+2,v,True))
-        out.write(packet(len(gap_ticks)+2,300000))
+        out.write(packet(len(gap_ticks)+2,last_tick))
+    batches=[]
     with os.fdopen(src,'rb') as stream:
         for _ in range(3*(len(gap_ticks)+2)):
             last=pipe.read(stream)
-    return [x[3] for x in pipe.interval],last[-1]
+            if last is not None:
+                stamp,image,media,earlier=last
+                batch=Capture()
+                batch.append((stamp,image))
+                batch.media.append(media)
+                if pipe.interval:
+                    batch.interval[media[1]]=pipe.interval
+                batches.append(batch)
+    return batches,earlier
+
+
+def read_gap(gap_ticks,extended):
+    (_,last),earlier=wire_batches(gap_ticks,extended,300000)
+    return [x[3] for frames in last.interval.values() for x in frames],earlier
+
+
+@pytest.mark.parametrize('enabled',[True,False])
+def test_opening_packet_across_flush_requires_extended_sampling(enabled):
+    (first,second),earlier=wire_batches([100000],enabled,1700000)
+    assert earlier is None
+    review=gap.Review()
+    assert review.plan(first,[row(.43)],.5) is None
+    plan=review.plan(second,[row(.1)],.5)
+    assert (plan is not None)==enabled
+    assert review.previous is None or review.previous.raw is None
 
 
 def test_wire_budget_and_legacy_mode_are_independent():

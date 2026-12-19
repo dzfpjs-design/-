@@ -1,4 +1,5 @@
 """An optional, bounded second look inside one authorized fixed-camera interval."""
+from collections import namedtuple
 from datetime import timedelta
 from hashlib import sha256
 
@@ -7,11 +8,16 @@ from .smoke_sequence import _aligned, _box
 
 MAX_UNSAMPLED = 3
 MAX_GAP_US = 250_000
+_Sample = namedtuple('_Sample', 'stamp pts ordinal result raw')
 
 
 def usable(value):
     return (not any(value.get(field) for field in ('signal_missing','view_changed','comparison_failed'))
             and not value.get('alarm') and _box(value.get('box')) is not None)
+
+
+def _opening_score(score, threshold):
+    return max(.4, threshold-.1) <= score < threshold
 
 
 def request(first, second, threshold, opening):
@@ -21,7 +27,7 @@ def request(first, second, threshold, opening):
     a,b = first['smoke_probability'], second['smoke_probability']
     if max(a,b) >= threshold:
         return None
-    if opening and a >= max(.4,threshold-.1):
+    if opening and _opening_score(a,threshold):
         return 'start'
     if (a>=max(.20,threshold-.30) and b>=max(.30,threshold-.20)
             and max(a,b)>=max(.35,threshold-.15) and _aligned(first['box'],second['box'],.50)):
@@ -42,54 +48,62 @@ class Review:
         self.spent = False
 
     def plan(self, batch, results, threshold):
-        previous = self.previous
-        self.previous = (batch[-1][0],*batch.media[-1],results[-1])
-        if self.spent or any(r['alarm'] for r in results):
+        previous, self.previous = self.previous, None
+        if self.spent:
             return None
-        for i,((stamp,_),(pts,n),result) in enumerate(zip(batch,batch.media,results,strict=True)):
+        # Only the first sample can anchor a check in a later batch. Keep its
+        # JPEG with the clock state so a timeline reset also drops the image.
+        last_pts, last_n = batch.media[-1]
+        if last_pts != UNKNOWN and usable(results[-1]):
+            keep = last_n == 1 and _opening_score(results[-1]['smoke_probability'],threshold)
+            self.previous = _Sample(batch[-1][0], last_pts, last_n, results[-1],
+                                    batch[-1][1] if keep else None)
+        if any(r['alarm'] for r in results):
+            return None
+        for i,((stamp,image),(pts,n),result) in enumerate(zip(batch,batch.media,results,strict=True)):
             prior = previous
-            previous = (stamp,pts,n,result)
+            previous = _Sample(stamp,pts,n,result,image)
             available = batch.interval.get(n)
             if not prior or not available:
                 continue
-            start, then, index, old = prior
+            start, then, index, old, _ = prior
             if (min(then,pts)==UNKNOWN or not 0<pts-then<=2_000_000 or
                     not timedelta(0)<stamp-start<=timedelta(seconds=2) or n<=index+1):
                 continue
-            side = request(old,result,threshold,i>0 and index==1)
-            if not side:
-                continue
             # Only the immediate successor can recover a missed opening. The
             # alternate direction checks the last three consecutive skipped frames.
-            choices=[]
-            for at,raw,clock,num in available:
+            head,tail=[],[]
+            for frame in available:
+                at,_,clock,num=frame
                 if not (start < at < stamp and then < clock < pts and index < num < n):
                     continue
-                if side=='start':
-                    eligible = (num==index+1 and clock-then<=MAX_GAP_US
-                                and at-start<=timedelta(milliseconds=500))
-                else:
-                    eligible = (n-num<=MAX_UNSAMPLED and pts-clock<=MAX_GAP_US
-                                and stamp-at<=timedelta(milliseconds=500))
-                if eligible:
-                    choices.append((at,raw,clock,num))
+                if (index==1 and prior.raw is not None and num==index+1 and clock-then<=MAX_GAP_US
+                        and at-start<=timedelta(milliseconds=500)):
+                    head.append(frame)
+                if (n-num<=MAX_UNSAMPLED and pts-clock<=MAX_GAP_US
+                        and stamp-at<=timedelta(milliseconds=500)):
+                    tail.append(frame)
+            side = request(old,result,threshold,bool(head))
+            if not side:
+                continue
+            choices,anchor = (head,prior) if side=='start' else (tail,previous)
             if choices:
                 self.spent=True
-                return i,side,choices[:MAX_UNSAMPLED]
+                self.previous=None
+                return i,side,choices[:MAX_UNSAMPLED],anchor
         return None
 
 
 def recover(plan, batch, results, context, pins, validate, infer):
     """Rescore the real JPEG and its original anchor in the isolated inference worker."""
-    i,side,choices = plan
-    anchor = i-1 if side=='start' else i
+    i,side,choices,anchor = plan
     threshold = context['threshold']
     check = dict(context,_check_pairs=True)
     # Each pair needs its own background and timestamps. Do not reuse a
     # descriptor or a visibility decision from an unrelated frame.
     found=[]
     for frame in choices:
-        pair = [frame[:2],batch[anchor]]
+        pair = [frame[:2],(anchor.stamp,anchor.raw)]
         if side=='start':
             pair.reverse()
         validate()
@@ -98,18 +112,17 @@ def recover(plan, batch, results, context, pins, validate, infer):
         if len(rows)!=2 or rows[0].get('pair_aligned') is not True:
             continue
         candidate,again = rows[::-1] if side=='start' else rows
-        if (usable(again) and confirms(candidate,results[anchor],threshold)
+        if (usable(again) and confirms(candidate,anchor.result,threshold)
                 and confirms(candidate,again,threshold)
                 and not any(candidate.get(k) for k in ('signal_missing','view_changed','comparison_failed'))):
             found.append((frame,candidate))
     if found:
         (at,raw,pts,n), best = max(found,key=lambda r:r[1]['smoke_probability'])
-        other,number = batch.media[anchor]
         best.pop('temporal_review',None)
         best['media_clock']=dict(pts_us=pts,ordinal=n)
-        best['adjacent']=dict(side=side,trigger_ordinal=number,trigger_pts_us=other,
-            trigger_sha=sha256(batch[anchor][1]).hexdigest(),
-            trigger_probability=results[anchor]['smoke_probability'])
+        best['adjacent']=dict(side=side,trigger_ordinal=anchor.ordinal,trigger_pts_us=anchor.pts,
+            trigger_sha=sha256(anchor.raw).hexdigest(),
+            trigger_probability=anchor.result['smoke_probability'])
         batch.insert(i,(at,raw))
         batch.media.insert(i,(pts,n))
         results.insert(i,best)

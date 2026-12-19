@@ -6,7 +6,7 @@ const format=s=>s.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d
 const state=t=>t.escalated?'签收超时':({queued:'等待自动办理',needs_input:'待补资料',paused:'已暂停',failed:'待重试'})[t.automation]||
   ({in_progress:'办理中',pending:'待签收',completed:'已归档'})[t.status];
 const numeric=x=>Number(x).toFixed(5);
-function useRemote(load,path,version){
+function useRemote(load,path,version,background){
   const [reply,show]=useState(null);
   useEffect(()=>{
     if(!path)return;
@@ -15,7 +15,7 @@ function useRemote(load,path,version){
       if(!control.signal.aborted)show({path,version,data});
     }).catch(e=>{if(!control.signal.aborted)show({path,version,error:e.message||'未能读取记录'});});
     return ()=>control.abort();
-  },[load,path,version]);
+  },[load,path,version,background]);
   return reply?.path===path&&reply.version===version?reply:{};
 }
 function Assistant({item,path,requestJSON,refresh,go}){
@@ -200,14 +200,21 @@ function SceneMap({items,item,select,maps,path,requestFile,locating,choose}){
   </div>;
 }
 
-export default function IndustryScene({mode,path,requestJSON,requestFile,task,onClose,open}){
+export default function IndustryScene({mode,path,requestJSON,requestFile,task,onClose,open,alertRevision}){
   const [selected,pick]=useState(task?.id),[offset,page]=useState(0),[version,reload]=useState(0);
   const [tab,switchTo]=useState(mode),[large,expand]=useState(false),[locating,choose]=useState(null);
   const ref=useRef(null);
   useEffect(()=>{const el=ref.current;el.showModal();return ()=>el.close();},[]);
   const refresh=()=>reload(n=>n+1);
-  const {data,error}=useRemote(requestJSON,path+'/situation?offset='+offset+(task?.id?'&focus='+task.id:''),version);
+  // Refresh the list without unmounting the map or a draft. Defer background
+  // reads while the operator is editing coordinates or talking to the assistant.
+  const [revision,sync]=useState(alertRevision);
+  useEffect(()=>{
+    if(tab==='map'&&!locating)sync(alertRevision);
+  },[alertRevision,tab,locating]);
+  const {data,error}=useRemote(requestJSON,path+'/situation?offset='+offset+(task?.id?'&focus='+task.id:''),version,revision);
   const items=data?.items||[],item=items.find(t=>t.id===selected)||items[0];
+  useEffect(()=>{if(item&&!selected)pick(item.id);},[item,selected]);
   function select(id){pick(id);choose(null);}
   function next(n){select(null);page(offset+n);}
   function go(){onClose();open(item.id);}

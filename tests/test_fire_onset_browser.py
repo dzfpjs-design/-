@@ -159,7 +159,9 @@ def _browser():
             vote('uncertain')
             expect(last).to_have_attribute('data-label','uncertain')
         expect(dlg.locator('.ifo-summary')).to_contain_text('未见烟至可见烟')
-        expect(dlg.locator('.ifo-summary')).to_contain_text('首次显示回执')
+        expect(dlg.locator('.ifo-summary')).to_contain_text('值班页面首次显示')
+        expect(dlg.locator('.ifo-summary dt',has_text='管理页面首次显示')).to_be_visible()
+        expect(dlg.locator('.ifo-summary div').last.locator('dd time')).to_have_count(2)
         expect(dlg.locator('.ifo-summary')).not_to_contain_text('暂无记录')
         for w,h in ([(width,800),(807,636)] if phase=='mark' else [(width,800),(360,670)]):
             page.set_viewport_size(dict(width=w,height=h))
@@ -204,7 +206,7 @@ else:
         assert len(frames)==10 and frames[0][1]==0
         for station in _station(client,account):
             wid,url,current,_,_=station
-            def visit(phase,pair=None):
+            def visit(phase,pair=None,login=account):
                 engine().dispose()
                 server=uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',port=0,log_level='warning',
                                                       lifespan='off',access_log=False))
@@ -218,7 +220,7 @@ else:
                     assert server.started
                     site='http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
                     monkeypatch.setattr(settings(),'allowed_origins',site)
-                    payload=[site,wid,url.split('/')[-1],account[0],account[1],phase,pair]
+                    payload=[site,wid,url.split('/')[-1],login[0],login[1],phase,pair]
                     subprocess.run([os.getenv('GA_PLAYWRIGHT_PYTHON',sys.executable),__file__],
                                    input=json.dumps(payload),text=True,check=True,timeout=65)
                 finally:
@@ -250,6 +252,17 @@ else:
                 pair=[info['frames'][-1]['sha'],info['alarm']['sha']]
                 assert set(pair)<={sha256(raw).hexdigest() for _,_,raw in frames}
             visit('receive')
+            # The operator created in this disposable test workspace has no reusable login.
+            from uuid import uuid4
+            from generic_agents.models import User
+            from generic_agents.security import password_hash
+            officer = _ok(current.staff.get('/api/me'))['user_id']
+            assert officer != _ok(client.get('/api/me'))['user_id']
+            with Session(engine()) as db, db.begin():
+                user = db.get(User,officer)
+                duty = (user.username, str(uuid4()))
+                user.password_hash = password_hash(duty[1])
+            visit('receive',login=duty)
             _close(client,url,current,task['id'])
             path=_endpoint(url,current)
             frame,=_ok(client.get(path))['frames']
@@ -257,7 +270,7 @@ else:
                 visit(phase,pair)
             engine().dispose()
             res=_ok(client.get(path+'/'+frame['id']+'/onset'))
-            assert res['shown_at'] and res['opening']
+            assert res['shown_at']==res['admin_shown_at'] < res['assigned_shown_at'] and res['opening']
             assert res['clear_at']==res['frames'][0]['at'] and res['frames'][-1]['label']=='other'
             assert res['smoke_at']==res['alarm_at']
             from generic_agents.fire_onset import expire

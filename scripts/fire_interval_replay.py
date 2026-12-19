@@ -76,8 +76,8 @@ def simulate(folder,rows,scale):
                     prior=True
                     continue
                 if plan:
-                    slot,side,items=plan
-                    anchor=indices[slot-1 if side=='start' else slot]
+                    _,side,items,trigger=plan
+                    anchor=trigger.raw  # Replay batches carry original frame indices.
                     ledger['pairs']+=len(items)
                     for _,i,_,_ in items:
                         if confirms(scores[i],scores[anchor],.5):

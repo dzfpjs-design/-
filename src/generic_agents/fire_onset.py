@@ -291,12 +291,14 @@ def _load(db,p,app_id,grant_id,frame_id,write=False,*,history=False):
     return entry,frame,alarm,parts
 
 
-def _summary(db,entry,frame,alarm):
-    from .industry_alert_display import display_receipt
+def _summary(db,entry,frame,alarm,app_id):
+    from .industry_alert_display import first_displays
     opened = db.scalar(select(Audit.id).filter_by(workspace_id=entry.workspace_id,
         object_id=alarm.task_id,action='industry.alert.created').where(
             Audit.data['signal_id'].as_string()==frame.signal))
-    receipt = display_receipt(db,entry.workspace_id,alarm.task_id,frame.signal) if opened else None
+    views = (first_displays(db,entry.workspace_id,app_id,[alarm.task_id]).get(alarm.task_id,{})
+             if opened else {})
+    first_view = min(views,key=views.get,default=None)
     marks = entry.data['marks']
     target = frame.data.get('region')
     locations = entry.data.get('locations',{})
@@ -316,22 +318,22 @@ def _summary(db,entry,frame,alarm):
     last = next((r['at'] for r in reversed(rows[:first]) if r['label']=='clear'),None)
     return dict(version=entry.version+frame.version,frames=rows,clear_at=last,alarm_region=target,
                 smoke_at=rows[first]['at'] if first<len(rows) else frame.observed,alarm_at=frame.observed,
-                posted_at=alarm.created_at,opening=bool(opened),shown_at=receipt.created_at if receipt else None,
-                display_role=receipt.data.get('viewer') if receipt else None)
+                posted_at=alarm.created_at,opening=bool(opened),shown_at=views.get(first_view),
+                display_role=first_view, assigned_shown_at=views.get('assigned'), admin_shown_at=views.get('admin'))
 
 
 @router.get('')
 def overview(app_id:str,grant_id:UUID,frame_id:UUID,p:P,db:DB,response:Response):
     response.headers['Cache-Control']='private, no-store'
     entry,frame,alarm,_ = _load(db,p,app_id,grant_id,frame_id)
-    return _summary(db,entry,frame,alarm)
+    return _summary(db,entry,frame,alarm,app_id)
 
 
 @router.get('/history')
 def history(app_id:str,grant_id:UUID,frame_id:UUID,p:P,db:DB,response:Response):
     response.headers['Cache-Control']='private, no-store'
     entry,frame,alarm,_ = _load(db,p,app_id,grant_id,frame_id,history=True)
-    return dict(_summary(db,entry,frame,alarm),archived=True)
+    return dict(_summary(db,entry,frame,alarm,app_id),archived=True)
 
 
 @router.get('/{index}')
@@ -358,7 +360,7 @@ def mark(app_id:str,grant_id:UUID,frame_id:UUID,body:Mark,p:P,db:DB,response:Res
     if repeated:
         if repeated.actor_id!=p.user_id or repeated.data.get('signature')!=signature:
             raise HTTPException(409,'提交已变化，请刷新记录。')
-        return _summary(db,entry,frame,alarm)
+        return _summary(db,entry,frame,alarm,app_id)
     if body.version!=frame.version+entry.version:
         raise HTTPException(409,'已有新的复核记录，请刷新。')
     marks = dict(entry.data['marks'])
@@ -380,6 +382,6 @@ def mark(app_id:str,grant_id:UUID,frame_id:UUID,body:Mark,p:P,db:DB,response:Res
         previous_location=previous_location,location=locations.get(position),
         review_proof=_review_proof(entry) if changed else None))
     db.flush()
-    result = _summary(db,entry,frame,alarm)
+    result = _summary(db,entry,frame,alarm,app_id)
     db.commit()
     return result
