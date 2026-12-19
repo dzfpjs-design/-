@@ -1,5 +1,5 @@
 """Explicit operator referrals from a current, reviewed camera frame."""
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import UUID, uuid5
 
@@ -100,24 +100,71 @@ def _nearby(db, p, grant, frame, at, view):
     return dict(at=item['observed_at'], kind=kind, text=text, level=level)
 
 
-def _related(db, p, app, grant, key, frame, at):
+def _intersects(grant, view):
+    from . import industry_himawari as ahi
+    from .fire_hsd import _footprint
+    point = ahi.Himawari.model_validate(grant.data['himawari'])
+    _, (lat,lon), radius = _footprint(point.latitude,point.longitude)
+    return footprint_overlaps(view,dict(lat=lat,lon=lon),radius)
+
+
+def _satellite_check(db, p, grant, at, expires):
+    """Schedule only. A read never starts a download or produces an observation."""
+    from . import industry_himawari as ahi
+    if not ahi.suitable(db,p,grant.source_id,grant.extractor_id):
+        return None
+    # Caller has already checked the live binding, object and workflow recipient.
+    plan = ahi.status(db,p,grant,True)
+    state = plan['state']
+    if state not in ('waiting','processed','receiving','pending','retry','solar'):
+        return None
+    due = datetime.fromisoformat(plan['next_attempt'])
+    if state in ('receiving','pending') or due <= at:
+        # A worker lease expiry and a queued job are not scheduled scan times.
+        return dict(refresh_in=6)
+    if due>=expires:
+        return None
+    hint = dict(refresh_in=min(30,max(2,(due-at).total_seconds()+1)))
+    if state in ('waiting','processed'):
+        hint['next_attempt'] = due.isoformat()
+    return hint
+
+
+def _related(db, p, app, grant, key, frame, at, expires):
     # An object binding, not a similar name or camera coordinates, bounds this comparison.
-    rows = []
+    rows, plans = [], []
     for other in db.scalars(_grants(p, app).filter_by(bound=True, entity_id=grant.entity_id)):
         try:
             data = other.data
             if (data['metric'] not in _CONTEXT.get(data['source'], ())
                     or key not in _recipients(app, data) or not _valid(db, p, other)):
                 continue
-            if row := _nearby(db, p, other, frame, at, grant.data.get('camera_view')):
+            view = grant.data.get('camera_view')
+            automatic = data.get('himawari') and data['metric']=='thermal_anomaly'
+            if automatic and not _intersects(other,view):
+                continue
+            row = _nearby(db,p,other,frame,at,view)
+            if row:
                 rows.append(row)
+            if automatic and (not row or row['kind']=='gap'):
+                plan = _satellite_check(db,p,other,at,expires)
+                if plan:
+                    plans.append(plan)
         except _INVALID:
             continue
     priority = {'alert': 2, 'watch': 1, 'info': 0}
     best = {}
     for row in sorted(rows, key=lambda r: (priority[r['level']], r['at']), reverse=True):
         best.setdefault(row['kind'], row)
-    return list(best.values())
+    result = dict(related=list(best.values()))
+    if plans and 'thermal' not in best:
+        next_attempt = min((datetime.fromisoformat(v['next_attempt']) for v in plans
+                            if v.get('next_attempt')),default=None)
+        check = dict(refresh_in=min(v['refresh_in'] for v in plans))
+        if next_attempt:
+            check['next_attempt'] = next_attempt.isoformat()
+        result['satellite_check'] = check
+    return result
 
 
 def _request(frame, grant):
@@ -159,9 +206,11 @@ def context(db, p, app_id, grant_id, frame_id, token=None):
                                frame.data['hint'], frame.version, frame.data['label_revision'], frame.data['reviewer']])
     if token is None:
         ttl = min(grant.data['max_age_seconds'], _WINDOW.total_seconds()) - (at - frame.observed).total_seconds()
+        details = (_related(db,p,app,grant,keys[0],frame,at,at+timedelta(seconds=ttl))
+                   if active and ttl>0 else dict(related=[]))
         return dict(active=active, expires_in=max(0, ttl) if active else None,
                     confirmation=None if report else confirmation, report=report,
-                    related=_related(db, p, app, grant, keys[0], frame, at) if active else [])
+                    **details)
     if token != confirmation or not fire_hints.intact(db, watch, grant, book):
         raise HTTPException(409, '画面已过期或复核结果已变，请重新核对。')
     if report:

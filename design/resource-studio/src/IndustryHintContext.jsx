@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 
 const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hour12:false});
+const attemptTime=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 const types={weather:'气象',thermal:'卫星',gap:'卫星',sensor:'烟感'};
 
 export default function HintContext({frame,url,requestJSON,openTask,locked,setBusy,stamp}){
@@ -10,24 +11,46 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
   const path=url+'/hint/'+frame.id;
   useEffect(()=>{
     const ctrl=new AbortController();
-    let timer;
+    let expiry,poll,expired=false;
     show(null);warn('');ask(false);
-    requestJSON(path+'/context',{signal:ctrl.signal,cache:'no-store'}).then(result=>{
-      if(ctrl.signal.aborted)return;
-      show(result);
-      if(result.active)timer=setTimeout(()=>{
-        ask(false);
-        show(prev=>prev&&{...prev,related:[],active:false,confirmation:null});
-      },result.expires_in*1000);
-    }).catch(()=>{if(!ctrl.signal.aborted)warn('暂时无法核对观测');});
-    return ()=>{ctrl.abort();clearTimeout(timer);};
+    async function read(initial){
+      try{
+        const result=await requestJSON(path+'/context',{signal:ctrl.signal,cache:'no-store'});
+        if(ctrl.signal.aborted||expired)return;
+        if(!initial&&sending.current){
+          poll=setTimeout(()=>read(false),2000);
+          return;
+        }
+        show(prev=>prev?.report?{...result,report:prev.report,confirmation:null}:result);
+        ask(open=>open===result.confirmation?open:false);
+        clearTimeout(expiry);
+        if(!result.active)return;
+        expiry=setTimeout(()=>{
+          expired=true;clearTimeout(poll);ask(false);
+          show(prev=>prev&&{...prev,related:[],satellite_check:null,active:false,confirmation:null});
+        },result.expires_in*1000);
+        const wait=result.satellite_check?.refresh_in;
+        if(wait>0&&wait<result.expires_in)poll=setTimeout(()=>read(false),wait*1000);
+      }catch(e){
+        if(ctrl.signal.aborted||expired)return;
+        if(initial||[401,403,404,409,422].includes(e?.status)){
+          ask(false);show(null);warn('暂时无法核对观测');
+        }else{
+          // A failed background read must not interrupt a manual report.
+          show(prev=>prev&&{...prev,related:[],satellite_check:null});
+          poll=setTimeout(()=>read(false),10000);
+        }
+      }
+    }
+    read(true);
+    return ()=>{ctrl.abort();clearTimeout(expiry);clearTimeout(poll);};
   },[path,frame.label,requestJSON,attempt]);
   async function send(){
-    if(locked||!confirm||!data?.confirmation||sending.current)return;
+    if(locked||!confirm||confirm!==data?.confirmation||sending.current)return;
     sending.current=true;post(true);setBusy(true);
     try{
       const report=await requestJSON(path+'/report',{
-        method:'POST',body:JSON.stringify({confirmation:data.confirmation})
+        method:'POST',body:JSON.stringify({confirmation:confirm})
       });
       if(!report?.task_id)throw Error();
       show(prev=>({...prev,confirmation:null,report}));
@@ -42,9 +65,11 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
   if(!data)return <small role="status">正在核对观测…</small>;
   const {report,related,confirmation,active}=data;
   const smoke=frame.label==='smoke';
-  if(!related.length&&!smoke&&!report)return null;
+  const next=data.satellite_check?.next_attempt;
+  if(!next&&!related.length&&!smoke&&!report)return null;
   return <section className="ivr-context" aria-label="烟情核对">
-    {!!related.length&&<div className="ivr-related">
+    {next&&<small className="ivr-satellite" role="status">下一次尝试接收卫星影像 <time dateTime={next} title={stamp(next)}>{attemptTime.format(new Date(next))}</time></small>}
+    {!!related.length&&<div className="ivr-related" aria-live="polite">
       <b>同一监测对象</b>
       {related.map(row=><div key={row.kind} data-level={row.level}>
         <time dateTime={row.at} title={stamp(row.at)}>{clock.format(new Date(row.at))}</time>
@@ -62,6 +87,6 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
           <button type="button" className="ia-primary" disabled={locked} onClick={send}>{posting?'正在上报…':'确认上报'}</button>
           <button type="button" disabled={locked} onClick={()=>ask(false)}>取消</button>
         </div>
-      </div>:<button type="button" className="ia-primary" disabled={locked} onClick={()=>ask(true)}>上报烟情</button>)}
+      </div>:<button type="button" className="ia-primary" disabled={locked} onClick={()=>ask(confirmation)}>上报烟情</button>)}
   </section>;
 }

@@ -39,13 +39,13 @@ def station(client, account, monkeypatch):
     yield from _station(client, account)
 
 
-def _station(client, account):
+def _station(client, account, *, fixed_view=None):
     with TestClient(app) as staff:
         operator, _, _ = _operator(staff, account[2])
         release = _publish(client, operator)
         p, grants, sensor, _ = _sources(client, release)
         camera = _camera(client, sensor)
-        camera['camera_view'] = dict(longitude=117., latitude=24., heading=0., hfov=120.,
+        camera['camera_view'] = fixed_view or dict(longitude=117., latitude=24., heading=0., hfov=120.,
                                      range_m=2000., obstruction='clear')
         _ok(client.put(grants,json=sensor))
         _ok(client.put(grants,json=camera))

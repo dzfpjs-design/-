@@ -48,6 +48,39 @@ def browser():
         page.locator('form button').first.click()
         review = open_queue()
         frame = review.locator('.ivr-frame')
+        if sys.argv[1:] and sys.argv[1] in ('--satellite','--revised'):
+            wait = frame.locator('.ivr-satellite')
+            expect(wait).to_contain_text('下一次尝试接收卫星影像')
+            expect(frame.locator('.ivr-related')).to_have_count(0)
+            check_image(frame.locator('.ia-thumb img'))
+            snapshot('next-scan',frame)
+            click('有烟',frame)
+            page.set_viewport_size(dict(width=390,height=844))
+            saved = review.locator('.ivr-recent-hint')
+            click('上报烟情',saved)
+            expect(saved.locator('.ivr-satellite')).to_have_count(1)
+            snapshot('next-confirm',saved)
+            (Path(folder)/'waiting').touch()
+            expect(saved.locator('.ivr-related')).to_contain_text('卫星',timeout=35000)
+            expect(saved.locator('.ivr-satellite')).to_have_count(0)
+            if sys.argv[1]=='--revised':
+                expect(saved.get_by_role('button',name='确认上报')).to_have_count(0)
+                expect(saved.get_by_role('button',name='上报烟情')).to_be_enabled()
+                assert not errors
+                chrome.close()
+                return
+            expect(saved.get_by_role('button',name='确认上报')).to_be_enabled()
+            check_image(saved.locator('.ia-thumb img'))
+            snapshot('received',saved)
+            click('取消',saved)
+            page.reload()
+            review = open_queue()
+            click('补查线索',review)
+            click('有烟 1',review)
+            expect(review.locator('.ivr-related')).to_contain_text('卫星')
+            assert not errors
+            chrome.close()
+            return
         if sys.argv[1:] == ['--fog']:
             weather = frame.locator('.ivr-related > div')
             expect(weather).to_have_count(1)
@@ -179,6 +212,53 @@ else:
         monkeypatch.setattr(worker, 'capture', capture)
         for active in _station(client, account):
             _exercise(client, active, account, monkeypatch, tmp_path, raw, facts)
+
+    @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_CUE_PHOTO','GA_PLAYWRIGHT_PYTHON',
+                                                       'GA_SMOKE_PYTHON')),reason='Local photo and built workbench')
+    @pytest.mark.parametrize('revised',[False,True])
+    def test_satellite_arrival_preserves_open_report(client,account,monkeypatch,tmp_path,revised):
+        import time
+        from tests.test_fire_review_cue_browser import PHOTO_SHA
+        from tests.test_fire_satellite_check import register,schedule,arrive
+        raw = Path(os.environ['GA_FIRE_CUE_PHOTO']).read_bytes()
+        assert sha256(raw).hexdigest()==PHOTO_SHA
+
+        def capture(gateway,channel,validate,seconds):
+            validate()
+            return [(now(),raw)]
+        monkeypatch.setattr(worker,'capture',capture)
+        for active in _station(client,account):
+            wid,url,current,_,sensor = active
+            register(client,url,sensor)
+            assert worker.watch_once(wid)
+            process(wid)
+            assert current()['latest']['category']=='weak'
+            with _workbench(active,monkeypatch) as desk:
+                schedule(wid,seconds=15)
+                cmd = [os.environ['GA_PLAYWRIGHT_PYTHON'],__file__,'--revised' if revised else '--satellite']
+                args = [desk,account[0],account[1],PHOTO_SHA,str(tmp_path)]
+                with subprocess.Popen(cmd,stdin=subprocess.PIPE,text=True) as ui:
+                    try:
+                        ui.stdin.write(json.dumps(args))
+                        ui.stdin.close()
+                        for _ in range(250):
+                            if (tmp_path/'waiting').exists() or ui.poll() is not None:
+                                break
+                            time.sleep(.1)
+                        assert (tmp_path/'waiting').exists()
+                        if revised:
+                            from generic_agents.fire_review import FireFrame
+                            from tests.test_fire_review import _endpoint,_change
+                            with Session(engine()) as db:
+                                frame_id, = db.scalars(select(FireFrame.id).filter_by(workspace_id=wid))
+                            for mark in ('uncertain','smoke'):
+                                _change(client,_endpoint(url,current),'hint_label',frame_id=frame_id,label=mark)
+                        arrive(monkeypatch,wid)
+                        assert ui.wait(timeout=50)==0
+                    finally:
+                        if ui.poll() is None:
+                            ui.kill()
+            assert not _ok(client.get(url+'/tasks'))['items']
 
     @pytest.mark.skipif(not os.getenv('GA_FIRE_DWD_ARCHIVE'),reason='Local mountain weather and original camera archive')
     def test_weather_and_actual_fog_photograph_remain_a_review_not_a_fire(client, account, monkeypatch, tmp_path):
