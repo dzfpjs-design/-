@@ -48,6 +48,28 @@ def browser():
         page.locator('form button').first.click()
         review = open_queue()
         frame = review.locator('.ivr-frame')
+        if sys.argv[1:] == ['--fog']:
+            weather = frame.locator('.ivr-related > div')
+            expect(weather).to_have_count(1)
+            expect(weather).to_have_attribute('data-level','watch')
+            expect(weather).to_contain_text('能见度 80 米')
+            expect(weather).to_contain_text('风速 7.2 米/秒，相对湿度 97%')
+            check_image(frame.locator('.ia-thumb img'))
+            snapshot('fog',frame)
+            page.set_viewport_size(dict(width=390,height=844))
+            snapshot('fog-mobile',frame)
+            click('看不清',frame)
+            expect(review.get_by_role('button',name='已核对 1',exact=True)).to_be_visible()
+            page.reload()
+            review = open_queue()
+            click('补查线索',review)
+            click('已核对 1',review)
+            expect(review.locator('.ivr-related')).to_contain_text('能见度 80 米')
+            check_image(review.locator('.ivr-frame .ia-thumb img'))
+            expect(review.get_by_role('button',name='上报烟情')).to_have_count(0)
+            assert not errors
+            chrome.close()
+            return
         if sys.argv[1:] == ['--hpwren']:
             expect(frame.locator('.ivr-related > div')).to_have_count(1)
             expect(frame.locator('.ivr-related')).to_contain_text('风速 1.4 米/秒，相对湿度 14.8%')
@@ -157,6 +179,51 @@ else:
         monkeypatch.setattr(worker, 'capture', capture)
         for active in _station(client, account):
             _exercise(client, active, account, monkeypatch, tmp_path, raw, facts)
+
+    @pytest.mark.skipif(not os.getenv('GA_FIRE_DWD_ARCHIVE'),reason='Local mountain weather and original camera archive')
+    def test_weather_and_actual_fog_photograph_remain_a_review_not_a_fire(client, account, monkeypatch, tmp_path):
+        from scripts.fire_mountain_weather import originals,picture_bytes,joins
+        from generic_agents.fire_review import FireFrame
+
+        folder = Path(os.environ['GA_FIRE_DWD_ARCHIVE'])
+        # Preserve the exact camera / instrument clock match before replaying
+        # both in the disposable workspace. This is not a field observation.
+        image, = [x for x in originals(folder) if x['camera']=='Schmuecke-SW'
+                  and x['utc']=='2026-12-17T16:00:00+00:00']
+        assert image['dwd']['WW']['WW']=='130'
+        weather, = [r['weather'] for r in joins(folder) if r['digest']==image['sha256']]
+        assert weather == dict(wind_m_s=7.2,humidity_pct=97,visibility_m=80)
+        raw = picture_bytes(folder,image)
+        digest = sha256(raw).hexdigest()
+        assert digest == 'ebf29ad057dd569b169634a10c6be12adf8bda3ae5d774f0a3bcdf12b4dd88a9'
+        def capture(gateway,channel,validate,seconds):
+            validate()
+            return [(now(),raw)]
+        monkeypatch.setattr(worker,'capture',capture)
+        for active in _station(client,account):
+            wid,url,current,_,sensor = active
+            binding = _context_grant(client,sensor,'wind','sensor','fire_weather','wind_m_s')
+            grants = url+'/observation-grants'
+            version = _ok(client.put(grants,json=binding))['version']
+            _ingest(client,binding,weather,age=0)
+            assert worker.watch_once(wid)
+            process(wid)
+            assert current()['latest']['category']=='weak'
+            assert not _ok(client.get(url+'/tasks'))['items']
+            with _workbench(active,monkeypatch) as desk:
+                args = [desk,account[0],account[1],digest,str(tmp_path)]
+                subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'],__file__,'--fog'],
+                               input=json.dumps(args),text=True,check=True,timeout=55)
+            engine().dispose()
+            with Session(engine()) as db:
+                frame, = db.scalars(select(FireFrame).filter_by(workspace_id=wid))
+                assert frame.label=='uncertain'
+                ref = url+'/video-watch/'+current()['grant_id']+'/review/hint/'+frame.id+'/context'
+            assert _ok(client.get(ref))['related'][0]['level']=='watch'
+            _ok(client.put(grants,json=dict(binding,version=version,bound=False)))
+            engine().dispose()
+            assert not _ok(client.get(ref))['related']
+            assert not _ok(client.get(url+'/tasks'))['items']
 
     def _exercise(client, station, account, monkeypatch, tmp_path, raw=None, facts=None):
         wid, url, _, _, sensor = station

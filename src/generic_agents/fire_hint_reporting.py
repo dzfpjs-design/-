@@ -89,7 +89,13 @@ def _nearby(db, p, grant, frame, at, view):
     elif kind == 'thermal' and facts.get('anomaly'):
         level = 'watch'
         text += '，位置待核对'
-    elif facts.get('elevated') or kind == 'gap':
+    elif kind == 'weather':
+        text = text.removeprefix('气象站')
+        if facts.get('low_visibility') or facts.get('elevated'):
+            level = 'watch'
+        if facts.get('low_visibility'):
+            text += '。请核对烟感或热红外观测'
+    elif kind == 'gap':
         level = 'watch'
     return dict(at=item['observed_at'], kind=kind, text=text, level=level)
 

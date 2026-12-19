@@ -31,7 +31,14 @@ def project(metric, attributes, observed_at):
             label = f'风速 {wind:g} 米/秒，相对湿度 {humidity:g}%'
             if rain is not None:
                 label += f'，降水 {rain:g} 毫米'
-            return dict(kind='weather', text=label, elevated=wind>=8 or humidity<=35)
+            facts = dict(kind='weather', text=label, elevated=wind>=8 or humidity<=35)
+            # Optional, co-timed station reading in metres. Never infer it from
+            # humidity, veto an alarm, or imply a camera's viewing distance.
+            visibility = attributes.get('visibility_m')
+            if _number(visibility,0,200000):
+                facts['text'] = f'气象站能见度 {visibility:g} 米，{label}'
+                facts['low_visibility'] = visibility < 1000
+            return facts
         return None
     try:
         stamp = datetime.fromisoformat(attributes['observed_at'])
@@ -90,6 +97,8 @@ def relate(item, point, task):
                     item['persistent']=facts['persistent']
     elif kind=='weather':
         item['exposure']=facts['elevated']
+        if facts.get('low_visibility'):
+            item['low_visibility']=True
     item['summary']=('气象' if kind=='weather' else '卫星')+'：'+label
 
 
@@ -134,6 +143,7 @@ def combine(readings, records, flight, *, has_location):
     changed=False
     limited=False
     weather=None
+    visibility_limited=False
     satellite=False
     fixed_review=False
     advisory=False
@@ -160,6 +170,7 @@ def combine(readings, records, flight, *, has_location):
                     sources.add('卫星热异常')
             elif 'exposure' in item and weather is None:
                 weather=item['exposure']
+                visibility_limited=item.get('low_visibility',False)
             continue
         if item['verdict']!='alarm':
             continue
@@ -182,6 +193,8 @@ def combine(readings, records, flight, *, has_location):
         reasons.append('固定热源附近出现额外升温，请核查周边是否有新火点')
     if weather:
         reasons.append('同期有低湿或较强风记录')
+    if visibility_limited:
+        reasons.append('气象站能见度偏低，请核对烟感或热红外观测')
     if flight and flight.get('superseded'):
         reasons.append('无人机授权配置已变化，请重新核查')
     elif flight:

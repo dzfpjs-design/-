@@ -49,3 +49,11 @@ python -m scripts.fire_watch_weather "$GA_FIRE_RESEARCH" "$GA_FIRE_HPWEATHER" "$
 Data courtesy of HPWREN, University of California San Diego ([HPWREN](https://www.hpwren.ucsd.edu/)). [气象资料说明](https://www.hpwren.ucsd.edu/news/20220812/) · [数据使用及署名](https://www.hpwren.ucsd.edu/cc.html)。FIgLib 来源见 Dewangan 等，2022，[FIgLib & SmokeyNet](https://doi.org/10.3390/rs14041007)，Remote Sensing 14(4), 1007。
 
 > HPWREN data are not intended to be used as a decision-making tool, or as a replacement for such tools.
+
+## 同期能见度
+
+绑定到同一监测对象的气象站可随风速和相对湿度一并发送 `visibility_m`，单位为米。此字段可选，只收 0 至 200,000 的有限数值。缺测或字段无效时保留可用风湿读数，不填补能见度。沿用现有授权及前后 15 分钟的时间范围。撤销授权后，打开复查时不再返回这项观测。
+
+低于 1,000 米时，值班员在原图附近能看到气象站实测值和核对烟感或热红外的提示。已进入核查的事件也可在研判依据里看到提示。这是本次产品提醒阈值。能见度不提供独立火情认定，不降低或屏蔽告警，不会发起派单。
+
+[山地回放记录](FIRE_RIDGE.md)中有一张能见度 80 米的山地雾照。用独立测试库和浏览器运行上述测试时，将 `GA_FIRE_DWD_ARCHIVE` 指向本地 DWD 档案根目录。测试先按原始时间配对，再把图和气象读数一起移到测试时钟，复用实际模型与后台处理器。手机和桌面均核对实测值和原图。选择“看不清”后刷新页面并重新打开复查记录，核对持久化记录，撤销气象授权，确认读数不再可见且没有派单。
