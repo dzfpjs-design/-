@@ -90,7 +90,32 @@ function useSafeLeave(onRegisterGuard,locked,onBlock) {
   return ()=>{ref.current=false;};
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,renderPreview:custom,onLoaded,onUnavailable}){
+function pictureZone([l,t,r,b]){
+  const x=(l+r)/2,y=(t+b)/2;
+  const horizontal=x<1/3?'左':x>2/3?'右':'';
+  const vertical=y<1/3?'上':y>2/3?'下':'';
+  return '画面'+(horizontal&&vertical?horizontal+vertical+'方':
+    horizontal?horizontal+'侧':vertical?vertical+'方':'中部');
+}
+
+function AlarmThumbnail({src,label,regions,failed,onLoaded}){
+  const [size,measure]=useState(null);
+  return <>
+    <img src={src} alt={label} onError={failed} onLoad={e=>{
+      const img=e.currentTarget;
+      measure([img.naturalWidth,img.naturalHeight]);
+      onLoaded?.(e);
+    }}/>
+    {size&&<svg className="ia-thumb-regions" aria-hidden="true"
+        viewBox={`0 0 ${size[0]} ${size[1]}`} preserveAspectRatio="xMidYMid meet">
+      {regions.map(({kind,box:[l,t,r,b]})=>
+        <rect key={kind} data-kind={kind} x={l*size[0]} y={t*size[1]}
+          width={(r-l)*size[0]} height={(b-t)*size[1]} vectorEffect="non-scaling-stroke"/>)}
+    </svg>}
+  </>;
+}
+
+function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable}){
   const regions=smokeRegions(smoke);
   const renderPreview=regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}/>:custom;
   const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
@@ -114,12 +139,17 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,rende
     return ()=>{ok=false;ctrl.abort();if(objectURL)URL.revokeObjectURL(objectURL);};
   },[url,requestFile,attempt,onUnavailable]);
   return <div className="ia-photo">
+    {markThumbnail&&regions.length>0&&src&&!failed&&
+      <strong className="ia-photo-zone">{pictureZone(regions[0].box)}</strong>}
     {failed?<button type="button" onClick={()=>retry(attempt+1)}>重试查看</button>:src?
       <button type="button" className="ia-thumb" onClick={()=>{
         if(renderPreview)openPreview(true);
         modal.current.showModal();
       }} aria-label={'放大查看'+label}>
-        <img src={src} alt={label} onLoad={onLoaded} onError={()=>fail(true)}/></button>:<span>读取中…</span>}
+        {markThumbnail&&regions.length>0?
+          <AlarmThumbnail key={src} {...{src,label,regions,onLoaded}} failed={()=>fail(true)}/>:
+          <img src={src} alt={label} onLoad={onLoaded} onError={()=>fail(true)}/>}
+      </button>:<span>读取中…</span>}
     {onRemove&&<button disabled={locked} onClick={onRemove}>移除</button>}
     <dialog ref={modal} aria-label={label+'大图'} onCancel={e=>e.stopPropagation()}
       onClose={renderPreview?e=>{if(!e.currentTarget.open)openPreview(false);}:undefined}>
@@ -187,7 +217,7 @@ function CameraObservation({current,base,requestFile,peer=false,children}){
     current.supplement?(current.triggered?'补拍画面 · 关联告警':'补拍画面'):current.triggered?'报警画面':'摄像头画面';
   return <div className="ia-camera-frame" data-view={current.origin?'origin':current.supplement?'supplement':'other'}>
     <Photo key={url} url={url} requestFile={requestFile} label={label}
-      smoke={regions}/>
+      smoke={regions} markThumbnail/>
     <div>
       <b>{title}</b>
       {current.camera_name&&<span className="ia-camera-name">{current.camera_name}</span>}

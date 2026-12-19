@@ -30,3 +30,12 @@
   content:"";width:19px;height:12px;border:var(--smoke-border);
   background:#16304a;box-shadow:0 0 0 1px #16304a
 }
+
+.ia-camera-frame .ia-photo-zone {font-size:14px;color:#124e86;line-height:1.35}
+.ia-camera-frame .ia-thumb {position:relative}
+.ia-camera-frame .ia-thumb img {display:block}
+.ia-camera-frame .ia-thumb-regions {
+  position:absolute;inset:0;width:100%;height:100%;fill:none;pointer-events:none;
+  stroke:#ffbd42;stroke-width:2;filter:drop-shadow(0 0 1px #071421)
+}
+.ia-thumb-regions [data-kind=secondary] {stroke:#35ebfc;stroke-dasharray:5 3}

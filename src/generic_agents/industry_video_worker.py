@@ -12,13 +12,15 @@ from sqlalchemy.orm import Session
 from .contracts import digest
 from .config import settings
 from .db import engine
+from . import fire_batch_locations as locations
+from .fire_batch_locations import primary as _alarm_box
 from .fire_visibility import visibility_status, picture_issue
 from .fire_media_clock import ReadPermit, arrival_breaks
 from .fire_watch_focus import location as watch_location, weak_detail
 from .fire_signal import interrupted as break_track, update as signal_update
 from .industry_automation import IndustryAlarm, IndustryAutomation
 from .industry_camera import coverage, task_point
-from .industry_camera_reports import CameraReport, receive, _ACTION
+from .industry_camera_reports import CameraReport, lock_photos, receive, _ACTION
 from .industry_observation import IndustryObservationGrant
 from .industry_preview import _ACTIVE
 from .industry_task_models import IndustryTask
@@ -266,13 +268,6 @@ def _temporal(result):
             and type(interval) is int and 2000000 <= interval <= 6000000)
 
 
-def _alarm_box(result):
-    """A primary box can prove separation even when it is too wide for continuity."""
-    from .smoke_sequence import _box
-    if result['alarm'] and result['category'] in ('alert', 'broad') and not result.get('signal_missing'):
-        return _box(result.get('follow_up_box'))
-
-
 def _last_alarm(db, p, row, grant, results):
     """Older watches retained broad positions on the published frame only."""
     last = row.data.get('sent')
@@ -311,28 +306,10 @@ def _new_location(last, result):
     return False
 
 
-def _wide_pair(last, results, end, seconds):
-    """Recognize two already reported regions only while both remain in view."""
-    from .smoke_sequence import _aligned, _box
-    if not last or not last.get('alarm') or len(results) < 2:
-        return None
-    pair = last.get('other_wide')
-    try:
-        if not pair or not 0 < (end-datetime.fromisoformat(pair['at'])).total_seconds() < seconds:
-            return None
-        here, other = _box(last['box']), _box(pair['box'])
-        if not here or not other or _aligned(here, other, 0):
-            return None
-    except (KeyError, ValueError, TypeError, OverflowError):
-        return None
-    if all(_wide_present(box, results) for box in (here, other)):
-        return other
-
-
-def _wide_present(box, results):
-    from .smoke_sequence import _aligned
-    return any(r['category'] == 'broad' and (b := _alarm_box(r)) and _aligned(b, box, .5)
-               for r in results)
+def _reported(db, p, hashes):
+    sha = Audit.data['sha'].as_string()
+    return set(db.scalars(select(sha).where(Audit.workspace_id == p.workspace_id,
+        Audit.action == _ACTION, Audit.created_at >= now()-timedelta(days=1), sha.in_(set(hashes)))))
 
 
 def _secondary_repeat(result):
@@ -344,7 +321,7 @@ def _secondary_repeat(result):
 
 
 def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None, supplement=False,
-                  paired=None):
+                  known=(), old=None):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
     def tier(r):
         # A second detector can flag smoke while the primary is nearly silent.
@@ -362,10 +339,10 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
         # Keep this tie-break outside tier(): a duplicate close-up must
         # still yield to an unseen photo of equal urgency.
         detail = weak_detail(r, threshold) if not requested else None
-        # No alarm is vetoed here. When both wide regions persist, avoid
-        # alternating their priority on each read. A third location wins.
+        # No alarm is vetoed here. When several regions persist, keep
+        # the current photo ahead of its peers. Any new location wins.
         location = 2 if _new_location(last, r) else 1
-        if paired and location == 2 and _wide_present(paired, (r,)):
+        if location == 2 and locations.present(_alarm_box(r), known):
             location = 0
         return (alarm, live, fit, location, *kind, not r.get('view_changed'),
                 detail == 'localized', r['smoke_probability'], i)
@@ -379,18 +356,92 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
                   if tier(results[i]) == tier(results[first])}
     if len(set(candidates.values())) < 2:
         return first
-    hashes = Audit.data['sha'].as_string()
-    old = set(db.scalars(select(hashes).where(Audit.workspace_id == p.workspace_id,
-        Audit.action == _ACTION, Audit.created_at >= now()-timedelta(days=1),
-        hashes.in_(set(candidates.values())))))
+    if old is None:
+        old = _reported(db, p, candidates.values())
     return next((i for i, sha in candidates.items() if sha not in old), first)
 
 
-def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None):
+def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence, *,
+                   multiple=False, plume=None, matched=False, extra=None, requested_view=None):
+    """Keep each alarm on the same authenticated path, including its original and review."""
     from .evidence import save_evidence
+    from .fire_repeat import advance
+    from .fire_review import register, _features
+    alarm = result['alarm']
+    missing = result.get('signal_missing')
+    changed = bool(result.get('view_changed'))
+    issue = picture_issue(result)
+    sha = hashlib.sha256(image).hexdigest()
+    photo = save_evidence(db, p, image, 'image/jpeg')
+    body = CameraReport(source_id=grant.source_id, entity_id=grant.entity_id,
+        extractor_id=grant.extractor_id, release_id=grant.release_id, observed_at=stamp,
+        startup_mode='automatic', request_id=uid(), smoke_probability=result['smoke_probability'],
+        evidence_id=photo.id, sha256=sha)
+    signal = receive(db, p, grant.app_id, body, worker_app=app)['id']
+    continuity = None
+    if plume:
+        plume.setdefault('first', signal)
+        continuity = dict(first=plume['first'], previous=plume.get('last'), version=row.version)
+        plume['last'] = signal
+    from .fire_notice import marker
+    from .fire_alarm_areas import capture as alarm_areas
+    repeat = advance(data,sequence,stamp,result,signal) if sequence is not None and not multiple else None
+    audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+        review_features=digest(_features(result,row,grant)),
+        **(dict(picture_issue=issue) if issue else {}),
+        **(dict(supplement_task=requested_view['task_id'], supplement_key=requested_view['key'],
+                supplement_grant=grant.id, supplement_version=grant.version)
+           if requested_view and (extra or alarm) else {}),
+        **(alarm_areas(row, grant, signal, photo, result, stamp, multiple=multiple) if alarm and not extra else {}),
+        **(dict(signal_missing=True) if missing else {}),
+        **(dict(view_changed=True) if changed else {}),
+        **(dict(repeat_of=repeat) if repeat else {}),
+        **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
+        **(dict(segment_batch=sequence) if sequence is not None else {}),
+        **(dict(media_clock=result['media_clock']) if 'media_clock' in result else {}),
+        **(dict(adjacent=result['adjacent']) if 'adjacent' in result else {}),
+        continuity=continuity,
+        category=result['category'], models=data['models'], receipt=data['receipt'],
+        secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
+    # The photo and its signal are retained above. A scene outside the
+    # confirmed view cannot teach this camera's local review model.
+    if not (missing or changed or issue in ('stale','frozen') or (requested_view and issue)) and (
+            'adjacent' not in result or result.get('view_stable') is True):
+        register(db,row,grant,signal,stamp,photo,result,extra,
+                 temporal=result['temporal_review'] if matched else None)
+    return signal
+
+
+def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, picks):
+    """A damaged image cannot undo other primary alarms, regardless of score order."""
+    saved = {}
+    for i in picks:
+        try:
+            for attempt in range(2):
+                try:
+                    with db.begin_nested():
+                        signal = _publish_photo(db,p,row,grant,app,data,*batch[i],results[i],sequence,multiple=True)
+                    saved[i] = signal
+                    break
+                except (InterruptedError, BlockingIOError, TimeoutError):
+                    # Retry only the same locally held original under the same
+                    # locked grant. Never retry a permission or receipt error.
+                    if attempt:
+                        raise
+        except Exception as exc:
+            if i == picks[-1] and not saved:
+                raise  # The normal camera retry path handles a completely failed read.
+            audit(db,p,'industry.video.photo_failed',row.id,
+                  dict(grant=grant.id, receipt=data['receipt'], at=batch[i][0].isoformat(),
+                       error=type(exc).__name__))
+            logger.warning('Separate camera photo unavailable (%s)',type(exc).__name__)
+    return saved
+
+
+def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None):
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
-    from .fire_review import boost, register, _features
+    from .fire_review import boost
     checking = False
     if sequence is not None and recheck.pending(row.data):
         row.data, checking = recheck.due(row.data,batch,media_monitor.clock(db))
@@ -402,13 +453,26 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     last = _last_alarm(db, p, row, grant, results)
     cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
     window = min(180, grant.data['max_age_seconds']*.8)
-    comparable = (not manual and not cuts and not row.data.get('issue')
-                  and not row.data.get('alarm_interrupted')
-                  and all(r['alarm'] and not r.get('view_changed') and not r.get('signal_missing')
-                          for r in results))
-    paired = _wide_pair(last, results, batch[-1][0], window) if comparable else None
+    from .fire_notice import marker
+    stable = (not manual and not cuts.difference({0})
+              and not any(r.get('view_changed') or r.get('signal_missing') for r in results))
+    multi = stable and sum(bool(_alarm_box(r)) for r in results) > 1
+    known, old = [], None
+    if multi:
+        # Lock only when several originals could be delivered. The reads and
+        # the authority check already hold the grant and watch for this transaction.
+        hashes = [hashlib.sha256(raw).hexdigest() for (_, raw), r in zip(batch,results,strict=True)
+                  if r['alarm']]
+        lock_photos(db,p,hashes)
+        old = _reported(db,p,hashes)
+    if (stable and (multi or row.data.get('alarm_peers'))
+            and not (cuts or row.data.get('issue') or row.data.get('alarm_interrupted'))):
+        known = locations.visible(row.data,last,results,batch[-1][0],window,marker(row,grant))
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), last,
-                          threshold=threshold, supplement=bool(extra), paired=paired)
+                          threshold=threshold, supplement=bool(extra), known=known, old=old)
+    others = []
+    if multi:
+        index, others = locations.select(batch,results,index,known,old,grant.data['threshold'])
     # A scheduled rotation or a clock jump can break continuity without
     # reporting a camera failure. Keep the last photo and its byte deduplication.
     if any(i <= index for i in cuts):
@@ -443,7 +507,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if alarm != result['alarm']:
         raise ValueError('threshold mismatch')
     needs = alarm or result['follow_up'] or result.get('learned') or result['category'] == 'weak'
-    if last and not paired and 'other_wide' in last:
+    if last and 'other_wide' in last:
         last = {k: v for k, v in last.items() if k != 'other_wide'}
     if last is not None and last is not data.get('sent'):
         data['sent'] = last
@@ -466,6 +530,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                                (row.data.get('latest') or {}).get('alarm') is False)
     new_plume = (plume or row.data.get('plume')) and not (plume or {}).get('last')
     restarted = alarm and (interrupted or new_plume or _new_location(last,result))
+    if (len(known) > 1 or data.get('alarm_peers')) and locations.present(_alarm_box(result), known):
+        # A surviving small region has no single-plume predecessor. Its own
+        # unexpired multi-location receipt still proves it was delivered.
+        restarted = False
     if changed and alarm:
         # Do not flood the alarm queue on every batch of one sustained loss.
         # A new location or an intervening quiet period may still restart it.
@@ -512,6 +580,22 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if answer:
         publish = True
         row.data = {**row.data, 'requested':True}
+    signals = {}
+    failed = False
+    if others:
+        # Distinct alarms are not steps of one continuous plume. Use one
+        # successful photo for camera status, even if the strongest one failed.
+        data.pop('repeat_track', None)
+        plume = None
+        picks = [index, *others]
+        signals = _publish_locations(db,p,row,grant,app,data,batch,results,sequence,picks)
+        failed = len(signals) < len(picks)
+        index = next(iter(signals))
+        stamp, image = batch[index]
+        sha = hashlib.sha256(image).hexdigest()
+        result = results[index]
+        issue = picture_issue(result)
+        publish = True
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
         score=result['smoke_probability'], category=result['category'],
         degraded=any(entry['secondary_score'] is None for entry in results))
@@ -521,52 +605,16 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if sequence is not None and not publish:
         advance(data,sequence,stamp,result,None)
     if publish:
-        duplicate = db.scalar(select(Audit.id).where(Audit.workspace_id == p.workspace_id,
-            Audit.action == _ACTION, Audit.created_at >= now()-timedelta(days=1),
-            Audit.data['sha'].as_string() == sha).limit(1))
+        duplicate = sha in (old if old is not None else _reported(db, p, [sha]))
         if duplicate:
             item['duplicate'] = True
             data.pop('repeat_track',None)
             plume = None
         else:
-            photo = save_evidence(db, p, image, 'image/jpeg')
-            body = CameraReport(source_id=grant.source_id, entity_id=grant.entity_id,
-                extractor_id=grant.extractor_id, release_id=grant.release_id, observed_at=stamp,
-                startup_mode='automatic', request_id=uid(), smoke_probability=item['score'],
-                evidence_id=photo.id, sha256=sha)
-            signal = receive(db, p, grant.app_id, body, worker_app=app)['id']
-            continuity = None
-            if plume:
-                plume.setdefault('first', signal)
-                continuity = dict(first=plume['first'], previous=plume.get('last'), version=row.version)
-                plume['last'] = signal
-            from .fire_notice import marker
-            from .fire_alarm_areas import capture as alarm_areas
-            repeat = advance(data,sequence,stamp,result,signal) if sequence is not None else None
-            audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
-                review_features=digest(_features(result,row,grant)),
-                **(dict(picture_issue=issue) if issue else {}),
-                **(dict(supplement_task=requested_view['task_id'], supplement_key=requested_view['key'],
-                        supplement_grant=grant.id, supplement_version=grant.version)
-                   if requested_view and (extra or alarm) else {}),
-                **(alarm_areas(row, grant, signal, photo, result, stamp) if alarm and not extra else {}),
-                **(dict(signal_missing=True) if missing else {}),
-                **(dict(view_changed=True) if changed else {}),
-                **(dict(repeat_of=repeat) if repeat else {}),
-                **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
-                **(dict(segment_batch=sequence) if sequence is not None else {}),
-                **(dict(media_clock=result['media_clock']) if 'media_clock' in result else {}),
-                **(dict(adjacent=result['adjacent']) if 'adjacent' in result else {}),
-                continuity=continuity,
-                category=result['category'], models=data['models'], receipt=data['receipt'],
-                secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
-            # The photo and its signal are retained above. A scene outside the
-            # confirmed view cannot teach this camera's local review model.
-            if not (missing or changed or issue in ('stale','frozen') or (requested_view and issue)) and (
-                    'adjacent' not in result or result.get('view_stable') is True):
-                register(db,row,grant,signal,stamp,photo,result,extra,
-                         temporal=result['temporal_review'] if matched else None)
-            item['signal'] = signal
+            if not signals:
+                signals[index] = _publish_photo(db,p,row,grant,app,data,stamp,image,result,sequence,
+                    plume=plume, matched=matched, extra=extra, requested_view=requested_view)
+            item['signal'] = signal = signals[index]
             if result.get('learned') and not alarm:
                 item['reason'] = '与已核实的烟雾画面特征相似，已保存画面，请复核。'
             if matched:
@@ -592,9 +640,6 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                     data['sent']['view_changed'] = True
                 if (location:=_alarm_box(result)):
                     data['sent']['box'] = list(location)
-                    if (comparable and result['category'] == 'broad' and _new_location(last, result)
-                            and _wide_present(last['box'], results)):
-                        data['sent']['other_wide'] = dict(at=last['at'], box=last['box'])
             else:
                 # The evidence viewer follows the new image, while sent.at
                 # still controls alarm throttling independently.
@@ -616,6 +661,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             data['supplement_wait'] = waiting
             data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
                                       duplicate=bool(duplicate))
+    if multi or known:
+        for i in signals:
+            if box := _alarm_box(results[i]):
+                known.append(dict(at=batch[i][0].isoformat(),box=list(box)))
+        locations.remember(data,known,marker(row,grant))
+    else:
+        data.pop('alarm_peers', None)
     # Localized instructions must describe the selected image. Camera faults
     # still apply across all images in the current poll.
     quality = next((r.get('observation_reason') for r in reversed(results)
@@ -645,6 +697,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         item['processor_issue']='加速服务中断，本次由本机处理器完成识别。'
     if any(r.get('review_unavailable') for r in results):
         quality = '补查模型暂不可用，已沿用原识别规则。'
+    if failed:
+        quality = '另一处疑似烟雾的原图未能保存，请立即调看摄像头。'
     if quality:
         item['quality'] = quality
         needs = True
@@ -666,13 +720,22 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             if manual or not row.data.get('retain_before'):
                 before.clear()
             else:
-                selection = before.steps(batch,results,index)
-                if alarm and item.get('signal') and selection:
-                    from .fire_onset import retain
-                    with db.begin_nested():
-                        outcome = retain(db,p,row,grant,item['signal'],selection)
-                    data['window_full'] = outcome == 'full'
-                    data['window_error'] = False
+                # Process each slice once. An earlier alarm cannot appear
+                # in a later alarm's pre-onset window.
+                start = 0
+                full = False
+                ordered = sorted(signals) if signals else [index]
+                for i in ordered:
+                    end = i + 1 if i != ordered[-1] else len(batch)
+                    selection = before.steps(batch[start:end],results[start:end],i-start)
+                    start = end
+                    if alarm and i in signals and selection:
+                        from .fire_onset import retain
+                        with db.begin_nested():
+                            outcome = retain(db,p,row,grant,signals[i],selection)
+                        full |= outcome == 'full'
+                        data['window_full'] = full
+                        data['window_error'] = False
         except Exception as exc:
             before.clear()
             logger.warning('alarm image context unavailable (%s)',type(exc).__name__)

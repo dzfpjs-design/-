@@ -4,6 +4,7 @@ from sqlalchemy import select
 from .contracts import digest
 from .fire_watch_focus import auxiliary, compact
 from .models import Audit, Observation
+from .smoke_sequence import _box
 from .observation_integrity import CHECK_ERRORS
 
 
@@ -13,7 +14,7 @@ def distinct(a, b):
         return False
     gap_x = max(a[0]-b[2], b[0]-a[2])
     gap_y = max(a[1]-b[3], b[1]-a[3])
-    return gap_x >= .04 or gap_y >= .04
+    return max(gap_x, gap_y) >= .04 - 1e-12  # e.g. .47 - .43
 
 
 def _binding(watch, grant, signal, photo, sha, regions):
@@ -21,20 +22,32 @@ def _binding(watch, grant, signal, photo, sha, regions):
     return digest(['alarm-photo-areas-v1', marker(watch, grant), signal, photo, sha, regions])
 
 
-def capture(watch, grant, signal, photo, result, stamp):
+def _primary(category, value):
+    if category == 'alert':
+        return compact(value)
+    # When a burst contains multiple alarms, show the part of the picture
+    # behind each wide alarm. A nearly full-frame box is not useful guidance.
+    box = _box(value)
+    if category == 'broad' and box and .15 <= (box[2]-box[0])*(box[3]-box[1]) <= .5:
+        return list(box)
+
+
+def capture(watch, grant, signal, photo, result, stamp, *, multiple=False):
     """Bind only the same exposure that was published. Never change the verdict."""
     from .fire_sampling import hide_suggestions
-    if (result.get('alarm') is not True or result.get('category') != 'alert'
+    if (result.get('alarm') is not True or (not multiple and result.get('category') != 'alert')
             or result.get('signal_missing') or result.get('view_changed')
             or ('visibility' in result and result['visibility'] != 'detail')
             or result.get('observation_issue') in ('stale', 'frozen', 'low_detail')
             or ('adjacent' in result and result.get('view_stable') is not True)
             or watch.data.get('requested') or hide_suggestions(watch, stamp)):
         return {}
-    primary = compact(result.get('box'))
-    if not primary or primary != compact(result.get('follow_up_box')):
+    category = result.get('category')
+    primary = _primary(category, result.get('box'))
+    if not primary or primary != _primary(category, result.get('follow_up_box')):
         return {}
-    other = auxiliary(result.get('secondary_score'), result.get('secondary_box'), grant.data['threshold'])
+    other = (auxiliary(result.get('secondary_score'), result.get('secondary_box'), grant.data['threshold'])
+             if category == 'alert' else None)
     regions = [primary, other] if distinct(primary, other) else [primary]
     return dict(alarm_areas=regions,
                 alarm_areas_key=_binding(watch, grant, signal, photo.id, photo.sha256, regions))
@@ -42,8 +55,9 @@ def capture(watch, grant, signal, photo, result, stamp):
 
 def checked(watch, grant, signal, photo, video):
     areas = video.get('alarm_areas')
-    if (not isinstance(areas, list) or len(areas) not in (1, 2) or not compact(areas[0])
-            or areas[0] != compact(video.get('box')) or video.get('category') != 'alert'
+    category = video.get('category')
+    if (not isinstance(areas, list) or len(areas) not in (1, 2) or not _primary(category, areas[0])
+            or areas[0] != _primary(category, video.get('box')) or (category == 'broad' and len(areas) != 1)
             or video.get('signal_missing') or video.get('view_changed')
             or video.get('alarm_grant') != grant.id or video.get('watch') != watch.id
             or video.get('alarm_areas_key') != _binding(watch, grant, signal, photo['image'], photo['sha'], areas)):

@@ -1,0 +1,135 @@
+"""Two independent duty tasks from different frames in the same camera read."""
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import parse_qs, urlsplit
+
+
+def journey():
+    from playwright.sync_api import expect, sync_playwright
+
+    url, user, password, directory, digests, _ = json.load(sys.stdin)
+    folder = Path(directory)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page(viewport=dict(width=807, height=636), locale='zh-CN')
+        errors = []
+        page.on('pageerror', lambda exc: errors.append(str(exc)))
+        page.goto(url)
+        page.locator('input[autocomplete=username]').fill(user)
+        page.locator('input[type=password]').fill(password)
+        with page.expect_response(lambda r: r.url.endswith('/alerts') and r.ok) as initial:
+            page.locator('form button').first.click()
+        assert not initial.value.json()['total']
+        bell = page.locator('.ia-alert-toggle')
+        cards = page.locator('section.ia-inbox button.ia-alert-item')
+        sign = page.get_by_role('button', name='签收任务', exact=True)
+        signed = page.locator('.ia-ack-done').first
+        zoom = page.get_by_role('button', name='放大查看摄像头画面', exact=True)
+        dialog = page.get_by_role('dialog', name='摄像头画面大图')
+
+        def photo():
+            expect(zoom.locator('rect[data-kind=primary]')).to_be_visible()
+            zoom.click(timeout=6000)
+            original = dialog.locator('img')
+            expect(original).to_be_in_viewport()
+            data = original.evaluate("""async img => {
+                await img.decode()
+                const response = await fetch(img.src, {cache:'no-store'})
+                if (!response.ok) throw new Error('Cannot retrieve the original')
+                return Array.from(new Uint8Array(await response.arrayBuffer()))
+            }""")
+            side = '左侧' if sha256(bytes(data)).hexdigest() == digests[0] else '右侧'
+            expect(page.locator('.ia-photo-zone')).to_have_text('画面' + side)
+            expected = .03 if side == '左侧' else .56
+            mark = dialog.locator('.ia-smoke-box[data-kind=primary]')
+            expect(mark).to_be_visible()
+            assert abs(mark.evaluate('n=>parseFloat(n.style.left)') - 100*expected) < .01
+            dialog.get_by_role('button', name='关闭大图', exact=True).click()
+            # Verify the thumbnail position against the visible (letterboxed) image.
+            ratio = zoom.evaluate("""el => {
+                const img=el.querySelector('img'), rect=img.getBoundingClientRect();
+                const w=Math.min(rect.width,rect.height*img.naturalWidth/img.naturalHeight);
+                return (el.querySelector('rect').getBoundingClientRect().left-rect.left-(rect.width-w)/2)/w
+            }""")
+            assert abs(ratio - expected) < .01
+            expect(dialog).to_be_hidden()
+            return sha256(bytes(data)).hexdigest()
+
+        (folder/'ready').touch()
+        seen = {}
+        for remaining, width in [(2, 807), (1, 390)]:
+            if width == 390:
+                page.set_viewport_size(dict(width=390, height=680))
+            expect(bell).to_contain_text(f'待签收 {remaining}', timeout=18000)
+            if bell.get_attribute('aria-expanded') == 'false':
+                bell.click()
+            expect(cards).to_have_count(remaining)
+            # Open the separate investigation first, regardless of inbox order.
+            card = cards.filter(has_text='单独核查') if remaining == 2 else cards
+            expect(card).to_contain_text('待我签收')
+            card.click()
+            expect(sign).to_be_visible()
+            if remaining == 2:
+                expect(page.locator('.ia-warn').filter(has_text='另一处')).to_be_visible()
+            task_url = page.url
+            task, = parse_qs(urlsplit(task_url).query)['task']
+            if dest := os.environ.get('GA_FIRE_BATCH_SCREEN'):
+                expect(zoom.locator('rect[data-kind=primary]')).to_be_visible()
+                page.screenshot(path=Path(dest)/f'batch-{width}.png')
+            digest = photo()
+            assert task not in seen and digest in digests and digest not in seen.values()
+            seen[task] = digest
+            sign.click()
+            expect(signed).to_be_visible()
+            # Reopen the exact task from the saved URL and re-fetch its evidence.
+            with page.expect_response(lambda r: r.url.endswith('/alerts') and r.ok) as poll:
+                page.reload()
+            assert poll.value.json()['total'] == remaining - 1
+            expect(page).to_have_url(task_url)
+            expect(signed).to_be_visible()
+            expect(sign).to_have_count(0)
+            assert photo() == digest
+        assert not errors
+        (folder/'opened.json').write_text(json.dumps(seen))
+        browser.close()
+
+
+if __name__ == '__main__':
+    journey()
+else:
+    import pytest
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from generic_agents.db import engine
+    from generic_agents.industry_task_models import IndustryTask
+    from tests.test_fire_alert_arrival_browser import _duty_browser
+    from tests.test_fire_batch_locations import _read
+    from tests.test_fire_continuity import alarms
+    from tests.test_fire_wide_position import LEFT, RIGHT, watch, station, _media  # noqa: F401
+    from tests.test_setup_trial import _ok
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Needs the built duty UI and Chromium')
+    def test_sign_both_new_locations_in_one_read(client, account, station, watch,  # noqa: F811
+                                                 monkeypatch, tmp_path):
+        wid, url, current, _, _ = station
+        observe, _ = watch
+        digests = [sha256(_media(i)).hexdigest() for i in (1, 2)]
+        with _duty_browser(client, account, station, monkeypatch, tmp_path,
+                           late=digests, viewer=__file__) as (actor, _):
+            _read(wid, observe, 0, (1, LEFT, .91), (2, RIGHT, .81))
+        engine().dispose()
+        opened = json.loads((tmp_path/'opened.json').read_bytes())
+        tasks = alarms(wid)
+        assert len(tasks) == 2 and set(tasks.values()) == set(opened)
+        duty = client if _ok(client.get('/api/me'))['user_id'] == actor else current.staff
+        for signal, task in tasks.items():
+            frame = duty.get(f'{url}/tasks/{task}/frames/{signal}')
+            assert frame.status_code == 200 and sha256(frame.content).hexdigest() == opened[task]
+        with Session(engine()) as db:
+            signed = db.scalars(select(IndustryTask).where(IndustryTask.id.in_(list(opened)),
+                                IndustryTask.workspace_id == wid)).all()
+            assert len(signed) == 2
+            assert all(t.status == 'in_progress' and t.accepted_by == actor for t in signed)

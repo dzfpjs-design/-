@@ -71,3 +71,9 @@
   .ia-desk .ia-title h1{font-size:18px}
   .ia-desk .ia-title .ia-actions>button,.ia-desk .ia-title .ia-actions>div>button{padding:6px;font-size:13px}
 }
+@media(max-width:430px){
+  .ia-desk .ia-title .ia-actions{gap:4px}
+  .ia-desk .ia-title .ia-actions>button,.ia-desk .ia-title .ia-actions>div>button{
+    padding-inline:4px;min-width:37px
+  }
+}

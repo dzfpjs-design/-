@@ -1,0 +1,304 @@
+"""One camera burst can contain several distinct primary alarms on separate photos."""
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from generic_agents import evidence
+from generic_agents.db import engine
+from generic_agents.industry_worker import process_workspace
+from generic_agents.models import Audit
+from generic_agents.worker import process_once
+from tests.test_fire_continuity import alarms
+from tests.test_fire_review import _media
+from tests.test_fire_wide_position import LEFT, RIGHT, SMALL_RIGHT, watch  # noqa: F401
+from tests.test_industry_tasks import _post
+from tests.test_industry_video import station  # noqa: F401
+from tests.test_setup_trial import _ok
+
+LOWER = [.20, .67, .80, .97]
+
+
+def _read(wid, observe, elapsed, *shots):
+    # The watch fixture processes one job. Allow the rest of this burst to reach
+    # the application through the normal worker, without sending notifications.
+    observe(elapsed, *shots)
+    for _ in shots:
+        if not process_once(workspace_id=wid, kinds=['process_observation'], deliver=False):
+            break
+        process_workspace(wid)
+    engine().dispose()
+    linked = alarms(wid)
+    # These bursts contain only primary alarms. Every retained photo must reach
+    # a task exactly once, including any less confident second location.
+    with Session(engine()) as db:
+        frames = db.scalars(select(Audit.object_id).filter_by(
+            workspace_id=wid, action='industry.video.frame')).all()
+    assert sorted(frames) == sorted(linked)
+    return linked
+
+
+def _original(client, url, task, signal):
+    photo = client.get(f'{url}/tasks/{task}/frames/{signal}')
+    assert photo.status_code == 200
+    return photo.content
+
+
+def test_two_first_alarms_in_one_burst_keep_separate_photos_and_receipts(client, station, watch):  # noqa: F811
+    wid, url, current, _, _ = station
+    observe, clock = watch
+    first = _read(wid, observe, 0, (1, LEFT, .96), (2, RIGHT, .79))
+    assert len(first) == 2, 'One of the two primary alarms disappeared during the same read'
+    assert len(set(first.values())) == 2
+    photos = {_original(client, url, task, signal): (signal, task) for signal, task in first.items()}
+    assert set(photos) == {_media(1), _media(2)}
+    left, a = photos[_media(1)]
+    right, b = photos[_media(2)]
+    path = url + '/tasks/' + a
+    duty = client if _ok(client.get(path))['can_handle'] else current.staff
+    assert duty.get(f'{url}/tasks/{a}/frames/{right}').status_code == 404
+    assert duty.get(f'{url}/tasks/{b}/frames/{left}').status_code == 404
+    alerts = _ok(duty.get(url + '/alerts'))['items']
+    assert {item['id'] for item in alerts} == {a, b}
+    for item in alerts:
+        notice = item['alert']
+        assert notice['waiting'] and not notice['escalated']
+        assert datetime.fromisoformat(notice['deadline_at']) == (
+            datetime.fromisoformat(notice['started_at']) + timedelta(minutes=2))
+    signed = _post(duty, path, _ok(duty.get(path)), 'accept')
+    assert signed['status'] == 'in_progress'
+    engine().dispose()
+    pending, = _ok(duty.get(url + '/alerts'))['items']
+    assert pending['id'] == b and pending['alert']['waiting']
+
+    # Fresh pixels and reversed confidence/order should not re-open either alarm.
+    assert _read(wid, observe, 35, (3, RIGHT, .97), (4, LEFT, .80)) == first
+    clock.elapsed = 130
+    process_workspace(wid)
+    engine().dispose()
+    process_workspace(wid)
+    pending, = _ok(duty.get(url + '/alerts'))['items']
+    assert pending['id'] == b and pending['alert']['escalated']
+    with Session(engine()) as db:
+        assert db.scalars(select(Audit.object_id).filter_by(
+            workspace_id=wid, action='industry.alert.escalated')).all() == [b]
+    assert _ok(duty.get(path))['status'] == 'in_progress'
+    assert _original(duty, url, a, left) == _media(1)
+    assert _original(duty, url, b, right) == _media(2)
+
+    # A third location must still break through even if both old scores are higher.
+    third = _read(wid, observe, 140, (5, LEFT, .99), (6, RIGHT, .90), (7, [.35, .72, .45, .82], .75))
+    assert len(third) == 3 and first.items() <= third.items()
+    (signal, task), = third.items() - first.items()
+    assert task not in {a, b}
+    assert _original(duty, url, task, signal) == _media(7)
+
+
+def test_repeated_same_position_in_one_burst_keeps_strongest_original(client, station, watch):  # noqa: F811
+    wid, url, _, _, _ = station
+    observe, _ = watch
+    # The third box doesn't overlap, but the gap is below 4% of the image.
+    first = _read(wid, observe, 0, (1, [.04, .21, .44, .61], .80),
+                  (2, LEFT, .96), (3, [.46, .20, .86, .60], .85))
+    (signal, task), = first.items()
+    assert _original(client, url, task, signal) == _media(2)
+
+
+def test_mixed_sizes_in_one_burst_keep_both_originals_but_no_duplicate(client, station, watch):  # noqa: F811
+    wid, url, _, _, _ = station
+    observe, _ = watch
+    first = _read(wid, observe, 0, (1, LEFT, .99), (2, SMALL_RIGHT, .80), (3, LEFT, .83))
+    assert len(first) == len(set(first.values())) == 2
+    assert {_original(client, url, task, signal) for signal, task in first.items()} == {_media(1), _media(2)}
+
+
+def test_same_jpeg_with_inconsistent_predictions_cannot_create_two_tasks(client, station, watch):  # noqa: F811
+    wid, url, _, _, _ = station
+    observe, _ = watch
+    first = _read(wid, observe, 0, (1, LEFT, .96), (1, RIGHT, .79))
+    (signal, task), = first.items()
+    assert _original(client, url, task, signal) == _media(1)
+
+
+@pytest.mark.parametrize('remain', [LEFT, RIGHT], ids=['head-stays', 'head-leaves'])
+def test_one_region_disappearing_does_not_rearm_the_two_still_visible(station, watch, remain):  # noqa: F811
+    wid, _, _, _, _ = station
+    observe, _ = watch
+    first = _read(wid, observe, 0, (1, LEFT, .98), (2, RIGHT, .91), (3, LOWER, .79))
+    assert len(first) == len(set(first.values())) == 3
+    # The lower region was originally the weakest. Dropping the middle region
+    # must not erase the weaker one's still-valid reminder interval.
+    assert _read(wid, observe, 35, (4, remain, .97), (5, LOWER, .86)) == first
+    assert _read(wid, observe, 70, (6, remain, .88), (7, LOWER, .94)) == first
+
+
+@pytest.mark.parametrize('bad', [1, 2], ids=['highest-score', 'other-location'])
+def test_failed_original_is_retried_without_losing_or_repeating_other_alarms(
+        client, station, watch, monkeypatch, bad):  # noqa: F811
+    wid, url, current, _, _ = station
+    observe, _ = watch
+    save = evidence.save_evidence
+    unavailable = _media(bad)
+
+    def fail_one(db, principal, content, *args, **kwargs):
+        if content == unavailable:
+            raise OSError('Original unavailable')
+        return save(db, principal, content, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence, 'save_evidence', fail_one)
+        first = _read(wid, observe, 0, (1, LEFT, .98), (2, RIGHT, .91), (3, LOWER, .79))
+    assert len(first) == len(set(first.values())) == 2
+    assert {_original(client, url, task, signal) for signal, task in first.items()} == {
+        _media(i) for i in (1, 2, 3) if i != bad}
+    latest = current()['latest']
+    assert latest['signal'] in first and '原图' in latest['quality']
+    with Session(engine()) as db:
+        failed, = db.scalars(select(Audit).filter_by(
+            workspace_id=wid, action='industry.video.photo_failed')).all()
+        assert failed.data['error'] == 'OSError'
+
+    # All three locations remain visible on fresh originals. Only the one
+    # missing from the operator's queue should produce another task.
+    after = _read(wid, observe, 35, (4, LEFT, .98), (5, RIGHT, .91), (6, LOWER, .79))
+    assert len(after) == 3 and first.items() <= after.items()
+    (signal, task), = after.items() - first.items()
+    assert task not in first.values()
+    assert _original(client, url, task, signal) == _media(bad + 3)
+    assert not current()['latest'].get('quality')
+
+
+def test_continuous_burst_keeps_pre_alarm_history_separate_for_both_photos(client, station, monkeypatch):  # noqa: F811
+    from hashlib import sha256
+    from generic_agents import industry_video_worker as video
+    from generic_agents.fire_media_clock import Capture
+    from generic_agents.fire_onset import FireWindow
+    from generic_agents.models import now, VideoReadReservation
+    from tests.test_fire_alarm_window import _start
+    from tests.test_fire_alarm_areas import item
+    from tests.test_industry_video import process
+
+    wid, url, current = _start(client, station)
+    positions = {1: LEFT, 4: RIGHT}
+
+    def read(gateway, channel, deadline, validate, submit):
+        validate()
+        batch = Capture()
+        for i in range(5):
+            batch.append((now(), _media(i)))
+            batch.media.append((10000*i, i+1))
+        submit(batch)
+
+    def predict(batch, *args):
+        return [dict(smoke_probability=.93 if i == 4 else .84 if i == 1 else .02,
+                     alarm=i in positions, category='broad' if i in positions else 'insufficient',
+                     secondary_score=.85, box=positions.get(i), follow_up_box=positions.get(i),
+                     follow_up=i in positions, reason='疑似烟雾' if i in positions else '未见异常',
+                     view_stable=True, visibility='detail') for i in range(len(batch))]
+
+    monkeypatch.setattr(video, 'read_segment', read)
+    monkeypatch.setattr(video, 'infer', predict)
+    assert video.watch_once(wid)
+    assert not current()['window_error']
+    process(wid)
+    process(wid)
+    engine().dispose()
+    tasks = alarms(wid)
+    assert len(tasks) == len(set(tasks.values())) == 2
+    with Session(engine()) as db:
+        receipt, = db.scalars(select(VideoReadReservation).filter_by(workspace_id=wid))
+        frames = list(db.scalars(select(Audit).filter_by(workspace_id=wid, action='industry.video.frame')))
+        assert len(frames) == 2
+        assert {(r.data['receipt'], r.data['segment_batch']) for r in frames} == {(receipt.id, 1)}
+        windows = {w.signal: w for w in db.scalars(select(FireWindow).filter_by(workspace_id=wid))}
+        assert set(windows) == set(tasks)
+        for signal, task in tasks.items():
+            raw = _original(client, url, task, signal)
+            i, = [i for i in positions if raw == _media(i)]
+            expected = [0] if i == 1 else [2, 3]
+            info = windows[signal].data['info']
+            assert info['alarm']['sha'] == sha256(raw).hexdigest()
+            assert [v['sha'] for v in info['frames']] == [sha256(_media(k)).hexdigest() for k in expected]
+            report = item(client, url+'/tasks/'+task, signal)
+            assert report['smoke_regions'] == [dict(kind='primary', box=positions[i])]
+    _ok(station[3]('stop'))
+    for signal, task in tasks.items():
+        assert 'smoke_regions' not in item(client, url+'/tasks/'+task, signal)
+
+
+def test_separated_wide_region_requires_original_and_readable_view():
+    from datetime import timezone
+    from generic_agents import fire_alarm_areas as areas
+    from tests.test_fire_alarm_areas import reading, inputs
+
+    now = datetime.now(timezone.utc)
+    args = inputs()
+    camera, grant, signal, _ = args
+    source = reading(category='broad', box=LEFT, follow_up_box=LEFT)
+    assert not areas.capture(*args, source, now)
+    record = areas.capture(*args, source, now, multiple=True)
+    video = dict(record, alarm_grant=grant.id, category='broad', watch=camera.id, box=LEFT)
+    photo = dict(image='photo', sha='sha')
+    assert areas.checked(camera, grant, signal, photo, video) == [dict(kind='primary', box=LEFT)]
+    for changes in (dict(box=RIGHT), dict(category='alert'), dict(signal_missing=True),
+                    dict(view_changed=True), dict(alarm_areas_key='changed')):
+        assert not areas.checked(camera, grant, signal, photo, {**video, **changes})
+    for changes in (dict(view_changed=True), dict(visibility='limited'), dict(visibility='unknown'),
+                    dict(observation_issue='frozen'), dict(signal_missing=True), dict(follow_up_box=RIGHT),
+                    dict(box=[0, 0, .9, .9], follow_up_box=[0, 0, .9, .9])):
+        assert not areas.capture(*args, {**source, **changes}, now, multiple=True)
+    assert areas.distinct(LEFT, [.47, .2, .7, .6])
+    assert not areas.distinct(LEFT, [.46999, .2, .7, .6])
+
+
+def test_wide_envelope_cannot_hide_two_separate_alarm_photos(client, station, watch):  # noqa: F811
+    wid, url, _, _, _ = station
+    observe, _ = watch
+    envelope = [.05, .07, .90, .35]
+    left, right = [.09, .15, .20, .30], [.75, .15, .85, .30]
+    first = _read(wid, observe, 0, (1, envelope, .97), (2, left, .82), (3, right, .78))
+    assert len(first) == 2
+    assert {_original(client, url, task, key) for key, task in first.items()} == {_media(2), _media(3)}
+    assert _read(wid, observe, 35, (4, left, .78), (5, right, .81), (6, envelope, .98)) == first
+
+
+def test_unchanged_peer_keeps_its_deadline_even_when_head_disappears(station, watch):  # noqa: F811
+    wid, _, _, _, _ = station
+    observe, _ = watch
+    first = _read(wid, observe, 0, (1, LEFT, .97), (2, RIGHT, .85))
+    assert len(first) == 2
+    engine().dispose()
+    assert _read(wid, observe, 35, (3, RIGHT, .84)) == first
+    assert _read(wid, observe, 70, (4, RIGHT, .84), (5, RIGHT, .81)) == first
+    assert len(_read(wid, observe, 185, (6, RIGHT, .85))) == 3
+
+
+def test_retry_one_interrupted_photo_within_the_same_read(client, station, watch, monkeypatch):  # noqa: F811
+    wid, url, _, _, _ = station
+    observe, _ = watch
+    save = evidence.save_evidence
+    interrupted = False
+
+    def save_interrupted(db, p, content, *args, **kwargs):
+        nonlocal interrupted
+        if content == _media(2) and not interrupted:
+            interrupted = True
+            raise InterruptedError('interrupted image write')
+        return save(db, p, content, *args, **kwargs)
+
+    monkeypatch.setattr(evidence, 'save_evidence', save_interrupted)
+    first = _read(wid, observe, 0, (1, LEFT, .97), (2, RIGHT, .85))
+    assert interrupted
+    assert len(first) == 2
+    assert {_original(client, url, task, key) for key, task in first.items()} == {_media(1), _media(2)}
+
+
+def test_small_dominant_plume_surviving_a_pair_keeps_its_deadline(station, watch):  # noqa: F811
+    wid, _, _, _, _ = station
+    observe, _ = watch
+    first = _read(wid, observe, 0, (1, SMALL_RIGHT, .96), (2, LEFT, .82))
+    assert len(first) == 2
+    for elapsed, serial in [(35, 3), (70, 4)]:
+        assert _read(wid, observe, elapsed, (serial, SMALL_RIGHT, .88)) == first
+    assert len(_read(wid, observe, 185, (5, SMALL_RIGHT, .88))) == 3

@@ -85,6 +85,14 @@ def gateway_authorized(db, p, app, grant, obs, receipt):
     return photo.data.get('uploaded_by') == receipt.actor_id
 
 
+def lock_photos(db, p, hashes):
+    # The watch may publish several photos in a single transaction. Acquire
+    # the same per-workspace locks in a fixed order across camera grants.
+    for sha in sorted(set(hashes)):
+        lock = digest({'camera': sha, 'workspace': p.workspace_id})
+        db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key':int(lock[:15], 16)})
+
+
 def receive(db, p, app_id, body, *, worker_app=None):
     from .api import ingest_observation_record
     require(p, 'admin', 'operator')
@@ -111,8 +119,7 @@ def receive(db, p, app_id, body, *, worker_app=None):
         raise HTTPException(422, '请核对拍摄时间与授权时间。')
     # Different source registrations may point to the very same frame.
     # Serialize byte-identical uploads across grants before accepting a vote.
-    lock = digest({'camera': body.sha256, 'workspace': p.workspace_id})
-    db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key':int(lock[:15], 16)})
+    lock_photos(db, p, [body.sha256])
     key_id = 'frame-'+str(body.request_id)
     signature = _signature(body)
     existing = db.scalar(select(Observation).filter_by(workspace_id=p.workspace_id,

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>历史火情 · 首烟核对</title>
+<style>
+*{box-sizing:border-box}body{font:15px system-ui,sans-serif;color:#eaf4f8;margin:0;background:#101d27}
+main{max-width:1390px;margin:auto;padding:20px 26px}h1{font-size:22px;margin:0}small,footer{color:#b5c7d0}footer{font-size:13px;margin-top:14px}
+header,.row,nav{display:flex;gap:9px;flex-wrap:wrap;align-items:center}header,.row{justify-content:space-between}
+button,select{padding:8px 12px;border-radius:7px;border:1px solid #516370;background:#203443;color:inherit;font:inherit;cursor:pointer}
+button:hover,select:hover{background:#30495c}button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{border-color:#70ebd6;color:#89fae5}
+#when{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}.row{margin:14px 0}
+#photos{display:grid;grid-template-columns:1.7fr 1fr;gap:12px}figure{margin:0;position:relative;overflow:hidden;border-radius:9px;background:#06111a}
+figcaption{position:absolute;top:8px;left:10px;padding:4px 8px;border-radius:5px;background:#06111aaa;font-size:13px}
+svg{width:100%;height:clamp(260px,49vh,560px);display:block}rect{fill:none;vector-effect:non-scaling-stroke;stroke-width:2.5}
+label{display:inline-flex;gap:5px;align-items:center;font-weight:600}input{accent-color:currentColor;width:17px;height:17px}
+#legend{gap:18px;margin-top:10px}#range{display:flex;gap:3px;margin-top:16px}#range button{flex:1;padding:0;border:0;position:relative;height:31px;min-width:0;background:#334856}
+#range button[data-mark=true]{border-bottom:3px solid #42edc1}#range button[data-alarm=true]{background:#b76b15}
+#range button[aria-current=true]{outline:2px solid white;outline-offset:1px}#note{font-weight:600;color:#ffe1a4}
+#info{margin-top:14px;line-height:1.7}#range+div{display:flex;justify-content:space-between;color:#b5c7d0;font-size:12px;margin-top:5px}
+#error{background:#6e3431;padding:10px}#meta{margin-left:9px}
+@media(max-width:740px){main{padding:12px}#photos{grid-template-columns:1fr;gap:7px}svg{height:26vh}#legend{gap:5px;justify-content:space-between;font-size:13px}#when{font-size:16px}button,select{padding:7px 8px;font-size:14px}#marks{gap:5px}#marks button{padding:6px 4px;font-size:13px;flex:1}#meta{display:block;margin:0}h1{font-size:18px}.row{margin:9px 0}#range{gap:2px}#range button{height:26px}}
+</style>
+<main>
+<header><h1>历史火情 · 首烟核对</h1><select aria-label="机位" id="station"></select></header>
+<div class="row"><div><span id="when"></span><small id="meta"></small></div>
+<nav><button id="back">上一张</button><button id="next">下一张</button></nav></div>
+<nav id="marks"></nav>
+<div id="range" aria-label="拍摄序列"></div><div><span>前 10 分钟</span><span>首烟标注</span><span>后 10 分钟</span></div>
+<div class="row"><nav id="legend"></nav><span id="note"></span></div>
+<div id="error" hidden>原图读取失败，请检查本地影像目录。</div>
+<section id="photos">
+<figure><svg id="whole" role="img" aria-label="摄像头原图"></svg><figcaption>全景</figcaption></figure>
+<figure><svg id="focus" role="img" aria-label="疑点局部"></svg><figcaption id="caption"></figcaption></figure>
+</section>
+<div id="info" aria-live="polite"></div>
+<footer>HPWREN 历史影像 · 机位当地时间 · 仅供回放核对。首烟标注来自 AI for Mankind。缺少公开烟框的照片仍无法确定有无烟雾。</footer>
+</main>
+<script>
+const groups=/*ARCHIVE*/[];
+const $=id=>document.getElementById(id);
+const ns='http://www.w3.org/2000/svg';
+let site=2,i=10;
+const kinds=[['truth','公开烟框','#42edc1'],['primary','主报警','#ffbc48'],['other','辅助提示','#92bdff']];
+const marks=[['archive','档案零点'],['first_box','首个烟框'],['challenge','首烟标注']];
+const time=t=>t===0?'首烟标注时刻':'首烟标注'+(t>0?'后 ':'前 ')+Math.abs(t)+' 秒';
+function tag(name,attrs){
+  const el=document.createElementNS(ns,name);
+  Object.entries(attrs).forEach(([k,v])=>el.setAttribute(k,v));
+  return el;
+}
+function button(root,text,fn){
+  const b=document.createElement('button');
+  b.type='button';b.textContent=text;b.onclick=fn;root.append(b);return b;
+}
+function renderPhoto(svg,r,focus){
+  const w=r.width,h=r.height;
+  const anchor=r.truth||r.primary||r.other;
+  const view=[0,0,w,h];
+  if(focus&&anchor){
+    const [x,y,a,b]=anchor;
+    const side=Math.min(w,h,Math.max(160,2.6*Math.max((a-x)*w,(b-y)*h)));
+    view.splice(0,4,Math.max(0,Math.min(w-side,(x+a)*w/2-side/2)),
+      Math.max(0,Math.min(h-side,(y+b)*h/2-side/2)),side,side);
+  }
+  svg.setAttribute('viewBox',view.join(' '));
+  const photo=tag('image',{width:w,height:h,href:r.photo});
+  photo.addEventListener('error',()=>{if(svg.contains(photo))$('error').hidden=false});
+  svg.replaceChildren(photo);
+  for(const [key,label,color] of kinds){
+    if(!r[key]||!$(key).checked)continue;
+    const [x,y,a,b]=r[key];
+    svg.append(tag('rect',{x:x*w,y:y*h,width:(a-x)*w,height:(b-y)*h,stroke:color,
+        'stroke-dasharray':key==='other'?'5 3':'none'}));
+  }
+}
+function draw(){
+  const g=groups[site],r=g.frames[i],day=g.date;
+  $('when').textContent=day.slice(0,4)+'-'+day.slice(4,6)+'-'+day.slice(-2)+' '+r.time;
+  $('meta').textContent='第 '+(i+1)+' / '+g.frames.length+' 张';
+  $('note').textContent=r.primary?'主模型已报警':r.other?'仅有辅助提示':'未触发报警';
+  $('back').disabled=i===0;$('next').disabled=i===g.frames.length-1;
+  [...$('range').children].forEach((el,n)=>el.setAttribute('aria-current',n===i));
+  [...$('marks').children].forEach((el,n)=>el.setAttribute('aria-pressed',r.sec===g.marks[marks[n][0]]));
+  $('caption').textContent=r.truth?'标注区域':r.primary||r.other?'模型提示区域':'暂无定位';
+  $('error').hidden=true;
+  renderPhoto($('whole'),r,false);renderPhoto($('focus'),r,true);
+  $('info').textContent='主模型 '+(r.p*100).toFixed(1)+'%　辅助模型 '+(r.s*100).toFixed(1)+'%　'+(r.truth?'有公开烟框':'无公开烟框')+'　'+time(r.sec);
+}
+function choose(n){
+  if(n<0||n>=groups[site].frames.length)return;
+  i=n;draw();
+}
+function change(){
+  const g=groups[site];
+  $('marks').replaceChildren();$('range').replaceChildren();
+  for(const [key,label] of marks){
+    const n=g.frames.findIndex(r=>r.sec===g.marks[key]);
+    button($('marks'),label+' '+g.frames[n].time,()=>choose(n));
+  }
+  g.frames.forEach((r,n)=>{
+    const b=button($('range'),'',()=>choose(n));
+    b.title=r.time;b.setAttribute('aria-label','第 '+(n+1)+' 张');
+    b.dataset.mark=!!r.truth;b.dataset.alarm=!!r.primary;
+  });
+  choose(g.frames.findIndex(r=>r.sec===0));
+}
+for(const [key,text,color] of kinds){
+  const label=document.createElement('label'),check=document.createElement('input');
+  check.type='checkbox';check.id=key;check.checked=true;check.onchange=draw;
+  label.style.color=color;label.append(check,text);$('legend').append(label);
+}
+groups.forEach((g,n)=>$('station').add(new Option(g.name+' · '+g.station,n)));
+$('station').value=site;
+$('station').onchange=e=>{site=Number(e.target.value);change()};
+$('back').onclick=()=>choose(i-1);$('next').onclick=()=>choose(i+1);
+document.addEventListener('keydown',e=>{
+  if(e.target.matches('select,input'))return;
+  if(e.key==='ArrowLeft')choose(i-1);
+  if(e.key==='ArrowRight')choose(i+1);
+});
+change();
+</script>
+</html>
