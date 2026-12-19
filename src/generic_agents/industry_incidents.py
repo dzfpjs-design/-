@@ -431,12 +431,14 @@ def _record(db, row):
     return entry
 
 
-def record_report(db, p, row, body, *, linked):
+def record_report(db, p, row, body, *, linked, hint=None):
     entry = _record(db, row)
     # Keep every referral on its own report without replacing the original
     # incident's dossier. Source identifiers never enter the public projection.
     origins = {key: str(value) for key, value in (('parent_id', body.parent_id),
                ('object_ref', body.object_ref)) if value}
+    if hint:
+        origins['hint'] = hint
     entry.reports = [*entry.reports, dict(at=_iso(now()), actor_id=p.user_id,
                     title=body.title.strip(), note=body.description.strip(),
                     linked=linked, request_id=str(body.request_id), **origins)]
@@ -454,7 +456,15 @@ def _visible(reports):
 
 def reports_for(db, row):
     entry = _incident(db, row)
-    return _visible(entry.reports) if entry else []
+    return _project_reports(db, entry, False)
+
+
+def _project_reports(db, entry, show_hints):
+    reports = _visible(entry.reports) if entry else []
+    if entry and any(r.get('hint') for r in entry.reports):
+        from .fire_hint_reporting import describe
+        describe(db, entry, reports, show_hints)
+    return reports
 
 
 def _started(row):
@@ -508,7 +518,7 @@ def escalate(db, p, app):
     return sent
 
 
-def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None):
+def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None, show_hints=False):
     if not is_smoke(app, row.business_key):
         return None
     stages = app['coordination'][row.business_key]
@@ -531,7 +541,7 @@ def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None):
         field_at=history.get('field', {}).get('completed_at'), reports=[], timeline=[])
     if not detail:
         return result
-    result['reports'] = _visible(entry.reports) if entry else []
+    result['reports'] = _project_reports(db, entry, show_hints)
     events = [dict(label='收到警报', at=result['reported_at'], role='')]
     for item in row.history:
         label = _LABELS[stages[item['step_id']]]

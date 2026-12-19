@@ -55,3 +55,14 @@
   .ia-desk .ivr-frame .ia-photo .ivr-vote button {min-height:44px;padding-inline:2px}
   .ivr-region-head {left:88px}
 }
+
+.ivr-context,.ivr-report-confirm,.ivr-related {display:grid;gap:6px;justify-items:start;min-width:0}
+.ivr-context {margin-block:8px;overflow-wrap:anywhere}
+.ivr-recent-hint {display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px;border:1px solid #ecd3bf;border-radius:10px;background:#fffaf5}
+.ivr-recent-hint>div:last-child {flex:1 1 220px;min-width:0;overflow-wrap:anywhere}
+.ivr-recent-hint .ia-photo .ia-thumb img {width:118px;height:82px;object-fit:contain}
+.ivr-related {font-size:.85rem;line-height:1.5;color:#27516a}
+.ivr-related>div {display:grid;grid-template-columns:auto auto 1fr;gap:6px;align-items:baseline}
+.ivr-related [data-level="alert"] {color:#aa2521;font-weight:600}
+.ivr-related [data-level="watch"] {color:#90500a}
+.ivr-related time {font-variant-numeric:tabular-nums}

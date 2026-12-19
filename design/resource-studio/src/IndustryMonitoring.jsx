@@ -493,7 +493,8 @@ function Panel({base,requestJSON,Photo,requestFile,smoke,onSaved,onClose,open,on
     {busy&&<p role="status">正在保存…</p>}
     {notice&&<p className="ia-notice" role="status">{notice}</p>}
     {url&&!data&&!error&&<p role="status">正在读取…</p>}
-    {tab===5&&<IndustryVideo {...{base,requestJSON,Photo,requestFile,busy,setBusy}} sources={()=>read(1)} settings={()=>read(0)}/>}
+    {tab===5&&<IndustryVideo {...{base,requestJSON,Photo,requestFile,busy,setBusy}} openTask={id=>{onClose();open(id);}}
+      sources={()=>read(1)} settings={()=>read(0)}/>}
     {tab===4&&<IndustryAircraftGateway {...{base,requestJSON}} locked={busy} onBusy={setBusy}/>}
     {tab===3&&data&&<IndustryHandover {...{url,data,busy,requestJSON,setBusy}} refresh={()=>read(3)}
       onVerified={(latest,msg)=>{setData(latest);say(msg);reset(n=>n+1);onSaved();}} key={saved}/>}

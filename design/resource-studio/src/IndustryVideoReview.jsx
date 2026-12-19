@@ -3,6 +3,7 @@ import './industry-video-review.css';
 import {CompareHints} from './IndustrySmokeFocus';
 import FireOnset from './IndustryFireOnset';
 import HintBoard from './IndustryHintBoard';
+import HintContext from './IndustryHintContext';
 import {cueViewport,viewport} from './industry-review-viewport.mjs';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
@@ -223,7 +224,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue}){
   </>;
 }
 
-function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null}){
+function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy}){
   const [ready,allow]=useState(false);
   const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
   const cue=frame.hint&&!frame.spot&&!frame.label&&frame.review_cue?.length===4?frame.review_cue:null;
@@ -251,6 +252,8 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
     {tile?(saved||votes(null)):<div className="ivr-verdict">
       <b>{frame.subject}</b>
       <time dateTime={frame.at}>{stamp(frame.at)}{region&&<span className="ivr-marked">已标记烟羽</span>}</time>
+      {frame.hint&&!frame.spot&&<HintContext key={frame.id+':'+frame.label}
+        locked={locked||!ready} {...{frame,url,requestJSON,openTask,setBusy,stamp}}/>}
       {frame.hint&&frame.earlier&&<RecurringArea frame={frame}/>}
       {frame.hint&&frame.comparison&&<CompareHints {...{frame,url,requestFile,stamp,locked}}/>}
       {frame.field&&<p>现场核查　{frame.field}</p>}
@@ -284,7 +287,7 @@ function Sampling({data,blocked,confirm,ask,submit}){
   </section>;
 }
 
-function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,hasHints,recheck}){
+function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,hasHints,recheck,openTask}){
   const [view,change]=useState('pending'), [index,position]=useState(0);
   const [data,replace]=useState(null), [confirm,ask]=useState(''), [error,warn]=useState('');
   const [notice,say]=useState(''), [retry,retryWith]=useState(null), [loading,wait]=useState(true);
@@ -296,6 +299,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   const hints=['hints','examined','confirmed'].includes(view);
   const [flagged,flag]=useState(false);
   const [recentSmoke,rememberSmoke]=useState(null);
+  const [recentHint,rememberHint]=useState(null);
   const [anchor,openBoard]=useState(null);
   async function read(tab,requested){
     const generation=++serial.current;
@@ -325,19 +329,21 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   },[endpoint]);
   function navigate(tab,next){
     if(blocked)return;
-    say('');ask('');flag(false);rememberSmoke(null);
+    say('');ask('');flag(false);rememberSmoke(null);rememberHint(null);
     if(tab===view&&next>=offset&&next<offset+data.frames.length)position(next);
     else read(tab,next);
   }
   async function send(payload){
     if(writing.current)return;
     const generation=++serial.current;
-    writing.current=true;setBusy(true);warn('');say('');ask('');rememberSmoke(null);
+    writing.current=true;setBusy(true);warn('');say('');ask('');rememberSmoke(null);rememberHint(null);
     try{
       const response=await requestJSON(endpoint,{method:'POST',body:JSON.stringify(payload)});
       if(serial.current!==generation)return;
       if(!response?.ok)throw Error();
       const found=['spot_label','hint_label'].includes(payload.action)&&payload.label==='smoke';
+      if(found&&view==='hints'&&frame?.hint&&payload.frame_id===frame.id)
+        rememberHint({...frame,label:'smoke'});
       if(view==='pending'&&payload.action==='label'&&payload.label==='smoke'
         &&frame?.onset&&payload.frame_id===frame.id)rememberSmoke(frame);
       flag(found);
@@ -384,6 +390,13 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
         if(now&&check)check();
       }}/>}
     {notice&&<small role="status">{notice}</small>}
+    {recentHint&&!loading&&!error&&frame?.id!==recentHint.id&&<div className="ivr-recent-hint">
+      <Photo url={endpoint+'/hint/'+recentHint.id} requestFile={requestFile} label="刚核对的画面"/>
+      <div><b>{recentHint.subject} · {stamp(recentHint.at)}</b>
+        <HintContext key={recentHint.id} frame={recentHint} url={endpoint} locked={blocked}
+          {...{requestJSON,openTask,setBusy,stamp}}/>
+      </div>
+    </div>}
     {recentSmoke&&!error&&<div className="ia-actions">
       <small>{recentSmoke.subject} · {stamp(recentSmoke.at)}</small>
       <FireOnset frame={recentSmoke} url={endpoint} {...{requestFile,requestJSON}} locked={blocked}/>
@@ -398,7 +411,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       {retry&&<button type="button" disabled={busy} onClick={()=>send(retry)}>重试保存</button>}
       <button type="button" disabled={busy} onClick={()=>read(view,index)}>重新读取</button></div>}
     {data&&!loading&&frame&&<>
-      <Frame key={frame.id} locked={blocked||!!confirm} url={endpoint} {...{frame,requestFile,requestJSON,Photo,submit}}/>
+      <Frame key={frame.id} locked={blocked||!!confirm} url={endpoint} {...{frame,requestFile,requestJSON,Photo,submit,openTask,setBusy}}/>
       {count>1&&<div className="ia-bar">
         <button type="button" disabled={blocked||!index} onClick={()=>navigate(view,index-1)}>上一张</button>
         <small>{index+1} / {count}</small>

@@ -215,6 +215,23 @@ def board(app_id: str, grant_id: UUID, p: P, db: DB, response: Response, request
     return page(db,row,grant,book,anchor,newer,older,keep)
 
 
+class HintReport(Contract):
+    confirmation: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+@router.get('/hint/{frame_id}/context')
+def hint_context(app_id: str, grant_id: UUID, frame_id: UUID, p: P, db: DB, response: Response):
+    from .fire_hint_reporting import context
+    response.headers['Cache-Control'] = 'private, no-store'
+    return context(db, p, app_id, grant_id, frame_id)
+
+
+@router.post('/hint/{frame_id}/report')
+def report_hint(app_id: str, grant_id: UUID, frame_id: UUID, body: HintReport, p: P, db: DB):
+    from .fire_hint_reporting import context
+    return context(db, p, app_id, grant_id, frame_id, token=body.confirmation)
+
+
 @router.get('/hint/{frame_id}')
 def hint_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
     grant,row,_=_access(db,p,app_id,grant_id)

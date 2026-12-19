@@ -26,6 +26,8 @@ def _integrity(frame):
         fields.append({'pair_source':frame.data['pair_source']})
     if 'viewing' in frame.data:
         fields.append({'viewing':frame.data['viewing']})
+    if 'report_watch' in frame.data:
+        fields.append({'report_watch':frame.data['report_watch']})
     return digest(fields)
 
 
@@ -49,6 +51,9 @@ def mark(frame, row, result, extra, *, grant=None):
                     frame.data['review_cue'] = dict(box=cue, watch=digest([row.id,row.data['activation']]))
         fire_hint_pair.bind(frame,row,grant,result)
         fire_hint_board.describe(frame,row,grant,result)
+        if grant and row.data.get('activation') and not fire_sampling.hide_suggestions(row,frame.observed):
+            from .fire_notice import marker
+            frame.data['report_watch'] = marker(row, grant)
         frame.data = {**frame.data, 'hint': _integrity(frame)}
 
 

@@ -19,7 +19,7 @@ function saveProblem(action,error){
   return task+'请求未能确认，请核对状态后重试。';
 }
 
-function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,checkError}){
+function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,checkError,openTask}){
   const [chosen,select]=useState(null),[pending,ask]=useState(null);
   const [streamChannel,stream]=useState(null);
   const [keepFor,keep]=useState(null);
@@ -131,12 +131,12 @@ function Camera({row,save,busy,ready,url,Photo,requestFile,requestJSON,setBusy,c
             {checking?'复查已安排':'立即复查'}</button>}</>:
         <button disabled={busy||!canStart} className="ia-primary" onClick={()=>ask(confirmation)}>开启值守</button>}
     </div>
-    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading,checkError}}
+    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading,checkError,openTask}}
       check={()=>act('check')}/>}
   </article>;
 }
 
-export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,setBusy,sources,settings}){
+export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,setBusy,sources,settings,openTask}){
   const [info,set]=useState(null),[error,warn]=useState(''),[retry,refresh]=useState(0),[note,say]=useState('');
   const [failure,fail]=useState(null);
   const generation=useRef(0),url=base+'/video-watch';
@@ -211,7 +211,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
       {!info.ready&&<p className="ia-warn">本地烟雾识别服务未就绪</p>}
       {info.rows.map(row=><Camera key={row.grant_id+':'+(row.review_scope||row.version)} ready={info.ready&&info.enabled}
         checkError={failure?.action==='check'&&failure.id===row.grant_id?failure.text:''}
-        {...{row,busy,save,url,Photo,requestFile,requestJSON,setBusy}}/>)}
+        {...{row,busy,save,url,Photo,requestFile,requestJSON,setBusy,openTask}}/>)}
     </>)}
   </section>;
 }

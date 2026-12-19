@@ -134,7 +134,7 @@ def _view(db, app, p, row, *, notices=None):
     from .industry_flight import aircraft_review
     if review := aircraft_review(db, p, app, row):
         result['aircraft_review'] = review
-    if alert := alert_view(db, app, row, step, notices=notices):
+    if alert := alert_view(db, app, row, step, notices=notices, show_hints=p.role == 'admin'):
         result['alert'] = alert
     if private and (target := _return_target(app, row, step)):
         result['return_to'] = {'name': target['name'], 'role': target['role']}
@@ -301,7 +301,7 @@ def _advance(db, p, app, row, body):
         objects.archive(db, app, row)
 
 
-def _write(db, p, app_id, body, task_id=None):
+def _write(db, p, app_id, body, task_id=None, *, hint=None, camera_reading=None):
     # load_app locks the instance before validating the frozen version, original
     # material and members. Every command in this app takes that lock first.
     if task_id is not None:
@@ -309,7 +309,8 @@ def _write(db, p, app_id, body, task_id=None):
     else:
         app = load_app(db, p, app_id, for_write=True, task_business=body.business_key)
     request_id = str(body.request_id)
-    signature = digest({'task_id': task_id, 'body': body.model_dump(mode='json', exclude_unset=True)})
+    signature = digest({'task_id': task_id, 'body': body.model_dump(mode='json', exclude_unset=True),
+                        **({'hint': hint} if hint else {})})
     receipt = db.scalar(select(IndustryTaskRequest).where(
         IndustryTaskRequest.workspace_id == p.workspace_id,
         IndustryTaskRequest.app_id == app_id, IndustryTaskRequest.request_id == request_id))
@@ -345,8 +346,12 @@ def _write(db, p, app_id, body, task_id=None):
                 stage = original['coordination'][parent.business_key].get(parent.current_step_id)
                 if stage == 'decide' or any(c.status != 'completed' for c in responses(db, p, original, parent)):
                     raise HTTPException(409, '请回到原警情查看应急处置或选择下一步。')
-        match = correlate(db, p, app, body.business_key, body.subject,
-                          origin=body.parent_id or body.object_ref)
+        if hint:
+            from .fire_hint_reporting import referral_match
+            match = referral_match(db, p, app, body.business_key, camera_reading)
+        else:
+            match = correlate(db, p, app, body.business_key, body.subject,
+                              origin=body.parent_id or body.object_ref)
         if match:
             row, app = match
             action = 'report_linked'
@@ -358,7 +363,7 @@ def _write(db, p, app_id, body, task_id=None):
                 _create_coordination(db, app, row)
             action = 'create'
         if is_smoke(app, body.business_key):
-            record_report(db, p, row, body, linked=bool(match))
+            record_report(db, p, row, body, linked=bool(match), hint=hint)
     else:
         row = _one(db, app, p, task_id, lock=True)
         _advance(db, p, app, row, body)
@@ -472,6 +477,18 @@ def detail(app_id: str, task_id: str, p: P, db: DB, response: Response):
 @router.post('/{app_id}/camera-reports', status_code=201)
 def receive_camera(app_id: UUID, body: CameraReport, p: P, db: DB):
     return receive(db, p, str(app_id), body)
+
+
+@router.get('/{app_id}/tasks/{task_id}/reports/{frame_id}/photo')
+def report_photo(app_id: str, task_id: UUID, frame_id: UUID, db: DB, p: P):
+    from .fire_hint_reporting import evidence
+    from .services import require
+    require(p, 'admin')
+    app = load_task_app(db, p, app_id, str(task_id))
+    row = _one(db, app, p, str(task_id))
+    photo, raw = evidence(db, p, row, frame_id)
+    return Response(raw, media_type=photo.media_type,
+                    headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
 
 
 @router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}')

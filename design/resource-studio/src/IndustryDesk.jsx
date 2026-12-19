@@ -505,7 +505,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
             {fire.response_id&&<button type="button" disabled={locked} onClick={()=>open(fire.response_id)}>查看应急处置</button>}
           </div>}
           {cameras}
-          <IncidentEvidence {...{incident,locked}}/>
+          <IncidentEvidence {...{incident,locked,base,requestFile,Photo}}/>
           {operation&&<AgentProgress operation={operation} locked={locked} retry={()=>act('retry',{})}/>}
           {correction&&<div className="ia-return-note" aria-label="退回原因">
             <b>{correction.role} · 退回补证</b><p>{correction.note}</p>
@@ -583,7 +583,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
         </>}
       </section>
       <div>
-        {finished&&<>{cameras}<IncidentEvidence {...{incident,locked}}/></>}
+        {finished&&<>{cameras}<IncidentEvidence {...{incident,locked,base,requestFile,Photo}}/></>}
         <Coordination task={{...task,coordination:deciding?{...incident.coordination,advice:null}:incident.coordination}} {...{locked,dirty,patch,draft,base,requestJSON,hold}}
         run={(action,routeToken)=>send({version:task.version,step_id:step.id,action,...(routeToken?{route_token:routeToken}:{})},key,null,true)}/>
         {app.execution==='agents'&&['patrol','harvest'].includes(biz.sheet?.code)&&
