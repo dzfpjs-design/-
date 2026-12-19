@@ -243,7 +243,8 @@ def _infer(detector, packet, provider):
                 raise ValueError('Missing accelerated output')
             # Tiny numerical differences must not flip a primary decision
             # at the configured boundary. Recompute the original batch.
-            if any(abs(r['smoke_probability']-context['threshold'])<=.0001 for r in rows):
+            if any(abs(r['smoke_probability']-context['threshold'])<=.0001
+                   or r.get('_check_regions') for r in rows):
                 rows=_score(load_detector('cpu'),frames,context)
     except Exception:
         if provider!='coreml':
@@ -252,6 +253,8 @@ def _infer(detector, packet, provider):
         for row in rows:
             row['compute_recovered']=True
         detector=None
+    for row in rows:
+        row.pop('_check_regions', None)
     return detector,rows if all('visibility' in row for row in rows) else inspect_frames(rows,frames)
 
 

@@ -143,7 +143,7 @@ class _Detector:
             raise ValueError('Expected a single-class smoke detector')
         self.name, self.size = inputs[0].name, size
 
-    def __call__(self, img):
+    def __call__(self, img, *, threshold=None, hints=None):
         import cv2
         import numpy as np
 
@@ -165,10 +165,24 @@ class _Detector:
                 or not np.isfinite(values[0, 4]).all()
                 or values[0, 4].min() < 0 or values[0, 4].max() > 1):
             raise ValueError('Invalid smoke detector output')
-        cx, cy, bw, bh, score = map(float, values[0, :, values[0, 4].argmax()])
-        coords = ((cx - bw / 2 - left) / rw, (cy - bh / 2 - top) / rh,
-                  (cx + bw / 2 - left) / rw, (cy + bh / 2 - top) / rh)
-        box = _box(tuple(min(1., max(0., value)) for value in coords)) if np.isfinite(coords).all() else None
+
+        def coordinates(row):
+            cx, cy, bw, bh = map(float,row)
+            coords = ((cx - bw / 2 - left) / rw, (cy - bh / 2 - top) / rh,
+                      (cx + bw / 2 - left) / rw, (cy + bh / 2 - top) / rh)
+            return _box(tuple(min(1.,max(0.,v)) for v in coords)) if np.isfinite(coords).all() else None
+
+        peak = values[0,:,values[0,4].argmax()]
+        score, box = float(peak[4]), coordinates(peak[:4])
+        if hints is not None and box and score >= threshold:
+            # One model invocation, one original. The existing maximum alone
+            # determines whether the observation can generate an alarm.
+            from .smoke_regions import extra_boxes
+            extra, near = extra_boxes(values,box,threshold,coordinates)
+            if extra:
+                hints['other_primary'] = extra
+            if near:
+                hints['_check_regions'] = True
         return score, box
 
 
@@ -189,8 +203,11 @@ class SmokeDetector:
         self._history = OrderedDict()
         self._lock = Lock()
 
-    def _scores(self, image):
-        score, box = self.primary(image)
+    def _scores(self, image, *, threshold=None, hints=None):
+        if hints is not None and type(self.primary) is _Detector:
+            score, box = self.primary(image, threshold=threshold, hints=hints)
+        else:
+            score, box = self.primary(image)
         try:
             secondary, second_box = self.secondary(image)
         except Exception:
@@ -210,7 +227,8 @@ class SmokeDetector:
             # decoded frame is shared, and never with another request.
             pending = self._features.submit(landmarks, image) if self._features and view_id.strip() else None
             try:
-                score, box, secondary, second_box = self._scores(image)
+                hints = {}
+                score, box, secondary, second_box = self._scores(image,threshold=threshold,hints=hints)
             finally:
                 if pending is not None and not pending.done():
                     from concurrent.futures import wait
@@ -243,4 +261,6 @@ class SmokeDetector:
                         break
             history.append(current)
             result = _judge(frame, tuple(prior.observation for prior in priors), threshold)
+            if not frozen and result['alarm']:
+                result.update(hints)
             return _observation(result, image, frozen=frozen)

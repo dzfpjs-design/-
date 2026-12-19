@@ -59,6 +59,10 @@ async function watch(t){
     if(init.method==='PUT'){
       const body=JSON.parse(init.body);
       calls.push(body);
+      if(body.action==='check'&&row.streaming){
+        row.requested=true;
+        return {ok:true};
+      }
       row.version++;
       row.current=row.active=body.action==='start';
       row.streaming=row.continuous=!!body.continuous;
@@ -111,18 +115,25 @@ test('continuous authorization is explicit and scoped, stop can interrupt active
   assert.equal(find('.iv-setup'),null);
   assert.match(find('.iv-meta').textContent,/二号机位.*连续值守.*30 秒/);
   assert.match(find('.iv-camera').textContent,/正在取流/);
-  assert.ok(button('立即复查').disabled);
+  // A continuous read can accept one request without opening another stream.
+  assert.equal(button('立即复查').disabled,false);
+  await click('立即复查');
+  assert.deepEqual(calls[1],{action:'check',grant_id:'g1',grant_version:2,version:1});
+  assert.ok(button('复查已安排').disabled);
+  row.requested=false;
   row.streaming=false;
+  row.reading=true;
   await click('刷新状态');
   assert.doesNotMatch(find('.iv-camera').textContent,/正在取流/);
+  assert.ok(button('立即复查').disabled);
   row.streaming=true;
   await click('刷新状态');
   await click('停止值守');
   await click('取消');
-  assert.equal(calls.length,1);
+  assert.equal(calls.length,2);
   await click('停止值守');
   await click('确认停止');
-  assert.deepEqual(calls[1],{action:'stop',grant_id:'g1',grant_version:2,version:1});
+  assert.deepEqual(calls[2],{action:'stop',grant_id:'g1',grant_version:2,version:1});
   assert.ok(poll().checked);
   assert.equal(find('.iv-setup select').value,'c2');
 });
@@ -333,6 +344,10 @@ test('follow-ups have blind labels, survive reopening, and can veto a learned ru
   let label=null,version=0,checked=false;
   const calls=[];
   async function requestJSON(url,init){
+    if(url.endsWith('/hint/frame-2/context')){
+      assert.equal(init.cache,'no-store');
+      return {active:false,expires_in:null,report:null,confirmation:null,related:[]};
+    }
     const body=init?.body&&JSON.parse(init.body);
     if(body){
       calls.push(body);
@@ -358,6 +373,8 @@ test('follow-ups have blind labels, survive reopening, and can veto a learned ru
   assert.ok(button('有烟').disabled);
   assert.doesNotMatch(find('main').textContent,/分值|注意云雾|允许本机学习/);
   await loaded();await click('有烟');
+  assert.match(find('main').textContent,/已留档，需复查当前画面/);
+  assert.ok(!button('上报烟情'));
   await click('复查当前画面');
   assert.ok(checked);
   await click('收起画面复核');

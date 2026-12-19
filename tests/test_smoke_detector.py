@@ -228,3 +228,29 @@ class SmokePixels(TestCase):
             model.write_bytes(b'unverified')
             with self.assertRaisesRegex(ValueError, 'checksum'):
                 _Detector(model, 1280, '0' * 64)
+
+    def test_single_pass_distinct_boxes_capacity_and_boundaries(self):
+        import numpy as np
+
+        model = _Detector.__new__(_Detector)
+        model.size, model.name, model.model = 640, 'input', Mock()
+        image = np.zeros((640,640,3),np.uint8)
+        rows = [(50,80,30,40,.9), (51,82,31,40,.88), (100,80,30,40,.83),
+                (float('nan'),80,30,40,.84), (410,430,300,300,.85),
+                (230,80,30,40,.70), (380,80,30,40,.69), (490,80,30,40,.68), (600,80,30,40,.67)]
+        model.model.run.return_value = [np.array(rows, dtype='float32').T[None,...]]
+        hints = {}
+        score, box = model(image, threshold=.50, hints=hints)
+        self.assertEqual(model.model.run.call_count, 1)
+        self.assertAlmostEqual(score, .9)
+        self.assertEqual(box[0],35/640)
+        self.assertEqual([r['box'][0] for r in hints['other_primary']], [215/640,365/640,475/640])
+        for score in [.49995,.50005,.48]:
+            model.model.run.return_value = [np.array([rows[0],(220,80,30,40,score)],dtype='float32').T[None,...]]
+            hints = {}
+            model(image, threshold=.35, hints=hints)
+            self.assertEqual(bool(hints.get('other_primary')),score>=.50)
+            self.assertEqual(bool(hints.get('_check_regions')),score>.49)
+            hints = {}
+            model(image, threshold=.65, hints=hints)
+            self.assertEqual(hints,{})

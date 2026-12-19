@@ -4,7 +4,7 @@ from hashlib import sha256
 from itertools import combinations
 
 from .contracts import digest
-from .fire_alarm_areas import distinct
+from .fire_alarm_areas import distinct, same_photo
 from .smoke_sequence import _aligned, _box
 
 
@@ -17,32 +17,72 @@ def present(box, positions):
     return bool(box and any(_aligned(box, entry['box'], .5) for entry in positions))
 
 
-def visible(data, last, results, end, window, marker):
+def details(row, grant, batch, results):
+    positions = {}
+    for i, result in enumerate(results):
+        hints = same_photo(row, grant, result, batch[i][0])
+        if hints:
+            positions[i] = [hint['box'] for hint in hints]
+    return positions
+
+
+def additions(positions, known):
+    return {i:count for i, boxes in positions.items()
+            if (count := sum(all(distinct(box, p['box']) for p in known) for box in boxes))}
+
+
+def visible(data, last, results, end, window, marker, positions=None):
     """Keep the original, non-sliding reminder deadline for each visible location."""
     if not last or not last.get('alarm') or last.get('view_changed') or last.get('signal_missing'):
         return []
     boxes = [box for result in results if (box := primary(result))]
+    boxes.extend(box for group in (positions or {}).values() for box in group)
     peers = data.get('alarm_peers')
     previous = [last]
     if (isinstance(peers, dict) and isinstance(peers.get('positions'), list)
-            and len(peers['positions']) <= 5 and peers.get('key') == digest(
+            and len(peers['positions']) <= 20 and peers.get('key') == digest(
                 [marker, last.get('signal'), peers['positions']])):
         previous = peers['positions']
     elif len(boxes) < 2:
         return []
     elif last.get('other_wide'):
         previous.append(last['other_wide'])
-    known = []
+    known, unseen = [], []
     for entry in previous:
         try:
             age = (end - datetime.fromisoformat(entry['at'])).total_seconds()
             box = _box(entry['box'])
-            if (0 < age < window and box and any(_aligned(box, b, .5) for b in boxes)
-                    and all(not _aligned(box, seen['box'], 0) for seen in known)):
-                known.append(dict(at=entry['at'], box=list(box)))
+            if not (0 < age < window and box):
+                continue
+            point = dict(at=entry['at'], box=list(box))
+            if isinstance(entry.get('photo'), str):
+                point['photo'] = entry['photo']
+            if any(_aligned(box, b, .5) for b in boxes):
+                if all(not _aligned(box, seen['box'], 0) for seen in known):
+                    known.append(point)
+            elif 'photo' in point:
+                unseen.append(point)
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
-    return known
+    # A weak secondary plume can drop out while its neighbour is still
+    # visible. Only the same delivered original can bridge that dropout,
+    # and never beyond the original reminder deadline.
+    visible_photos = {p['photo'] for p in known if 'photo' in p}
+    known.extend(p for p in unseen if p['photo'] in visible_photos)
+    return known[:20]
+
+
+def delivered(known, index, positions, result, stamp, signal):
+    lead = primary(result)
+    if not lead:
+        return
+    if index in positions:
+        boxes = [lead, *positions[index]]
+        known[:] = [p for p in known if not any(_aligned(p['box'], box, .5) for box in boxes)]
+        known[:0] = [dict(at=stamp.isoformat(), box=list(b), photo=signal) for b in boxes]
+    elif not present(lead, known):
+        known.insert(0, dict(at=stamp.isoformat(), box=list(lead)))
+    del known[20:]
 
 
 def remember(data, positions, marker):
@@ -59,7 +99,7 @@ def remember(data, positions, marker):
                                    key=digest([marker, head['signal'], positions]))
 
 
-def select(batch, results, index, known, old, threshold):
+def select(batch, results, index, known, old, threshold, positions=None):
     """Best mutually separated set in a burst of at most five originals.
 
     One wide box can straddle two precise primary alarms. Evaluate all subsets
@@ -80,7 +120,8 @@ def select(batch, results, index, known, old, threshold):
     if index not in boxes:
         return index, []
     fresh = {i for i in boxes if photos[i] not in old and not present(boxes[i], known)}
-    ranked = sorted(boxes, key=lambda i: (i in fresh, i == index,
+    new_details = additions(positions or {}, known)
+    ranked = sorted(boxes, key=lambda i: (i in fresh, new_details.get(i,0), i == index,
                                          results[i]['smoke_probability'], i), reverse=True)
     for size in range(len(ranked), 1, -1):
         for group in combinations(ranked, size):
@@ -89,7 +130,15 @@ def select(batch, results, index, known, old, threshold):
                 continue
             new = [i for i in group if i in fresh]
             if new:
-                return new[0], new[1:]
+                # Do not repeat a location already marked on a better original.
+                chosen, covered = [], []
+                for i in new:
+                    details = (positions or {}).get(i, [])
+                    if present(boxes[i], covered) and all(present(b, covered) for b in details):
+                        continue
+                    chosen.append(i)
+                    covered.extend(dict(box=b) for b in [boxes[i], *details])
+                return chosen[0], chosen[1:]
             # Keep the original notice if every visible position was already
             # delivered. Do not raise a third task for a covering envelope.
             if all(present(boxes[i], known) for i in group):

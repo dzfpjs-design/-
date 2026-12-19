@@ -108,8 +108,8 @@ function AlarmThumbnail({src,label,regions,failed,onLoaded}){
     }}/>
     {size&&<svg className="ia-thumb-regions" aria-hidden="true"
         viewBox={`0 0 ${size[0]} ${size[1]}`} preserveAspectRatio="xMidYMid meet">
-      {regions.map(({kind,box:[l,t,r,b]})=>
-        <rect key={kind} data-kind={kind} x={l*size[0]} y={t*size[1]}
+      {regions.map(({kind,box:[l,t,r,b]},i)=>
+        <rect key={i} data-kind={kind} x={l*size[0]} y={t*size[1]}
           width={(r-l)*size[0]} height={(b-t)*size[1]} vectorEffect="non-scaling-stroke"/>)}
     </svg>}
   </>;
@@ -140,7 +140,7 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markT
   },[url,requestFile,attempt,onUnavailable]);
   return <div className="ia-photo">
     {markThumbnail&&regions.length>0&&src&&!failed&&
-      <strong className="ia-photo-zone">{pictureZone(regions[0].box)}</strong>}
+      <strong className="ia-photo-zone">{regions[1]?.kind==='primary'?'多处疑似烟雾':pictureZone(regions[0].box)}</strong>}
     {failed?<button type="button" onClick={()=>retry(attempt+1)}>重试查看</button>:src?
       <button type="button" className="ia-thumb" onClick={()=>{
         if(renderPreview)openPreview(true);
@@ -159,15 +159,17 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markT
   </div>;
 }
 function smokeRegions(value){
-  if(!Array.isArray(value)||!value.length||value.length>2)return [];
+  if(!Array.isArray(value)||!value.length||value.length>5)return [];
   const result=[];
-  for(const kind of ['primary','secondary'].slice(0,value.length)){
-    const region=value.find(r=>r?.kind===kind);
+  for(const region of value){
+    if(region?.kind==='secondary'){
+      if(!result.length||region!==value.at(-1))return [];
+    }else if(region?.kind!=='primary'||result.length>=4)return [];
     const box=region?.box;
     if(!Array.isArray(box)||box.length!==4||!box.every(Number.isFinite))return [];
     const [l,t,r,b]=box;
     if(!(0<=l&&l<r&&r<=1&&0<=t&&t<b&&b<=1))return [];
-    if(result.length&&box.every((x,i)=>x===result[0].box[i]))return [];
+    if(result.some(item=>box.every((x,i)=>x===item.box[i])))return [];
     result.push(region);
   }
   return result;
@@ -186,7 +188,8 @@ function SmokePreview({src,label,regions}){
   const [marked,mark]=useState(true);
   const [state,setState]=useState('loading');
   const [focus,choose]=useState(null);
-  const selected=regions.find(region=>region.kind===focus);
+  const selected=regions[focus];
+  const numbered=regions[1]?.kind==='primary';
   const {scale,x,y}=smokeView(selected);
   const pct=n=>n*100+'%';
   return <>
@@ -197,14 +200,16 @@ function SmokePreview({src,label,regions}){
       重试查看</button></p>:<div className="ia-smoke-map">
       <img src={src} alt={label+'大图'} onLoad={()=>setState('ready')} onError={()=>setState('failed')}
         style={selected?{transform:'translate('+pct(x)+','+pct(y)+') scale('+scale+')'}:undefined}/>
-      {state==='ready'&&marked&&regions.map(({kind,box:[l,t,r,b]})=>
-        <span className="ia-smoke-box" key={kind} data-kind={kind} aria-hidden="true"
+      {state==='ready'&&marked&&regions.map(({kind,box:[l,t,r,b]},i)=>
+        <span className="ia-smoke-box" key={i} data-kind={kind}
+          data-number={numbered&&kind==='primary'?i+1:undefined}
+          data-side={x+scale*l>.5?'left':'right'} aria-hidden="true"
           style={{left:pct(x+scale*l),top:pct(y+scale*t),width:pct(scale*(r-l)),height:pct(scale*(b-t))}}/>)}
     </div>}
     {state==='ready'&&<div className="ia-smoke-legend">
-      {regions.map(({kind})=><button type="button" key={kind} data-kind={kind} aria-pressed={focus===kind}
-        onClick={()=>choose(focus===kind?null:kind)}>
-        {kind==='primary'?'报警位置':'另一处疑点'}</button>)}
+      {regions.map(({kind},i)=><button type="button" key={i} data-kind={kind} aria-pressed={focus===i}
+        onClick={()=>choose(focus===i?null:i)}>
+        {kind==='primary'?(numbered?'报警位置 '+(i+1):'报警位置'):'另一处疑点'}</button>)}
     </div>}
   </>;
 }
@@ -221,7 +226,7 @@ function CameraObservation({current,base,requestFile,peer=false,children}){
     <div>
       <b>{title}</b>
       {current.camera_name&&<span className="ia-camera-name">{current.camera_name}</span>}
-      {regions.length===2&&<small className="ia-smoke-count">画面标有 2 处</small>}
+      {regions.length>1&&<small className="ia-smoke-count">画面标有 {regions.length} 处</small>}
       <small>{current.camera_received_at?<CameraTimes entry={current}/>:stamp(current.observed_at)}</small>
       {current.review_only&&<small className="ia-camera-issue">{current.review_only}</small>}
       <span>{cameraSummary(current.summary)}</span>

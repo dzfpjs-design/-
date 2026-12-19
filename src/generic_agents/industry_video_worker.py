@@ -321,7 +321,7 @@ def _secondary_repeat(result):
 
 
 def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None, supplement=False,
-                  known=(), old=None):
+                  known=(), old=None, additions=None):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
     def tier(r):
         # A second detector can flag smoke while the primary is nearly silent.
@@ -344,7 +344,7 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
         location = 2 if _new_location(last, r) else 1
         if location == 2 and locations.present(_alarm_box(r), known):
             location = 0
-        return (alarm, live, fit, location, *kind, not r.get('view_changed'),
+        return (alarm, live, fit, location, (additions or {}).get(i, 0), *kind, not r.get('view_changed'),
                 detail == 'localized', r['smoke_probability'], i)
     ranked = sorted(usable or range(len(batch)), key=priority, reverse=True)
     first = ranked[0]
@@ -457,6 +457,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     stable = (not manual and not cuts.difference({0})
               and not any(r.get('view_changed') or r.get('signal_missing') for r in results))
     multi = stable and sum(bool(_alarm_box(r)) for r in results) > 1
+    positions = locations.details(row,grant,batch,results) if stable else {}
     known, old = [], None
     if multi:
         # Lock only when several originals could be delivered. The reads and
@@ -465,14 +466,15 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                   if r['alarm']]
         lock_photos(db,p,hashes)
         old = _reported(db,p,hashes)
-    if (stable and (multi or row.data.get('alarm_peers'))
+    if (stable and (multi or positions or row.data.get('alarm_peers'))
             and not (cuts or row.data.get('issue') or row.data.get('alarm_interrupted'))):
-        known = locations.visible(row.data,last,results,batch[-1][0],window,marker(row,grant))
+        known = locations.visible(row.data,last,results,batch[-1][0],window,marker(row,grant),positions)
+    additions = locations.additions(positions,known)
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), last,
-                          threshold=threshold, supplement=bool(extra), known=known, old=old)
+                          threshold=threshold, supplement=bool(extra), known=known, old=old, additions=additions)
     others = []
     if multi:
-        index, others = locations.select(batch,results,index,known,old,grant.data['threshold'])
+        index, others = locations.select(batch,results,index,known,old,grant.data['threshold'],positions)
     # A scheduled rotation or a clock jump can break continuity without
     # reporting a camera failure. Keep the last photo and its byte deduplication.
     if any(i <= index for i in cuts):
@@ -534,6 +536,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         # A surviving small region has no single-plume predecessor. Its own
         # unexpired multi-location receipt still proves it was delivered.
         restarted = False
+    # A new annotation can improve photo selection but cannot re-arm
+    # a dispatch. Only the usual independent primary conditions apply.
     if changed and alarm:
         # Do not flood the alarm queue on every batch of one sustained loss.
         # A new location or an intervening quiet period may still restart it.
@@ -661,10 +665,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             data['supplement_wait'] = waiting
             data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
                                       duplicate=bool(duplicate))
-    if multi or known:
-        for i in signals:
-            if box := _alarm_box(results[i]):
-                known.append(dict(at=batch[i][0].isoformat(),box=list(box)))
+    if multi or known or positions:
+        for i, delivered in signals.items():
+            locations.delivered(known,i,positions,results[i],batch[i][0],delivered)
         locations.remember(data,known,marker(row,grant))
     else:
         data.pop('alarm_peers', None)

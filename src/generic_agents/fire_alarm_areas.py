@@ -5,20 +5,14 @@ from .contracts import digest
 from .fire_watch_focus import auxiliary, compact
 from .models import Audit, Observation
 from .smoke_sequence import _box
+from .smoke_regions import confirmed, distinct
 from .observation_integrity import CHECK_ERRORS
 
 
-def distinct(a, b):
-    # Nearby or overlapping boxes may describe the same plume at different scales.
-    if not a or not b:
-        return False
-    gap_x = max(a[0]-b[2], b[0]-a[2])
-    gap_y = max(a[1]-b[3], b[1]-a[3])
-    return max(gap_x, gap_y) >= .04 - 1e-12  # e.g. .47 - .43
-
-
-def _binding(watch, grant, signal, photo, sha, regions):
+def _binding(watch, grant, signal, photo, sha, regions, extras):
     from .fire_notice import marker
+    if extras:
+        return digest(['alarm-photo-areas-v2', marker(watch, grant), signal, photo, sha, regions, extras])
     return digest(['alarm-photo-areas-v1', marker(watch, grant), signal, photo, sha, regions])
 
 
@@ -32,40 +26,64 @@ def _primary(category, value):
         return list(box)
 
 
-def capture(watch, grant, signal, photo, result, stamp, *, multiple=False):
-    """Bind only the same exposure that was published. Never change the verdict."""
+def _eligible(watch, result, stamp):
     from .fire_sampling import hide_suggestions
-    if (result.get('alarm') is not True or (not multiple and result.get('category') != 'alert')
+    if (result.get('alarm') is not True
             or result.get('signal_missing') or result.get('view_changed')
             or ('visibility' in result and result['visibility'] != 'detail')
             or result.get('observation_issue') in ('stale', 'frozen', 'low_detail')
             or ('adjacent' in result and result.get('view_stable') is not True)
             or watch.data.get('requested') or hide_suggestions(watch, stamp)):
-        return {}
+        return None
     category = result.get('category')
     primary = _primary(category, result.get('box'))
     if not primary or primary != _primary(category, result.get('follow_up_box')):
+        return None
+    return primary
+
+
+def same_photo(watch, grant, result, stamp):
+    if not result.get('other_primary') or result.get('category') != 'alert':
+        return []
+    primary = _eligible(watch, result, stamp)
+    return confirmed(primary, result.get('smoke_probability'), grant.data['threshold'], result['other_primary'])
+
+
+def capture(watch, grant, signal, photo, result, stamp, *, multiple=False):
+    """Bind only the same exposure that was published. Never change the verdict."""
+    category = result.get('category')
+    primary = _eligible(watch, result, stamp)
+    if not primary or (not multiple and category != 'alert'):
         return {}
+    extras = same_photo(watch, grant, result, stamp)
     other = (auxiliary(result.get('secondary_score'), result.get('secondary_box'), grant.data['threshold'])
              if category == 'alert' else None)
-    regions = [primary, other] if distinct(primary, other) else [primary]
-    return dict(alarm_areas=regions,
-                alarm_areas_key=_binding(watch, grant, signal, photo.id, photo.sha256, regions))
+    regions = [primary]
+    if distinct(primary, other) and all(distinct(item['box'], other) for item in extras):
+        regions.append(other)
+    binding = _binding(watch, grant, signal, photo.id, photo.sha256, regions, extras)
+    return dict(alarm_areas=regions, alarm_areas_key=binding, **({'other_primary':extras} if extras else {}))
 
 
 def checked(watch, grant, signal, photo, video):
     areas = video.get('alarm_areas')
     category = video.get('category')
+    extras = []
+    if 'other_primary' in video:
+        extras = confirmed(video.get('box'), 1, grant.data['threshold'], video.get('other_primary'))
+        if not extras or category != 'alert':
+            return []
     if (not isinstance(areas, list) or len(areas) not in (1, 2) or not _primary(category, areas[0])
             or areas[0] != _primary(category, video.get('box')) or (category == 'broad' and len(areas) != 1)
             or video.get('signal_missing') or video.get('view_changed')
             or video.get('alarm_grant') != grant.id or video.get('watch') != watch.id
-            or video.get('alarm_areas_key') != _binding(watch, grant, signal, photo['image'], photo['sha'], areas)):
+            or video.get('alarm_areas_key') != _binding(watch, grant, signal, photo['image'], photo['sha'], areas, extras)):
         return []
     result = [dict(kind='primary', box=areas[0])]
+    result.extend(dict(kind='primary', box=item['box']) for item in extras)
     if len(areas) == 2:
         other = auxiliary(video.get('secondary'), areas[1], grant.data['threshold'])
-        if not distinct(areas[0], other):
+        if not all(distinct(item['box'], other) for item in result):
             return []
         result.append(dict(kind='secondary', box=other))
     return result

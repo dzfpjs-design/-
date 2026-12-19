@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import os
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -76,7 +75,7 @@ def test_pipe_timeout_and_stale_reply_are_not_accepted(monkeypatch):
     monkeypatch.setattr(resident,'_TIMEOUT',.15)
     req=dict(id='request',frames=[1])
     a,b=send(dict(id='old',rows=[{}]))
-    with os.fdopen(a,'rb') as source,os.fdopen(b,'wb') as sink:
+    with os.fdopen(a,'rb') as source,os.fdopen(b,'wb'):
         child=resident._Child.__new__(resident._Child)
         # Separate writes from reads as for a real subprocess.
         r,w=os.pipe()
@@ -136,7 +135,8 @@ def test_real_worker_reuse_isolation_crash_and_recovery():
 
 
 def test_native_failure_checks_permission_and_cools_down_only_one_scope(monkeypatch):
-    identity=lambda scope, python, config: (scope,config['GA_SMOKE_PROVIDER'],python,())
+    def identity(scope, python, config):
+        return scope,config['GA_SMOKE_PROVIDER'],python,()
     monkeypatch.setattr(resident,'_identity',identity)
     seen=[]
     def call(key, python, config, packet):
@@ -213,3 +213,14 @@ def test_one_shot_worker_waits_for_camera_and_reports_overrun(monkeypatch):
     seen.clear()
     jobs.cycle('demo')
     assert seen==[('demo',False)]
+
+
+def test_reference_recheck_on_extra_position_in_either_direction(monkeypatch):
+    fast, cpu = Controlled(.91), Controlled(.92)
+    analyze = fast.analyze
+    monkeypatch.setattr(fast, 'analyze', lambda *a,**kw: dict(analyze(*a,**kw), _check_regions=True))
+    monkeypatch.setattr(fire_compute, 'load_detector', lambda name: cpu if name == 'cpu' else fast)
+    for provider, detector, probability in [('coreml', fast, .92), ('cpu', fast, .91)]:
+        _, rows = resident._infer(detector, packet(), provider)
+        assert all(r['smoke_probability'] == probability and '_check_regions' not in r for r in rows)
+        assert not fast._history and not cpu._history
