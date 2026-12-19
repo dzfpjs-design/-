@@ -7,7 +7,7 @@ const format=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'num
 const clock=value=>format.format(new Date(value));
 const number=v=>Number.isFinite(v)?v.toFixed(1):'—';
 const newer=r=>r.decision&&r.reviewed_observed_at!==r.observed_at;
-const title=r=>!r.decision?'待复核':newer(r)?'有新观测':choices[r.decision];
+const title=r=>r.recent?'待复测':!r.decision?'待复核':newer(r)?'有新观测':choices[r.decision];
 
 function Scans({rows,label}){
   return <table aria-label={label}><thead><tr><th>观测时间</th><th>中红外亮温</th><th>热红外亮温</th><th>温差</th></tr></thead>
@@ -24,7 +24,15 @@ function check(data){
     [r.scans,...(r.decision?[r.reviewed_scans]:[])].some(a=>!Array.isArray(a)||a.length!==3||
       a.some(s=>!s||!Number.isFinite(Date.parse(s.observed_at))||![s.bt07_k,s.bt13_k,s.delta_k].every(Number.isFinite))))||
     data.items.filter(r=>!r.decision).length!==data.pending)throw Error();
-  return data;
+  if(!Array.isArray(data.recent)||data.recent.some(r=>!r?.id||r.decision||r.version!=null||
+    typeof r.subject!=='string'||![r.latitude,r.longitude,r.uncertainty_m].every(Number.isFinite)||
+    ![r.received_at,r.observed_at].every(t=>Number.isFinite(Date.parse(t)))||
+    !Array.isArray(r.scans)||![1,2].includes(r.scans.length)||r.scans.at(-1)?.observed_at!==r.observed_at||
+    r.scans.some(s=>!Number.isFinite(Date.parse(s?.observed_at))||![s.bt07_k,s.bt13_k,s.delta_k].every(Number.isFinite))))throw Error();
+  const rows=[...data.items.filter(r=>!r.decision||newer(r)),
+    ...data.recent.map(r=>({...r,recent:true})),...data.items.filter(r=>r.decision&&!newer(r))];
+  if(new Set(rows.map(r=>r.id)).size!==rows.length)throw Error();
+  return {...data,rows};
 }
 
 export default function HeatReview({base,requestJSON,locked}){
@@ -39,7 +47,7 @@ export default function HeatReview({base,requestJSON,locked}){
     const ticket=++version.current;
     fetching.current=true;
     try{
-      const d=check(await call.current(url,{cache:'no-store'}));
+      const d=check(await call.current(url+'?include_recent=true',{cache:'no-store'}));
       if(!alive.current||ticket!==version.current)return;
       set(d);fail('');
       return d;
@@ -63,14 +71,14 @@ export default function HeatReview({base,requestJSON,locked}){
       clearInterval(timer);window.removeEventListener('focus',poll);document.removeEventListener('visibilitychange',poll);
     };
   },[refresh]);
-  const item=data?.items.find(x=>x.id===open?.id);
-  const stale=!!open&&item?.version!==open.version;
-  const first=data?.items[0];
+  const item=data?.rows.find(x=>x.id===open?.id);
+  const stale=!!open&&(!item||item.version!==open.version);
+  const first=data?.rows[0];
   function show(row){
-    select(row?{id:row.id,version:row.version}:null);pick('');say('');
+    select(row?{id:row.id,version:row.version,recent:row.recent}:null);pick('');say('');
   }
   async function save(){
-    if(posting.current||locked||!item||stale||!choice)return;
+    if(posting.current||locked||!item||item.recent||stale||!choice)return;
     posting.current=true;version.current++;work(true);say('');
     let conflict=false,accepted=false;
     try{
@@ -95,34 +103,37 @@ export default function HeatReview({base,requestJSON,locked}){
     <button disabled={busy} onClick={()=>refresh(true)}>重试</button></div>;
   if(!first&&!open&&!notice)return null;
   const different=data.items.filter(newer).length;
+  const totals=[data.pending&&data.pending+' 处待复核',different&&different+' 处有新观测',
+    data.recent.length&&data.recent.length+' 处待复测'].filter(Boolean).join(' · ');
   return <section className="ih-review" aria-label="卫星热异常">
     {first&&<button className={'ih-summary'+(data.pending?' ih-pending':'')} disabled={busy}
       aria-expanded={!!open} onClick={()=>show(open?null:first)}>
       <strong>卫星热异常</strong>
-      <span>{data.pending?data.pending+' 处待复核':different?different+' 处有新观测':'已复核'}</span>
+      <span>{totals||'已复核'}</span>
       <span>{first.subject} · {clock(first.observed_at)}</span><b>{open?'收起':'查看'}</b>
     </button>}
     {notice&&<p role="status">{notice}{!first&&<button onClick={()=>say('')}>关闭</button>}</p>}
     {open&&<div className="ih-evidence">
-      {data.items.length>1&&<label>监测位置<select value={item?.id||''} disabled={busy}
-        onChange={e=>show(data.items.find(v=>v.id===e.target.value))}>
+      {data.rows.length>1&&<label>监测位置<select value={item?.id||''} disabled={busy}
+        onChange={e=>show(data.rows.find(v=>v.id===e.target.value))}>
         {!item&&<option value="">重新选择</option>}
-        {data.items.map(r=><option key={r.id} value={r.id}>{r.subject} · {title(r)} · {clock(r.observed_at)}</option>)}
+        {data.rows.map(r=><option key={r.id} value={r.id}>{r.subject} · {title(r)} · {clock(r.observed_at)}</option>)}
       </select></label>}
-      {stale?<div className="ih-changed" role="status">{item?'观测或复核意见已变化':'原观测已失效'}
+      {stale?<div className="ih-changed" role="status">{item?'观测或复核意见已变化':open.recent?'待复测记录已更新':'原观测已失效'}
         <button disabled={busy} onClick={()=>show(item||first)}>{item||first?'查看最新记录':'关闭'}</button></div>:
-      <><div className="ih-place"><strong>{item.subject} · 连续 3 次热异常</strong>
-        <span>{Math.abs(item.longitude).toFixed(4)}°{item.longitude>=0?'E':'W'}　{Math.abs(item.latitude).toFixed(4)}°{item.latitude>=0?'N':'S'} · 定位误差约 {Math.round(item.uncertainty_m)} 米</span></div>
-        <Scans rows={item.scans} label="最近三次卫星观测"/>
+      <><div className="ih-place"><strong>{item.subject} · {item.recent?
+          (item.scans.length===1?'单次热异常':'连续 2 次热异常'):'连续 3 次热异常'}</strong>
+        <span>{Math.abs(item.longitude).toFixed(4)}°{item.longitude>=0?'E':'W'}　{Math.abs(item.latitude).toFixed(4)}°{item.latitude>=0?'N':'S'} · 像元半径约 {Math.round(item.uncertainty_m)} 米</span></div>
+        <Scans rows={item.scans} label={item.recent?'待复测观测':'最近三次卫星观测'}/>
         <div className="ih-meta">接收时间 {clock(item.received_at)}（北京时间）{item.decision&&
           <strong>上次意见　{choices[item.decision]} · {clock(item.reviewed_at)}</strong>}</div>
         {newer(item)&&<details><summary>有新观测，查看上次复核依据</summary>
           <Scans rows={item.reviewed_scans} label="上次复核依据"/></details>}
-        <fieldset disabled={locked||busy}><legend>复核意见</legend><div className="ih-choices">
+        {!item.recent&&<fieldset disabled={locked||busy}><legend>复核意见</legend><div className="ih-choices">
           {Object.entries(choices).map(([k,label])=><button key={k} type="button" aria-pressed={choice===k}
             disabled={!newer(item)&&item.decision===k} onClick={()=>{pick(k);say('');}}>{label}</button>)}
           <button className="ia-primary" disabled={!choice} onClick={save}>{busy?'保存中…':'保存意见'}</button>
-        </div></fieldset>
+        </div></fieldset>}
       </>}
     </div>}
   </section>;

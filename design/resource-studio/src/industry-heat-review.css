@@ -9,6 +9,8 @@
 .ih-review.ih-error,.ih-changed{font-size:14px;color:#774b0f}
 .ih-evidence{padding:14px 16px;display:grid;gap:12px}
 .ih-evidence>*{min-width:0}
+.ih-evidence select{max-width:100%;min-width:0}
+.ia-desk .ih-summary span{overflow-wrap:anywhere}
 .ih-place,.ih-meta,.ih-choices{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .ih-place span,.ih-meta{color:#49617b;font-size:14px}
 .ih-meta strong{color:#236651;margin-left:auto}

@@ -172,3 +172,114 @@ def test_simultaneous_reviews_and_a_cloud_break(client, monkeypatch, inbox):
     assert write('verify') == 409
     with Session(engine()) as db:
         assert len(list(db.scalars(select(Audit).filter_by(workspace_id=ws, action=reviews._REVIEW)))) == 1
+
+
+def _early_inbox(client, endpoint):
+    reply = client.get(endpoint, params={'include_recent': 'true'})
+    assert 'no-store' in reply.headers['cache-control']
+    return _ok(reply)
+
+
+def test_recent_tracks_each_processed_scan_without_accepting_early_votes(client, inbox):
+    app, ws, _, _, _, endpoint, scan, read, _ = inbox
+    empty = dict(pending=0, items=[])
+    assert read() == empty
+    assert _early_inbox(client, endpoint) == dict(empty, recent=[])
+    scans, early_ids = [], []
+    for i in range(2):
+        assert scan(i)['consecutive'] == i+1
+        assert read() == empty
+        assert _ok(client.get(endpoint+'?include_recent=false')) == empty
+        with Session(engine()) as db:
+            last = db.scalar(select(Receipt).filter_by(workspace_id=ws).order_by(Receipt.slot.desc()))
+            obs = db.get(Observation, last.observation_id)
+            early_ids.append(obs.id)
+            scans.append(dict(observed_at=reviews._utc(obs.observed_at), bt07_k=370,
+                              bt13_k=294, delta_k=76))
+            expected = dict(id=obs.id, subject='北区二号林班', scans=list(scans),
+                            received_at=reviews._utc(obs.created_at), observed_at=scans[-1]['observed_at'],
+                            latitude=24.51, longitude=117.65, uncertainty_m=1800)
+        # No review version, decision, receipt IDs or raw device payloads in the preview.
+        assert _early_inbox(client, endpoint) == dict(empty, recent=[expected])
+        for early_id in early_ids:
+            assert client.post(endpoint+'/'+early_id, json=dict(version=0, decision='verify')).status_code == 409
+        engine().dispose()
+        assert _early_inbox(client, endpoint) == dict(empty, recent=[expected])
+        assert not process_app(ws, app['id'])
+    assert len(set(early_ids)) == 2
+    assert scan(2)['persistent']
+    inbox_now = read()
+    assert inbox_now['pending'] == 1
+    item, = inbox_now['items']
+    assert item['id'] not in early_ids and item['scans'][:2] == scans and item['decision'] is None
+    assert _early_inbox(client, endpoint) == dict(inbox_now, recent=[])
+    for early_id in early_ids:
+        assert client.post(endpoint+'/'+early_id, json=dict(version=0, decision='known')).status_code == 409
+    with Session(engine()) as db:
+        assert db.scalar(select(Audit.id).filter_by(workspace_id=ws, action=reviews._REVIEW)) is None
+
+
+def test_recent_requires_admin_current_workspace_and_current_grant(client, inbox):
+    _, ws, _, grants, body, endpoint, scan, _, _ = inbox
+    scan(0)
+    preview, = _early_inbox(client, endpoint)['recent']
+    with TestClient(application) as other:
+        _, _, foreign = _operator(other, ws)
+        assert other.get(endpoint+'?include_recent=true').status_code == 403
+        other.headers['X-Workspace-ID'] = foreign
+        assert other.get(endpoint+'?include_recent=true').status_code == 404
+    for revision, bound in [(1, False), (2, True)]:
+        _ok(client.put(grants, json=dict(body, version=revision, bound=bound)))
+        assert _early_inbox(client, endpoint) == dict(items=[], pending=0, recent=[])
+        assert client.post(endpoint+'/'+preview['id'], json=dict(version=0, decision='verify')).status_code == 409
+
+
+@pytest.mark.parametrize('failure', ['expired', 'failed', 'current_proof', 'previous_proof'])
+def test_recent_never_falls_back_to_an_older_or_shortened_chain(client, inbox, failure):
+    _, ws, _, _, _, endpoint, scan, _, clock = inbox
+    scan(0)
+    scan(1)
+    preview, = _early_inbox(client, endpoint)['recent']
+    assert len(preview['scans']) == 2
+    if failure == 'expired':
+        clock[0] += timedelta(minutes=21)
+    else:
+        with Session(engine()) as db, db.begin():
+            first, last = db.scalars(select(Receipt).filter_by(workspace_id=ws).order_by(Receipt.slot))
+            if failure == 'failed':
+                db.get(Observation, last.observation_id).status = 'failed'
+            else:
+                receipt = first if failure == 'previous_proof' else last
+                receipt.data = dict(receipt.data, b07_sha256='0'*64)
+    assert _early_inbox(client, endpoint) == dict(items=[], pending=0, recent=[])
+
+
+def test_recent_clears_on_missing_band_cloud_and_unprocessed_scan(client, monkeypatch, inbox):
+    _, ws, _, _, _, endpoint, scan, _, _ = inbox
+    empty = dict(items=[], pending=0, recent=[])
+    scan(0)
+    assert len(_early_inbox(client, endpoint)['recent']) == 1
+
+    def missing(slot, segment, band):
+        if band == 13:
+            raise worker.NotAvailable()
+        return b'7'
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, 'fetch', missing)
+        scan(1, process=False)
+    assert _early_inbox(client, endpoint) == empty
+    assert scan(2)['consecutive'] == 1
+    preview, = _early_inbox(client, endpoint)['recent']
+    assert len(preview['scans']) == 1
+    scan(3, process=False)
+    assert _early_inbox(client, endpoint) == empty
+    assert verify_job(ws)['consecutive'] == 2
+    assert len(_early_inbox(client, endpoint)['recent'][0]['scans']) == 2
+    sample = worker.thermal_sample
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, 'thermal_sample', lambda *args: replace(sample(*args), cloud_masked=True))
+        assert scan(4)['quality'] == 'possibly_obscured'
+    assert _early_inbox(client, endpoint) == empty
+    assert scan(5)['consecutive'] == 1
+    assert len(_early_inbox(client, endpoint)['recent'][0]['scans']) == 1

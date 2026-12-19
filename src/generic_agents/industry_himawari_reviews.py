@@ -20,8 +20,8 @@ def _utc(value):
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _triple(db, p, grant, lock, *, archived=None):
-    """Revalidate all three signed receptions, including superseded human verdicts."""
+def _evidence(db, p, grant, lock, *, archived=None, recent_id=None):
+    """Validate the same receipt chain for display and review. Short runs are read-only."""
     query = select(Receipt, Observation).join(Observation, Observation.id == Receipt.observation_id).where(
         Receipt.workspace_id == p.workspace_id, Receipt.grant_id == grant.id,
         Receipt.grant_version == grant.version, Observation.workspace_id == p.workspace_id,
@@ -40,14 +40,20 @@ def _triple(db, p, grant, lock, *, archived=None):
             1800, grant.data['max_age_seconds']):
         return
     reading = _reading(db, p, grant, last, predecessor=True)
-    if (not reading or not reading.get('context', {}).get('persistent')
+    if (not reading or reading.get('context', {}).get('anomaly') is not True
             or receipt.data.get('satellite') != 'Himawari-9'):
         return
-    support = []
-    if prior_run(db, p, grant, receipt.slot, receipt.data['pixel'], last.observed_at,
-                 support=support, lock=lock) != 2:
+    persistent = reading['context']['persistent']
+    if not persistent and (lock or archived or last.id != recent_id):
         return
-    observations = [support[1][1], support[0][1], last]
+    support = []
+    count = prior_run(db, p, grant, receipt.slot, receipt.data['pixel'], last.observed_at,
+                      support=support, lock=lock)
+    # If a previously signed predecessor is now invalid, do not silently
+    # reclassify a longer run as a fresh single reading.
+    if count+1 != min(last.data['attributes']['consecutive'],3) or persistent != (count == 2):
+        return
+    observations = [row[1] for row in reversed(support)]+[last]
     ids = [obs.id for obs in observations]
     if archived and ids != archived:
         return
@@ -68,7 +74,7 @@ def _item(db, p, grant, triple, lock):
     if vote and vote.data.get('grant') == grant.id and vote.data.get('revision') == grant.version:
         previous = vote.data['observations']
         try:
-            reviewed = triple if ids == previous else _triple(db, p, grant, lock, archived=previous)
+            reviewed = triple if ids == previous else _evidence(db, p, grant, lock, archived=previous)
         except CHECK_ERRORS:
             reviewed = None
         if reviewed and reviewed['id'] != triple['id']:
@@ -84,7 +90,7 @@ def _item(db, p, grant, triple, lock):
                 reviewed_scans=reviewed['scans'] if reviewed else []), ids
 
 
-def reviews(db, p, app, episode=None, body=None):
+def reviews(db, p, app, episode=None, body=None, *, include_recent=False):
     lock = body is not None
     query = _grants(p, app).join(Watch, Watch.grant_id == Grant.id).where(
         Watch.workspace_id == p.workspace_id, Watch.enabled.is_(True), Grant.bound.is_(True),
@@ -94,18 +100,27 @@ def reviews(db, p, app, episode=None, body=None):
             Receipt.grant_id == Grant.id, Receipt.workspace_id == p.workspace_id,
             Receipt.grant_version == Grant.version, Receipt.observation_id == episode).exists()).with_for_update()
     items = []
+    recent = []
+    extra = dict(recent=recent) if include_recent and not lock else {}
     if not settings_for(db, app, p.workspace_id).enabled:
         if lock:
             raise HTTPException(409, _CHANGED)
-        return dict(pending=0, items=[])
+        return dict(pending=0, items=[], **extra)
     for grant, watch in db.execute(query):
         try:
             if (not grant.data.get('himawari') or watch.data['revision'] != grant.version
                     or watch.data['binding'] != digest(grant.data) or not _recipients(app, grant.data)
                     or not _valid(db, p, grant) or not suitable(db, p, grant.source_id, grant.extractor_id)):
                 continue
-            triple = _triple(db, p, grant, lock)
+            recent_id = watch.data.get('last') if extra and watch.data.get('state')=='pending' else None
+            triple = _evidence(db, p, grant, lock, recent_id=recent_id)
             if not triple or (lock and triple['id'] != episode):
+                continue
+            if len(triple['scans']) < 3:
+                if recent_id and not lock and triple['id'] == recent_id:
+                    triple.pop('ids')
+                    recent.append(dict(triple, subject=grant.data['subject'],
+                                       observed_at=triple['scans'][-1]['observed_at']))
                 continue
             item, ids = _item(db, p, grant, triple, lock)
         except CHECK_ERRORS + (AttributeError, IndexError, OverflowError):
@@ -120,4 +135,5 @@ def reviews(db, p, app, episode=None, body=None):
     if lock:
         raise HTTPException(409, _CHANGED)
     items.sort(key=lambda i: (i['decision'] is None, i['observed_at'], i['id']), reverse=True)
-    return dict(pending=sum(i['decision'] is None for i in items), items=items)
+    recent.sort(key=lambda i: (i['observed_at'],i['id']),reverse=True)
+    return dict(pending=sum(i['decision'] is None for i in items), items=items, **extra)

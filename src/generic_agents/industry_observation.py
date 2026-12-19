@@ -231,10 +231,10 @@ def _fire_admin(app_id, p, db, *, write=True):
 
 
 @router.get('/himawari/reviews')
-def heat_reviews(app_id: UUID, p: P, db: DB, response: Response):
+def heat_reviews(app_id: UUID, p: P, db: DB, response: Response, include_recent: bool = False):
     from .industry_himawari_reviews import reviews
     response.headers['Cache-Control'] = 'no-store'
-    return reviews(db, p, _fire_admin(app_id, p, db, write=False))
+    return reviews(db, p, _fire_admin(app_id, p, db, write=False), include_recent=include_recent)
 
 
 @router.post('/himawari/reviews/{episode}')

@@ -15,7 +15,7 @@ def exercise():
     errors = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
-        context = browser.new_context(viewport=dict(width=390 if phase else 1240, height=840),
+        context = browser.new_context(viewport=dict(width=390 if phase in (-2,1) else 1240, height=840),
                                       locale='zh-CN', service_workers='block')
         def local(route):
             addr = urlsplit(route.request.url)
@@ -47,8 +47,25 @@ def exercise():
             if '格兰屏' in box(target).inner_text():
                 expect(lines.last).to_contain_text('2024/12/26')
             assert target.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        expand(page)
         dest = Path(directory)
+        if phase<0:
+            for attempt in range(2):
+                if attempt:
+                    page.reload()
+                expect(box(page)).to_contain_text('1 处待复测')
+                box(page).locator('.ih-summary').click()
+                rows=box(page).get_by_role('table',name='待复测观测').locator('tbody tr')
+                expect(rows).to_have_count(-phase)
+                expect(box(page)).to_contain_text('单次热异常' if phase==-1 else '连续 2 次热异常')
+                expect(box(page)).to_contain_text('像元半径')
+                expect(box(page).locator('fieldset')).to_have_count(0)
+                expect(button(page,'保存意见')).to_have_count(0)
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            box(page).screenshot(path=dest/f'recent{-phase}.png')
+            assert not errors
+            browser.close()
+            return
+        expand(page)
         if phase == 0:
             expect(box(page)).to_contain_text('1 处待复核')
             expect(button(page,'保存意见')).to_be_disabled()
@@ -81,7 +98,7 @@ def exercise():
             button(page,'保存意见').click()
             expect(box(page)).to_contain_text('复核意见已保存')
             expect(box(page).locator('summary')).to_have_count(0)
-            page.route('**/himawari/reviews', lambda route: route.abort(), times=1)
+            page.route('**/himawari/reviews?include_recent=true', lambda route: route.abort(), times=1)
             page.evaluate("window.dispatchEvent(new Event('focus'))")
             page.get_by_text('卫星观测暂未更新',exact=False).first.wait_for()
             page.locator('.ih-error button').click()
@@ -177,10 +194,17 @@ else:
             if case=='nannup-nearby':
                 assert fields['quality']=='usable' and fields['anomaly'] is False
                 assert data==dict(pending=0,items=[])
+                assert _ok(client.get(url+'/himawari/reviews?include_recent=true'))['recent']==[]
             elif i<2:
                 assert data==dict(pending=0,items=[])
+                recent,=_ok(client.get(url+'/himawari/reviews?include_recent=true'))['recent']
+                assert [s['observed_at'] for s in recent['scans']]==[
+                    s['observed_at'] for s in manifest['scans'][:i+1]]
+                if case=='grampians':
+                    browser_rounds(app,account,monkeypatch,tmp_path,read,None,early=i+1)
             else:
                 item,=data['items']
+                assert _ok(client.get(url+'/himawari/reviews?include_recent=true'))['recent']==[]
                 assert [s['observed_at'] for s in item['scans']]==[
                     s['observed_at'] for s in manifest['scans'][i-2:i+1]]
                 assert data['pending']==int(i==2)
@@ -196,9 +220,9 @@ else:
         assert not origin.process_app(ws,app['id'])
         assert _ok(client.get(origin.URL+'/'+app['id']+'/tasks'))['items']==[]
 
-    def browser_rounds(app,account,monkeypatch,tmp_path,read,more):
-        for phase,decision in enumerate(('verify','uncertain')):
-            if phase:
+    def browser_rounds(app,account,monkeypatch,tmp_path,read,more,early=None):
+        for phase,decision in ([(-early,None)] if early else enumerate(('verify','uncertain'))):
+            if phase>0:
                 more()
             server=uvicorn.Server(uvicorn.Config(service,host='127.0.0.1',port=0,log_level='warning',
                                                   lifespan='off',access_log=False))
@@ -221,5 +245,8 @@ else:
                 thread.join(5)
             engine().dispose()
             assert read()['pending']==0
+            if early:
+                assert read()['items']==[]
+                continue
             record,=read()['items']
             assert record['decision']==decision and record['reviewed_scans']==record['scans']
