@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import fire_bushfire as study
+from scripts import fire_bushfire_diagnosis as diagnosis
 from scripts.fire_bushfire import archive, replay
 
 
@@ -267,3 +268,88 @@ class Association(unittest.TestCase):
             (stats["within_dates"]["ids"], stats["open_end"]["ids"]), (14, 4)
         )
         self.assertEqual((counts["two"], counts["three"]), (64, 58))
+
+
+class MissedSignals(unittest.TestCase):
+    def test_score_vs_selection(self):
+        pt = (5, 1)
+        args = dict(
+            primary=set(),
+            selected={(3, 1)},
+            recurrent=set(),
+            scores={pt: {"blend": 0.3}},
+            ranks={pt: 2},
+        )
+        for override, expected in [
+            ({}, "below_budget"),
+            ({"recurrent": {pt}}, "recurrent"),
+            ({"scores": {}}, "no_score"),
+            ({"scores": {pt: {"blend": 0}}}, "nonpositive"),
+            ({"ranks": {}, "primary": {(5, 2)}}, "near_primary"),
+            ({"ranks": {}}, "near_candidate"),
+        ]:
+            self.assertEqual(diagnosis.reason(pt, **dict(args, **override)), expected)
+        with self.assertRaisesRegex(ValueError, "omission"):
+            diagnosis.reason(pt, **dict(args, ranks={pt: 1}))
+
+    def test_budget_must_reproduce_frozen_pairing_and_exclude_open_dates(self):
+        s = scene()
+        s.update(day="2020-02-04")
+        for i, p in enumerate(s["parts"]):
+            p.update(
+                uid=str(i),
+                status="within_dates" if i != 0 else "open_end",
+                combined=i < 2,
+            )
+        q = dict(primary={(1, 1)}, selected={(4, 1)}, ranks={(4, 1): 1, (7, 1): 2})
+        rows = diagnosis.compare(s, q)
+        self.assertEqual([r["ids"] for r in rows], [[], ["1"], ["1", "2"]])
+        self.assertEqual(rows[0]["lost"], [1])
+        self.assertEqual(rows[-1]["added"], [2])
+        s["parts"][1]["combined"] = False
+        with self.assertRaisesRegex(ValueError, "pairing"):
+            diagnosis.compare(s, q)
+
+    def test_preselection_and_incomplete_patch_are_distinct(self):
+        signal = diagnosis.prior.signal
+        for selected, patches, reason in [
+            ([], [], "preselection"),
+            ([1], [], "incomplete_patch"),
+            ([1], [([1], [])], "compact_response"),
+        ]:
+            with (
+                patch.object(signal, "_preselect", return_value=selected),
+                patch.object(signal, "patches", return_value=patches),
+            ):
+                self.assertEqual(diagnosis.no_score_stage(None, (1, 1)), reason)
+
+    @unittest.skipUnless(
+        os.getenv("GA_BUSHFIRE_DIAGNOSIS"), "Requires frozen diagnosis"
+    )
+    def test_all_opened_dates_included(self):
+        root = Path(os.environ["GA_BUSHFIRE_DIAGNOSIS"])
+        d = study.verified_json(
+            root / "diagnosis.json",
+            "9fe3954baa506ba6bf23181309dd97b9298218f9a91d0a3ee11a56b0b88c39a1",
+        )
+        self.assertEqual(d["assessment"], diagnosis.ASSESSMENT)
+        self.assertEqual(
+            Counter(r["stage"] or r["reason"] for r in d["rows"]),
+            dict(compact_response=5, preselection=2, near_candidate=4, below_budget=5),
+        )
+        for delta, expect in [
+            (-1, [168, 95, 163, 6]),
+            (0, [178, 97, 165, 6]),
+            (1, [188, 101, 169, 8]),
+        ]:
+            records = [r for r in d["comparisons"] if r["delta"] == delta]
+            self.assertEqual(
+                {r["day"] for r in records}, {s[0] for s in replay.data.HOLDOUT}
+            )
+            self.assertEqual(len(records), 10)
+            ids = {i for r in records for i in r["ids"]}
+            self.assertEqual(
+                [sum(r[k] for r in records) for k in ("positions", "exact", "matched")]
+                + [len(ids)],
+                expect,
+            )

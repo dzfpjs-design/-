@@ -20,6 +20,20 @@
 - 14 个编号共有 33 个编号日，其中 8 个编号多次入样。仅 5 个编号至少有一片在保守像元半径下不触及边缘，7 个编号至少有一片无需修复几何。数量少、样本集中，时段内出现过不代表起火时发现。
 - 另有 93 片对应 4 个缺失结束日期的编号，主检、三次连续、主检加补查分别匹配 2、1、3 个编号。缺少日期的编号单列。其余 394 片中，复合火场 149、重叠 142、同片混合 71、边界外 29、面积异常 2、日期不符 1。均不强行分派。
 
+## 未匹配的 8 个编号
+
+逐格复算这 8 个编号对应的 14 片热源。18 个极轨点落入 16 个格次，末次卫星主检质量均为可用，但中红外亮温在 285.344 至 300.690 K，温差在 0.597 至 9.909 K，均低于夜间主检所需的 310 K 和 10 K。质量可用仅说明能计算，无法据此确定小火从卫星处可见。
+
+补查中有 2 格未通过初筛，5 格没有形成足够集中的热信号，4 格被排名靠前的邻格排除，另有 5 格排在当期名额外。没有将其中任何一类直接记为无火。对全部十个时段逐一重算，含未出现这些编号的四个时段，按原排序每期统一减少或增加一个位置。每组均重新分片和匹配。
+
+| 每期补查变化 | 总位置 | 有极轨同格支持的位置 | 主检和补查共匹配片数 | 完整日期编号数 |
+| --- | ---: | ---: | ---: | ---: |
+| 少 1 处 | 168 | 95 | 163 | 6 |
+| 原有 | 178 | 97 | 165 | 6 |
+| 多 1 处 | 188 | 101 | 169 | 8 |
+
+多看的 10 个位置中，4 个有同格支持，增加 2 个登记编号。另外 6 个位置缺少同格支持，真伪未知。这是在看到遗漏之后做的敏感性分析。原补查名额保持不变，后续验证需要新火季与实际核查耗时。
+
 ## 来源、边界和复测
 
 使用 [JMA 葵花八号在 NOAA 的原始档案](https://registry.opendata.aws/noaa-himawari/)和 [NASA FIRMS 的 MODIS 历史火点](https://firms.modaps.eosdis.nasa.gov/download/)。2020 年 1 月 8 日至 2 月 4 日的十个既有夜间时段，共 1,763 个极轨原始采集点、1,156 个格次、550 片。使用原点经纬度，保留原观测时刻与葵花该行成像时间相差不超过 360 秒的限制，禁止把格网中心当作原点。不使用火场范围筛选算法输出。
@@ -36,7 +50,8 @@
 python -m scripts.fire_bushfire_sources "$OUT/source"
 python -m scripts.fire_bushfire_replay "$SAT" "$OUT/scans"
 python -m scripts.fire_bushfire "$OUT"
-GA_BUSHFIRE_ARCHIVE="$OUT" python -m pytest --noconftest --override-ini=addopts= -q tests/test_fire_bushfire.py
+python -m scripts.fire_bushfire_diagnosis "$SAT" "$OUT"
+GA_BUSHFIRE_ARCHIVE="$OUT" GA_BUSHFIRE_DIAGNOSIS="$OUT" python -m pytest --noconftest --override-ini=addopts= -q tests/test_fire_bushfire.py
 ```
 
 源服务可能修订历史要素。已下载的分批响应和凭据按请求及摘要复核。若清单变化，应另建目录审查差异，禁止覆盖基准。离线程序仅写私有文件，不访问工作区。assessment.json 保留逐点归属、逐片匹配、逐日编号汇总，基准 SHA-256 为 `849565462d0c47f0214dcbbedce79af5d5836361778774975e476ff686ad012e`。
