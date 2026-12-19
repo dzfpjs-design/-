@@ -181,3 +181,26 @@ class SignalLossArchive(TestCase):
         compare('replay', (read_checked(root/FILES[part][0]/r['file'], r['digest'])
                            for part in ('timeline', 'fresh', 'extra')
                            for r in manifest(root, part) if r['digest'] in marked), 450)
+
+
+@skipUnless(VISION, 'Requires OpenCV and NumPy')
+class PartialPicture(TestCase):
+    def test_uniform_bottom_keeps_alarm_without_simulating_a_signal_loss(self):
+        image = np.random.default_rng(1).integers(5,232,size=(720,1080,3),dtype=np.uint8)
+        image[570:] = 130
+        result = dict(alarm=True,smoke_probability=.86)
+        visibility.inspect_frames([result],[(0,jpeg(image,72))])
+        self.assertTrue(result['alarm'])
+        self.assertEqual(result['visibility'],'limited')
+        self.assertFalse(result.get('signal_missing'))
+        self.assertEqual(visibility.picture_issue(result),'limited')
+
+    def test_neutral_sky_and_short_bottom_border_still_allow_detail(self):
+        image = np.random.default_rng(2).integers(4,235,size=(720,1080,3),dtype=np.uint8)
+        image[:155] = 130
+        image[-20:] = 130
+        result = dict(alarm=False)
+        visibility.inspect_frames([result],[(0,jpeg(image,72))])
+        self.assertEqual(result['visibility'],'detail')
+        image[-130:] = 81
+        self.assertFalse(visibility._blank_footer(image[:,:,0]))

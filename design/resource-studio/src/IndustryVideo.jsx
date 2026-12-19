@@ -4,6 +4,8 @@ import IndustryVideoReview from './IndustryVideoReview';
 import {WatchFocus} from './IndustrySmokeFocus';
 
 const time=s=>new Date(s).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
+const receivedTime=s=>new Date(s).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',
+  day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 const pct=n=>Math.round(n*1000)/10+'%';
 
 function saveProblem(action,error){
@@ -40,7 +42,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   useEffect(()=>{if(!asking)ask(null);},[asking]);
   useEffect(()=>{if(active||!canStream)stream(null);},[active,canStream]);
   useEffect(()=>{if(active||!continuous||!retainBefore)keep(null);},[active,continuous,retainBefore]);
-  const currentImage=!stale&&frame&&latest?.signal&&frame.signal===latest.signal;
+  const currentImage=!stale&&!row.overdue&&frame&&latest?.signal&&frame.signal===latest.signal;
   const limited=latest?.visibility==='limited';
   const unclear=latest?.visibility==='unknown';
   const missing=latest?.signal_status==='missing';
@@ -50,15 +52,19 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   const since=latest?.signal_since&&new Date(latest.signal_since).toLocaleString('zh-CN',
     {timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
   const lower=latest?.lower_detail_only&&!missing&&!returning&&!changed;
+  const fault=latest?.camera_fault;
   const detail=missing?since+' 起画面中断，请检查视频源或调看其他机位。':
     returning?'等待下一帧确认恢复。':
+    fault==='frozen'?'画面可能冻结，请检查连接或调看其他机位。':
+    fault==='stale'?'画面时间异常，请检查视频源。':
     stillChanged?'视野变化，请调看其他机位。':
     changed?'部分画面无法确认原监测区域，请核对现场。':
     lower?'清晰细节集中在画面下部，请调看其他机位。':
     limited?'画面细节不足，请调看其他机位。':unclear?'画面质量检查失败，请复查。':
     latest?.visibility==='partial'?'部分画面细节不足。':'';
-  const status=stale?'状态待更新':!active?'未开启':!current?'待核对':row.overdue?'值守中断':
+  const status=stale?'状态待更新':!active?'未开启':!current?'待核对':row.overdue?'画面未更新':
     row.issue?'等候重试':missing?'信号中断':returning?'恢复确认中':stillChanged?'视野待核':
+    fault==='frozen'?'疑似冻结':fault==='stale'?'画面时间异常':
     changed?'视野曾变化':limited?'视野受限':unclear?'画面待核':detail?'视野部分受限':
       row.streaming?'正在取流':row.reading?'正在分析':continuous?'等待读取':!latest?'等待画面':'值守中';
   const act=async action=>{
@@ -98,8 +104,11 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
       {selected&&!canStream&&<small>该机位仅支持按需轮询。</small>}
     </div>:<p>{row.all_in_use?'已授权的通道均在值守，请先停止原机位值守或授权新通道。':'请先在视频网关授权可用通道。'}</p>)}
     {active&&!current&&<p className="ia-warn">授权或办理设置已变化，请停止后重新核对。</p>}
-    {current&&row.overdue&&<p role="alert">未收到新的值守结果，请检查采集服务。</p>}
-    {row.issue&&<p className="ia-warn">{row.issue} · {time(row.due)} 后重试</p>}
+    {current&&!stale&&row.overdue?<p role="alert">
+      {row.issue&&<>{row.issue}。<br/></>}
+      {row.last_received?'最近画面 '+receivedTime(row.last_received):'尚无新画面'}，
+      {reading?'请调看其他机位。':'请立即复查或调看其他机位。'}</p>:
+      row.issue&&<p className="ia-warn">{row.issue}{!stale&&!row.reading&&' · '+time(row.due)+' 后重试'}</p>}
     {row.window_error&&<p className="ia-warn">报警前画面保存失败，请检查存储。</p>}
     {row.window_full&&<p className="ia-warn">报警前画面暂存已满，旧图到期后自动恢复。报警照常发送。</p>}
     {latest&&<div className="iv-result" data-routine={!latest.alarm&&!detail&&!latest.quality&&!latest.processor_issue&&!latest.degraded}>
@@ -109,7 +118,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
         requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/>{(!changed||!currentImage)&&
           <small>{currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图'} {time(frame.at)}</small>}</div>}
       <div><strong className={latest.alarm?'iv-alarm':''}>
-        {latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':
+        {(row.overdue||stale)&&'上次结果 · '}{latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':
           changed?'请核对监测区域':limited?'无法看清监测区域':
           unclear?'请核对监控画面':latest.review_revision||['weak','persistent','broad'].includes(latest.category)?'画面有疑点':'未达告警线 · '+pct(latest.score)}</strong>
         <small>{time(latest.at)} · {latest.count} 帧</small>
@@ -117,7 +126,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
         {latest.reason!==detail&&!changed&&!lower&&(latest.alarm||(!missing&&!returning&&(!limited||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}
         {latest.processor_issue&&<small>{latest.processor_issue}</small>}
         {latest.duplicate&&<small>画面重复，已保留原记录</small>}
-        {!missing&&latest.quality&&latest.quality!==latest.reason&&latest.quality!==detail&&<small>{latest.quality}</small>}
+        {!missing&&latest.quality&&(!fault||latest.quality!==latest.fault_reason)&&latest.quality!==latest.reason&&latest.quality!==detail&&<small>{latest.quality}</small>}
         {latest.degraded&&<small>辅助识别暂不可用</small>}
       </div></div>}
     {supplement&&<p className="iv-view">{time(supplement.at)} · {supplement.duplicate?'补查画面重复':'已补查'}　{supplement.basis}</p>}
@@ -155,7 +164,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
       .some(v=>v.toLowerCase().includes(query.trim().toLowerCase()));
   }):items;
   const issues=items.filter(r=>r.active&&(!r.current||r.issue||r.overdue||r.pending_hints||
-    r.window_error||r.latest?.alarm||r.latest?.view_changed||
+    r.window_error||r.latest?.alarm||r.latest?.view_changed||r.latest?.camera_fault||
     ['missing','returning'].includes(r.latest?.signal_status)||
     ['limited','unknown','partial'].includes(r.latest?.visibility)));
   const size=12,count=Math.ceil(matching.length/size),page=Math.min(offset,Math.max(count-1,0));

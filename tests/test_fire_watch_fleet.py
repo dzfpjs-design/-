@@ -45,6 +45,10 @@ def populate(workspace,total):
             assert proof['scope']=='standalone_source_validation'
             data = dict(watch.data,grant=binding.version,proof=video.digest(proof),endpoint=proof['source_key'],
                         monitoring_consent=video._consent(binding,proof))
+            if i==293:
+                stamp = now().isoformat()
+                data.update(analyzed_through=stamp,latest=dict(at=stamp,count=5,score=.02,alarm=False,
+                            reason='未见明显烟雾',visibility='detail',camera_fault='frozen'))
             if i==294:
                 data['issue']='视频中断'
             db.add(video.IndustryVideoWatch(workspace_id=workspace,grant_id=binding.id,actor_id=p.user_id,

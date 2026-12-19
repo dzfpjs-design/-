@@ -110,7 +110,7 @@ def gateway(stack, clips, directory, *, encoded=False, passthrough=False):
     api, rtsp = 'http://'+http, 'rtsp://'+tcp
     names = ['cam'+uuid4().hex for _ in clips]
     config = directory/'relay.yml'
-    config.write_text(f'api: yes\napiAddress: {http}\nrtspAddress: {tcp}\nrtspTransports: [tcp]\n'
+    config.write_text(f'api: yes\napiAddress: {http}\nrtspAddress: {tcp}\nrtspTransports: [tcp]\nwriteQueueSize: 2048\n'
                       'rtmp: no\nsrt: no\nwebrtc: no\nhls: no\nmoq: no\npaths:\n'
                       +''.join(f'  {name}:\n' for name in names))
     def launch(cmd):

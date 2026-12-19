@@ -87,6 +87,14 @@ def _infer(batch, context, pins, validate):
     return rows
 
 
+class InterruptedPoll(list):
+    """Only frames verified before a transport interruption, never a decoder error."""
+
+    def __init__(self,frames,reason):
+        super().__init__(frames)
+        self.interruption = reason
+
+
 def capture(gateway, channel, permit, seconds):
     from .media import source_state, stream_url
     from .instance_live_video import _read_frame, _stop
@@ -105,14 +113,26 @@ def capture(gateway, channel, permit, seconds):
                                         watch=True, deadline=end)).encode()+b'\n')
         proc.stdin.close()
         for _ in range(5):
-            jpeg = _read_frame(proc, end)
+            # Never catch rejection by the permission check or the JPEG parser.
+            try:
+                jpeg = _read_frame(proc, end)
+            except (TimeoutError, EOFError) as exc:
+                if not frames:
+                    raise
+                frames = InterruptedPoll(frames,type(exc).__name__)
+                break
             stamp = permit.stamp()
             if time.monotonic() >= end:
-                raise TimeoutError('camera read expired')
+                if not frames:
+                    raise TimeoutError('camera read expired')
+                frames = InterruptedPoll(frames,'TimeoutError')
+                break
             permit()
             frames.append((stamp, jpeg))
     finally:
         _stop(proc)
     if source_state(gateway, channel)['source_id'] != first:
         raise ValueError('feed changed')
+    if isinstance(frames,InterruptedPoll):
+        permit()
     return frames

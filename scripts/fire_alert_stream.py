@@ -58,7 +58,7 @@ def relay(stack, binary):
     names = ['clip'+token_hex(12) for _ in CLIPS]
     folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     config = folder / 'mediamtx.yml'
-    config.write_text(f'rtspAddress: 127.0.0.1:{port}\nrtspTransports: [tcp]\n'
+    config.write_text(f'rtspAddress: 127.0.0.1:{port}\nrtspTransports: [tcp]\nwriteQueueSize: 2048\n'
                       'api: no\nrtmp: no\nsrt: no\nwebrtc: no\nhls: no\nmoq: no\npaths:\n'
                       + ''.join(f'  {name}:\n' for name in names))
     child = spawn(stack, [str(binary), str(config)], stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)

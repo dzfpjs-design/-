@@ -33,6 +33,25 @@ def _status_card(image):
     return False
 
 
+def _blank_footer(image):
+    """A broad, nearly uniform mid-grey tail can remain after RTSP packet loss.
+
+    This describes missing visual detail only. The rest of the scene can
+    still contain smoke. Never treat the camera as offline on this basis.
+    """
+    import numpy as np
+
+    height,width = image.shape
+    if height<48 or width<64:
+        return False
+    footer = image[-max(6,height//8):,width//20:width-width//20]
+    level = float(np.median(footer))
+    if not 126<=level<=134:
+        return False
+    patch = np.abs(footer.astype(np.float32)-level)<=2
+    return bool(patch.mean()>=.985 and np.all(patch.mean(axis=1)>.95))
+
+
 def _quality(raw):
     import cv2
     import numpy as np
@@ -56,7 +75,7 @@ def _quality(raw):
     # from a lost signal. Allow one stray edge among ten detailed tiles.
     lower_only = (not missing and 5 <= count <= cells.size // 6
                   and 10 * int(detailed[:5].sum()) <= count)
-    return count < 5 or missing, missing, lower_only
+    return count < 5 or missing or _blank_footer(image), missing, lower_only
 
 
 def low_structure(raw):

@@ -117,6 +117,21 @@ def _bound(row, grant, opt, pins):
             and row.data.get('automation') == opt.revision and row.data.get('models') == pins)
 
 
+def freshness(data,at):
+    """Time of the last *processed* input. Claiming a lease is not a result."""
+    stamp = data.get('analyzed_through') or data.get('received_through') or (data.get('latest') or {}).get('at')
+    start = stamp or data.get('started_at')
+    if not start:
+        return None,True
+    try:
+        elapsed = at-datetime.fromisoformat(start)
+        if elapsed<timedelta(0):
+            return None,True
+    except (TypeError,ValueError,OverflowError):
+        return None,True
+    return stamp,elapsed>timedelta(seconds=60)
+
+
 @router.get('')
 def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = False,
              select_for: UUID | None = None):
@@ -194,6 +209,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
         if lost:
             due = datetime.fromtimestamp(data.get('stream_until') or at.timestamp(),tz=at.tzinfo)
         review = recheck.status(data,at,lost)
+        received, delayed = freshness(data,at) if current else (None,False)
         rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
             subject=grant.data['subject'], name=scoped(db, Capability, grant.source_id, p).data['description'][:120],
             **({'choose_channel':True} if deferred else {}),
@@ -211,7 +227,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             recheck=review,
             latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'),
             issue='视频中断，等待重新连接' if lost else data.get('issue'),
-            due=due, overdue=bool(current and at-due>timedelta(seconds=60)),
+            due=due, last_received=received, overdue=delayed or bool(current and at-due>timedelta(seconds=60)),
             reading=bool(current and not lost and data.get('lease') and row.due>at)))
     pending=pending_counts(db,p.workspace_id,scopes.values())
     leads=fire_hints.pending_counts(db,p.workspace_id,scopes.values())
@@ -288,13 +304,13 @@ def change(app_id: str, body: Command, p: P, db: DB):
         if ((pending['state']=='pending' if pending else data.get('requested'))
                 or (data.get('checked') and at-datetime.fromisoformat(data['checked']) < timedelta(seconds=10))):
             raise HTTPException(409, '已安排复查，请稍候。')
+        channel = scoped(db, MediaChannel, row.channel_id, p, True)
+        proof = permission(db,p,app,grant,channel,scoped(db, MediaGateway, channel.gateway_id, p, True))
+        if (not _bound(row,grant,settings_for(db,app,p.workspace_id),models())
+                or not eligible(db,p,app,grant) or not consent_matches(row,grant,proof)
+                or (live_check and data.get('reader_lock') and data['reader_lock'] not in live_readers(db))):
+            raise HTTPException(409, '值守已变化，请刷新后重试。')
         if data.get('continuous'):
-            channel = scoped(db, MediaChannel, row.channel_id, p)
-            proof = permission(db,p,app,grant,channel,scoped(db, MediaGateway, channel.gateway_id, p))
-            if (not _bound(row,grant,settings_for(db,app,p.workspace_id),models())
-                    or not eligible(db,p,app,grant) or not consent_matches(row,grant,proof)
-                    or (live_check and data.get('reader_lock') and data['reader_lock'] not in live_readers(db))):
-                raise HTTPException(409, '值守已变化，请刷新后重试。')
             row.data = recheck.begin(data,at)
         if not live_check:
             row.data = {**row.data, 'requested': True, 'lease': None, 'checked': at.isoformat()}
@@ -302,6 +318,8 @@ def change(app_id: str, body: Command, p: P, db: DB):
         row.version += 1
         with db.no_autoflush:
             row.due = media_monitor.clock(db)
+            if body.action=='start':
+                row.data = {**row.data,'started_at':row.due.isoformat()}
     db.flush()
     audit(db, p, 'industry.video.'+body.action, row.id, dict(channel=row.channel_id, grant=grant.id,
                                                             revision=row.version,consent=body.monitoring_consent,

@@ -679,6 +679,14 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if not quality and result.get('needs_observation'):
         quality = result.get('observation_reason')
     visibility = visibility_status(results)
+    # A detailed picture can still be frozen. A fresh server receipt does
+    # not prove that the camera is supplying new images.
+    fault = next((r for r in reversed(results)
+                  if r.get('observation_issue') in ('stale','frozen')),None)
+    if fault:
+        item['camera_fault'] = fault['observation_issue']
+        item['fault_reason'] = fault.get('observation_reason')
+        needs = True
     if matched:
         quality = result['reason']
     if any(r.get('comparison_failed') for r in results):
@@ -744,6 +752,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             logger.warning('alarm image context unavailable (%s)',type(exc).__name__)
             data['window_full'] = False
             data['window_error'] = True
+    # Selected evidence can precede the last frame by several seconds. Keep
+    # the receipt clock separate from the evidence and scheduler clocks.
+    data['analyzed_through'] = batch[-1][0].isoformat()
     data['latest'] = item
     if checking:
         # An optional operator receipt must not roll back an alarm.
@@ -763,6 +774,16 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if sequence is not None:
         row.data = {**data, 'lease':row.data['lease'], 'segment_batch':sequence,
                     'received_through':batch[-1][0].isoformat()}
+        return
+    interruption = getattr(batch,'interruption',None)
+    if interruption:
+        data = break_track(data)
+        data['latest'] = {**data['latest'],'incomplete':True}
+        data['issue'] = '取图中断，已识别收到的画面'
+        audit(db,p,'industry.video.interrupted',row.id,
+              dict(stage='capture',error=interruption,processed=len(batch),receipt=data['receipt']))
+        row.data = {**data,'stream_until':None}
+        row.due = media_monitor.clock(db)+timedelta(seconds=5)
         return
     row.data = {**data,'stream_until':None}
     # A confirmed local review pattern may shorten the next wait. Budget
