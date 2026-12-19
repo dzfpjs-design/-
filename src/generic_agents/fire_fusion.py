@@ -119,11 +119,18 @@ def combine(readings, records, flight, *, has_location):
     weak=False
     missing=False
     changed=False
+    limited=False
     weather=None
     satellite=False
     fixed_review=False
     advisory=False
     for item in readings:
+        if item.get('review_only'):
+            continue
+        if item.get('picture_issue'):
+            limited=True
+            weak |= item.get('verdict')=='alarm'
+            continue
         if item.get('signal_missing'):
             missing=True
             continue
@@ -148,6 +155,8 @@ def combine(readings, records, flight, *, has_location):
             weak=True
         elif source in _NAMES:
             sources.add(_NAMES[source])
+    if limited:
+        reasons.append('部分画面无法判明，请补充其他机位或现场核查')
     if missing:
         reasons.append('有报警机位未收到现场画面，请调看其他机位')
     if changed:

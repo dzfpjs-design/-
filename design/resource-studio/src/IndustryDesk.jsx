@@ -13,6 +13,7 @@ import IndustryRisk from './IndustryRisk';
 import AgentManagement from './IndustryMonitoring';
 import './industry-desk.css';
 import './industry-smoke-regions.css';
+import './industry-camera-views.css';
 import IndustryScene from './IndustryScene.jsx';
 import IndustryImprovement from './IndustryImprovement.jsx';
 import {useLocalDraft,discardDraft} from './IndustryLocalDraft.jsx';
@@ -176,34 +177,97 @@ function SmokePreview({src,label,regions}){
   </>;
 }
 
-function CameraFrames({incident,base,requestFile}){
-  const frames=[...(incident.evidence?.items||[]),...(incident.evidence?.late_frames||[])].filter(item=>item.frame&&uuid.test(item.frame))
-    .sort((a,b)=>Number(!!b.origin)-Number(!!a.origin)
-      ||Number(!!b.triggered)-Number(!!a.triggered)
-      ||Number(!!b.delayed)-Number(!!a.delayed)
-      ||Number(b.coverage==='inside')-Number(a.coverage==='inside'));
-  const [target,select]=useState('');
-  if(!requestFile||!frames.length||incident.stale||incident.error)return null;
-  const index=Math.max(0,frames.findIndex(r=>r.frame===target));
-  const current=frames[index];
+function CameraObservation({current,base,requestFile,peer=false,children}){
   const url=base+'/frames/'+current.frame;
   const regions=smokeRegions(current.smoke_regions);
-  return <div className="ia-camera-frame">
-    <Photo key={url} url={url} requestFile={requestFile} label="摄像头画面"
+  const label=current.supplement?'补拍画面':peer?'对照画面':'摄像头画面';
+  const title=current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':
+    current.supplement?(current.triggered?'补拍画面 · 关联告警':'补拍画面'):current.triggered?'报警画面':'摄像头画面';
+  return <div className="ia-camera-frame" data-view={current.origin?'origin':current.supplement?'supplement':'other'}>
+    <Photo key={url} url={url} requestFile={requestFile} label={label}
       renderPreview={regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}/>:undefined}/>
-    <div><b>{current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':current.triggered?'报警画面':'摄像头画面'}</b>
+    <div>
+      <b>{title}</b>
+      {current.camera_name&&<span className="ia-camera-name">{current.camera_name}</span>}
       {regions.length===2&&<small className="ia-smoke-count">画面标有 2 处</small>}
       <small>{current.camera_received_at?<CameraTimes entry={current}/>:stamp(current.observed_at)}</small>
-      <span>{current.summary}</span>
+      {current.review_only&&<small className="ia-camera-issue">{current.review_only}</small>}
+      <span>{cameraSummary(current.summary)}</span>
       {current.assessment&&<small>{current.assessment}</small>}
       {current.basis&&<small>{current.basis}</small>}
-      {frames.length>1&&<div className="ia-actions">
-        <button type="button" aria-label="上一张观测画面" disabled={!index} onClick={()=>select(frames[index-1].frame)}>‹</button>
-        <small>{index+1} / {frames.length}</small>
-        <button type="button" aria-label="下一张观测画面" disabled={index+1===frames.length} onClick={()=>select(frames[index+1].frame)}>›</button>
-      </div>}
+      {children}
     </div>
   </div>;
+}
+
+function cameraSummary(text){
+  const score=/^烟雾概率 (\d+(?:\.\d+)?)，阈值 (\d+(?:\.\d+)?)(.*)$/.exec(text||'');
+  if(!score)return text;
+  const [value,limit]=score.slice(1,3).map(Number);
+  if(value>1||limit>1)return text;
+  const percent=n=>Number((n*100).toFixed(1))+'%';
+  if(value!==limit&&percent(value)===percent(limit))return text;
+  return '烟雾评分 '+percent(value)+(value>=limit?' ≥ ':' < ')+percent(limit)+' 告警线'+score[3].replace('，未达告警线','');
+}
+
+function frameGap(origin,other){
+  const ms=Math.abs(Date.parse(other.observed_at)-Date.parse(origin.observed_at));
+  if(!Number.isFinite(ms))return '';
+  if(!ms)return '同一时刻拍摄';
+  if(ms<1000)return '拍摄相隔不足 1 秒';
+  const seconds=Math.round(ms/1000);
+  return '拍摄相隔 '+(seconds>=60?Math.floor(seconds/60)+' 分 ':'')+(seconds%60?seconds%60+' 秒':'');
+}
+
+function CameraFrames({incident,base,requestFile}){
+  const [target,select]=useState('');
+  if(!requestFile||incident.stale||incident.error)return null;
+  const evidence=incident.evidence;
+  const waiting=evidence?.supplement_waiting;
+  const status=Number.isInteger(waiting)&&waiting>0?
+    <small className="ia-camera-wait" role="status">{waiting} 个机位等待重新补拍</small>:null;
+  // Only task-bound supplements are eligible for the automatic comparison.
+  const seen=new Set();
+  const frames=[...(evidence?.items||[]),...(evidence?.late_frames||[])]
+    .filter(item=>item.frame&&uuid.test(item.frame))
+    .sort((a,b)=>Number(!!b.origin)-Number(!!a.origin)
+      ||Number(!!b.supplement)-Number(!!a.supplement)
+      ||(a.supplement&&(Number(!!a.picture_issue)-Number(!!b.picture_issue)
+        ||Date.parse(b.observed_at)-Date.parse(a.observed_at)))
+      ||Number(!!b.triggered)-Number(!!a.triggered)
+      ||Number(!!b.delayed)-Number(!!a.delayed)
+      ||Number(b.coverage==='inside')-Number(a.coverage==='inside'))
+    .filter(item=>{
+      if(seen.has(item.frame))return false;
+      seen.add(item.frame);
+      return true;
+    });
+  if(!frames.length)return status;
+  const origin=frames[0].origin&&frames.some(item=>item.supplement&&!item.origin)?frames[0]:null;
+  const choices=origin?frames.slice(1):frames;
+  const index=Math.max(0,choices.findIndex(r=>r.frame===target));
+  const current=choices[index];
+  const controls=choices.length>1&&<div className="ia-actions">
+    <button type="button" aria-label="上一张观测画面" disabled={!index} onClick={()=>select(choices[index-1].frame)}>‹</button>
+    <small>{index+1} / {choices.length}</small>
+    <button type="button" aria-label="下一张观测画面" disabled={index+1===choices.length} onClick={()=>select(choices[index+1].frame)}>›</button>
+  </div>;
+  if(!origin)return <>
+    <CameraObservation {...{current,base,requestFile}}>{controls}</CameraObservation>
+    {status}
+  </>;
+  return <section className="ia-camera-views" aria-label="多机位对照">
+    <div className="ia-bar">
+      <b>多机位对照</b>
+      <small aria-live="polite">{frameGap(origin,current)}</small>
+      {controls}
+    </div>
+    <div className="ia-camera-columns">
+      <CameraObservation current={origin} {...{base,requestFile}}/>
+      <CameraObservation {...{current,base,requestFile}} peer/>
+    </div>
+    {status}
+  </section>;
 }
 
 function Photos({ids,base,requestFile,onRemove,locked}){

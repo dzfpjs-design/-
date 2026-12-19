@@ -3,7 +3,7 @@
 The numeric rule only consumes the reported score. The photo is for human
 verification and never becomes a model input or a cloud permission.
 """
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -169,19 +169,46 @@ def receive(db, p, app_id, body, *, worker_app=None):
     return {'id':obs.id}
 
 
-def mark_missing(db, p, readings, *, alarms_only):
+def mark_missing(db, p, readings, *, alarms_only, incident=None):
     """Reapply the condition of each original frame, never the camera's latest state."""
+    from .fire_visibility import ISSUE_TEXT
     ids = {r['observation_id'] for r in readings if r['source'] == 'camera'}
     if not ids:
         return
-    missing, changed = set(), set()
+    missing, changed, limited, requests = set(), set(), {}, {}
     lost = Audit.data['signal_missing'].as_boolean().is_(True)
     shifted = Audit.data['view_changed'].as_boolean().is_(True)
-    for identity, is_lost in db.execute(select(Audit.object_id, lost).where(
+    issue = Audit.data['picture_issue'].as_string()
+    target = Audit.data['supplement_task'].as_string()
+    for identity, is_lost, moved, problem, task, revision in db.execute(select(
+        Audit.object_id, lost, shifted, issue, target, Audit.data['supplement_key'].as_string()).where(
         Audit.workspace_id == p.workspace_id, Audit.action == 'industry.video.frame',
-        Audit.object_id.in_(ids), lost | shifted)):
-        (missing if is_lost else changed).add(identity)
+        Audit.object_id.in_(ids), lost | shifted | issue.is_not(None) | target.is_not(None))):
+        if task and (alarms_only or not (is_lost or moved or problem)):
+            requests[identity] = (task,revision)
+        if is_lost:
+            missing.add(identity)
+        elif moved:
+            changed.add(identity)
+        elif problem in ISSUE_TEXT:
+            limited[identity] = ISSUE_TEXT[problem]
+    linked = set()
+    if requests and incident is not None:
+        from .industry_automation import IndustryAlarm
+        from .industry_incidents import MERGE_WINDOW
+        linked = set(db.scalars(select(IndustryAlarm.signal_id).filter_by(workspace_id=p.workspace_id,
+            task_id=incident.id, release_id=incident.release_id).where(IndustryAlarm.signal_id.in_(requests.keys()))))
     for item in readings:
+        key = item['observation_id']
+        if key in requests:
+            if alarms_only:
+                item['supplement_request'] = requests[key]
+            elif incident is not None and requests[key][0]==incident.id:
+                late = datetime.fromisoformat(item['observed_at']) >= incident.created_at + MERGE_WINDOW
+                separate = item['verdict']=='alarm' and key not in linked
+                if late or separate:
+                    reason = '补拍报警，需单独核对' if separate else '补拍较晚，仅供回顾'
+                    item.update(review_only=reason, verdict='unknown', metric_ok=False)
         if item['observation_id'] in missing:
             item.update(signal_missing=True, summary='摄像头：报警时未收到现场画面')
             if not alarms_only:
@@ -192,6 +219,11 @@ def mark_missing(db, p, readings, *, alarms_only):
                 item['summary'] += '，原监测背景无法确认'
             else:
                 item.update(verdict='unknown', summary='摄像头：原监测背景无法确认，不能排除异常')
+        elif message := limited.get(item['observation_id']):
+            item.update(picture_issue=message, metric_ok=False)
+            if item['verdict']!='alarm':
+                item['verdict']='unknown'
+            item['summary'] += '，'+message
 
 
 def references(db, p, row, readings):
@@ -216,11 +248,21 @@ def references(db, p, row, readings):
             if value.get('gateway_upload') is True:
                 result[receipt.object_id]['camera_received_at'] = received_at.astimezone(timezone.utc).isoformat()
     if result:
+        from .industry_camera import task_point
+        point = task_point(db,p,row)
+        expected = digest([row.id,point['revision']]) if point else None
         for finding in db.scalars(select(Audit).filter_by(workspace_id=p.workspace_id,
                 action='industry.video.frame').where(Audit.object_id.in_(result))):
             key = finding.object_id
             result[key] = {**result[key], 'assessment': finding.data.get('reason'),
                            'signal_missing': finding.data.get('signal_missing') is True}
+            if (expected and finding.data.get('supplement_task')==row.id
+                    and finding.data.get('supplement_key')==expected
+                    and finding.data.get('supplement_grant')==ids[key]['grant_id']
+                    and finding.data.get('supplement_version')==ids[key]['grant_version']
+                    and ids[key].get('coverage')=='inside'
+                    and not any(finding.data.get(k) for k in ('signal_missing','view_changed','picture_issue'))):
+                result[key]['supplement'] = True
     return result
 
 

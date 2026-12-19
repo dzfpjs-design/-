@@ -22,6 +22,64 @@ def _camera_name(description):
     return '同一地块的摄像头'
 
 
+def camera_labels(db, p, readings, frames):
+    """Limit labels to photos the operator can actually open."""
+    sources = {r['source_id'] for r in readings if r['observation_id'] in frames}
+    if not sources:
+        return {}
+    return {c.id:_camera_name(c.data.get('description')) for c in db.scalars(
+        select(Capability).where(Capability.workspace_id==p.workspace_id, Capability.id.in_(sources)))}
+
+
+def waiting_cameras(db, p, app, task):
+    from fastapi import HTTPException
+    from .contracts import digest
+    from .industry_camera import task_point
+    from .industry_observation import _recipients
+    from .industry_video import IndustryVideoWatch as Watch, _bound, consent_matches, eligible, models, permission
+    from .industry_worker import _Authority
+    from .map_access import require_evidence
+    from .models import MediaChannel, MediaGateway
+    from .services import scoped
+
+    if not task.urgent or task.status not in ('pending','in_progress') or app.get(
+            'active_release_id',task.release_id)!=task.release_id:
+        return 0
+    point = task_point(db,p,task)
+    if not point:
+        return 0
+    key = digest([task.id,point['revision']])
+    grant = IndustryObservationGrant
+    watches = db.execute(select(Watch,grant).join(grant,grant.id==Watch.grant_id).where(
+        grant.workspace_id==p.workspace_id, grant.app_id==task.app_id, grant.release_id==task.release_id,
+        grant.bound.is_(True), Watch.workspace_id==p.workspace_id, Watch.enabled.is_(True),
+        Watch.data['supplement_wait'][key].as_string().is_not(None))).all()
+    if not watches:
+        return 0
+    try:
+        require_evidence(db,p,None)
+    except HTTPException as error:
+        if error.status_code==403:
+            return 0
+        raise
+    opt = settings_for(db,app,p.workspace_id)
+    pins = models()
+    seen = set()
+    for watch, binding in watches:
+        actor = _Authority(p.workspace_id,watch.actor_id)
+        if (not _bound(watch,binding,opt,pins) or task.business_key not in _recipients(app,binding.data)
+                or not eligible(db,actor,app,binding)):
+            continue
+        try:
+            channel = scoped(db,MediaChannel,watch.channel_id,actor)
+            proof = permission(db,actor,app,binding,channel,scoped(db,MediaGateway,channel.gateway_id,actor))
+        except HTTPException:
+            continue
+        if consent_matches(watch,binding,proof):
+            seen.add(watch.data['endpoint'])
+    return len(seen)
+
+
 def dispatch_advice(db, p, app, row, aircraft, *, outstanding):
     if app.get('execution') != 'agents' or not any(
         b['key'] == row.business_key and b.get('sheet', {}).get('code') == 'smoke' for b in app['businesses']
@@ -46,6 +104,8 @@ def dispatch_advice(db, p, app, row, aircraft, *, outstanding):
     candidates = []
     refresh = 30
     for item in views:
+        if item.get('review_only'):
+            continue
         if origin and item['entity_id'] != origin.entity_id:
             continue
         grant = db.get(IndustryObservationGrant, item['grant_id'])
@@ -70,7 +130,7 @@ def dispatch_advice(db, p, app, row, aircraft, *, outstanding):
             continue
         original = bool(origin and key == (origin.namespace, origin.name))
         entry.update(coverage=item['coverage'], basis=item['basis'], origin=original)
-        if original or item.get('view_changed') or not item['metric_ok']:
+        if original or item.get('view_changed') or item.get('picture_issue') or not item['metric_ok']:
             continue
         # The list is already newest first. Prefer a checked sight line,
         # then alarms over other recent measurements of equal visibility.

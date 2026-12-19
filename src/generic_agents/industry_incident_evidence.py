@@ -181,6 +181,8 @@ def attach_evidence(db, p, app, row, result):
     from .industry_camera_reports import references
     from .fire_alarm_areas import display as alarm_areas
     frames = references(db, p, row, readings)
+    from .industry_supplement import camera_labels, waiting_cameras
+    names = camera_labels(db,p,readings,frames)
     opening = db.scalar(select(Audit.data).where(
         Audit.workspace_id==p.workspace_id, Audit.object_id==row.id,
         Audit.action=='industry.alert.created').limit(1)) if alarm_ids else None
@@ -195,12 +197,18 @@ def attach_evidence(db, p, app, row, result):
         context=(value.get('context') or {}).get('kind')
         use={'weather':'气象参考','thermal':'热源线索' if value.get('context_alert') else '卫星参考',
              'gap':'需补充观测'}.get(context)
-        if value.get('signal_missing') or value.get('view_changed'):
+        if value.get('signal_missing') or value.get('view_changed') or value.get('picture_issue'):
             use = '需补充观测'
+        if value.get('review_only'):
+            use = '仅供回顾'
         origin_time = value.get('satellite_received_at')
         items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
                           **({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
                                **camera_time(frames[key]),
+                               **({'camera_name':names[value['source_id']]} if value['source_id'] in names else {}),
+                               **({'supplement':True} if frames[key].get('supplement') else {}),
+                               **({'review_only':value['review_only']} if value.get('review_only') else {}),
+                               **({'picture_issue':value['picture_issue']} if value.get('picture_issue') else {}),
                                **(alarm_areas(db, p, app, value, frames[key]) if key in alarm_ids else {}),
                                **({'origin': True} if key == origin and key in alarm_ids else {}),
                                **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
@@ -229,6 +237,8 @@ def attach_evidence(db, p, app, row, result):
                         '观测或现场反馈不一致，请比对时间、位置和覆盖范围。')
     result['incident_evidence'] = dict(items=items, total=len(items), conflict=conflict, changed=changed,
                                        token=basis['token'], message=''.join(messages))
+    if waiting := waiting_cameras(db,p,app,row):
+        result['incident_evidence']['supplement_waiting'] = waiting
     if opening and origin in alarm_ids and opening.get('app_id') == row.app_id:
         from .fire_camera_pairs import attach_pairs
         attach_pairs(db, p, app, row, result['incident_evidence'], origin in frames)

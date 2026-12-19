@@ -75,6 +75,22 @@ def inspect_frames(rows, frames):
     return rows
 
 
+ISSUE_TEXT = {'frozen':'画面冻结', 'stale':'画面时间异常', 'limited':'画面细节不足',
+              'unknown':'画面质量待核实'}
+
+
+def picture_issue(result):
+    """A property of this photo, independent of the threshold and the rest of a burst."""
+    issue = result.get('observation_issue')
+    if issue in ('frozen','stale'):
+        return issue
+    if issue == 'low_detail' or result.get('visibility') == 'limited':
+        return 'limited'
+    if result.get('visibility') == 'unknown':
+        return 'unknown'
+    return None
+
+
 def visibility_status(results):
     if not results or all("visibility" not in r for r in results):
         return None

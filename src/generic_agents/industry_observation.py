@@ -409,11 +409,12 @@ def _reading(db, p, grant, obs, *, checking=False, predecessor=False):
                 grant_id=grant.id, grant_version=grant.version)
 
 
-def _incident_filter(db, row):
+def _incident_filter(db, row, point):
     """Never borrow an alert from a different case, including a previous version."""
     from .industry_automation import IndustryAlarm
     from .industry_incidents import MERGE_WINDOW
     from .industry_task_models import IndustryTask
+    from .models import Audit
     from .fire_notice import live_case
     same = (live_case(IndustryTask), IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
             IndustryTask.subject == row.subject, IndustryTask.business_key == row.business_key)
@@ -434,8 +435,22 @@ def _incident_filter(db, row):
     end = row.created_at + MERGE_WINDOW
     if following:
         end = min(end, following)
-    return (linked.where(IndustryAlarm.task_id == row.id).exists() |
-            (~linked.exists() & (Observation.observed_at >= start) & (Observation.observed_at < end)))
+    # A requested photo belongs to a specific confirmed location, even if a
+    # later case at the same site opened while a camera was unavailable.
+    assigned = select(Audit.id).where(Audit.workspace_id==row.workspace_id,
+        Audit.action=='industry.video.frame', Audit.object_id==Observation.id,
+        Audit.data['supplement_task'].as_string().is_not(None))
+    visible = linked.where(IndustryAlarm.task_id == row.id).exists() | (
+        ~linked.exists() & ~assigned.exists() & (Observation.observed_at >= start) & (Observation.observed_at < end))
+    if point:
+        # A later independent alarm keeps its own intake. The camera's
+        # requester may still inspect the photo, with no extra vote.
+        visible |= assigned.where(Audit.data['supplement_task'].as_string()==row.id,
+            Audit.data['signal_missing'].as_boolean().is_not(True),
+            Audit.data['view_changed'].as_boolean().is_not(True),
+            Audit.data['picture_issue'].as_string().is_(None),
+            Audit.data['supplement_key'].as_string()==digest([row.id,point['revision']])).exists()
+    return visible
 
 
 def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False,
@@ -468,8 +483,8 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     grants = _grants(p, current).filter_by(bound=True)
     if subject is not None:
         grants = grants.where(IndustryObservationGrant.data['subject'].as_string() == subject)
-    case_filter = _incident_filter(db, incident) if incident is not None and recorded is None else None
     point = task_point(db, p, incident) if incident is not None else None
+    case_filter = _incident_filter(db, incident, point) if incident is not None and recorded is None else None
     answers = []
     for grant in db.scalars(grants.execution_options(populate_existing=True)):
         if grant.data['metric'] in CONTEXT and (alarms_only or (incident is None and not checking)):
@@ -573,7 +588,7 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                     # Per source and object, use the latest valid receipt only.
                     break
     from .industry_camera_reports import mark_missing
-    mark_missing(db, p, answers, alarms_only=alarms_only)
+    mark_missing(db, p, answers, alarms_only=alarms_only, incident=incident)
     if checking:
         # A loss card is neither a working monitor nor a malformed metric.
         answers = [item for item in answers if not item.get('signal_missing')]

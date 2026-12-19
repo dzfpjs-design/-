@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from .contracts import digest
 from .config import settings
 from .db import engine
-from .fire_visibility import visibility_status
+from .fire_visibility import visibility_status, picture_issue
 from .fire_media_clock import ReadPermit, arrival_breaks
 from .fire_watch_focus import location as watch_location, weak_detail
 from .fire_signal import interrupted as break_track, update as signal_update
@@ -63,16 +63,20 @@ def _waiting_supplements(data):
 
 def _supplement(db, p, grant, data):
     """Use the original signal, not subsequent readings from assisting cameras."""
+    from .fire_notice import live_case
     view = grant.data.get('camera_view')
     if not view:
         return None
     tasks = db.scalars(select(IndustryTask).where(
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == grant.app_id,
         IndustryTask.release_id == grant.release_id, IndustryTask.urgent.is_(True),
-        IndustryTask.subject == grant.data['subject'], IndustryTask.status.in_(['pending', 'in_progress']))
+        IndustryTask.subject == grant.data['subject'], IndustryTask.status.in_(['pending', 'in_progress']),
+        live_case(IndustryTask))
         .order_by(IndustryTask.created_at.desc()).limit(50))
     waiting = _waiting_supplements(data)
     for task in tasks:
+        if 'business_keys' in grant.data and task.business_key not in grant.data['business_keys']:
+            continue
         point = task_point(db, p, task)
         state, reason = coverage(view, point)
         if state != 'inside':
@@ -128,12 +132,13 @@ def _authorized_read(db, p, identity, lease, receipt=None, node=None):
 
 
 def _urgent_candidates(workspace, ready):
+    from .fire_notice import live_case
     from .industry_desk import IndustryDeskRecord as Desk
     grant = IndustryObservationGrant
     pending = select(IndustryTask.id).where(
         IndustryTask.workspace_id == workspace, IndustryTask.app_id == grant.app_id,
         IndustryTask.release_id == grant.release_id, IndustryTask.subject == grant.data['subject'].as_string(),
-        IndustryTask.urgent.is_(True), IndustryTask.status.in_(['pending', 'in_progress']),
+        IndustryTask.urgent.is_(True), IndustryTask.status.in_(['pending', 'in_progress']),live_case(IndustryTask),
         select(Desk.id).where(Desk.workspace_id == workspace, Desk.task_id == IndustryTask.id,
             Desk.app_id == IndustryTask.app_id, Desk.kind == 'place').exists()).exists()
     return ready.join(grant).where(grant.workspace_id == workspace, grant.bound.is_(True),
@@ -284,24 +289,25 @@ def _secondary_repeat(result):
             and result.get('visibility') not in ('limited', 'unknown'))
 
 
-def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None):
+def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None, supplement=False):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
     def tier(r):
         # A second detector can flag smoke while the primary is nearly silent.
         # Only compare probabilities and recent bytes within the same urgency.
         weak = not r['alarm'] and r.get('category') == 'weak'
-        return (r['alarm'], not r.get('signal_missing'), r['follow_up'],
+        fit = not supplement or not (r.get('view_changed') or picture_issue(r))
+        return (r['alarm'], not r.get('signal_missing'), fit, r['follow_up'],
                 not requested and _temporal(r), bool(r.get('learned')), _secondary_repeat(r), weak,
                 weak and r.get('visibility') not in ('limited','unknown'))
 
     usable = [i for i, r in enumerate(results) if r['alarm'] or not r.get('signal_missing')]
     def priority(i):
         r = results[i]
-        alarm, live, *kind = tier(r)
+        alarm, live, fit, *kind = tier(r)
         # Keep this tie-break outside tier(): a duplicate close-up must
         # still yield to an unseen photo of equal urgency.
         detail = weak_detail(r, threshold) if not requested else None
-        return (alarm, live, _new_location(last,r), *kind, not r.get('view_changed'),
+        return (alarm, live, fit, _new_location(last,r), *kind, not r.get('view_changed'),
                 detail == 'localized', r['smoke_probability'], i)
     ranked = sorted(usable or range(len(batch)), key=priority, reverse=True)
     first = ranked[0]
@@ -334,7 +340,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     rank_weak = not (manual or checking or any(hide_suggestions(row,t) for t,_ in batch))
     threshold = grant.data['threshold'] if rank_weak else None
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), row.data.get('sent'),
-                          threshold=threshold)
+                          threshold=threshold, supplement=bool(extra))
     # A scheduled rotation or a clock jump can break continuity without
     # reporting a camera failure. Keep the last photo and its byte deduplication.
     cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
@@ -359,7 +365,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     missing = result.get('signal_missing')
     if missing:
         result = {**result, 'reason':'该帧未收到现场画面，请调看其他机位。'}
-    if (missing or changed) and extra:
+    issue = picture_issue(result)
+    requested_view = extra
+    if (missing or changed or issue) and extra:
         waiting = _waiting_supplements(data)
         waiting[extra['key']] = (now()+timedelta(seconds=30)).isoformat()
         data['supplement_wait'] = waiting
@@ -466,6 +474,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             from .fire_alarm_areas import capture as alarm_areas
             repeat = advance(data,sequence,stamp,result,signal) if sequence is not None else None
             audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
+                **(dict(picture_issue=issue) if issue else {}),
+                **(dict(supplement_task=requested_view['task_id'], supplement_key=requested_view['key'],
+                        supplement_grant=grant.id, supplement_version=grant.version)
+                   if requested_view and (extra or alarm) else {}),
                 **(alarm_areas(row, grant, signal, photo, result, stamp) if alarm and not extra else {}),
                 **(dict(signal_missing=True) if missing else {}),
                 **(dict(view_changed=True) if changed else {}),
@@ -479,7 +491,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                 secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
             # The photo and its signal are retained above. A scene outside the
             # confirmed view cannot teach this camera's local review model.
-            if not (missing or changed) and ('adjacent' not in result or result.get('view_stable') is True):
+            if not (missing or changed or issue in ('stale','frozen') or (requested_view and issue)) and (
+                    'adjacent' not in result or result.get('view_stable') is True):
                 register(db,row,grant,signal,stamp,photo,result,extra,
                          temporal=result['temporal_review'] if matched else None)
             item['signal'] = signal

@@ -1,0 +1,41 @@
+.ia-camera-views{
+  margin:10px 0;
+  padding:10px;
+  border:1px solid #d5e1ed;
+  border-radius:10px;
+  background:#f3f7fc;
+  container-type:inline-size;
+}
+.ia-desk .ia-camera-views>.ia-bar{gap:4px 10px;margin-bottom:8px}
+.ia-camera-views>.ia-bar small{font-size:13px;font-variant-numeric:tabular-nums}
+.ia-desk .ia-camera-views .ia-actions{gap:7px}
+.ia-desk .ia-camera-views .ia-actions button{font-size:20px;line-height:1;min-width:36px;padding:0 8px}
+.ia-camera-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.ia-camera-columns .ia-camera-frame{
+  margin:0;
+  padding:0;
+  min-width:0;
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  align-content:start;
+  gap:7px;
+  background:transparent;
+}
+.ia-camera-columns .ia-photo{align-items:center;justify-items:center;aspect-ratio:16/9;width:100%;background:#142639;border-radius:7px}
+.ia-camera-columns .ia-photo>span{color:white}
+.ia-camera-columns .ia-camera-frame>div:last-child{gap:2px;font-size:14px}
+.ia-camera-columns .ia-camera-frame small{font-size:13px;line-height:1.45}
+.ia-camera-frame .ia-camera-name{font-weight:600;color:#164e7b}
+.ia-camera-frame small.ia-camera-issue{color:#984411;font-weight:600}
+.ia-desk small.ia-camera-wait{color:#795115;margin:6px 0}
+.ia-camera-views small.ia-camera-wait{margin-bottom:0}
+@container (max-width:370px){
+  .ia-camera-columns{grid-template-columns:minmax(0,1fr)}
+  .ia-camera-columns .ia-camera-frame{
+    grid-template-columns:minmax(0,42%) minmax(0,1fr);
+    align-items:start;
+  }
+  .ia-camera-columns .ia-camera-frame+.ia-camera-frame{padding-top:9px;border-top:1px solid #d5e1ed}
+  .ia-desk .ia-camera-views .ia-actions{margin-left:auto}
+  .ia-desk .ia-camera-views .ia-actions button{min-width:42px;min-height:42px}
+}

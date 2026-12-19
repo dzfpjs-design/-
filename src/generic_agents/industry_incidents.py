@@ -197,6 +197,19 @@ def _view_conflict(db, p, app, row, sign):
 
 
 def match_alarm(db, p, app, key, sign):
+    match, association = _match_alarm(db, p, app, key, sign)
+    request = sign.get('supplement_request')
+    if match and request:
+        from .contracts import digest
+        from .industry_camera import task_point
+        row = match[0]
+        point = task_point(db,p,row) if row.id==request[0] and row.release_id==app['release_id'] else None
+        if not point or request[1]!=digest([row.id,point['revision']]):
+            return None, 'delayed' if sign.get('delayed') else 'separate'
+    return match, association
+
+
+def _match_alarm(db, p, app, key, sign):
     """The place name alone cannot resume a broken camera track, even in minute one."""
     if sign.get('signal_missing'):
         return None, 'delayed' if sign.get('delayed') else None
