@@ -42,14 +42,21 @@ def _quality(raw):
     image = cv2.imdecode(np.frombuffer(raw, np.uint8),
                          cv2.IMREAD_REDUCED_GRAYSCALE_4 | cv2.IMREAD_IGNORE_ORIENTATION)
     if image is None or min(image.shape) < 16:
-        return None, False
+        return None, False, False
     center = cv2.resize(image, (256, 160), interpolation=cv2.INTER_AREA)[16:144, 32:224]
     residual = cv2.absdiff(center, cv2.GaussianBlur(center, (7, 7), 1.4))
     cells = residual.reshape(8, 16, 12, 16).mean(axis=(1, 3))
     # A smooth gradient across fog may have high overall contrast even when
     # details have disappeared. Demand structure in several distinct tiles.
     missing = _status_card(image)
-    return int((cells > 1.5).sum()) < 5 or missing, missing
+    detailed = cells > 1.5
+    count = int(detailed.sum())
+    # Near lights or the edge of a building can supply all the sharp features.
+    # Treat sparse detail concentrated in the bottom three rows separately
+    # from a lost signal. Allow one stray edge among ten detailed tiles.
+    lower_only = (not missing and 5 <= count <= cells.size // 6
+                  and 10 * int(detailed[:5].sum()) <= count)
+    return count < 5 or missing, missing, lower_only
 
 
 def low_structure(raw):
@@ -59,8 +66,9 @@ def low_structure(raw):
 def inspect_frames(rows, frames):
     for row, (_, raw) in zip(rows, frames, strict=True):
         row.pop("signal_missing", None)
+        row.pop("lower_detail_only", None)
         try:
-            limited, missing = _quality(raw)
+            limited, missing, lower_only = _quality(raw)
             if missing:
                 row["signal_missing"] = True
         except Exception:
@@ -68,15 +76,17 @@ def inspect_frames(rows, frames):
             limited = None
         if limited is None:
             row["visibility"] = "unknown"
-        elif limited or row.get("observation_issue") == "low_detail":
+        elif limited or lower_only or row.get("observation_issue") == "low_detail":
             row["visibility"] = "limited"
+            if lower_only:
+                row["lower_detail_only"] = True
         else:
             row["visibility"] = "detail"
     return rows
 
 
 ISSUE_TEXT = {'frozen':'画面冻结', 'stale':'画面时间异常', 'limited':'画面细节不足',
-              'unknown':'画面质量待核实'}
+              'unknown':'画面质量待核实', 'lower':'清晰细节集中在画面下部'}
 
 
 def picture_issue(result):
@@ -84,6 +94,8 @@ def picture_issue(result):
     issue = result.get('observation_issue')
     if issue in ('frozen','stale'):
         return issue
+    if result.get('lower_detail_only'):
+        return 'lower'
     if issue == 'low_detail' or result.get('visibility') == 'limited':
         return 'limited'
     if result.get('visibility') == 'unknown':

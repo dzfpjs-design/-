@@ -558,6 +558,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         needs = True
     if visibility:
         item['visibility'] = visibility
+        if issue == 'lower':
+            item['lower_detail_only'] = True
         needs = True
     if state := data.get('signal_outage'):
         item['signal_since'] = state['since']

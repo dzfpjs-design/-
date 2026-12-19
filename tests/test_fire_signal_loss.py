@@ -72,6 +72,30 @@ class SignalLoss(TestCase):
                                         (213, 167), (251, 134), (319, 157), (319, 239)])], 25)
         self.assertFalse(visibility.low_structure(jpeg(picture)))
 
+    def test_lower_lights_do_not_confirm_a_clear_view_or_cancel_an_alarm(self):
+        image = np.full((640, 1024), 25, np.uint8)
+        for col in range(6):
+            x = 270 + 64 * col
+            cv2.rectangle(image, (x, 400), (x+23, 431), 240, -1)
+        row = dict(alarm=True, smoke_probability=.61)
+
+        def inspect(frame):
+            visibility.inspect_frames([row], [(None, jpeg(frame))])
+            self.assertTrue(row['alarm'])
+            self.assertEqual(row['smoke_probability'], .61)
+            self.assertNotIn('signal_missing', row)
+            return visibility.picture_issue(row)
+
+        self.assertEqual(inspect(image), 'lower')
+        self.assertEqual(visibility.visibility_status([row]), 'limited')
+        self.assertEqual(visibility.visibility_status([row, dict(visibility='detail')]), 'partial')
+        self.assertEqual(visibility.picture_issue(dict(row, observation_issue='frozen')), 'frozen')
+        self.assertIsNone(inspect(image[::-1]))
+        self.assertNotIn('lower_detail_only', row)
+        self.assertEqual(inspect(image), 'lower')
+        self.assertEqual(inspect(image * 0), 'limited')
+        self.assertNotIn('lower_detail_only', row)
+
 
 # Optional private regression. No recording or frame data is written or sent.
 CLIPS = {
@@ -128,16 +152,21 @@ class SignalLossArchive(TestCase):
             print(part, len(rows), 'distinct encodings', len(seen))
 
         def compare(name, images, count):
-            total = prior = 0
+            total = prior = concentrated = 0
             for raw in images:
                 expected = baseline(raw)
                 row = visibility.inspect_frames([{}], [(None, raw)])[0]
                 self.assertNotIn('signal_missing', row)
-                self.assertEqual(row['visibility'], 'limited' if expected else 'detail')
+                lower = visibility.picture_issue(row) == 'lower'
+                self.assertFalse(expected and lower)
+                self.assertEqual(row['visibility'], 'limited' if expected or lower else 'detail')
+                concentrated += int(lower)
                 prior += int(expected)
                 total += 1
             print(name, total, 'already limited', prior)
             self.assertEqual(total, count)
+            self.assertEqual(concentrated, 404 if name == 'video' else 0)
+            self.assertEqual(prior, 814 if name == 'video' else 0)
 
         records = sorted(source.glob('*/frames.json'))
         ledger = [(p.parent.name, sha256(p.read_bytes()).hexdigest()) for p in records]

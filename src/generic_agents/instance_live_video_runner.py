@@ -21,10 +21,35 @@ def media_time(frame):
     return -(1<<63)
 
 
+def _angle(frame):
+    # PyAV reports counterclockwise degrees from the frame display matrix.
+    # Unknown transforms cannot establish continuity with a neighbouring image.
+    try:
+        angle = getattr(frame, 'rotation', 0)
+    except (ValueError, ArithmeticError, TypeError):
+        return None
+    return angle % 360 if type(angle) is int and angle % 90 == 0 else None
+
+
+def _geometry(frame):
+    angle = _angle(frame)
+    if angle is None:
+        return None
+    shape = (frame.width, frame.height)
+    return (*shape, angle) if angle else shape
+
+
 def picture(frame):
     if frame.width <= 0 or frame.height <= 0 or frame.width * frame.height > 16000000:
         raise ValueError('invalid dimensions')
     image = frame.to_image()
+    angle = _angle(frame)
+    if angle:
+        # Apply the lossless right-angle transpose before the thumbnail bounds.
+        # Keep the original pixels for other angles, including unknown metadata.
+        from PIL import Image
+        image = image.transpose({90: Image.Transpose.ROTATE_90, 180: Image.Transpose.ROTATE_180,
+                                 270: Image.Transpose.ROTATE_270}[angle])
     image.thumbnail((1280, 720))
     buffer = io.BytesIO()
     image.save(buffer, format='JPEG', quality=72, optimize=False)
@@ -42,7 +67,7 @@ def preceding(skipped, current, clock, last, pts, through, *, opening=False):
     distance = prior-through if opening else pts-prior
     if (through == -(1<<63) or not through < prior < pts or distance > 250000
             or pts-through > 2000000 or not last < tick < clock
-            or (frame.width, frame.height) != (current.width, current.height)):
+            or not (shape := _geometry(frame)) or shape != _geometry(current)):
         return None
     try:
         return prior, epoch, picture(frame)
@@ -53,10 +78,13 @@ def preceding(skipped, current, clock, last, pts, through, *, opening=False):
 
 def consecutive(prior, frame):
     pts = media_time(frame)
+    shape = _geometry(frame)
+    if not shape:
+        return None, False
     valid = (prior is not None and prior[0] != -(1<<63)
              and prior[0] < pts <= prior[0]+2_000_000
-             and prior[1:] == (frame.width, frame.height))
-    return (pts, frame.width, frame.height), valid
+             and prior[1:] == shape)
+    return (pts, *shape), valid
 
 
 def guard_reader(request):

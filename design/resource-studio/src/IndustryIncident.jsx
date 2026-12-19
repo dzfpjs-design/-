@@ -14,6 +14,16 @@ const cameraClock=new Intl.DateTimeFormat('zh-CN',{
   timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',
   second:'2-digit',hourCycle:'h23'
 });
+export function cameraSummary(text){
+  const score=/^烟雾概率 (\d+(?:\.\d+)?)，阈值 (\d+(?:\.\d+)?)(.*)$/.exec(text||'');
+  if(!score)return text;
+  const [value,limit]=score.slice(1,3).map(Number);
+  if(value>1||limit>1)return text;
+  const percent=n=>Number((n*100).toFixed(1))+'%';
+  if(value!==limit&&percent(value)===percent(limit))return text;
+  return '烟雾评分 '+percent(value)+(value>=limit?' ≥ ':' < ')+percent(limit)+' 告警线'+score[3].replace('，未达告警线','');
+}
+
 export function CameraTimes({entry}){
   return <>{[['拍摄',entry.observed_at],['接收',entry.camera_received_at]].map(([label,value],i)=>
     <React.Fragment key={label}>{i>0&&' · '}<time dateTime={value}>{label} {cameraClock.format(new Date(value))}</time></React.Fragment>)}</>;
@@ -401,7 +411,7 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
           <b>{entry.satellite_received_at?'葵花九号 · 热红外':sourceLabels[entry.source]||entry.source}</b>
           {entry.camera_received_at?<small><CameraTimes entry={entry}/></small>:
             <time>{entry.satellite_received_at?'观测 ':''}{displayTime(entry.observed_at)}</time>}
-          <span>{entry.summary}</span>
+          <span>{entry.frame?cameraSummary(entry.summary):entry.summary}</span>
           <small>{[entry.use||verdictLabels[entry.verdict],entry.satellite_received_at?
             '接收 '+displayTime(entry.satellite_received_at)+' · JMA / NOAA':entry.mode,entry.daily&&'已纳入每日汇总',
             entry.triggered&&'关联告警',entry.received&&!entry.satellite_received_at&&!entry.camera_received_at&&'已接收'].filter(Boolean).join(' · ')}</small>

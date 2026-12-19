@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {safePerson, roleName} from './industry-display.mjs';
 import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
-import {IncidentBell, AckStatus, CameraTimes, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
+import {IncidentBell, AckStatus, CameraTimes, cameraSummary, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
 import IndustryCameraPair from './IndustryCameraPair';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import HeatReview from './IndustryHeatReview';
@@ -200,16 +200,6 @@ function CameraObservation({current,base,requestFile,peer=false,children}){
       {children}
     </div>
   </div>;
-}
-
-function cameraSummary(text){
-  const score=/^烟雾概率 (\d+(?:\.\d+)?)，阈值 (\d+(?:\.\d+)?)(.*)$/.exec(text||'');
-  if(!score)return text;
-  const [value,limit]=score.slice(1,3).map(Number);
-  if(value>1||limit>1)return text;
-  const percent=n=>Number((n*100).toFixed(1))+'%';
-  if(value!==limit&&percent(value)===percent(limit))return text;
-  return '烟雾评分 '+percent(value)+(value>=limit?' ≥ ':' < ')+percent(limit)+' 告警线'+score[3].replace('，未达告警线','');
 }
 
 function frameGap(origin,other){
