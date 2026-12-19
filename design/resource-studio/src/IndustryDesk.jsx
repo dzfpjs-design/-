@@ -215,12 +215,12 @@ function SmokePreview({src,label,regions}){
   </>;
 }
 
-function CameraObservation({current,base,requestFile,peer=false,children}){
+function CameraObservation({current,base,requestFile,peer=false,endpoint,children}){
   const url=base+'/frames/'+current.frame;
   const regions=smokeRegions(current.smoke_regions);
-  const label=current.supplement?'补拍画面':peer?'对照画面':'摄像头画面';
-  const title=current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':
-    current.supplement?(current.triggered?'补拍画面 · 关联告警':'补拍画面'):current.triggered?'报警画面':'摄像头画面';
+  const label=endpoint||(current.supplement?'补拍画面':peer?'对照画面':'摄像头画面');
+  const title=endpoint||(current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':
+    current.supplement?(current.triggered?'补拍画面 · 关联告警':'补拍画面'):current.triggered?'报警画面':'摄像头画面');
   return <div className="ia-camera-frame" data-view={current.origin?'origin':current.supplement?'supplement':'other'}>
     <Photo key={url} url={url} requestFile={requestFile} label={label}
       smoke={regions} markThumbnail/>
@@ -245,6 +245,45 @@ function frameGap(origin,other){
   if(ms<1000)return '拍摄相隔不足 1 秒';
   const seconds=Math.round(ms/1000);
   return '拍摄相隔 '+(seconds>=60?Math.floor(seconds/60)+' 分 ':'')+(seconds%60?seconds%60+' 秒':'');
+}
+
+function SameCameraViews({first,latest,sequence,current,base,requestFile,controls}){
+  const [compared,compare]=useState('');
+  // A new arrival must not replace the image currently under inspection.
+  const index=sequence.findIndex(item=>item.frame===compared);
+  const comparing=index>0;
+  const action=useRef(null),restoreFocus=useRef(false);
+  useEffect(()=>{
+    if(restoreFocus.current)action.current?.focus({preventScroll:true});
+    restoreFocus.current=false;
+  },[comparing]);
+  const toggle=<button type="button" ref={action} className="ia-compare-toggle" onClick={()=>{
+    restoreFocus.current=true;
+    compare(comparing?'':latest.frame);
+  }}>{comparing?'返回逐张查看':'首末对照'}</button>;
+  if(!comparing)return <CameraObservation {...{current,base,requestFile}}>
+    <div className="ia-camera-browse">{controls}{toggle}</div>
+  </CameraObservation>;
+  const selected=sequence[index],last=selected===latest;
+  const go=offset=>compare(sequence[index+offset].frame);
+  return <section className="ia-camera-views ia-camera-ends" aria-label="首末对照">
+    <div className="ia-bar">
+      <b>{last?'首末对照':'前后对照'}</b>
+      <small aria-live="polite">{frameGap(first,selected)}</small>
+      {toggle}
+    </div>
+    <div className="ia-camera-columns">
+      <CameraObservation current={first} endpoint="首次报警画面" {...{base,requestFile}}/>
+      <CameraObservation current={selected} endpoint={last?'最新报警画面':'第 '+(index+1)+' 张报警画面'}
+        {...{base,requestFile}}/>
+    </div>
+    {sequence.length>2&&<div className="ia-compare-steps" role="group" aria-label="切换对照画面">
+      <button type="button" disabled={index<=1} onClick={()=>go(-1)}>上一张</button>
+      <span aria-live="polite">{index+1} / {sequence.length}</span>
+      <button type="button" disabled={last} onClick={()=>go(1)}>下一张</button>
+      <button type="button" disabled={last} onClick={()=>compare(latest.frame)}>最新</button>
+    </div>}
+  </section>;
 }
 
 function CameraFrames({incident,base,requestFile}){
@@ -281,10 +320,23 @@ function CameraFrames({incident,base,requestFile}){
     <small>{index+1} / {choices.length}</small>
     <button type="button" aria-label="下一张观测画面" disabled={index+1===choices.length} onClick={()=>select(choices[index+1].frame)}>›</button>
   </div>;
-  if(!origin)return <>
-    <CameraObservation {...{current,base,requestFile}}>{controls}</CameraObservation>
-    {status}
-  </>;
+  if(!origin){
+    // Only the server can establish that these two alarms share a camera view.
+    const marked=(evidence?.items||[]).filter(item=>item.same_camera_pair===true);
+    const first=marked.find(item=>item.origin===true);
+    const latest=marked.find(item=>!item.origin);
+    const sequence=frames.filter(item=>Number.isInteger(item.same_camera_order))
+      .sort((a,b)=>a.same_camera_order-b.same_camera_order);
+    const pair=marked.length===2&&first&&latest&&first.frame!==latest.frame
+      &&sequence[0]===first&&sequence.at(-1)===latest
+      &&sequence.every((item,i)=>item.same_camera_order===i+1&&item.triggered&&!item.delayed)
+      &&!frames.some(item=>item.supplement);
+    return <>
+      {pair?<SameCameraViews key={base+'/'+first.frame} {...{first,latest,sequence,current,base,requestFile,controls}}/>:
+        <CameraObservation {...{current,base,requestFile}}>{controls}</CameraObservation>}
+      {status}
+    </>;
+  }
   return <section className="ia-camera-views" aria-label="多机位对照">
     <div className="ia-bar">
       <b>多机位对照</b>

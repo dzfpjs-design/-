@@ -100,3 +100,41 @@ def test_blind_collection_and_wrong_evidence_never_receive_guidance():
         assert not areas.checked(watch, grant, signal, ref, video)
     watch.data['sampling'] = dict(until='2099-01-01T00:00:00+00:00')
     assert not areas.capture(watch, grant, signal, photo, reading(), stamp)
+
+
+@pytest.mark.parametrize('scenario', ['valid','other_source','restarted','missing','weak','supplement',
+                                      'duplicate','stale','same_clock','not_origin','unavailable','reused_id'])
+def test_first_latest_never_substitutes_another_view(scenario):
+    from generic_agents.industry_incident_evidence import _mark_camera_pair
+    ids = ['middle','latest','first']
+    alarms = set(ids)
+    frames = {key:dict(sha=key) for key in ids}
+    items = [dict(frame=key,smoke_regions=MARKS) for key in ids]
+    readings = [dict(observation_id=key,source='camera',source_id='a',entity_id='e',grant_id='grant',
+                     grant_version=1,observed_at='2026-01-02T03:04:0'+str(sec)+'+00:00')
+                for key,sec in zip(ids,(2,3,1))]
+    if scenario=='other_source':
+        readings[1]['source_id']='b'
+    if scenario=='restarted':
+        readings[1]['grant_version']=2
+    if scenario=='missing':
+        alarms.add('lost')
+    if scenario=='weak':
+        items[1].pop('smoke_regions')
+    if scenario=='supplement':
+        items[0]['supplement']=True
+    if scenario=='duplicate':
+        frames['latest']['sha']=frames['first']['sha']
+    if scenario=='stale':
+        readings[1]['review_only']='历史'
+    if scenario=='same_clock':
+        readings[1]['observed_at']=readings[0]['observed_at']
+    if scenario=='unavailable':
+        readings[0]['view_changed']=True
+    if scenario=='reused_id':
+        readings[0]['observation_id']='first'
+    _mark_camera_pair(items,readings,frames,alarms,'middle' if scenario=='not_origin' else 'first')
+    assert [v['frame'] for v in items if v.get('same_camera_pair')] == (
+        ['latest','first'] if scenario=='valid' else [])
+    assert [i.get('same_camera_order') for i in items] == (
+        [2,3,1] if scenario=='valid' else [None,None,None])

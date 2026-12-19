@@ -393,7 +393,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
         **(dict(supplement_task=requested_view['task_id'], supplement_key=requested_view['key'],
                 supplement_grant=grant.id, supplement_version=grant.version)
            if requested_view and (extra or alarm) else {}),
-        **(alarm_areas(row, grant, signal, photo, result, stamp, multiple=multiple) if alarm and not extra else {}),
+        **(alarm_areas(row, grant, signal, photo, result, stamp, multiple=multiple, single=single) if alarm and not extra else {}),
         **(dict(signal_missing=True) if missing else {}),
         **(dict(view_changed=True) if changed else {}),
         **(dict(repeat_of=repeat) if repeat else {}),

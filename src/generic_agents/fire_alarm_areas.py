@@ -19,7 +19,7 @@ def _binding(watch, grant, signal, photo, sha, regions, extras):
 def _primary(category, value):
     if category == 'alert':
         return compact(value)
-    # When a burst contains multiple alarms, show the part of the picture
+    # For a burst or single-sample sequence, show the part of the picture
     # behind each wide alarm. A nearly full-frame box is not useful guidance.
     box = _box(value)
     if category == 'broad' and box and .15 <= (box[2]-box[0])*(box[3]-box[1]) <= .5:
@@ -49,11 +49,11 @@ def same_photo(watch, grant, result, stamp):
     return confirmed(primary, result.get('smoke_probability'), grant.data['threshold'], result['other_primary'])
 
 
-def capture(watch, grant, signal, photo, result, stamp, *, multiple=False):
+def capture(watch, grant, signal, photo, result, stamp, *, multiple=False, single=False):
     """Bind only the same exposure that was published. Never change the verdict."""
     category = result.get('category')
     primary = _eligible(watch, result, stamp)
-    if not primary or (not multiple and category != 'alert'):
+    if not primary or (not (multiple or single) and category != 'alert'):
         return {}
     extras = same_photo(watch, grant, result, stamp)
     other = (auxiliary(result.get('secondary_score'), result.get('secondary_box'), grant.data['threshold'])

@@ -42,6 +42,7 @@ def test_short_view_keeps_single_incident(client,account,monkeypatch,tmp_path):
         began = time.monotonic()
         seen,receipts = [],set()
         first = {}
+        ordered = []
         def replay(gateway,channel,deadline,validate,submit):
             # A one-minute authorization excludes the frame exactly at 60s.
             # Use a new reservation for that picture, with no artificial filler frames.
@@ -60,6 +61,7 @@ def test_short_view_keeps_single_incident(client,account,monkeypatch,tmp_path):
                 assert latest['count']==1
                 if latest.get('signal') and latest['signal'] not in receipts:
                     receipts.add(latest['signal'])
+                    ordered.append(latest['signal'])
                     process(wid)
                 tasks = _ok(client.get(url+'/tasks'))['items']
                 seen.append(dict(second=second,alarm=latest['alarm'],tasks=len(tasks),
@@ -90,6 +92,9 @@ def test_short_view_keeps_single_incident(client,account,monkeypatch,tmp_path):
         assert any(r.get('frame')==first['signal'] for r in detail['incident_evidence']['items'])
         linked = {r['frame'] for r in detail['incident_evidence']['items'] if r.get('triggered')}
         assert linked==receipts
+        marked=[r for r in detail['incident_evidence']['items'] if r.get('same_camera_pair')]
+        assert len(marked)==2 and {r['frame'] for r in marked}=={first['signal'],ordered[-1]}
+        assert all(r.get('smoke_regions') for r in marked)
         from tests.test_fire_hint_browser import _workbench
         with _workbench(station,monkeypatch) as desk:
             pins = [hashlib.sha256(raw).hexdigest() for _,raw in images[:8]]
@@ -98,6 +103,8 @@ def test_short_view_keeps_single_incident(client,account,monkeypatch,tmp_path):
                            input=json.dumps(payload),text=True,check=True,timeout=60)
         _ok(change('stop'))
         assert client.get(first['preview']).status_code==404
+        reloaded = _ok(client.get(url+'/tasks/'+first['task']['id']))
+        assert not any(r.get('same_camera_pair') for r in reloaded['incident_evidence']['items'])
 
 
 @pytest.mark.skipif(not os.getenv('GA_PLUME_INTERVAL'),reason='Private archive of historical observations')

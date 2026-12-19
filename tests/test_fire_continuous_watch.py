@@ -171,7 +171,7 @@ def test_read_deadline_has_no_inference_grace_and_no_fallback(client,station,mon
         assert len(db.scalars(select(VideoReadReservation).filter_by(workspace_id=wid)).all())==1
 
 
-@pytest.mark.parametrize('case',['same','moved','signed','two_weak','missing_photo'])
+@pytest.mark.parametrize('case',['same','moved','signed','two_weak','missing_photo','separate_hint'])
 def test_near_threshold_repeat_requires_one_open_case_and_one_valid_camera_read(
         client,station,monkeypatch,case):
     from tests.test_industry_tasks import _post
@@ -186,6 +186,7 @@ def test_near_threshold_repeat_requires_one_open_case_and_one_valid_camera_read(
         events.append(is_hot)
         return [dict(smoke_probability=.72 if is_hot else .42,alarm=is_hot,
             follow_up=is_hot,secondary_score=.63,box=box,follow_up_box=box if is_hot else None,
+            secondary_box=[.1,.2,.2,.3] if case=='separate_hint' and len(events)==3 else None,
             category='broad' if is_hot else 'weak',reason='疑似烟雾')]
     def replay(gw,ch,deadline,validate,submit):
         submit(picture('red'))
@@ -216,6 +217,73 @@ def test_near_threshold_repeat_requires_one_open_case_and_one_valid_camera_read(
         case_id=_ok(client.get(path+'/alerts'))['items'][0]['id']
         task=_ok(client.get(path+'/tasks/'+case_id))
         assert len([r for r in task['incident_evidence']['items'] if r['triggered']])==2
+
+
+@pytest.mark.parametrize('case',['same','drift','legacy_drift','damaged_anchor','skipped_batch'])
+def test_repeat_cannot_walk_away_from_first_alarm(client,station,monkeypatch,case):
+    wid,current,_=start(client,station)
+    # Adjacent broad boxes overlap by 56.5%, but the two ends share only 28.6%.
+    lefts=iter([.02,.02,.12,.12,.22] if 'drift' in case else [.02]*5)
+    flags=iter([True,False,True,False,True])
+
+    def infer(batch,*args):
+        x,hot=next(lefts),next(flags)
+        box=[x,.01,x+.36,.63]
+        return [dict(smoke_probability=.72 if hot else .42,alarm=hot,follow_up=hot,
+            secondary_score=.63,box=box,follow_up_box=box if hot else None,
+            category='broad' if hot else 'weak',reason='疑似烟雾')]
+
+    def replay(gw,ch,deadline,validate,submit):
+        submit(picture('red'))
+        process(wid)
+        submit(picture('black'))
+        submit(picture('orange'))
+        process(wid)
+        submit(picture('white'))
+        submit(picture('purple'))
+
+    monkeypatch.setattr(video,'read_segment',replay)
+    monkeypatch.setattr(video,'infer',infer)
+    assert video.watch_once(wid)
+    assert not current()['issue']
+    with Session(engine()) as db,db.begin():
+        frames=db.scalars(select(Audit).filter_by(workspace_id=wid,action='industry.video.frame'))
+        by_batch={r.data['segment_batch']:r for r in frames}
+        a,b,c=(by_batch[i] for i in (1,3,5))
+        assert b.data['repeat_of']==a.object_id
+        if case=='legacy_drift':
+            # A queued frame from an earlier worker may have a sliding anchor.
+            c.data={**c.data,'repeat_of':b.object_id}
+        elif case=='damaged_anchor':
+            a.data={**a.data,'receipt':'unknown'}
+        elif case=='skipped_batch':
+            c.data={**c.data,'segment_batch':7}
+        elif case=='drift':
+            assert 'repeat_of' not in c.data
+        else:
+            assert c.data['repeat_of']==b.object_id
+        signals=a.object_id,b.object_id,c.object_id
+    process(wid)
+    engine().dispose()
+    with Session(engine()) as db:
+        alarms=list(db.scalars(select(IndustryAlarm).filter_by(workspace_id=wid)))
+        assert len(alarms)==3
+        mapping={r.signal_id:r.task_id for r in alarms}
+        first,second,third=(mapping[k] for k in signals)
+        assert first==second
+        assert (third==first)==(case=='same')
+    if case in ('same', 'drift', 'legacy_drift'):
+        path = station[1]+'/tasks/'+first
+        expected = [signals[0], signals[2] if case=='same' else signals[1]]
+        for user in (client,current.staff):
+            engine().dispose()
+            items = _ok(user.get(path))['incident_evidence']['items']
+            pair = [r for r in items if r.get('same_camera_pair')]
+            assert [i['frame'] for i in sorted(pair, key=lambda r:r['observed_at'])]==expected
+            assert all(i.get('smoke_regions') for i in pair)
+        if case!='same':
+            other=_ok(client.get(station[1]+'/tasks/'+third))['incident_evidence']['items']
+            assert not any(i.get('same_camera_pair') for i in other)
 
 
 def test_camera_eof_does_not_discard_partial_batch_or_keep_network_open():

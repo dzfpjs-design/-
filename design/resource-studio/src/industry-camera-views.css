@@ -29,6 +29,19 @@
 .ia-camera-frame small.ia-camera-issue{color:#984411;font-weight:600}
 .ia-desk small.ia-camera-wait{color:#795115;margin:6px 0}
 .ia-camera-views small.ia-camera-wait{margin-bottom:0}
+.ia-camera-browse{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px}
+.ia-detail .ia-work .ia-camera-browse .ia-actions{position:static;padding:0;gap:5px;background:transparent}
+.ia-desk .ia-camera-frame .ia-camera-browse .ia-actions button{padding-inline:8px;min-width:36px}
+.ia-desk .ia-compare-toggle{font-size:14px;font-weight:600;padding:6px 10px}
+.ia-camera-ends .ia-camera-columns .ia-photo{
+  grid-template-columns:minmax(0,1fr);
+  align-content:start;
+  aspect-ratio:auto;
+  background:transparent;
+}
+.ia-camera-ends .ia-photo>span{display:grid;place-items:center;aspect-ratio:16/9;width:100%;border-radius:7px;background:#142639}
+.ia-camera-ends .ia-photo-zone{justify-self:start}
+.ia-camera-ends time{font-variant-numeric:tabular-nums}
 @container (max-width:370px){
   .ia-camera-columns{grid-template-columns:minmax(0,1fr)}
   .ia-camera-columns .ia-camera-frame{
@@ -38,4 +51,22 @@
   .ia-camera-columns .ia-camera-frame+.ia-camera-frame{padding-top:9px;border-top:1px solid #d5e1ed}
   .ia-desk .ia-camera-views .ia-actions{margin-left:auto}
   .ia-desk .ia-camera-views .ia-actions button{min-width:42px;min-height:42px}
+  .ia-camera-ends .ia-camera-columns .ia-camera-frame{grid-template-columns:minmax(0,1fr);gap:4px}
+  .ia-camera-ends .ia-camera-frame>div:last-child{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px}
+  .ia-camera-ends>.ia-bar small{order:1;flex-basis:100%}
+}
+
+.ia-compare-steps{
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  flex-wrap:wrap;
+  gap:6px;
+  margin-top:10px;
+}
+.ia-compare-steps span{min-width:44px;text-align:center;font-variant-numeric:tabular-nums}
+.ia-desk .ia-compare-steps button{padding:0 10px;min-height:36px}
+@container (max-width:370px){
+  .ia-compare-steps{justify-content:space-between;gap:4px}
+  .ia-desk .ia-compare-steps button{padding:0 7px;min-height:42px}
 }

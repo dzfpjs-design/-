@@ -171,6 +171,47 @@ def verify_decision(db, p, app, row, body):
     return plan
 
 
+def _mark_camera_pair(items, readings, photos, alarms, origin):
+    """Mark the first and latest authenticated photos, never a substitute for a missing endpoint."""
+    from datetime import datetime
+
+    if len(alarms) < 2 or origin not in alarms or any(i.get('supplement') for i in items):
+        return
+    pairs = [(item, reading) for item, reading in zip(items, readings, strict=True)
+             if reading['observation_id'] in alarms]
+    if (len(pairs) != len(alarms)
+            or {r['observation_id'] for _,r in pairs} != alarms):
+        return
+    camera = [(i,r) for i,r in pairs if r['source']=='camera']
+    if len(camera)<2:
+        return
+    points = {}
+    source = None
+    for item, reading in camera:
+        key = reading['observation_id']
+        photo = photos.get(key) or {}
+        identity = tuple(reading.get(name) for name in ('source_id','entity_id','grant_id','grant_version'))
+        if (not all(v is not None for v in identity) or (source is not None and identity!=source)
+                or item.get('frame')!=key or not item.get('smoke_regions') or not photo.get('sha')
+                or reading.get('review_only') or reading.get('view_changed') or reading.get('signal_missing')
+                or reading.get('picture_issue') or photo.get('signal_missing')):
+            return
+        source = identity
+        try:
+            stamp = datetime.fromisoformat(reading['observed_at'])
+        except (KeyError,TypeError,ValueError):
+            return
+        if stamp.utcoffset() is None or stamp in points:
+            return
+        points[stamp]=item
+    first, latest = points[min(points)], points[max(points)]
+    if first['frame']!=origin or photos[origin]['sha']==photos[latest['frame']]['sha']:
+        return
+    first['same_camera_pair'] = latest['same_camera_pair'] = True
+    for index, stamp in enumerate(sorted(points), 1):
+        points[stamp]['same_camera_order'] = index
+
+
 def attach_evidence(db, p, app, row, result):
     if not is_smoke(app, row.business_key):
         return result
@@ -218,6 +259,8 @@ def attach_evidence(db, p, app, row, result):
                           observed_at=value['observed_at'], verdict=value['verdict'],
                           mode='人工启动' if value['startup_mode'] == 'manual' else '自动采集',
                           received=key in receipt, daily=key in daily, triggered=key in alarm_ids))
+    if not changed:
+        _mark_camera_pair(items, readings, frames, alarm_ids, origin)
     conflict = _conflict(db, row, readings, basis)
     messages = []
     if basis['renewed']:
