@@ -145,6 +145,27 @@ def test_invalid_header_is_rejected_before_use(block, offset, fmt, value):
         _read(a=bz2.compress(bad))
 
 
+@pytest.mark.parametrize('band',[7,13])
+def test_solar_risk_is_identified_only_on_otherwise_valid_segments(band):
+    from generic_agents.fire_hsd import SolarInterference
+    raw=bytearray(_raw(band))
+    def decode():
+        blob=bz2.compress(raw)
+        return _read(a=blob) if band==7 else _read(b=blob)
+    raw[3+75]=0x40
+    with pytest.raises(SolarInterference):
+        decode()
+    raw[3+75]=0xc0
+    with pytest.raises(HSDValidationError) as invalid:
+        decode()
+    assert not isinstance(invalid.value,SolarInterference)
+    raw[3+75]=0x40
+    raw[3+111]=0
+    with pytest.raises(HSDValidationError) as changed:
+        decode()
+    assert not isinstance(changed.value,SolarInterference)
+
+
 def test_invalid_centre_counts_are_unknown_and_not_clear():
     for invalid in (65534, 65535):
         data = bytearray(_raw())

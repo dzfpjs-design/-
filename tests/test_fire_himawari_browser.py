@@ -83,6 +83,22 @@ def verify():
         browser = playwright.chromium.launch(headless=True)
         context, page = enter(807, 636)
         dialog = sources()
+        if entity == 'solar':
+            for width in (807,390):
+                if width==390:
+                    context.close()
+                    context,page=enter(390,844)
+                    dialog=sources()
+                panel=dialog.locator('.ia-satellite-status[data-state="solar"]')
+                panel.wait_for()
+                message=panel.inner_text()
+                assert all(t in message for t in ('可能受太阳光干扰','未采用','受影响时次','下次接收'))
+                assert '核对接收设置' not in message and '重试' not in message
+                assert panel.evaluate('n=>n.scrollWidth<=n.clientWidth+1')
+                panel.screenshot(path=str(Path(directory)/f'solar-{width}.png'))
+            assert not errors
+            browser.close()
+            return
         if entity == 'current':
             panel = dialog.locator('.ia-satellite-status[data-state="processed"]')
             panel.wait_for()
@@ -215,6 +231,61 @@ else:
             assert grant['entity_id'] == binding['entity_id']
             assert after['entities'] == before['entities']
         assert all(grant[key] == after['himawari_pair'][key] for key in ('source_id', 'extractor_id'))
+
+    @pytest.mark.skipif(not (os.getenv('GA_PLAYWRIGHT_PYTHON') and os.getenv('GA_FIRE_H09_BUDGET')),
+                        reason='Needs private calibrated H09 files, service build and browser')
+    def test_sun_interference_recovers_at_next_slot(client,account,monkeypatch,tmp_path):
+        from datetime import timedelta,datetime,timezone
+        from sqlalchemy import select
+        from sqlalchemy.orm import Session
+        from generic_agents import industry_himawari
+        from generic_agents.db import engine
+        from scripts import fire_h09_budget_data as source
+        from tests import test_fire_himawari as origin
+        root=Path(os.environ['GA_FIRE_H09_BUDGET'])
+        manifest=source.verified_json(root/'segments.json',source.SOURCES)
+        first,second,_=source.slots('2024-03-10T1540')
+        monkeypatch.setattr(origin,'POINT',dict(latitude=-36.,longitude=148.))
+        instance,ws,_,url,_=origin.setup_watch(client)
+        clock=[first+timedelta(minutes=15)]
+        calls=[]
+        def capture(slot,segment,band):
+            assert segment==9 and slot in (first,second)
+            name,_=source.segment(slot,band)
+            data=(root/'hsd'/name).read_bytes()
+            assert source.digest(data)==manifest[name]
+            calls.append((slot,band))
+            return data
+        for module in (origin.worker,industry_himawari):
+            monkeypatch.setattr(module,'now',lambda: clock[0])
+        monkeypatch.setattr(origin.worker,'fetch',capture)
+        origin.due(ws)
+        assert origin.worker.watch_once(ws)
+        engine().dispose()
+        status=origin.status(client,url)
+        assert status['state']=='solar' and origin.count(ws)==0
+        assert datetime.fromisoformat(status['unavailable_slot'])==first
+        next_at=datetime.fromisoformat(status['next_attempt']).astimezone(timezone.utc)
+        assert next_at==second+origin.worker._AVAILABILITY
+        clock[0]=next_at-timedelta(seconds=1)
+        assert not origin.worker.watch_once(ws)
+        assert calls==[(first,7),(first,13)]
+        inspect_workspace(instance,account,monkeypatch,tmp_path,'solar')
+        engine().dispose()
+        assert origin.status(client,url)==status
+        clock[0]=next_at
+        assert origin.worker.watch_once(ws)
+        assert origin.count(ws)==1 and calls[-2:]==[(second,7),(second,13)]
+        with Session(engine()) as db:
+            receipt=db.scalar(select(origin.Receipt).filter_by(workspace_id=ws))
+            assert receipt.slot==second
+            job=db.scalar(select(origin.Job.id).filter_by(workspace_id=ws,
+                         idempotency_key='extract:'+receipt.observation_id))
+        assert origin.process_once(job,workspace_id=ws,deliver=False)
+        engine().dispose()
+        status=origin.status(client,url)
+        assert status['state']=='processed' and 'unavailable_slot' not in status
+        assert _ok(client.get(url+'/himawari/reviews?include_recent=true'))['pending']==0
 
     def inspect_workspace(instance, account, monkeypatch, tmp_path, entity):
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0,

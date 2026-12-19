@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from .contracts import digest, ObservationCreate
 from .db import engine
-from .fire_hsd import segment_number, thermal_sample
+from .fire_hsd import SolarInterference, segment_number, thermal_sample
 from .fire_hsd_transport import fetch, NotAvailable
 from .fire_thermal import FixedHeatSource, advance, assess_series, attributes
 from .industry_automation import IndustryAutomation
@@ -135,6 +135,12 @@ def _failed(workspace, ticket, state):
         if not row or row.data.get('lease') != ticket[1] or not row.enabled:
             return
         at = now()
+        if state == 'solar':
+            # A flagged archive cannot be fixed by re-fetching the same slot.
+            # Advance the schedule without writing a receipt or clearing old evidence.
+            row.due = max(at, ticket[2] + _PERIOD + _AVAILABILITY)
+            row.data = dict(row.data, lease=None, state=state, attempts=0, slot=ticket[2].isoformat())
+            return
         attempts = min(row.data.get('attempts', 0) + 1, 5)
         wait = min(180, 15 * 2**(attempts-1)) if state in ('waiting','retry') else 180
         row.due = max(at, min(at + timedelta(seconds=wait), ticket[2] + _PERIOD + _AVAILABILITY))
@@ -163,6 +169,8 @@ def watch_once(workspace):
         _failed(workspace, ticket, 'delayed')
     except HTTPException:
         _failed(workspace, ticket, 'blocked')
+    except SolarInterference:
+        _failed(workspace, ticket, 'solar')
     except ValueError:
         _failed(workspace, ticket, 'invalid')
     except Exception as exc:

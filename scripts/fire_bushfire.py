@@ -29,9 +29,9 @@ def calendar(ms):
     return local_date(ms / 1000) if ms is not None else None
 
 
-def entry(state, r):
+def entry(state, r, *, season=2019):
     if state == "nsw":
-        if r["FireYear"] != 201920 or r["FireType"] not in (1, 2):
+        if r["FireYear"] != season * 100 + (season + 1) % 100 or r["FireType"] not in (1, 2):
             raise ValueError("Unexpected NSW season or fire type")
         key = number = (r["FireNo"] or "").strip()
         title = r["FireName"]
@@ -41,7 +41,7 @@ def entry(state, r):
         ha = r["AreaHa"]
     elif state == "vic":
         if (
-            r["SEASON"] != 2020
+            r["SEASON"] != season + 1
             or r["FIRETYPE"] != "Bushfire"
             or r["UC_DATE"] is not None
             or r["EVENT_ID"] is not None
@@ -93,7 +93,7 @@ def polygon(raw):
 
 
 class Inventory:
-    def __init__(self, features):
+    def __init__(self, features, *, parse=entry):
         import shapely
         from pyproj import Geod
 
@@ -102,7 +102,7 @@ class Inventory:
         self.cases = {}
         self.geod = Geod(ellps="WGS84")
         for state, f in features:
-            a = entry(state, f["properties"])
+            a = parse(state, f["properties"])
             shape, repaired = polygon(f["geometry"])
             area = (
                 abs(

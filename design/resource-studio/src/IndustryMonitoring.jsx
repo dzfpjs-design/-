@@ -85,6 +85,7 @@ function savedHeat(value,expected){
     same(actual[i],p)&&actual[i].radius_m===p.radius_m);
 }
 const reception={waiting:'等待接收',receiving:'正在接收',pending:'等待分析',retry:'等待重试',
+  solar:'可能受太阳光干扰，本次影像未采用',
   processed:'已分析',delayed:'接收延迟',blocked:'接收受阻',stopped:'已停止接收',invalid:'请核对接收设置'};
 const localTime=value=>new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',
   month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
@@ -94,7 +95,9 @@ function Reception({point,bound,status}){
     <span>葵花九号 · JMA / NOAA　<b>{reception[state]||'接收状态待更新'}</b></span>
     {pointOK(point)&&<small>经度 {point.longitude}°　纬度 {point.latitude}°
       {!!point.fixed_sources?.length&&'　固定热源 '+point.fixed_sources.length+' 处'}</small>}
+    {state==='solar'&&status?.unavailable_slot&&<small>受影响时次 {localTime(status.unavailable_slot)}</small>}
     {(status?.observed_at||status?.received_at)&&<small>
+      {state==='solar'&&'上次'}
       {status.observed_at&&'观测 '+localTime(status.observed_at)+'　'}
       {status.received_at&&'接收 '+localTime(status.received_at)}</small>}
     {bound&&status?.summary&&<small>{status.summary}</small>}

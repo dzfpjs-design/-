@@ -26,6 +26,10 @@ class HSDValidationError(ValueError):
     """Unsupported geometry, corrupt segment or mismatched observations."""
 
 
+class SolarInterference(HSDValidationError):
+    """JMA HSD quality flag 1, bit 2 (MSB first). Never valid thermal evidence."""
+
+
 def _require(condition, message):
     if not condition:
         raise HSDValidationError(message)
@@ -175,7 +179,7 @@ def _band(blob, band, satellite, slot, pixel):
      header, payload, quality, version, filename) = unpack_from('<HB16s16s4s2sHdddIIB3x32s128s', blocks[1])
     _require((count, endian, region, header, payload) == (11, 0, b'FLDK', size, _PAYLOAD)
              and center.rstrip(b'\0 ') == b'MSC' and status == b'RT'
-             and quality == 0 and version.rstrip(b'\0 ') == b'1.3', '卫星产品版本、状态或影像范围不支持')
+             and quality in (0, 0x40) and version.rstrip(b'\0 ') == b'1.3', '卫星产品版本、状态或影像范围不支持')
     _require(name.rstrip(b'\0 ') == satellite.encode() and filename.rstrip(b'\0 ') == expected.encode()
              and timeline == slot.hour*100+slot.minute, '卫星、时次、波段或分段身份不符')
     offset = (slot-_MJD).total_seconds()/86400
@@ -202,6 +206,8 @@ def _band(blob, band, satellite, slot, pixel):
         for x in range(max(1, col-10), min(_WIDTH+1, col+11)):
             count = unpack_from('<H', data, size+2*((y-first)*_WIDTH+x-1))[0]
             values[x, y] = kelvin(count)
+    if quality == 0x40:
+        raise SolarInterference('卫星影像可能受太阳光干扰')
     return stamp, values
 
 

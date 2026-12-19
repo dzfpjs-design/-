@@ -46,7 +46,7 @@
 .ia-satellite-status { display: grid; gap: 3px; border-left: 3px solid #9fbad3; margin-top: 7px;
   padding: 4px 0 4px 10px; font-size: 14px; overflow-wrap: anywhere; }
 .ia-satellite-status[data-state=processed] b { color: #116047; }
-.ia-satellite-status:is([data-state=retry],[data-state=delayed],[data-state=blocked],[data-state=invalid]) b,
+.ia-satellite-status:is([data-state=retry],[data-state=delayed],[data-state=blocked],[data-state=invalid],[data-state=solar]) b,
 .ia-satellite .ia-heat-error { color: #a33913; }
 @media (max-width: 520px), (max-height: 765px) {
   .ia-desk .ia-control:has(.ia-sight-editor) { padding: 13px; }

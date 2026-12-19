@@ -223,6 +223,8 @@ def status(db, p, grant, available):
             and row.data['binding'] == digest(grant.data)):
         return dict(state='blocked')
     value = dict(state=row.data['state'], next_attempt=row.due.isoformat())
+    if value['state'] == 'solar':
+        value['unavailable_slot'] = row.data['slot']
     if row.data.get('lease') and row.due <= now():
         value['state'] = 'retry'
     if not row.data.get('last'):
