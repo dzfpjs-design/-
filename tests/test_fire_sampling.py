@@ -14,7 +14,7 @@ from generic_agents.industry_task_models import IndustryTask
 from generic_agents.industry_video import IndustryVideoWatch
 from generic_agents.models import Observation, now
 from tests.test_fire_learning import _frame
-from tests.test_fire_review import _change, _endpoint, _media, _seed
+from tests.test_fire_review import _change, _check_model, _endpoint, _media, _seed
 from tests.test_industry_video import station, process
 from tests.test_setup_trial import _ok
 
@@ -72,7 +72,10 @@ def test_independent_image_review_retry_and_camera_scope(client,station,monkeypa
     with Session(engine()) as db:
         for model in (IndustryTask,IndustryAlarm,Observation):
             assert not db.scalar(select(func.count(model.id)).where(model.workspace_id==wid))
-        assert db.scalar(select(FireBook).filter_by(workspace_id=wid)).data=={}
+        # Only the proof of the independent review persists without learning consent.
+        book = db.scalar(select(FireBook).filter_by(workspace_id=wid))
+        watch = db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
+        assert book.data == {'spot_basis': sampling.basis(db,watch)}
     _change(client,path,'spot_label',frame_id=frame['id'],label='uncertain')
     engine().dispose()
     assert _read(client,path,'checked')['sampling']['unsure']==1
@@ -154,6 +157,158 @@ def test_sample_veto_and_revert_never_inflate_incident_counts(client,station,mon
         db.scalar(select(SpotFrame).filter_by(workspace_id=wid)).image=b'broken'
     assert client.post(path,json=dict(action='publish',version=again['version'],request_id=str(uuid4()))).status_code==409
     assert not _read(client,path)['active']
+
+def _trained_with_sample(client, station, monkeypatch):
+    wid, url, current, _, _ = station
+    path = _endpoint(url, current)
+    _sample(client, path)
+    assert worker.watch_once(wid)
+    process(wid)
+    with Session(engine()) as db, db.begin():
+        labels = _seed(db, wid)
+    for item in labels[:-1]:
+        _change(client, path, 'label', **item)
+    assert _change(client, path, 'authorize')['candidate']['recommended']
+    _quiet(wid, monkeypatch, 15)
+    spot, = _read(client, path)['frames']
+    return wid, path, spot['id'], labels[-1]
+
+
+def test_broken_archived_sample_suspends_hints_without_blocking_a_new_veto(client, station, monkeypatch):
+    from hashlib import sha256
+    wid, path, frame_id, _ = _trained_with_sample(client, station, monkeypatch)
+    _change(client, path, 'spot_label', frame_id=frame_id, label='smoke')
+    active = _change(client, path, 'publish')
+    assert active['active']
+    with Session(engine()) as db, db.begin():
+        first = db.get(SpotFrame, frame_id)
+        original = first.image
+        first.image = b'broken'
+        raw = _media(14)
+        second = SpotFrame(workspace_id=wid, scope=first.scope, sha=sha256(raw).hexdigest(),
+                           image=raw, observed=first.observed-timedelta(hours=9),
+                           data={'features': first.data['features'], 'since': first.data['since']})
+        second.data['integrity'] = sampling._integrity(second)
+        db.add(second)
+        db.flush()
+        pending = second.id
+    engine().dispose()
+    status = _read(client, path)
+    assert not status['active'] and status['suspended'] and status['blocked_by_sample']
+    assert not status['candidate']['recommended']
+    _check_model(wid, None)
+    # The second image is valid. It must still be possible to rule out smoke.
+    veto = _change(client, path, 'spot_label', frame_id=pending, label='clear')
+    assert not veto['active'] and not veto['suspended'] and not veto['previous']
+    with Session(engine()) as db, db.begin():
+        db.get(SpotFrame, frame_id).image = original
+    engine().dispose()
+    restored = _read(client, path)
+    assert restored['comparison']['false'] == 1 and not restored['candidate']['recommended']
+    assert restored['blocked_by_sample'] and not restored['active']
+    _check_model(wid, None)
+    assert client.post(path, json=dict(action='publish', version=restored['version'],
+                                        request_id=str(uuid4()))).status_code == 409
+
+
+def test_lost_veto_never_unlocks_publish_or_reseals_other_decisions(client, station, monkeypatch):
+    wid, path, frame_id, _ = _trained_with_sample(client, station, monkeypatch)
+    veto = _change(client, path, 'spot_label', frame_id=frame_id, label='clear')
+    assert veto['comparison']['false'] == 1
+
+    def blocked():
+        engine().dispose()
+        status = _read(client, path)
+        assert status['blocked_by_sample'] and not status['active']
+        assert not status['candidate']['recommended']
+        for payload in [dict(action='publish'), dict(action='spot_label', frame_id=frame_id, label='uncertain')]:
+            assert client.post(path, json=dict(**payload, version=status['version'],
+                                               request_id=str(uuid4()))).status_code == 409
+
+    for invalid in ['smoke', None, 'uncertain']:
+        with Session(engine()) as db, db.begin():
+            db.get(SpotFrame, frame_id).label = invalid
+        blocked()
+    _change(client, path, 'revoke')
+    _change(client, path, 'authorize')
+    blocked()
+    with Session(engine()) as db, db.begin():
+        db.get(SpotFrame, frame_id).label = 'clear'
+    assert _read(client, path)['comparison']['false'] == 1
+    with Session(engine()) as db, db.begin():
+        db.delete(db.get(SpotFrame, frame_id))
+    blocked()
+
+
+def test_unreadable_training_metadata_never_traps_an_active_revision(client, station, monkeypatch):
+    from generic_agents.fire_review import FireFrame
+    wid, path, _, reserve = _trained_with_sample(client, station, monkeypatch)
+    assert _change(client, path, 'publish')['active']
+    _change(client, path, 'label', **reserve)
+    assert _change(client, path, 'publish')['previous']
+    with Session(engine()) as db, db.begin():
+        frame = db.get(FireFrame, reserve['frame_id'])
+        frame.data = {**frame.data, 'label_revision': 'unavailable'}
+    engine().dispose()
+    status = _change(client, path, 'rollback')
+    assert not status['active'] and not status['previous']
+    engine().dispose()
+    _check_model(wid, None)
+    assert client.post(path, json=dict(action='publish', version=status['version'],
+                                        request_id=str(uuid4()))).status_code == 409
+
+
+def test_missing_or_displaced_spot_blocks_inference_and_rollback(client, station, monkeypatch):
+    wid, path, frame_id, reserve = _trained_with_sample(client, station, monkeypatch)
+    region = _frame()['secondary_box']
+    _change(client, path, 'spot_label', frame_id=frame_id, label='smoke', region=region)
+    assert _change(client, path, 'publish')['active']
+    candidate = _change(client, path, 'label', **reserve)
+    assert _change(client, path, 'publish')['previous']
+    _check_model(wid, candidate['version'])
+    with Session(engine()) as db, db.begin():
+        frame = db.get(SpotFrame, frame_id)
+        frame.data = {k: v for k, v in frame.data.items() if k != 'region'}
+    engine().dispose()
+    assert not _read(client, path)['active']
+    _check_model(wid, None)
+    status = _change(client, path, 'rollback')
+    assert not status['active'] and not status['previous'] and status['blocked_by_sample']
+    with Session(engine()) as db, db.begin():
+        frame = db.get(SpotFrame, frame_id)
+        frame.data = {**frame.data, 'region':region}
+    assert _read(client, path)['candidate']['recommended']
+    _check_model(wid, None)
+
+
+def test_legacy_sample_needs_matching_receipts_before_new_proof(client, station, monkeypatch):
+    wid, path, frame_id, _ = _trained_with_sample(client, station, monkeypatch)
+    _change(client, path, 'spot_label', frame_id=frame_id, label='clear')
+    _change(client, path, 'spot_label', frame_id=frame_id, label='smoke', region=_frame()['secondary_box'])
+    with Session(engine()) as db, db.begin():
+        book = db.scalar(select(FireBook).filter_by(workspace_id=wid))
+        book.data = {k: v for k, v in book.data.items() if k != 'spot_basis'}
+    engine().dispose()
+    assert _read(client, path)['candidate']['recommended']
+    assert _change(client, path, 'publish')['active']
+    with Session(engine()) as db, db.begin():
+        book = db.scalar(select(FireBook).filter_by(workspace_id=wid))
+        assert 'spot_basis' not in book.data
+        frame = db.get(SpotFrame, frame_id)
+        frame.label = None
+    status = _read(client, path)
+    assert status['blocked_by_sample'] and not status['active']
+    _check_model(wid, None)
+    command = dict(action='spot_label', version=status['version'], request_id=str(uuid4()),
+                   frame_id=frame_id, label='uncertain')
+    assert client.post(path, json=command).status_code == 409
+    with Session(engine()) as db, db.begin():
+        db.get(SpotFrame, frame_id).label = 'smoke'
+    _change(client, path, 'spot_label', frame_id=frame_id, label='clear')
+    with Session(engine()) as db:
+        book = db.scalar(select(FireBook).filter_by(workspace_id=wid))
+        assert book.data['spot_basis'] and not book.data['active']
+
 
 def test_later_alarm_is_context_only_not_a_detected_event(client,station,monkeypatch):
     wid,url,current,_,_=station

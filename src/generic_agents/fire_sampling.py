@@ -11,7 +11,7 @@ from sqlalchemy import DateTime, LargeBinary, String, UniqueConstraint, func, se
 from sqlalchemy.orm import Mapped, mapped_column, undefer
 
 from .contracts import digest
-from .models import Base, Membership, Payload, Row, Scoped, User, now
+from .models import Audit, Base, Membership, Payload, Row, Scoped, User, now
 
 MAX_PENDING = 12
 TERM = timedelta(days=30)
@@ -81,6 +81,74 @@ def original(frame):
             or frame.data.get('integrity') != _integrity(frame)):
         raise HTTPException(409, '无法核对抽查原图，请检查存储。')
     return frame.image
+
+
+def _decisions(db, row, *, verify=False):
+    """Bind every human decision, including uncertain labels, independently of training."""
+    from .fire_learning import validate_mark
+    query = _frames(row).where(SpotFrame.label.is_not(None)).order_by(SpotFrame.id)
+    # PostgreSQL checks the archived bytes in place. Do not transfer the
+    # camera's entire image history to a reader just to verify one hint.
+    if verify:
+        query = query.add_columns(func.encode(func.sha256(SpotFrame.image), 'hex'))
+    decisions = []
+    for record in db.execute(query.execution_options(yield_per=32)):
+        frame = record[0]
+        if verify and record[1] != frame.sha:
+            raise HTTPException(409, '无法核对抽查原图，请检查存储。')
+        integrity = _integrity(frame)
+        if frame.data.get('integrity') != integrity or frame.label not in ('smoke', 'clear', 'uncertain'):
+            raise HTTPException(409, '无法核对抽查记录。')
+        validate_mark(frame)
+        decisions.append((frame.id, frame.version, frame.label, frame.data.get('region'),
+                          frame.data['label_revision'], frame.data['reviewer'], integrity))
+    return decisions
+
+
+def basis(db, row, *, verify=False):
+    # Only written in the same transaction as an authorized label edit, after
+    # verifying the previous set under the watch lock. Never trust a read to enroll it.
+    return digest(_decisions(db, row, verify=verify))
+
+
+def _legacy(db, row, version, decisions):
+    """Reconstruct the last decision per image from pre-basis request receipts."""
+    from .fire_review import _scope
+    scope = _scope(row)
+    receipts = select(Audit.object_id, Audit.actor_id, Audit.data).where(
+        Audit.workspace_id == row.workspace_id, Audit.action == 'industry.fire.review',
+        Audit.data['watch'].as_string() == row.id, Audit.data['action'].as_string() == 'spot_label')
+    latest, revisions = {}, set()
+    for request, actor, data in db.execute(receipts):
+        revision, frame = data['version'], data['frame']
+        fields = dict(action='spot_label', request_id=request, frame_id=frame,
+                      label=data['label'], version=revision-1)
+        if 'region' in data:
+            fields['region'] = data['region']
+        # The same watch id may have had several grants or model configurations.
+        # Old receipts have no explicit scope. Their request digest binds it.
+        if digest([row.id, scope, fields]) != data['signature']:
+            continue
+        if type(revision) is not int or not 0 < revision <= version or revision in revisions:
+            return False
+        revisions.add(revision)
+        count, last = latest.get(frame, (1, None))
+        if not last or revision > last[2]:
+            last = (data['label'], data.get('region'), revision, actor)
+        latest[frame] = count+1, last
+    return len(latest) == len(decisions) and all(
+        latest.get(identity) == (count, (label, region, revision, actor))
+        for identity, count, label, region, revision, actor, _ in decisions)
+
+
+def intact(db, row, book, *, verify=False):
+    """A lost veto cannot look like a candidate with no false follow-ups."""
+    try:
+        if book and 'spot_basis' in book.data:
+            return book.data['spot_basis'] == basis(db, row, verify=verify)
+        return _legacy(db, row, book.version if book else 0, _decisions(db, row, verify=verify))
+    except (HTTPException, KeyError, ValueError, TypeError, OverflowError, AttributeError):
+        return False
 
 
 def collect(db, row, grant, batch, results):

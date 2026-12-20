@@ -47,7 +47,7 @@ class FireBook(Row, Scoped, Payload, Base):
 
 
 class Change(Contract):
-    action: Literal['label','publish','rollback','authorize','revoke','start_sampling','stop_sampling','spot_label','hint_label','reassess']
+    action: Literal['label','publish','rollback','restore_default','authorize','revoke','start_sampling','stop_sampling','spot_label','hint_label','reassess']
     consent: str | None = Field(None, max_length=64)
     request_id: UUID
     frame_id: UUID | None = None
@@ -121,7 +121,7 @@ def _allowed(db,book):
 
 def _review_proof(book):
     # Revoking learning must not discard evidence of independent reviews.
-    return {k: book.data[k] for k in ('hint_basis',) if k in book.data}
+    return {k: book.data[k] for k in ('hint_basis', 'spot_basis') if k in book.data}
 
 
 def stop_learning(db,row):
@@ -136,8 +136,7 @@ def boost(db, row, grant, results):
     book=_book(db,row)
     if not book or not partition.current(active:=book.data.get('active')) or not _allowed(db,book):
         return
-    if not hints.intact(db,row,grant,book):
-        return
+    checked=False
     from .fire_learning import predict
     for entry in results:
         if entry.get('alarm') or entry.get('follow_up') or entry.get('secondary_score') is None:
@@ -148,6 +147,12 @@ def boost(db, row, grant, results):
             entry['review_unavailable']=True
             continue
         if extra['follow_up']:
+            # One verification per batch, and only if a learned suggestion
+            # would actually reach a reviewer. No change to alarm processing.
+            if not checked:
+                if not hints.intact(db,row,grant,book) or not samples.intact(db,row,book,verify=True):
+                    return
+                checked=True
             entry['learned']=True
             entry['model_revision']=active['revision']
             entry['reason']='与已核实的烟雾画面特征相似，建议复核。'
@@ -283,12 +288,16 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
     data=partition.usable(book.data) if learning else {}
     active=data.get('active')
     candidate=data.get('candidate')
-    try:
-        comparison=samples.challenge(db,row,candidate)
-        blocked=counts_as_error(comparison)
-    except HTTPException:
-        comparison=None
-        blocked=True
+    comparison,blocked=None,True
+    if samples.intact(db,row,book,verify=True):
+        try:
+            comparison=samples.challenge(db,row,candidate)
+            blocked=counts_as_error(comparison)
+        except HTTPException:
+            pass
+    else:
+        active=None
+        data={**data,'note':'抽查记录无法核对，当前使用原补查规则。'}
     try:
         lead_check=hints.challenge(db,p,row,grant,candidate)
         unsafe=counts_as_error(lead_check)
@@ -299,7 +308,8 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
         active,lead_check,unsafe=None,None,True
         data={**data,'note':'补查记录无法核对，当前使用原补查规则。'}
     return dict(version=book.version if book else 0,pending=counts.get(True,0),reviewed=counts.get(False,0),
-        active=bool(active),learning=learning,previous=bool(data.get('history')),note=data.get('note',''),
+        active=bool(active),suspended=bool(data.get('active') and not active),learning=learning,
+        previous=bool(active and data.get('history')),note=data.get('note',''),
         needs_evaluation=bool(data.get('needs_evaluation')),
         **extra,comparison=comparison,blocked_by_sample=blocked,
         hint_check=lead_check,blocked_by_hint=unsafe,
@@ -312,7 +322,7 @@ def _example(frame):
                 frame_sha256=frame.data['sha'],positive=frame.label=='smoke')
 
 
-def _learn(db,p,grant,row,revision,verify=False):
+def _learn(db,p,grant,row,revision,verify=False,*,pending=None):
     from .fire_learning import train
     from .fire_review_source import capture
     s=samples.SpotFrame
@@ -325,6 +335,9 @@ def _learn(db,p,grant,row,revision,verify=False):
     omitted=0
     query=query.add_columns(Observation).order_by(FireFrame.observed,FireFrame.id)
     for frame,task,observation in db.execute(query):
+        if (not isinstance(frame.data,dict) or not isinstance(frame.data.get('features'),dict)
+                or type(frame.data.get('label_revision',0)) is not int):
+            return None,'请先核对归档复核记录。'
         if frame.data['features'].get('secondary_score') is None:
             continue
         origin=capture(db,p,row,grant,observation,frame)
@@ -335,7 +348,9 @@ def _learn(db,p,grant,row,revision,verify=False):
             try:
                 _image(db,p,(frame,task))
             except (HTTPException,OSError):
-                return None,'部分原图不可用，请先核对归档资料。'
+                if pending is not None:
+                    pending['needs_evaluation']=True
+                return None,'请在原图恢复后重新评估。'
         try:
             day=partition.capture_day(frame.observed,observation.observed_at)
         except ValueError as exc:
@@ -396,6 +411,11 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     version=book.version+1
     if body.action in ('hint_label','publish') and not hints.intact(db,row,grant,book):
         raise HTTPException(409,'补查记录无法核对，请先恢复原记录。')
+    # An unreadable earlier image blocks release. It must not prevent a
+    # human veto on a different intact image. Its own bytes are checked below.
+    if body.action in ('spot_label','publish') and not samples.intact(
+            db,row,book,verify=body.action=='publish'):
+        raise HTTPException(409,'抽查记录无法核对，请先恢复原记录。')
     if body.action in ('start_sampling','stop_sampling'):
         samples.configure(db,p,row,body.action=='start_sampling',body.consent)
     elif body.action in ('label','spot_label','hint_label'):
@@ -425,8 +445,11 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         db.flush()
         if hint:
             data['hint_basis']=hints.basis(db,row,grant)
+        if spot:
+            data['spot_basis']=samples.basis(db,row)
         if learning and not (spot or hint):
-            data['candidate'],data['note']=_learn(db,p,grant,row,version)
+            data['candidate'],data['note']=_learn(
+                db,p,grant,row,version,verify=bool(data.get('needs_evaluation')),pending=data)
             if data['candidate']:
                 data.pop('needs_evaluation',None)
             if (previous and not correction and frame.label in ('smoke','clear')
@@ -459,11 +482,11 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         if learning:
             raise HTTPException(409,'已允许在本机学习。')
         data={**proof,'authorized_by':p.user_id}
-        data['candidate'],data['note']=_learn(db,p,grant,row,version,verify=True)
+        data['candidate'],data['note']=_learn(db,p,grant,row,version,verify=True,pending=data)
     elif body.action=='reassess':
         if not learning or not data.get('needs_evaluation'):
             raise HTTPException(409,'请刷新后核对补查方案。')
-        data['candidate'],data['note']=_learn(db,p,grant,row,version,verify=True)
+        data['candidate'],data['note']=_learn(db,p,grant,row,version,verify=True,pending=data)
         if data['candidate']:
             data.pop('needs_evaluation',None)
     elif body.action=='revoke':
@@ -485,15 +508,18 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     else:
         if not previous:
             raise HTTPException(409,'当前已使用原补查规则。')
-        history=list(data.get('history',[]))
+        # Explicitly choosing the original rules cannot restore a different
+        # model if damaged evidence happens to recover during confirmation.
+        history=[] if body.action=='restore_default' else list(data.get('history',[]))
         target=history.pop() if history else None
         if target:
-            check,_=_learn(db,p,grant,row,target['revision'],verify=True)
             try:
+                check,_=_learn(db,p,grant,row,target['revision'],verify=True)
                 safe=(check and digest(check)==digest(target) and hints.intact(db,row,grant,book)
+                      and samples.intact(db,row,book,verify=True)
                       and not counts_as_error(samples.challenge(db,row,check,verify=True))
                       and not counts_as_error(hints.challenge(db,p,row,grant,check,verify=True)))
-            except HTTPException:
+            except (HTTPException, KeyError, TypeError, ValueError, OverflowError, AttributeError):
                 safe=False
             if not safe:
                 target,history=None,[]

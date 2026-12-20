@@ -8,7 +8,7 @@ import {cueViewport,viewport} from './industry-review-viewport.mjs';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
 const views={pending:'待复核',reviewed:'已复核'};
-const saved={authorize:'已允许本机学习',reassess:'已重新评估',revoke:'已撤销学习授权',publish:'已启用补查方案',rollback:'已回退',
+const saved={authorize:'已允许本机学习',reassess:'',revoke:'已撤销学习授权',publish:'已启用补查方案',rollback:'已回退',restore_default:'已恢复原补查规则',
   start_sampling:'已开启抽查',stop_sampling:'已停止抽查'};
 const pageSize=20;
 const stamp=value=>new Date(value).toLocaleString('zh-CN',{
@@ -51,7 +51,8 @@ function RecurringArea({frame}){
 }
 
 function Candidate({data,blocked,confirm,ask,save}){
-  const {candidate,active,note,previous,comparison}=data;
+  const {candidate,active,suspended,note,previous,comparison}=data;
+  const canRollback=active||suspended;
   const learning=data.learning===true;
   const permission=learning?'revoke':'authorize';
   const canPublish=candidate?.recommended&&!candidate.active&&!data.blocked_by_hint&&!data.blocked_by_sample;
@@ -73,9 +74,9 @@ function Candidate({data,blocked,confirm,ask,save}){
     </div>
     {learning&&data.needs_evaluation&&!confirm&&
       <button type="button" disabled={blocked} onClick={()=>save({action:'reassess'})}>重新评估</button>}
-    {learning&&confirm!==permission&&(candidate||active)?<>
+    {learning&&confirm!==permission&&(candidate||canRollback)?<>
     <div className="ia-bar"><b>补查建议</b>
-      <span>{active?'已启用':canPublish?'可启用':'暂不建议启用'}</span>
+      <span>{suspended?'已暂停':active?'已启用':canPublish?'可启用':'暂不建议启用'}</span>
     </div>
     {candidate&&<details>
       <summary>查看复核效果</summary>
@@ -92,18 +93,19 @@ function Candidate({data,blocked,confirm,ask,save}){
           {comparison.skipped>0&&' · 无法比对 '+comparison.skipped+' 张'}</p>}
     </details>}
     {data.blocked_by_hint||data.blocked_by_sample?<p role="alert">{
+      suspended?(data.blocked_by_sample?'抽查资料无法核对，暂用原规则。':'补查记录无法核对，暂用原规则。'):
       data.blocked_by_hint&&data.hint_check?.false?'新方案会重复提示已排除的画面，暂不能启用。':
       data.blocked_by_sample&&comparison?.false?'抽查发现补查方案会误报 '+comparison.false+' 张无烟画面，已暂停启用。':
       misplaced?'补查位置与标记不符，已暂停启用。':
       data.blocked_by_hint?'补查记录无法核对，暂不能启用。':'抽查资料无法核对，暂不能启用。'}</p>:
       note&&<small>{note}</small>}
     {['publish','rollback'].includes(confirm)&&<p>{confirm==='publish'?'将新补查方案用于这个机位？':
-      previous?'退回上一版补查方案？':'停止使用这个机位的新补查方案？'}</p>}
+      suspended?'资料恢复后仍停用此方案？':previous?'退回上一版补查方案？':'停止使用这个机位的新补查方案？'}</p>}
     <div className="ia-actions">
       {confirm?<><button type="button" disabled={blocked} onClick={()=>ask('')}>取消</button>
-        <button type="button" className="ia-primary" disabled={blocked||(confirm==='publish'?!canPublish:!active)}
-          onClick={()=>save({action:confirm})}>{confirm==='publish'?'确认启用':'确认退回'}</button></>:
-        <>{active&&<button type="button" disabled={blocked} onClick={()=>ask('rollback')}>{previous?'退回上一版':'退回原方案'}</button>}
+        <button type="button" className="ia-primary" disabled={blocked||(confirm==='publish'?!canPublish:!canRollback)}
+          onClick={()=>save({action:suspended&&confirm==='rollback'?'restore_default':confirm})}>{confirm==='publish'?'确认启用':suspended?'确认停用':'确认退回'}</button></>:
+        <>{canRollback&&<button type="button" disabled={blocked} onClick={()=>ask('rollback')}>{suspended?'停用此方案':previous?'退回上一版':'退回原方案'}</button>}
           {canPublish&&<button type="button" className="ia-primary" disabled={blocked}
             onClick={()=>ask('publish')}>{active?'更新补查方案':'启用补查方案'}</button>}</>}
     </div>

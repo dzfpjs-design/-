@@ -49,14 +49,40 @@ def _browser():
         page.locator('input[type=password]').fill(password)
         page.locator('form button').first.click()
         data = open_review()
+        def capture(state):
+            directory = os.getenv('GA_REVIEW_RECOVERY_SCREEN')
+            if directory:
+                panel = review.locator('.ivr-model')
+                assert panel.evaluate('node => node.scrollWidth <= node.clientWidth + 1')
+                panel.screenshot(path=os.path.join(directory, state + '.png'))
+
+        if phase == 'suspended':
+            assert data['suspended'] and not data['active'] and not data['previous']
+            expect(review.get_by_text('已暂停', exact=True)).to_be_visible()
+            expect(button('停用此方案')).to_be_enabled()
+            expect(button('启用补查方案')).to_have_count(0)
+            capture('suspended')
+            button('停用此方案').click()
+            expect(review.get_by_text('资料恢复后仍停用此方案？')).to_be_visible()
+            capture('confirm')
+            assert save('确认停用') == 'restore_default'
+            expect(button('停用此方案')).to_have_count(0)
+            page.reload()
+            saved = open_review()
+            assert saved['blocked_by_sample'] and not saved['suspended'] and not saved['active']
+            assert not errors
+            browser.close()
+            return
         if phase == 'publish':
             assert data['needs_evaluation'] and data['learning']
             assert not data['active'] and not data['candidate'] and not data['previous']
             expect(button('重新评估')).to_be_enabled()
             expect(button('启用补查方案')).to_have_count(0)
+            capture('retry')
             assert save('重新评估') == 'reassess'
             expect(button('启用补查方案')).to_be_enabled()
             expect(button('重新评估')).to_have_count(0)
+            capture('evaluated')
             button('启用补查方案').click()
             assert save('确认启用') == 'publish'
             expect(button('退回原方案')).to_be_enabled()
@@ -142,7 +168,8 @@ else:
 
     @pytest.mark.skipif(os.getenv('GA_FIRE_REVIEW_UPGRADE') != '1',
                         reason='Requires installed detectors, the built desk, Chromium and isolated PostgreSQL')
-    def test_reassess_legacy_model_then_enable_reload_and_rollback(client, account, station):
+    @pytest.mark.parametrize('interrupted', [False, True], ids=['prior-model','missing-original'])
+    def test_reassess_legacy_model_then_enable_reload_and_rollback(client, account, station, interrupted):
         wid, url, current, _, _ = station
         assert engine().url.host == '127.0.0.1' and re.fullmatch('ga_test_[0-9a-f]{12}', engine().url.database)
         assert worker.watch_once(wid)
@@ -152,17 +179,43 @@ else:
         path = _endpoint(url, current)
         for item in labels:
             _change(client, path, 'label', **item)
-        assert _change(client, path, 'authorize')['candidate']['recommended']
-        initial = _change(client, path, 'publish')
-        assert initial['active'] and not initial['previous']
-
         books = select(FireBook).filter_by(workspace_id=wid)
-        with Session(engine()) as db, db.begin():
-            book = db.scalars(books).one()
-            data = deepcopy(book.data)
-            partition = data['active'].pop('partition')
-            assert data['candidate'].pop('partition') == partition
-            book.data = data
+        if interrupted:
+            from generic_agents.fire_review_partition import POLICY
+            partition = POLICY
+            with Session(engine()) as db:
+                photo = db.get(FireFrame, labels[0]['frame_id'])
+                path_on_disk = settings().storage_dir / wid / (photo.data['sha'] + '.bin')
+            # Exercise storage failure with a test-created image, not an API stub.
+            held = path_on_disk.with_suffix('.held')
+            assert not held.exists()
+            path_on_disk.rename(held)
+            try:
+                initial = _change(client, path, 'authorize')
+                assert initial['learning'] and initial['needs_evaluation'] and not initial['candidate']
+                engine().dispose()
+                initial = _change(client, path, 'reassess')
+                assert initial['needs_evaluation'] and not initial['active'] and '原图' in initial['note']
+                with Session(engine()) as db, db.begin():
+                    book = db.scalars(books).one()
+                    assert book.data['needs_evaluation']
+                    # Reopen a pre-upgrade, interrupted authorization without the marker.
+                    data = deepcopy(book.data)
+                    data.pop('needs_evaluation')
+                    data['note'] = '部分原图不可用，请先核对归档资料。'
+                    book.data = data
+            finally:
+                held.rename(path_on_disk)
+        else:
+            assert _change(client, path, 'authorize')['candidate']['recommended']
+            initial = _change(client, path, 'publish')
+            assert initial['active'] and not initial['previous']
+            with Session(engine()) as db, db.begin():
+                book = db.scalars(books).one()
+                data = deepcopy(book.data)
+                partition = data['active'].pop('partition')
+                assert data['candidate'].pop('partition') == partition
+                book.data = data
         engine().dispose()
 
         def browse(phase):
@@ -178,7 +231,9 @@ else:
             assert book.version == initial['version'] + 2
             active = book.data['active']
             assert active['partition'] == partition and active == book.data['candidate']
-            assert active['revision'] > data['active']['revision']
+            assert active['revision'] == initial['version'] + 1
+            assert book.data['authorized_by'] == data['authorized_by']
+            assert not book.data.get('needs_evaluation')
             assert not book.data.get('history')
         _check_model(wid, active['revision'])
         browse('rollback')
@@ -192,3 +247,37 @@ else:
             assert book.data['candidate'] == active
             saved = dict(db.execute(select(FireFrame.id, FireFrame.label).filter_by(workspace_id=wid)).all())
             assert all(saved[item['frame_id']] == item['label'] for item in labels)
+
+    @pytest.mark.skipif(os.getenv('GA_FIRE_REVIEW_UPGRADE') != '1',
+                        reason='Requires installed detectors, the built desk, Chromium and isolated PostgreSQL')
+    def test_suspended_camera_can_stay_on_original_rules_after_storage_recovery(
+            client, account, station, monkeypatch):
+        from generic_agents.fire_sampling import SpotFrame
+        from tests.test_fire_sampling import _trained_with_sample
+        wid, path, frame_id, reserve = _trained_with_sample(client, station, monkeypatch)
+        assert engine().url.host == '127.0.0.1' and re.fullmatch('ga_test_[0-9a-f]{12}', engine().url.database)
+        _change(client, path, 'spot_label', frame_id=frame_id, label='smoke')
+        assert _change(client, path, 'publish')['active']
+        _change(client, path, 'label', **reserve)
+        published = _change(client, path, 'publish')
+        assert published['previous']
+        with Session(engine()) as db, db.begin():
+            sample = db.get(SpotFrame, frame_id)
+            image = sample.image
+            sample.image = b'broken'
+        engine().dispose()
+        subprocess.run([sys.executable, __file__, '--serve'],
+                       env={**os.environ, 'GA_STORAGE_DIR': str(settings().storage_dir)},
+                       input=json.dumps([station[1], wid, account[:2], path, 'suspended']),
+                       text=True, check=True, timeout=120)
+        engine().dispose()
+        with Session(engine()) as db, db.begin():
+            db.get(SpotFrame, frame_id).image = image
+            book = db.scalars(select(FireBook).filter_by(workspace_id=wid)).one()
+            assert book.version == published['version'] + 1
+            assert not book.data.get('active') and not book.data.get('history')
+        engine().dispose()
+        result = _ok(client.get(path))
+        assert result['learning'] and not result['active'] and not result['suspended']
+        assert result['candidate']['recommended'] and not result['previous']
+        _check_model(wid, None)

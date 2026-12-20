@@ -25,6 +25,10 @@ def usable(data):
         if out.get(key) and not current(out[key]):
             out.pop(key)
             stale = True
+    # Older interrupted authorizations saved only this message, without a retry flag.
+    if (out.get('authorized_by') and not out.get('candidate') and not out.get('active')
+            and out.get('note') == '部分原图不可用，请先核对归档资料。'):
+        out.update(needs_evaluation=True, note='请在原图恢复后重新评估。')
     if stale:
         out.update(needs_evaluation=True, note='已保留复核记录，请重新评估补查方案。')
     return out
