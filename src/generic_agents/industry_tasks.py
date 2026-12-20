@@ -349,7 +349,7 @@ def _write(db, p, app_id, body, task_id=None, *, hint=None, camera_reading=None)
                     raise HTTPException(409, '请回到原警情查看应急处置或选择下一步。')
         if hint:
             from .fire_hint_reporting import referral_match
-            match = referral_match(db, p, app, body.business_key, camera_reading)
+            match = referral_match(db, p, app, body.business_key, camera_reading, hint)
         else:
             match = correlate(db, p, app, body.business_key, body.subject,
                               origin=body.parent_id or body.object_ref)

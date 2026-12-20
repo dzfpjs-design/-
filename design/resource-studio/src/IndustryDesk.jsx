@@ -123,9 +123,10 @@ function AlarmThumbnail({src,label,regions,failed,onLoaded,neighbor}){
   </>;
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState}){
+function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState,primaryLabel}){
   const regions=smokeRegions(smoke,neighbor);
-  const renderPreview=regions.length?props=><SmokePreview key={props.src} {...props} regions={regions} neighbor={neighbor}/>:custom;
+  const renderPreview=custom||(regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}
+    neighbor={neighbor} primaryLabel={primaryLabel}/>:null);
   const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
   const modal=useRef(null);
   const [preview,openPreview]=useState(false);
@@ -149,8 +150,8 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markT
   function decoded(event){onImageState?.('ready');onLoaded?.(event);}
   function unreadable(){fail(true);onImageState?.('failed');}
   return <div className="ia-photo">
-    {markThumbnail&&regions.length>0&&src&&!failed&&
-      <strong className="ia-photo-zone">{regions[1]?.kind==='primary'?'多处疑似烟雾':pictureZone(regions[0].box)}</strong>}
+    {markThumbnail&&regions.length>0&&src&&!failed&&!custom&&
+      <strong className="ia-photo-zone">{primaryLabel && primaryLabel+' · '}{regions[1]?.kind==='primary'?'多处疑似烟雾':pictureZone(regions[0].box)}</strong>}
     {failed?<button type="button" onClick={()=>retry(attempt+1)}>重试查看</button>:src?
       <button type="button" className="ia-thumb" onClick={()=>{
         if(renderPreview)openPreview(true);
@@ -194,7 +195,7 @@ function smokeView(region){
   return {scale,x:shift((l+r)/2),y:shift((t+b)/2)};
 }
 
-function SmokePreview({src,label,regions,neighbor}){
+function SmokePreview({src,label,regions,neighbor,primaryLabel='报警位置'}){
   const [ratio,setRatio]=useState(null);
   const [marked,mark]=useState(true);
   const [state,setState]=useState('loading');
@@ -223,7 +224,7 @@ function SmokePreview({src,label,regions,neighbor}){
     {state==='ready'&&<div className="ia-smoke-legend">
       {regions.map(({kind},i)=><button type="button" key={i} data-kind={kind} aria-pressed={focus===i}
         onClick={()=>choose(focus===i?null:i)}>
-        {neighbor?'疑点位置':kind==='primary'?(numbered?'报警位置 '+(i+1):'报警位置'):'另一处疑点'}</button>)}
+        {neighbor?'疑点位置':kind==='primary'?(numbered?primaryLabel+' '+(i+1):primaryLabel):'另一处疑点'}</button>)}
     </div>}
   </>;
 }

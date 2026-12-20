@@ -40,6 +40,7 @@ def interrupted(data):
     data = dict(data, plume=None, alarm_interrupted=True)
     data.pop('repeat_track', None)
     data.pop('last_temporal', None)
+    data.pop('referral_view', None)
     if state := _state(data):
         data['signal_outage'] = dict(since=state['since'], last=state['last'], missing=True)
     return data

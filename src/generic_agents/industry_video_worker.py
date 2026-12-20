@@ -389,7 +389,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
     from .fire_sparse import sample as sparse_sample
     repeat = advance(data,sequence,stamp,result,signal) if sequence is not None and not multiple else None
     audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
-        review_features=digest(_features(result,row,grant)),
+        review_features=digest(_features(result,row,grant)), referral_view=data.get('referral_view'),
         **(dict(picture_issue=issue) if issue else {}),
         **(dict(supplement_task=requested_view['task_id'], supplement_key=requested_view['key'],
                 supplement_grant=grant.id, supplement_version=grant.version)
@@ -499,6 +499,14 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if gap_before or gap_after:
         data.pop('repeat_track', None)
         data.pop('last_temporal', None)
+    # A stable receipt on either side of a pan is not evidence of a common view.
+    # Mixed batches may still publish photos, but their coordinates cannot match
+    # a referral from another batch. No alert or duplicate policy is changed here.
+    if gap_before or gap_after or any(r.get('observation_issue') in ('stale', 'frozen')
+                                     or r.get('view_stable') is False for r in results):
+        data.pop('referral_view', None)
+    elif not data.get('referral_view'):
+        data['referral_view'] = digest([row.id, data['receipt'], stamp.isoformat(), sequence])
     for change, details in signal_update(data,batch,results):
         audit(db,p,'industry.video.signal.'+change,row.id,dict(grant=grant.id,**details))
     missing = result.get('signal_missing')

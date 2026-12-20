@@ -42,12 +42,122 @@ def browser():
             assert root.evaluate("el=>el.scrollWidth<=el.clientWidth+2")
             root.screenshot(path=str(Path(folder) / (name+'.png')))
 
+        def mark_smoke(frame, action, box):
+            click('放大查看补查画面', frame)
+            dialog = frame.locator('dialog[open]')
+            click(action, dialog)
+            canvas = dialog.locator('.ivr-canvas[data-editing="true"]')
+            expect(canvas).to_be_visible()
+            view = canvas.bounding_box()
+            x, y, w, h = (view[k] for k in ('x', 'y', 'width', 'height'))
+            page.mouse.move(x + w * box[0], y + h * box[1])
+            page.mouse.down()
+            page.mouse.move(x + w * box[2], y + h * box[3], steps=6)
+            page.mouse.up()
+            expect(canvas.locator('.ivr-region')).to_be_visible()
+            with page.expect_response(lambda r: '/review' in r.url and r.request.method == 'POST') as result:
+                click('保存为有烟', dialog)
+            assert result.value.ok
+            region = result.value.request.post_data_json['region']
+            assert len(region) == 4 and all(abs(actual - target) < .02 for actual, target in zip(region, box))
+            return region
+
+        def check_box(image, mark, region):
+            if region is None:
+                expect(mark).to_have_count(0)
+                return
+            expect(mark).to_be_visible()
+            # Compare to the painted pixels, excluding the thumbnail's letterbox.
+            x, y, w, h = image.evaluate("""img=>{
+                const r=img.getBoundingClientRect();
+                const scale=Math.min(r.width/img.naturalWidth,r.height/img.naturalHeight);
+                const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
+                return [r.x+(r.width-w)/2,r.y+(r.height-h)/2,w,h];
+            }""")
+            left, top, right, bottom = region
+            # SVG strokes straddle the selected edge. Use the centreline of
+            # the rendered rectangle, independent of stroke width and scaling.
+            bounds = mark.evaluate("""el => {
+                if (!(el instanceof SVGGraphicsElement)) return el.getBoundingClientRect().toJSON();
+                const box=el.getBBox(), m=el.getScreenCTM();
+                const a=new DOMPoint(box.x,box.y).matrixTransform(m);
+                const b=new DOMPoint(box.x+box.width,box.y+box.height).matrixTransform(m);
+                return {x:a.x,y:a.y,width:b.x-a.x,height:b.y-a.y};
+            }""")
+            expected = dict(x=x+w*left, y=y+h*top, width=w*(right-left), height=h*(bottom-top))
+            assert all(abs(bounds[k] - v) < 1 for k, v in expected.items()), (bounds, expected)
+
         page.goto(url)
         page.locator('input[autocomplete=username]').fill(username)
         page.locator('input[type=password]').fill(password)
         page.locator('form button').first.click()
         review = open_queue()
         frame = review.locator('.ivr-frame')
+        if sys.argv[1:] == ['--multiple']:
+            def is_report(req):
+                return req.method == 'POST' and req.url.endswith('/report')
+
+            sent = []
+            page.on('request', lambda req: sent.append(req) if is_report(req) else None)
+
+            def submit(button, root):
+                with page.expect_response(lambda r: is_report(r.request)) as result:
+                    click(button, root)
+                assert result.value.ok
+                return result.value.json()['task_id']
+
+            def reopen():
+                page.goto(url)
+                queue = open_queue()
+                click('补查线索', queue)
+                click('有烟 1', queue)
+                current = queue.locator('.ivr-frame')
+                expect(current.get_by_role('button', name='查看警情', exact=True)).to_be_visible()
+                return current
+
+            first = mark_smoke(frame, '标记烟羽', (.09, .14, .32, .45))
+            saved = review.locator('.ivr-recent-hint')
+            click('上报烟情', saved)
+            check_box(saved.locator('.ia-thumb img'), saved.locator('.ia-thumb-regions rect'), first)
+            original = submit('确认上报', saved)
+            expect(saved.get_by_role('button', name='查看警情')).to_be_visible()
+            frame = reopen()
+            expect(frame.get_by_role('button', name='另报新烟点')).to_have_count(0)
+            second = mark_smoke(frame, '修改位置', (.68, .6, .92, .88))
+            click('另报新烟点', frame)
+            expect(frame.locator('.ivr-report-confirm')).to_contain_text('另建警情')
+            check_box(frame.locator('.ia-thumb img'), frame.locator('.ia-thumb-regions rect'), second)
+            expect(frame.get_by_role('button', name='查看警情')).to_be_enabled()
+            click('取消', frame)
+            assert len(sent) == 1
+            page.set_viewport_size(dict(width=390, height=844))
+            click('另报新烟点', frame)
+            snapshot('another-point', frame)
+            additional = submit('确认另报', frame)
+            assert original != additional
+            expect(frame.get_by_role('button', name='左上方烟点')).to_be_visible()
+            expect(frame.get_by_role('button', name='另报新烟点')).to_have_count(0)
+            snapshot('two-points', frame)
+
+            for button, identity, region, name in [('查看警情', additional, second, 'current'),
+                                                    ('左上方烟点', original, first, 'earlier')]:
+                frame = reopen()
+                click(button, frame)
+                expect(page).to_have_url(re.compile(r'[?&]task=' + re.escape(identity) + r'(&|$)'))
+                report = page.locator('.ia-incident-evidence details').filter(
+                    has=page.locator('summary', has_text='人工上报')).locator('.ia-report')
+                expect(report).to_have_count(1)
+                check_image(report.locator('.ia-thumb img'))
+                check_box(report.locator('.ia-thumb img'), report.locator('.ia-thumb-regions rect'), region)
+                click('放大查看上报原图', report)
+                dialog = report.locator('dialog[open]')
+                check_image(dialog.locator('img'))
+                check_box(dialog.locator('img'), dialog.locator('.ia-smoke-box'), region)
+                snapshot(name+'-point', dialog)
+                click('关闭大图', report)
+            assert len(sent) == 2 and not errors
+            chrome.close()
+            return
         if sys.argv[1:] == ['--sensor']:
             expect(frame.locator('.ivr-related')).to_have_count(0)
             click('有烟',frame)
@@ -166,13 +276,20 @@ def browser():
         expect(review.get_by_role('button', name='上报烟情')).to_have_count(0)
         check_image(frame.locator('.ia-thumb img'))
         snapshot('before', frame)
-        click('有烟', frame)
+        region = None
+        if sys.argv[1:] in (['--marked'], ['--cordoba']):
+            # SAINetset's source rectangle, converted from centre and extent.
+            box = (.66553, .35254, .68772, .37655) if sys.argv[1:] == ['--cordoba'] else (.09, .14, .32, .45)
+            region = mark_smoke(frame, '标记烟羽', box)
+        else:
+            click('有烟', frame)
         saved = review.locator('.ivr-recent-hint')
         click('上报烟情', saved)
         click('取消', saved)
         page.set_viewport_size(dict(width=390, height=844))
         click('上报烟情', saved)
         check_image(saved.locator('.ia-thumb img'))
+        check_box(saved.locator('.ia-thumb img'), saved.locator('.ia-thumb-regions rect'), region)
         snapshot('confirm', saved)
 
         def drop_reply(route):
@@ -195,11 +312,55 @@ def browser():
             has=page.locator('summary', has_text='人工上报')).locator('.ia-report')
         expect(report).to_have_count(1)
         expect(report).to_contain_text('疑似烟雾核查')
-        check_image(report.locator('.ia-thumb img'))
-        snapshot('incident', report)
-        click('放大查看上报原图', report)
-        check_image(report.locator('dialog[open] img'))
-        click('关闭大图', report)
+
+        def verify_report(name):
+            thumb = report.locator('.ia-thumb img')
+            check_image(thumb)
+            check_box(thumb, report.locator('.ia-thumb-regions rect'), region)
+            if region:
+                expect(report.locator('.ia-photo-zone')).to_contain_text('上报时位置')
+            report.evaluate("el=>el.scrollIntoView({block:'center', behavior:'instant'})")
+            snapshot(name, report)
+            click('放大查看上报原图', report)
+            dialog = report.locator('dialog[open]')
+            original = dialog.locator('img')
+            check_image(original)
+            mark = dialog.locator('.ia-smoke-box')
+            check_box(original, mark, region)
+            if region:
+                assert mark.evaluate("el=>getComputedStyle(el).borderTopStyle") == 'solid'
+                snapshot(name+'-photo', dialog)
+                click('上报时位置', dialog)
+                click('恢复全图', dialog)
+                click('隐藏标记', dialog)
+                expect(mark).to_have_count(0)
+                click('显示标记', dialog)
+                check_box(original, mark, region)
+            else:
+                expect(dialog.locator('.ia-smoke-legend')).to_have_count(0)
+            click('关闭大图', report)
+
+        expect(report.locator('.ia-incident-conflict')).to_have_count(0)
+        verify_report('incident')
+        if sys.argv[1:] == ['--marked']:
+            # Later review edits must never move the location the reporter submitted.
+            for change in ('move', 'correct'):
+                page.goto(url)
+                review = open_queue()
+                click('补查线索', review)
+                click('有烟 1', review)
+                frame = review.locator('.ivr-frame')
+                if change == 'move':
+                    mark_smoke(frame, '修改位置', (.68, .6, .92, .88))
+                    warning = '烟羽标记已变更'
+                else:
+                    click('未见烟', frame)
+                    expect(review.get_by_role('button', name='有烟 0', exact=True)).to_be_visible()
+                    click('已核对 1', review)
+                    warning = '有烟判断已更正'
+                click('查看警情', review)
+                expect(report.locator('.ia-incident-conflict')).to_contain_text(warning)
+                verify_report('incident-'+change)
         assert not errors
         chrome.close()
 
@@ -228,6 +389,29 @@ else:
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires the built workbench')
     def test_report_lost_acknowledgement_and_open_evidence(client, station, account, monkeypatch, tmp_path):
         _exercise(client, station, account, monkeypatch, tmp_path)
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires the built workbench')
+    def test_report_keeps_original_selection_after_review_edits(client, station, account, monkeypatch, tmp_path):
+        _exercise(client, station, account, monkeypatch, tmp_path, marked=True)
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires the built workbench')
+    def test_separate_smoke_reports_from_one_frame(client, station, account, monkeypatch, tmp_path):
+        wid = station[0]
+        _shoot(wid, monkeypatch, 13)
+        digest = sha256(_media(13)).hexdigest()
+        with _workbench(station, monkeypatch) as desk:
+            data = [desk, account[0], account[1], digest, str(tmp_path)]
+            subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__, '--multiple'],
+                           input=json.dumps(data), text=True, check=True, timeout=70)
+        engine().dispose()
+        with Session(engine()) as db:
+            entries = db.scalars(select(IndustryIncident).filter_by(workspace_id=wid)).all()
+            assert len(entries) == len({entry.task_id for entry in entries}) == 2
+            assert all(len(entry.reports) == 1 and not entry.reports[0]['linked'] for entry in entries)
+            hints = [entry.reports[0]['hint'] for entry in entries]
+            assert {hint['sha'] for hint in hints} == {digest}
+            assert len({hint['frame_id'] for hint in hints}) == 1
+            assert sorted(hint['region'][0] < .5 for hint in hints) == [False, True]
 
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires the built workbench')
     def test_sensor_update_retry_and_revocation_preserve_open_confirmation(client, station, account, monkeypatch, tmp_path):
@@ -271,7 +455,7 @@ else:
 
         monkeypatch.setattr(worker, 'capture', capture)
         for active in _station(client, account):
-            _exercise(client, active, account, monkeypatch, tmp_path, raw)
+            _exercise(client, active, account, monkeypatch, tmp_path, raw, marked=True)
 
     @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_HPWEATHER', 'GA_FIRE_RESEARCH',
                                                        'GA_PLAYWRIGHT_PYTHON', 'GA_SMOKE_PYTHON')),
@@ -389,7 +573,7 @@ else:
             assert not _ok(client.get(ref))['related']
             assert not _ok(client.get(url+'/tasks'))['items']
 
-    def _exercise(client, station, account, monkeypatch, tmp_path, raw=None, facts=None):
+    def _exercise(client, station, account, monkeypatch, tmp_path, raw=None, facts=None, marked=False):
         wid, url, _, _, sensor = station
         weather = _context_grant(client, sensor, 'wind', 'sensor', 'fire_weather', 'wind_m_s')
         _ok(client.put(url + '/observation-grants', json=weather))
@@ -411,7 +595,11 @@ else:
             _shoot(wid, monkeypatch, 13)
         with _workbench(station, monkeypatch) as desk:
             data = [desk, account[0], account[1], sha256(raw or _media(13)).hexdigest(), str(tmp_path)]
-            args = [os.environ['GA_PLAYWRIGHT_PYTHON'], __file__] + (['--hpwren'] if facts else [])
+            args = [os.environ['GA_PLAYWRIGHT_PYTHON'], __file__]
+            if facts:
+                args.append('--hpwren')
+            elif marked:
+                args.append('--cordoba' if raw else '--marked')
             subprocess.run(args, input=json.dumps(data),
                            text=True, check=True, timeout=70)
         engine().dispose()
@@ -419,3 +607,6 @@ else:
             entry, = db.scalars(select(IndustryIncident).filter_by(workspace_id=wid))
             assert len(entry.reports) == 1 and entry.reports[0]['hint']['sha'] == data[3]
             assert entry.reports[0]['linked'] is (not raw)
+            if marked and raw:
+                from generic_agents.smoke_sequence import _aligned
+                assert _aligned(entry.reports[0]['hint']['region'], (.66553, .35254, .68772, .37655), .5)

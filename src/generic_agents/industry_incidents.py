@@ -221,8 +221,12 @@ def _other_camera_alarm(db, p, row, sign):
         .limit(1)) is not None
 
 
-def match_alarm(db, p, app, key, sign):
+def match_alarm(db, p, app, key, sign, *, hint=None):
     match, association = _match_alarm(db, p, app, key, sign)
+    if match and sign['source'] == 'camera' and is_smoke(app, key):
+        from .fire_hint_reporting import compatible
+        if not compatible(db, p, app, match[0], sign, hint):
+            return None, 'delayed' if sign.get('delayed') else 'separate'
     request = sign.get('supplement_request')
     if match and request:
         from .contracts import digest

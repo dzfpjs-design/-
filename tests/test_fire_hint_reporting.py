@@ -260,3 +260,163 @@ def test_context_only_uses_fresh_authorized_observations_and_never_issues_a_task
     remaining = read()['related']
     assert [r['kind'] for r in remaining] == ['thermal']
     assert not _ok(client.get(url + '/tasks'))['items']
+
+
+_LEFT = [.05, .10, .15, .20]
+_RIGHT = [.75, .70, .85, .80]
+
+
+def _refer(client, station, patch, serial, area):
+    wid, url, current, _, _ = station
+    path = _endpoint(url, current)
+    _shoot(wid, patch, serial)
+    frame, = _ok(client.get(path+'?view=hints'))['frames']
+    base = path+'/hint/'+frame['id']
+    _change(client, path, 'hint_label', frame_id=frame['id'], label='smoke', region=area)
+    token = _ok(client.get(base+'/context'))['confirmation']
+    body = dict(confirmation=token)
+    result = _ok(client.post(base+'/report', json=body))
+    engine().dispose()
+    assert _ok(client.post(base+'/report', json=body)) == result
+    return frame['id'], result
+
+
+@pytest.mark.parametrize('first, second, same', [
+    (_LEFT, _RIGHT, False), (_LEFT, _LEFT, True), (_LEFT, None, False), (None, _LEFT, False),
+])
+def test_two_photos_require_the_same_reviewed_area(client, station, monkeypatch, first, second, same):
+    wid, url, *_ = station
+    a, original = _refer(client, station, monkeypatch, 13, first)
+    b, next_report = _refer(client, station, monkeypatch, 14, second)
+    assert next_report['linked'] is same
+    assert (next_report['task_id'] == original['task_id']) is same
+    with Session(engine()) as db:
+        tasks = list(db.scalars(select(IndustryTask).filter_by(workspace_id=wid)))
+        assert len(tasks) == (1 if same else 2)
+    for key, result, serial in ((a, original, 13), (b, next_report, 14)):
+        path = url+'/tasks/'+result['task_id']
+        assert _ok(client.get(path))['urgent']
+        assert client.get(path+'/reports/'+key+'/photo').content == _media(serial)
+    if not same:
+        assert client.get(url+'/tasks/'+original['task_id']+'/reports/'+b+'/photo').status_code == 404
+
+
+@pytest.mark.parametrize('box, same, gap', [
+    (_LEFT, True, None), (_RIGHT, False, None), (None, False, None),
+    (_LEFT, False, 'before'), (_LEFT, False, 'after'), (_LEFT, False, 'previous_read'),
+    (_LEFT, False, 'connection_lost'),
+])
+def test_automatic_alarm_after_operator_report_checks_area(client, station, monkeypatch, box, same, gap):
+    from tests.test_fire_sampling import _due
+    from generic_agents import industry_video_worker as worker
+    wid, *_ = station
+    _, report = _refer(client, station, monkeypatch, 13, _LEFT)
+    _due(wid)
+    alarm = dict(smoke_probability=.91, secondary_score=.90, alarm=True,
+                 follow_up=True, category='alert', reason='疑似烟雾', box=box, follow_up_box=box)
+    changed = dict(smoke_probability=.01, secondary_score=.01, alarm=False, follow_up=False,
+                   category='clear', reason='镜头转向', view_changed=True)
+
+    def submit(results):
+        monkeypatch.setattr(worker, 'capture', lambda *a: [(now(), _media(14 if r is alarm else 15))
+                                                         for r in results])
+        monkeypatch.setattr(worker, 'infer', lambda *a: results)
+        assert worker.watch_once(wid)
+
+    if gap == 'previous_read':
+        submit([changed])
+        _due(wid)
+    if gap == 'connection_lost':
+        def outage(*args):
+            raise ConnectionError()
+        monkeypatch.setattr(worker, 'capture', outage)
+        assert worker.watch_once(wid)
+        assert station[2]()['issue']
+        _due(wid)
+    submit([changed, alarm] if gap == 'before' else [alarm, changed] if gap == 'after' else [alarm])
+    video.process(wid)
+    engine().dispose()
+    with Session(engine()) as db:
+        notice, = db.scalars(select(IndustryAlarm).filter_by(workspace_id=wid))
+        assert (notice.task_id == report['task_id']) is same
+        assert db.get(IndustryTask, notice.task_id).urgent
+
+
+def test_relabel_keeps_the_original_referral_and_breaks_association(client, station, monkeypatch):
+    _, url, current, *_ = station
+    key, first = _refer(client, station, monkeypatch, 13, _LEFT)
+    path = url+'/tasks/'+first['task_id']
+    public = _ok(client.get(path))['alert']['reports'][0]
+    assert public['hint_region'] == _LEFT and not public.get('hint_region_changed')
+    _change(client, _endpoint(url, current), 'hint_label', frame_id=key, label='smoke', region=_RIGHT)
+    engine().dispose()
+    public = _ok(client.get(path))['alert']['reports'][0]
+    assert public['hint_region'] == _LEFT and public['hint_region_changed']
+    _, second = _refer(client, station, monkeypatch, 14, _LEFT)
+    assert not second['linked'] and second['task_id'] != first['task_id']
+
+
+def test_adjacent_labels_cannot_move_the_dispatch_across_a_photo(client, station, monkeypatch):
+    first, second, last = [_refer(client, station, monkeypatch, 13+i, [x, .1, x+.1, .2])[1]
+                           for i, x in enumerate((.05, .075, .1))]
+    assert second['linked'] and first['task_id'] == second['task_id']
+    assert not last['linked'] and first['task_id'] != last['task_id']
+
+
+@pytest.mark.parametrize('reason', ['legacy', 'restarted'])
+def test_old_or_restarted_watch_keeps_its_own_referral(client, station, monkeypatch, reason):
+    _, url, _, change, _ = station
+    key, first = _refer(client, station, monkeypatch, 13, _LEFT)
+    if reason == 'legacy':
+        with Session(engine()) as db, db.begin():
+            entry = db.scalar(select(IndustryIncident).filter_by(task_id=first['task_id']))
+            row, = entry.reports
+            entry.reports = [{**row, 'hint': {k: row['hint'][k] for k in ('grant_id','frame_id','sha','version')}}]
+        public = _ok(client.get(url+'/tasks/'+first['task_id']))['alert']['reports'][0]
+        assert public['hint_frame'] == key and 'hint_region' not in public
+    else:
+        _ok(change('stop'))
+        _ok(change('start'))
+    _, second = _refer(client, station, monkeypatch, 14, _LEFT)
+    assert not second['linked'] and first['task_id'] != second['task_id']
+
+
+def test_second_distinct_plume_in_one_photo_needs_its_own_confirmation(client, station, monkeypatch):
+    wid, url, current, _, _ = station
+    key, first = _refer(client, station, monkeypatch, 13, _LEFT)
+    review = _endpoint(url, current)
+    base = review+'/hint/'+key
+
+    def move(area):
+        _change(client, review, 'hint_label', frame_id=key, label='smoke', region=area)
+        return _ok(client.get(base+'/context'))
+
+    pending = move(_RIGHT)
+    assert pending['report'] == first and pending['additional'] and pending['confirmation']
+    with Session(engine()) as db:
+        one, = db.scalars(select(IndustryTask).filter_by(workspace_id=wid))
+        assert one.id == first['task_id']
+    old = dict(confirmation=pending['confirmation'])
+    adjusted = move([.055,.1,.155,.2])
+    assert adjusted['report'] == first and not adjusted['confirmation'] and not adjusted.get('additional')
+    assert client.post(base+'/report', json=old).status_code == 409
+    payload = dict(confirmation=move(_RIGHT)['confirmation'])
+    second = _ok(client.post(base+'/report', json=payload))
+    assert not second['linked'] and first['task_id'] != second['task_id']
+    engine().dispose()
+    assert _ok(client.post(base+'/report', json=payload)) == second
+    after = _ok(client.get(base+'/context'))
+    assert after['report'] == second and not after['confirmation']
+    assert after['related_reports'] == [dict(task_id=first['task_id'], region=_LEFT)]
+    for result, area in ((first,_LEFT), (second,_RIGHT)):
+        path = url+'/tasks/'+result['task_id']
+        task = _ok(client.get(path))
+        assert task['urgent'] and task['alert']['reports'][0]['hint_region'] == area
+        assert client.get(path+'/reports/'+key+'/photo').content == _media(13)
+        assert current.staff.get(path+'/reports/'+key+'/photo').status_code == 403
+    again = move(_LEFT)
+    assert again['report'] == first and not again['confirmation']
+    assert again['related_reports'] == [dict(task_id=second['task_id'], region=_RIGHT)]
+    with Session(engine()) as db:
+        tasks = db.scalars(select(IndustryTask).filter_by(workspace_id=wid))
+        assert {r.id for r in tasks} == {first['task_id'], second['task_id']}

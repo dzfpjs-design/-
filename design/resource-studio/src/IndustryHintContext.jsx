@@ -4,13 +4,22 @@ const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-di
 const attemptTime=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 const types={weather:'气象',thermal:'卫星',gap:'卫星',sensor:'烟感'};
 
+function plumeName(region){
+  if(!Array.isArray(region)||region.length!==4||!region.every(Number.isFinite))return '其他烟点';
+  const [l,t,r,b]=region;
+  const side=(a,b)=>Math.max(0,Math.min(2,Math.floor((a+b)*1.5)));
+  return [['左上方','上方','右上方'],['左侧','中部','右侧'],['左下方','下方','右下方']][side(t,b)][side(l,r)]+'烟点';
+}
+
 export default function HintContext({frame,url,requestJSON,openTask,locked,setBusy,stamp}){
   const [data,show]=useState(null),[attempt,refresh]=useState(0);
   const [confirm,ask]=useState(false),[error,warn]=useState(''),[posting,post]=useState(false);
-  const sending=useRef(false);
+  const sending=useRef(false),reading=useRef(null);
   const path=url+'/hint/'+frame.id;
+  const region=frame.region?.join(',');
   useEffect(()=>{
     const ctrl=new AbortController();
+    reading.current=ctrl;
     let expiry,poll,expired=false,generation=0;
     const validity=[];
     const clearValidity=()=>{validity.splice(0).forEach(id=>clearTimeout(id));};
@@ -21,10 +30,6 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
         const started=performance.now();
         const result=await requestJSON(path+'/context',{signal:ctrl.signal,cache:'no-store'});
         if(ctrl.signal.aborted||expired)return;
-        if(!initial&&sending.current){
-          poll=setTimeout(()=>read(false),2000);
-          return;
-        }
         // A sensor may expire long before the photo. Remove stale readings even if
         // a refresh stalls, without disturbing a manual report in progress.
         clearTimeout(expiry);clearValidity();
@@ -36,7 +41,7 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
         const active=result.active&&lifetime>0;
         const next=active?{...result,related:result.related.filter(row=>remaining(row.kind)>0)}
           :{...result,related:[],satellite_check:null,active:false,confirmation:null};
-        show(prev=>prev?.report?{...next,report:prev.report,confirmation:null}:next);
+        show(next);
         ask(open=>open===next.confirmation?open:false);
         if(!active){expired=true;return;}
         for(const {kind} of next.related){
@@ -69,16 +74,18 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
     }
     read(true);
     return ()=>{ctrl.abort();clearTimeout(expiry);clearTimeout(poll);clearValidity();};
-  },[path,frame.label,requestJSON,attempt]);
+  },[path,frame.label,region,requestJSON,attempt]);
   async function send(){
     if(locked||!confirm||confirm!==data?.confirmation||sending.current)return;
+    // Ignore every poll started before the write, including delayed responses.
+    reading.current?.abort();
     sending.current=true;post(true);setBusy(true);
     try{
       const report=await requestJSON(path+'/report',{
         method:'POST',body:JSON.stringify({confirmation:confirm})
       });
       if(!report?.task_id)throw Error();
-      show(prev=>({...prev,confirmation:null,report}));
+      show(null);refresh(i=>i+1);
     }catch(e){
       warn([401,403,404,409,422].includes(e?.status)?'画面或授权已变化':'上报结果待确认');
     }finally{
@@ -88,8 +95,10 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
   const reload=<button type="button" disabled={locked} onClick={()=>refresh(i=>i+1)}>重新核对</button>;
   if(error)return <div className="ia-actions" role="alert">{error}{reload}</div>;
   if(!data)return <small role="status">正在核对观测…</small>;
-  const {report,related,confirmation,active}=data;
+  const {report,related,confirmation,active,related_reports:others=[]}=data;
   const smoke=frame.label==='smoke';
+  const additional=!!(report&&data.additional&&active&&confirmation);
+  const names=others.map(item=>plumeName(item.region));
   const next=data.satellite_check?.next_attempt;
   if(!next&&!related.length&&!smoke&&!report)return null;
   return <section className="ivr-context" aria-label="烟情核对">
@@ -101,17 +110,24 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
         <span>{types[row.kind]}</span><span>{row.text.replace(/^传感器：/,'')}</span>
       </div>)}
     </div>}
-    {report?<div className="ia-actions" role="status">
-      <span>{report.linked?'已补入警情':'已上报'}</span>
+    {report&&<div className="ia-actions" role="status">
+      <span>{additional?'已有警情':report.linked?'已补入警情':'已上报'}</span>
       <button type="button" className="ia-primary" disabled={locked} onClick={()=>openTask(report.task_id)}>查看警情</button>
-    </div>:smoke&&(!active?<small>已留档，需复查当前画面</small>:!confirmation?
+    </div>}
+    {!!others.length&&<div className="ia-actions">
+      <span>同图其他警情</span>
+      {others.map((item,i)=><button key={item.task_id} type="button" disabled={locked} onClick={()=>openTask(item.task_id)}>
+        {names[i]}{names.indexOf(names[i])!==names.lastIndexOf(names[i])?' '+(i+1):''}</button>)}
+    </div>}
+    {smoke&&(!report||additional)&&(!active?<small>已留档，需复查当前画面</small>:!confirmation?
       <div className="ia-actions">请重新核对有烟判断{reload}</div>:confirm?
       <div className="ivr-report-confirm">
-        <b>将这张原图随烟情上报？</b>
+        <b>{additional?'将为新标记的烟点另建警情，确认上报？':'将这张原图随烟情上报？'}</b>
         <div className="ia-actions">
-          <button type="button" className="ia-primary" disabled={locked} onClick={send}>{posting?'正在上报…':'确认上报'}</button>
+          <button type="button" className="ia-primary" disabled={locked} onClick={send}>{posting?'正在上报…':additional?'确认另报':'确认上报'}</button>
           <button type="button" disabled={locked} onClick={()=>ask(false)}>取消</button>
         </div>
-      </div>:<button type="button" className="ia-primary" disabled={locked} onClick={()=>ask(confirmation)}>上报烟情</button>)}
+      </div>:<button type="button" className="ia-primary" disabled={locked} onClick={()=>ask(confirmation)}>
+        {additional?'另报新烟点':'上报烟情'}</button>)}
   </section>;
 }

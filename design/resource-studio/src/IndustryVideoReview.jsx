@@ -249,6 +249,7 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
       }}>
       <Photo url={url+(frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
         label={frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
+        markThumbnail smoke={frame.hint&&!tile&&region?[{kind:'primary',box:region}]:undefined}
         renderPreview={props=><RegionPreview key={props.src} {...props} {...{region,votes,locked,choose,cue}}/>}/>
     </div>
     {tile?(saved||votes(null)):<div className="ivr-verdict">
@@ -345,7 +346,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       if(!response?.ok)throw Error();
       const found=['spot_label','hint_label'].includes(payload.action)&&payload.label==='smoke';
       if(found&&view==='hints'&&frame?.hint&&payload.frame_id===frame.id)
-        rememberHint({...frame,label:'smoke'});
+        rememberHint({...frame,label:'smoke',region:payload.region||null});
       if(view==='pending'&&payload.action==='label'&&payload.label==='smoke'
         &&frame?.onset&&payload.frame_id===frame.id)rememberSmoke(frame);
       flag(found);
@@ -393,7 +394,8 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       }}/>}
     {notice&&<small role="status">{notice}</small>}
     {recentHint&&!loading&&!error&&frame?.id!==recentHint.id&&<div className="ivr-recent-hint">
-      <Photo url={endpoint+'/hint/'+recentHint.id} requestFile={requestFile} label="刚核对的画面"/>
+      <Photo url={endpoint+'/hint/'+recentHint.id} requestFile={requestFile} label="刚核对的画面"
+        markThumbnail primaryLabel="标记位置" smoke={recentHint.region&&[{kind:'primary',box:recentHint.region}]}/>
       <div><b>{recentHint.subject} · {stamp(recentHint.at)}</b>
         <HintContext key={recentHint.id} frame={recentHint} url={endpoint} locked={blocked}
           {...{requestJSON,openTask,setBusy,stamp}}/>

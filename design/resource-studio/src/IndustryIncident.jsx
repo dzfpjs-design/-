@@ -453,8 +453,10 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
       {reports.map((entry,i)=><div className="ia-report" key={i}>
         <b>{entry.title}</b><time>{displayTime(entry.at)}</time>
         {entry.note&&<p>{entry.note}</p>}
-        {entry.hint_corrected&&<p className="ia-incident-conflict">原画面的有烟判断已更正，请重新核查。</p>}
+        {entry.hint_corrected?<p className="ia-incident-conflict">原画面的有烟判断已更正，请重新核查。</p>:
+          entry.hint_region_changed&&<p className="ia-incident-conflict">烟羽标记已变更，请重新核查。</p>}
         {entry.hint_frame&&Photo&&<Photo key={entry.hint_frame} label="上报原图" requestFile={requestFile}
+          smoke={entry.hint_region&&[{kind:'primary',box:entry.hint_region}]} markThumbnail primaryLabel="上报时位置"
           url={base+'/reports/'+entry.hint_frame+'/photo'}/>}
       </div>)}
     </details>}

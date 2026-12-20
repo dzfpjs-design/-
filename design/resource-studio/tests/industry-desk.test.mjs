@@ -906,6 +906,26 @@ test('manual smoke report is urgent, linked to the returned incident and shown o
   assert.equal(h.calls.filter(c=>c.method==='POST').length,1);
 });
 
+test('manual report locations stay with authorized photos and corrections take precedence',async t=>{
+  const reports=[
+    {title:'山脚',at,hint_region:[.06,.1,.2,.21]},
+    {title:'林缘',at,hint_frame:photo,hint_region:[.8,.1,.2,.21]},
+    {title:'北坡',at,hint_frame:id,hint_region:[.72,.1,.92,.21],hint_corrected:true,hint_region_changed:true}
+  ];
+  const h=await mount(t,url=>{
+    if(url===alertsPath)return emptyAlerts;
+    if(url===path)return {...fire,alert:{...due,reports}};
+  },{application:emergencyApp});
+  const [hidden,invalid,changed]=h.container.querySelectorAll('.ia-incident-evidence .ia-report');
+  assert.deepEqual(h.photos,[path+'/reports/'+photo+'/photo',path+'/reports/'+id+'/photo']);
+  assert.equal(hidden.querySelector('.ia-photo'),null);
+  assert.ok(invalid.querySelector('.ia-thumb img'));
+  assert.equal(invalid.querySelector('.ia-photo-zone'),null);
+  assert.equal(changed.querySelector('.ia-photo-zone').textContent,'上报时位置 · 画面右上方');
+  assert.match(changed.textContent,/有烟判断已更正/);
+  assert.doesNotMatch(changed.textContent,/烟羽标记已变更/);
+});
+
 test('unconfirmed aircraft receipt allows explicit field dispatch without another device request',async t=>{
   let row={...fire,status:'in_progress',version:2,accepted_at:at,alert:{...due,waiting:false}};
   const h=await mount(t,(url,method,data)=>{

@@ -61,7 +61,7 @@ def _current(db, p, watch, grant, frame, at):
         return False
     reading = _reading(db, p, grant, obs, checking=True)
     if reading and reading['metric_ok'] and reading['startup_mode'] == 'automatic':
-        return reading
+        return dict(reading, referral_view=source.get('referral_view'))
     return None
 
 
@@ -180,12 +180,14 @@ def _related(db, p, app, grant, key, frame, at, expires):
     return result
 
 
-def _request(frame, grant):
-    return str(uuid5(UUID(frame.id), 'industry.hint:' + grant.app_id + ':' + grant.id))
+def _request(frame, grant, slot=0):
+    # The first report keeps its original identity, including for older releases.
+    name = 'industry.hint:' + grant.app_id + ':' + grant.id
+    return str(uuid5(UUID(frame.id), name if not slot else name + ':' + str(slot)))
 
 
-def _existing(db, frame, grant):
-    identity = _request(frame, grant)
+def _existing(db, frame, grant, slot):
+    identity = _request(frame, grant, slot)
     receipt = db.scalar(select(IndustryTaskRequest).filter_by(workspace_id=frame.workspace_id,
                         app_id=grant.app_id, request_id=identity))
     if not receipt:
@@ -194,9 +196,27 @@ def _existing(db, frame, grant):
     for row in entry.reports if entry else ():
         hint = row.get('hint', {})
         if (row['request_id'] == identity and hint.get('grant_id') == grant.id
-                and hint.get('frame_id') == frame.id and hint.get('sha') == frame.data['sha']):
-            return dict(task_id=receipt.task_id, linked=row['linked'])
+                and hint.get('frame_id') == frame.id and hint.get('sha') == frame.data['sha']
+                and hint.get('slot', 0) == slot):
+            return dict(task_id=receipt.task_id, linked=row['linked'], region=hint.get('region'))
     raise HTTPException(409, '上报记录不完整，请核对警情。')
+
+
+def _reported_areas(db, frame, grant):
+    """New case only on explicit confirmation of a clearly separate marked plume."""
+    from .fire_watch_focus import compact
+    from .smoke_regions import distinct
+    reports = []
+    while item := _existing(db, frame, grant, len(reports)):
+        reports.append(item)
+    if not reports:
+        return None, [], 0
+    area = compact(frame.data.get('region'))
+    match = next((r for r in reversed(reports) if not distinct(area, compact(r['region']))), None)
+    current = match or reports[-1]
+    report = dict(task_id=current['task_id'], linked=current['linked'])
+    others = [dict(task_id=r['task_id'], region=r['region']) for r in reports if r is not current]
+    return report, others, 0 if match else len(reports)
 
 
 def context(db, p, app_id, grant_id, frame_id, token=None):
@@ -205,7 +225,7 @@ def context(db, p, app_id, grant_id, frame_id, token=None):
     grant, watch, book = _access(db, p, app_id, grant_id, write=token is not None)
     app = load_app(db, p, app_id)
     frame, _ = fire_hints.load(db, p, watch, grant, frame_id)
-    report = _existing(db, frame, grant)
+    report, others, slot = _reported_areas(db, frame, grant)
     keys = [key for key in _recipients(app, grant.data) if is_smoke(app, key)]
     at = now()
     try:
@@ -216,35 +236,101 @@ def context(db, p, app_id, grant_id, frame_id, token=None):
     confirmation = None
     if active and frame.label == 'smoke' and frame.data.get('reviewer') and frame.data.get('label_revision'):
         confirmation = digest([p.workspace_id, p.user_id, app_id, grant.release_id, keys[0], frame.id,
-                               frame.data['hint'], frame.version, frame.data['label_revision'], frame.data['reviewer']])
+                               frame.data['hint'], _snapshot(grant, frame), frame.data['reviewer']])
     if token is None:
         ttl = min(grant.data['max_age_seconds'], _WINDOW.total_seconds()) - (at - frame.observed).total_seconds()
         details = (_related(db,p,app,grant,keys[0],frame,at,at+timedelta(seconds=ttl))
                    if active and ttl>0 else dict(related=[]))
         return dict(active=active, expires_in=max(0, ttl) if active else None,
-                    confirmation=None if report else confirmation, report=report,
-                    **details)
+                    confirmation=None if report and not slot else confirmation, report=report,
+                    **(dict(additional=True) if slot and confirmation else {}),
+                    **(dict(related_reports=others) if others else {}), **details)
     if token != confirmation or not fire_hints.intact(db, watch, grant, book):
         raise HTTPException(409, '画面已过期或复核结果已变，请重新核对。')
-    if report:
+    if report and not slot:
         return report
     stamp = frame.observed.astimezone(timezone(timedelta(hours=8))).strftime('%m月%d日 %H:%M:%S')
-    body = NewIndustryTask(release_id=grant.release_id, request_id=_request(frame, grant), business_key=keys[0],
+    body = NewIndustryTask(release_id=grant.release_id, request_id=_request(frame, grant, slot), business_key=keys[0],
                            subject=grant.data['subject'], title='疑似烟雾核查', urgent=True,
                            description=f'值班员复核摄像头画面后上报。拍摄时间 {stamp}（北京时间）。')
-    hint = dict(grant_id=grant.id, frame_id=frame.id, sha=frame.data['sha'], version=frame.version)
+    hint = _snapshot(grant, frame, slot)
     result = _write(db, p, app_id, body, hint=hint, camera_reading=reading)
     return dict(task_id=result['id'], linked=bool(result.get('report_added')))
 
 
-def referral_match(db, p, app, key, reading):
-    # A manual decision must not bypass camera track, signal-loss or location conflicts.
-    from .industry_incidents import match_alarm, _incident, _view_conflict
-    match, _ = match_alarm(db, p, app, key, reading)
-    if not match or match[0].release_id != app['release_id'] or _view_conflict(db, p, app, match[0], reading):
+def _snapshot(grant, frame, slot=0):
+    # This is the operator's selection at confirmation, never a model suggestion.
+    return dict(grant_id=grant.id, frame_id=frame.id, sha=frame.data['sha'], version=frame.version,
+                revision=frame.data['label_revision'], watch=frame.data['report_watch'],
+                region=frame.data.get('region'), **(dict(slot=slot) if slot else {}))
+
+
+def _automatic_area(db, p, sign, watch, grant):
+    from .fire_alarm_areas import checked as verified_areas
+    signal = sign['signal_id']
+    video = _frame_audit(db, p, signal, 'industry.video.frame')
+    if (video.get('alarm_watch') != marker(watch, grant) or video.get('category') != 'alert'
+            or video.get('picture_issue') or watch.actor_id != p.user_id
+            or video.get('referral_view') != watch.data.get('referral_view')):
         return None
-    entry = _incident(db, match[0])
-    if entry and any(r.get('hint') and r['hint']['grant_id'] != reading['grant_id'] for r in entry.reports):
+    photo = _frame_audit(db, p, signal, _ACTION)
+    areas = verified_areas(watch, grant, signal, photo, video)
+    return areas[0]['box'] if len(areas) == 1 else None
+
+
+def compatible(db, p, app, row, sign, incoming):
+    """Only veto an existing match. Never assign a task on pixel overlap alone."""
+    from .fire_review import FireFrame
+    from .fire_watch_focus import compact
+    from .industry_incidents import _incident
+    from .industry_video import _row
+    from .smoke_sequence import _aligned
+    entry = _incident(db, row)
+    prior = [r['hint'] for r in entry.reports if 'hint' in r] if entry else []
+    if not prior:
+        return True
+    try:
+        if row.release_id != app['release_id'] or sign.get('delayed'):
+            return False
+        grant = db.scalar(_grants(p, app).filter_by(id=sign['grant_id']))
+        if not grant or grant.version != sign['grant_version']:
+            return False
+        watch = _row(db, p, grant)
+        if not watch or not watch.enabled or not (view := watch.data.get('referral_view')):
+            return False
+        if incoming and sign.get('referral_view') != view:
+            return False
+        area = compact(incoming['region'] if incoming else _automatic_area(db, p, sign, watch, grant))
+        if not area:
+            return False
+        # An intervening relabel, including a correction back to smoke, invalidates
+        # the original association. Keep every original rectangle to prevent drift.
+        ids = [item['frame_id'] for item in prior]
+        frames = {f.id: f for f in db.scalars(select(FireFrame).filter_by(
+            workspace_id=p.workspace_id).where(FireFrame.id.in_(ids)))}
+        at = now()
+        for item in prior:
+            frame = frames[item['frame_id']]
+            original = compact(item.get('region'))
+            if (not original or frame.label != 'smoke' or item != _snapshot(grant, frame, item.get('slot', 0))
+                    or not _aligned(original, area, .5)):
+                return False
+            fire_hints.validate(frame)
+            current = _current(db, p, watch, grant, frame, at)
+            if not current or current.get('referral_view') != view:
+                return False
+        return True
+    except _INVALID:
+        return False
+
+
+def referral_match(db, p, app, key, reading, hint):
+    # A manual decision must not bypass camera track, signal-loss or location conflicts.
+    from .industry_incidents import match_alarm, _view_conflict
+    if hint.get('slot'):
+        return None  # A separate plume in a single exposure has its own acknowledgement.
+    match, _ = match_alarm(db, p, app, key, reading, hint=hint)
+    if not match or match[0].release_id != app['release_id'] or _view_conflict(db, p, app, match[0], reading):
         return None
     return match
 
@@ -252,14 +338,20 @@ def referral_match(db, p, app, key, reading):
 def describe(db, entry, reports, show_hints):
     from .fire_review import FireFrame
     ids = [r['hint']['frame_id'] for r in entry.reports if r.get('hint')]
-    labels = dict(db.execute(select(FireFrame.id, FireFrame.label).filter_by(
-                  workspace_id=entry.workspace_id).where(FireFrame.id.in_(ids))).all())
+    from .smoke_sequence import _box
+    frames = {f.id: f for f in db.scalars(select(FireFrame).filter_by(
+        workspace_id=entry.workspace_id).where(FireFrame.id.in_(ids)))}
     for row, public in zip(entry.reports, reports):
         if hint := row.get('hint'):
             identity = hint['frame_id']
             if show_hints:
                 public['hint_frame'] = identity
-            if identity in labels and labels[identity] != 'smoke':
+                if _box(hint.get('region')):
+                    public['hint_region'] = hint['region']
+                if ('region' in hint and identity in frames
+                        and hint['region'] != frames[identity].data.get('region')):
+                    public['hint_region_changed'] = True
+            if identity in frames and frames[identity].label != 'smoke':
                 public['hint_corrected'] = True
 
 
@@ -272,11 +364,12 @@ def evidence(db, p, task, frame_id):
             continue
         grant, watch, _ = _access(db, p, task.app_id, UUID(hint['grant_id']))
         frame, photo = fire_hints.load(db, p, watch, grant, frame_id)
+        slot = hint.get('slot', 0)
         if (grant.release_id == task.release_id and grant.data['subject'] == task.subject
                 and fire_sampling.is_admin(db, p.workspace_id, watch.actor_id)
                 and frame.data.get('report_watch') == marker(watch, grant)
                 and task.business_key in _recipients(load_app(db, p, task.app_id), grant.data)
-                and frame.data['sha'] == hint['sha'] and row['request_id'] == _request(frame, grant)
-                and (_existing(db, frame, grant) or {}).get('task_id') == task.id):
+                and frame.data['sha'] == hint['sha'] and row['request_id'] == _request(frame, grant, slot)
+                and (_existing(db, frame, grant, slot) or {}).get('task_id') == task.id):
             return photo
     raise HTTPException(404, '未找到这条警情的上报画面。')
