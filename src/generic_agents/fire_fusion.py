@@ -69,7 +69,7 @@ def project(metric, attributes, observed_at):
                 persistent=consecutive>=3, anomaly=anomaly)
 
 
-def relate(item, point, task):
+def relate(item, point, task, *, followup=False):
     facts = item.get('context')
     if not facts:
         return
@@ -77,7 +77,7 @@ def relate(item, point, task):
     label=facts['text']
     stamp=datetime.fromisoformat(item['observed_at'])
     within=abs((stamp-task.created_at).total_seconds())<=900
-    if not within:
+    if not within and not followup:
         label='与接警相隔超过 15 分钟，仅供回顾'
     elif kind=='thermal' or facts.get('fixed_review'):
         if not point:
@@ -99,6 +99,11 @@ def relate(item, point, task):
         item['exposure']=facts['elevated']
         if facts.get('low_visibility'):
             item['low_visibility']=True
+    if followup and item.get('context_alert'):
+        # Later observations must not count as simultaneous with the
+        # opening alarm, even if three successive passes agree.
+        item['thermal_followup'] = True
+        label = '核查期间' + label
     item['summary']=('气象' if kind=='weather' else '卫星')+'：'+label
 
 
@@ -146,6 +151,7 @@ def combine(readings, records, flight, *, has_location):
     visibility_limited=False
     satellite=False
     fixed_review=False
+    followup=False
     advisory=False
     for item in readings:
         if item.get('review_only'):
@@ -162,7 +168,10 @@ def combine(readings, records, flight, *, has_location):
             weak |= item.get('verdict') == 'alarm'
             continue
         if item.get('context'):
-            if item.get('context_alert') and item['context'].get('fixed_review'):
+            if item.get('thermal_followup') and item.get('context_alert'):
+                followup=True
+                fixed_review |= item['context'].get('fixed_review',False)
+            elif item.get('context_alert') and item['context'].get('fixed_review'):
                 fixed_review=True
             elif item.get('context_alert'):
                 satellite=True
@@ -191,6 +200,8 @@ def combine(readings, records, flight, *, has_location):
         reasons.append('报警机位视野待核实')
     if satellite:
         reasons.append('现场位于热异常像元范围内，需核对热源')
+    if followup:
+        reasons.append('核查期间卫星发现热异常，请核对现场热源')
     if fixed_review:
         reasons.append('固定热源附近出现额外升温，请核查周边是否有新火点')
     if weather:
@@ -217,7 +228,7 @@ def combine(readings, records, flight, *, has_location):
         reasons.append('现场反馈'+{'alarm':'发现异常','clear':'未见异常','unknown':'暂无法判断'}[field])
     if not (readings or flight or field):
         return None
-    conflict=bool(field=='clear' and (sources or satellite or fixed_review or advisory or weak))
+    conflict=bool(field=='clear' and (sources or satellite or followup or fixed_review or advisory or weak))
     if conflict:
         title='现场反馈与异常线索不一致，请复核'
     elif field=='alarm':
@@ -226,6 +237,8 @@ def combine(readings, records, flight, *, has_location):
         title='请确认位置，再核对各路观测范围'
     elif len(sources)>=2:
         title='多类观测提示异常，请优先核查'
+    elif followup:
+        title='核查期间出现新的热源线索，请复核'
     elif satellite or fixed_review or advisory or sources or weak:
         title='异常线索待核实，请补充独立观测'
     else:

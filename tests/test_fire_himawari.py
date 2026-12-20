@@ -124,7 +124,35 @@ def test_unavailable_band_expired_lease_and_revoke_in_flight(client, monkeypatch
     assert not worker.watch_once(ws)
 
 
+def freeze_scans(monkeypatch, instant="2024-12-25T16:14:00+00:00"):
+    """Pin only synthetic acquisitions. Keep Zhangzhou geometry and solar masks intact."""
+    from generic_agents import models
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(instant).astimezone(tz)
+
+    monkeypatch.setattr(models, 'datetime', Clock)
+
+
+def test_twilight_cannot_form_a_three_scan_alert(client, monkeypatch):
+    freeze_scans(monkeypatch, "2024-12-25T09:54:00+00:00")
+    _, ws, _, _, _ = setup_watch(client)
+    simulate(monkeypatch)
+    slot = worker._latest(now())
+    monkeypatch.setattr(worker, 'now', lambda: at)
+    for i in (2, 1, 0):
+        at = slot + timedelta(minutes=13 - 10*i)
+        due(ws)
+        assert worker.watch_once(ws)
+        result = verify_job(ws)
+        assert result['quality'] == 'twilight' and result['consecutive'] == 0
+        assert not result['persistent'] and not result.get('anomaly')
+
+
 def test_series_restart_gap_and_stale(client, monkeypatch):
+    freeze_scans(monkeypatch)
     _, ws, _, url, _ = setup_watch(client)
     simulate(monkeypatch)
     initial = worker._latest(now()) + timedelta(minutes=13)
@@ -197,6 +225,7 @@ def test_current_noaa_to_workbench(client, account, monkeypatch, tmp_path):
 
 def test_third_scan_loses_support_when_first_review_rejected(client,monkeypatch):
     from generic_agents.services import as_dict
+    freeze_scans(monkeypatch)
     app, ws, sensor, url, body = setup_watch(client)
     simulate(monkeypatch)
     slot = now().replace(second=0,microsecond=0) - timedelta(minutes=11)

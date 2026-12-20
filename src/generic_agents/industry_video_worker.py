@@ -306,6 +306,14 @@ def _new_location(last, result):
     return False
 
 
+def _restart_changed_view(data, last, result):
+    """A new location or quiet interval can rearm a sustained change of view."""
+    latest = data.get('latest') or {}
+    return bool(not last or not last['alarm'] or not last.get('view_changed')
+                or data.get('issue') or not latest.get('alarm')
+                or not latest.get('last_view_changed') or _new_location(last, result))
+
+
 def _reported(db, p, hashes):
     sha = Audit.data['sha'].as_string()
     return set(db.scalars(select(sha).where(Audit.workspace_id == p.workspace_id,
@@ -462,7 +470,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     # primary alarms. A task-specific supplement still has one destination.
     stable = (not extra and not cuts.difference({0})
               and not any(r.get('view_changed') or r.get('signal_missing') for r in results))
-    multi = stable and sum(bool(_alarm_box(r)) for r in results) > 1
+    multi = not extra and sum(bool(_alarm_box(r)) for r in results) > 1
+    groups = locations.stretches(results, cuts) if multi and not stable else None
     positions = locations.details(row,grant,batch,results) if stable and not manual else {}
     known, old = [], None
     if multi:
@@ -480,7 +489,20 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                           threshold=threshold, supplement=bool(extra), known=known, old=old, additions=additions)
     others = []
     if multi:
-        index, others = locations.select(batch,results,index,known,old,grant.data['threshold'],positions)
+        if (groups and not groups[0] and not row.data.get('issue') and not row.data.get('alarm_interrupted')):
+            prefix = groups.count(0)
+            known = locations.visible(row.data, last, results[:prefix], batch[prefix-1][0], window,
+                                      marker(row, grant), prefix=True)
+        index, others = locations.select(batch,results,index,known,old,grant.data['threshold'],positions,
+                                          groups=groups)
+        if groups and groups[index]:
+            known.clear()
+        if groups and others and results[0].get('view_changed') and 0 not in cuts:
+            # A return to the fixed view does not rearm the preceding pan.
+            # Secondary deliveries bypass the preview's reminder check below.
+            others = [i for i in others if groups[i] != groups[0]
+                      or _restart_changed_view(row.data, last, results[i])
+                      or (batch[i][0]-datetime.fromisoformat(last['at'])).total_seconds() >= window]
     # A scheduled rotation or a clock jump can break continuity without
     # reporting a camera failure. Keep the last photo and its byte deduplication.
     if any(i <= index for i in cuts):
@@ -555,12 +577,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     # A new annotation can improve photo selection but cannot re-arm
     # a dispatch. Only the usual independent primary conditions apply.
     if changed and alarm:
-        # Do not flood the alarm queue on every batch of one sustained loss.
-        # A new location or an intervening quiet period may still restart it.
-        latest = row.data.get('latest') or {}
-        restarted = bool(not last or not last['alarm'] or not last.get('view_changed')
-                         or row.data.get('issue') or not latest.get('alarm')
-                         or not latest.get('last_view_changed') or _new_location(last,result))
+        restarted = _restart_changed_view(row.data, last, result)
     # A clock overlay changes every JPEG on some offline cameras. A further
     # outage notice uses the normal reminder interval. A real alarm bypasses it.
     if missing and alarm:
@@ -614,6 +631,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         stamp, image = batch[index]
         sha = hashlib.sha256(image).hexdigest()
         result = results[index]
+        changed, missing = result.get('view_changed'), result.get('signal_missing')
         issue = picture_issue(result)
         publish = True
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
@@ -688,9 +706,15 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
                                       duplicate=bool(duplicate))
     if multi or known or positions:
+        # Only locations from the last uninterrupted view can mute a repeat
+        # on the next read. Recheck the preview after partial write failures.
+        if groups:
+            known.clear()
+            gap_after = groups[index] != groups[-1] or bool(changed or missing)
         for i, delivered in signals.items():
-            locations.delivered(known,i,positions,results[i],batch[i][0],delivered)
-        locations.remember(data,known,marker(row,grant))
+            if not groups or (not gap_after and groups[i] == groups[-1]):
+                locations.delivered(known,i,positions,results[i],batch[i][0],delivered)
+        locations.remember(data,known,marker(row,grant),after_break=bool(groups))
     else:
         data.pop('alarm_peers', None)
     # Localized instructions must describe the selected image. Camera faults

@@ -11,7 +11,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import Field, StrictBool, model_validator
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, UniqueConstraint, func, select
+from sqlalchemy import Boolean, DateTime, ForeignKey, UniqueConstraint, func, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
@@ -450,7 +450,18 @@ def _incident_filter(db, row, point):
             Audit.data['view_changed'].as_boolean().is_not(True),
             Audit.data['picture_issue'].as_string().is_(None),
             Audit.data['supplement_key'].as_string()==digest([row.id,point['revision']])).exists()
-    return visible
+    # A 10-minute satellite cadence can first establish persistence after
+    # intake has ended. This separate path can only add a review lead. Do
+    # not transfer a reading from another case when it is later closed.
+    later = None
+    if point and following is None and row.status != 'completed':
+        competing = select(IndustryTask.id).where(
+            *same, IndustryTask.id != row.id,
+            (IndustryTask.status != 'completed') | (IndustryTask.created_at >= row.created_at)
+            | (IndustryTask.completed_at >= Observation.observed_at))
+        later = (live_case(row) & ~competing.exists() & ~assigned.exists() & ~linked.exists()
+                 & (Observation.observed_at >= row.created_at + MERGE_WINDOW))
+    return visible, later
 
 
 def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False,
@@ -470,6 +481,7 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
         except HTTPException:
             return []
     from .industry_automation import IndustryAlarm, settings_for
+    from .industry_incidents import MERGE_WINDOW
     from .industry_task_models import IndustryTask
     if not settings_for(db, current, p.workspace_id).enabled:
         return []
@@ -484,7 +496,8 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     if subject is not None:
         grants = grants.where(IndustryObservationGrant.data['subject'].as_string() == subject)
     point = task_point(db, p, incident) if incident is not None else None
-    case_filter = _incident_filter(db, incident, point) if incident is not None and recorded is None else None
+    case_filter, later = (_incident_filter(db, incident, point)
+                          if incident is not None and recorded is None else (None, None))
     answers = []
     for grant in db.scalars(grants.execution_options(populate_existing=True)):
         if grant.data['metric'] in CONTEXT and (alarms_only or (incident is None and not checking)):
@@ -542,8 +555,13 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
             records = records.where((Observation.observed_at >= start) | tagged(p.workspace_id,grant))
         else:
             records = records.where(Observation.observed_at >= start)
+        thermal = (incident is not None and smoke and grant.data['metric'] == 'thermal_anomaly'
+                   and grant.data['source'] == 'satellite')
         if case_filter is not None:
-            records = records.where(case_filter)
+            if thermal and later is not None and app['release_id'] == current['release_id']:
+                records = records.where(case_filter | later)
+            else:
+                records = records.where(case_filter)
         if alarms_only:
             # An authorization never retroactively creates notifications.
             # Cheap database filters only prune work; receipt validation and
@@ -576,7 +594,10 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 continue
             if item and (not alarms_only or item['verdict'] == 'alarm'):
                 if incident is not None and item.get('context'):
-                    relate(item, point, incident)
+                    followup = thermal and obs.observed_at >= incident.created_at + MERGE_WINDOW
+                    relate(item, point, incident, followup=followup)
+                    if followup and not item.get('context_alert'):
+                        continue
                 if sight:
                     item['coverage'], item['basis'] = sight
                     # A negative frame outside the verified field cannot clear

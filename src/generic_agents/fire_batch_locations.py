@@ -75,7 +75,7 @@ def returning_preview(data, last, result, marker, stamp, window):
     return True
 
 
-def visible(data, last, results, end, window, marker, positions=None):
+def visible(data, last, results, end, window, marker, positions=None, *, prefix=False):
     """Keep the original, non-sliding reminder deadline for each visible location."""
     if not last or not last.get('alarm') or last.get('view_changed') or last.get('signal_missing'):
         return []
@@ -83,7 +83,7 @@ def visible(data, last, results, end, window, marker, positions=None):
     boxes.extend(box for group in (positions or {}).values() for box in group)
     previous = _tracked(data, last, marker)
     if previous is None:
-        if len(boxes) < 2:
+        if len(boxes) < 2 and not prefix:
             return []
         previous = [last]
         if last.get('other_wide'):
@@ -126,7 +126,7 @@ def delivered(known, index, positions, result, stamp, signal):
     del known[20:]
 
 
-def remember(data, positions, marker):
+def remember(data, positions, marker, *, after_break=False):
     """Only the head is displayed in camera status. All photos have separate receipts."""
     prior = data.pop('alarm_peers', None)
     head = data.get('sent') or {}
@@ -135,12 +135,28 @@ def remember(data, positions, marker):
     # A single survivor keeps its own timestamp, including when it is the
     # original preview. Never transfer this exception to a new signal.
     continuing = isinstance(prior, dict) and prior.get('head') == head.get('signal')
-    if head.get('alarm') and head.get('signal') and positions and (len(positions) > 1 or continuing):
+    # One delivered location after a broken read has no single-plume
+    # predecessor. Still retain that location's own reminder deadline.
+    if head.get('alarm') and head.get('signal') and positions and (len(positions) > 1 or continuing or after_break):
         data['alarm_peers'] = dict(head=head['signal'], positions=positions,
                                    key=digest([marker, head['signal'], positions]))
 
 
-def select(batch, results, index, known, old, threshold, positions=None):
+def stretches(results, cuts):
+    """Pixel locations are comparable only between two breaks in the camera view."""
+    run = 0
+    groups = []
+    previous = None
+    for i, result in enumerate(results):
+        state = 'missing' if result.get('signal_missing') else 'pan' if result.get('view_changed') else None
+        if i in cuts or state != previous:
+            run += 1
+        groups.append(run)
+        previous = state
+    return groups
+
+
+def select(batch, results, index, known, old, threshold, positions=None, *, groups=None):
     """Best mutually separated set in a burst of at most five originals.
 
     One wide box can straddle two precise primary alarms. Evaluate all subsets
@@ -149,13 +165,28 @@ def select(batch, results, index, known, old, threshold, positions=None):
     """
     if not primary(results[index]) or len(results) > 5:
         return index, []
-    boxes, photos = {}, {}
+    groups = groups or [0] * len(results)
+    boxes, photos, first = {}, {}, {}
     for i, result in enumerate(results):
         box = primary(result)
-        if not box or result['smoke_probability'] < threshold or not _usable(result):
+        moving = result.get('view_changed') and groups[i]
+        # A distinct change of view can itself contain a primary alarm. Keep
+        # only a usable original, except for the original single-alert path.
+        eligible = _usable(result) or (moving and (i == index or
+                    result.get('observation_issue') not in ('stale', 'frozen')))
+        if not box or result['smoke_probability'] < threshold or not eligible:
+            continue
+        photo = sha256(batch[i][1]).hexdigest()
+        # A replay cannot occupy a later scene while a weaker photo of the
+        # very same plume occupies its original scene. Also bind the preview
+        # to the first receipt, so replay cannot extend the reminder clock.
+        origin = first.setdefault(photo, i)
+        if groups[origin] != groups[i]:
+            if i == index:
+                index = origin
             continue
         boxes[i] = box
-        photos[i] = sha256(batch[i][1]).hexdigest()
+        photos[i] = photo
     preferred = index
     if index not in boxes:
         # A frozen repeat can win the normal latest-frame tie break. Represent
@@ -170,20 +201,24 @@ def select(batch, results, index, known, old, threshold, positions=None):
                           and results[i]['smoke_probability'] == winner['smoke_probability']), None)
         if preferred is None:
             return index, []
-    fresh = {i for i in boxes if photos[i] not in old and not present(boxes[i], known)}
+    # Prior receipts cover only the uninterrupted prefix of this read.
+    fresh = {i for i in boxes if photos[i] not in old and (groups[i] or not present(boxes[i], known))}
     new_details = additions(positions or {}, known)
-    ranked = sorted(boxes, key=lambda i: (i in fresh, new_details.get(i,0), i == preferred,
+    ranked = sorted(boxes, key=lambda i: (i in fresh, groups[i], new_details.get(i,0), i == preferred,
                                          results[i]['smoke_probability'], i), reverse=True)
     for size in range(len(ranked), 1, -1):
         for group in combinations(ranked, size):
             if (len({photos[i] for i in group}) != size
-                    or not all(distinct(boxes[a], boxes[b]) for a, b in combinations(group, 2))):
+                    or not all(groups[a] != groups[b] or (not results[a].get('view_changed')
+                               and distinct(boxes[a], boxes[b])) for a, b in combinations(group, 2))):
                 continue
             new = [i for i in group if i in fresh]
             if new:
                 # Do not repeat a location already marked on a better original.
                 chosen, covered = [], []
                 for i in new:
+                    if chosen and groups[i] != groups[chosen[-1]]:
+                        covered.clear()
                     details = (positions or {}).get(i, [])
                     if present(boxes[i], covered) and all(present(b, covered) for b in details):
                         continue
@@ -192,6 +227,6 @@ def select(batch, results, index, known, old, threshold, positions=None):
                 return chosen[0], chosen[1:]
             # Keep the original notice if every visible position was already
             # delivered. Do not raise a third task for a covering envelope.
-            if all(present(boxes[i], known) for i in group):
+            if all(not groups[i] and present(boxes[i], known) for i in group):
                 return group[0], []
     return index, []

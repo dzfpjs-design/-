@@ -14,6 +14,7 @@ def journey():
     url, user, password, directory, digests, _ = json.load(sys.stdin)
     folder = Path(directory)
     resized = (folder/'resized').exists()
+    originals = (folder/'originals').exists()
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page(viewport=dict(width=807, height=636), locale='zh-CN')
@@ -33,7 +34,7 @@ def journey():
         dialog = page.get_by_role('dialog', name='摄像头画面大图')
 
         def photo():
-            expect(zoom.locator('rect[data-kind=primary]')).to_be_visible()
+            expect(zoom.locator('rect[data-kind=primary]').first).to_be_visible()
             zoom.click(timeout=6000)
             original = dialog.locator('img')
             expect(original).to_be_in_viewport()
@@ -43,6 +44,12 @@ def journey():
                 if (!response.ok) throw new Error('Cannot retrieve the original')
                 return Array.from(new Uint8Array(await response.arrayBuffer()))
             }""")
+            if originals:
+                expect(dialog.locator('.ia-smoke-box[data-kind=primary]').first).to_be_visible()
+                assert dialog.evaluate('d=>d.scrollWidth<=d.clientWidth+1')
+                dialog.get_by_role('button', name='关闭大图', exact=True).click()
+                expect(dialog).to_be_hidden()
+                return sha256(bytes(data)).hexdigest()
             side = '左侧' if sha256(bytes(data)).hexdigest() != digests[1] else '右侧'
             expect(page.locator('.ia-photo-zone')).to_have_text('画面' + side)
             small = resized and sha256(bytes(data)).hexdigest() == digests[2]
@@ -81,21 +88,25 @@ def journey():
                 (folder/'signed-both').touch()
             if width == 390:
                 page.set_viewport_size(dict(width=390, height=680))
-            expect(bell).to_contain_text(f'待签收 {remaining}', timeout=18000)
+            expect(bell).to_contain_text(f'待签收 {remaining}', timeout=45000 if originals else 18000)
             if bell.get_attribute('aria-expanded') == 'false':
                 bell.click()
             expect(cards).to_have_count(remaining)
             # Open the separate investigation first, regardless of inbox order.
             card = cards.filter(has_text='单独核查') if remaining == 2 else cards
+            if originals:
+                # On a break the most recent scene can be delivered first.
+                # Its predecessor is identified by capture time, not image side.
+                card = cards.first
             expect(card).to_contain_text('待我签收')
             card.click()
             expect(sign).to_be_visible()
-            if remaining == 2:
+            if remaining == 2 and not originals:
                 expect(page.locator('.ia-warn').filter(has_text='另一处')).to_be_visible()
             task_url = page.url
             task, = parse_qs(urlsplit(task_url).query)['task']
             if dest := os.environ.get('GA_FIRE_BATCH_SCREEN'):
-                expect(zoom.locator('rect[data-kind=primary]')).to_be_visible()
+                expect(zoom.locator('rect[data-kind=primary]').first).to_be_visible()
                 name = ('resized' if resized else 'return') if len(seen) == 2 else f'batch-{width}'
                 page.screenshot(path=Path(dest)/f'{name}.png')
             digest = photo()
@@ -133,7 +144,7 @@ else:
     from tests.test_setup_trial import _ok
 
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Needs the built duty UI and Chromium')
-    @pytest.mark.parametrize('mode', ['automatic', 'requested', 'returning', 'resized'])
+    @pytest.mark.parametrize('mode', ['automatic', 'requested', 'returning', 'resized', 'broken'])
     def test_sign_both_new_locations_in_one_read(client, account, station, watch,  # noqa: F811
                                                  monkeypatch, tmp_path, mode):
         wid, url, current, change, _ = station
@@ -147,7 +158,14 @@ else:
                            late=digests, viewer=__file__) as (actor, proc):
             if mode == 'requested':
                 _ok(change('check'))
-            first = _read(wid, observe, 0, (1, LEFT, .91), (2, RIGHT, .81))
+            if mode == 'broken':
+                from tests.test_fire_mixed_alarms import _read as mixed, _alarm, _break
+                shots = [(serial, dict(_alarm(area, score), category='broad'))
+                         for serial, area, score in [(1, LEFT, .91), (2, RIGHT, .81)]]
+                first = mixed(wid, monkeypatch, [*shots, (3, _break('offline'))])
+                assert current()['latest']['signal_status'] == 'missing'
+            else:
+                first = _read(wid, observe, 0, (1, LEFT, .91), (2, RIGHT, .81))
             if mode in ('returning', 'resized'):
                 end = time.monotonic() + 35
                 while not (tmp_path/'signed-both').exists():
@@ -156,6 +174,10 @@ else:
                 assert _read(wid, observe, 35, (3, RIGHT, .84)) == first
                 box = SMALL_LEFT if mode == 'resized' else LEFT
                 assert len(_read(wid, observe, 70, (4, box, .80), (5, RIGHT, .97))) == 3
+        _verify(client, station, tmp_path, actor, digests)
+
+    def _verify(client, station, tmp_path, actor, digests):  # noqa: F811
+        wid, url, current, _, _ = station
         engine().dispose()
         opened = json.loads((tmp_path/'opened.json').read_bytes())
         tasks = alarms(wid)
@@ -169,3 +191,36 @@ else:
                                 IndustryTask.workspace_id == wid)).all()
             assert len(signed) == len(digests)
             assert all(t.status == 'in_progress' and t.accepted_by == actor for t in signed)
+
+    @pytest.mark.skipif(os.getenv('GA_SMOKE_AREA_REPLAY') != '1' or not os.getenv('GA_FIRE_WORKBENCH_IMAGES'),
+                        reason='Requires the pinned alarm photos, outage image and local detectors')
+    def test_archived_alarms_with_loss_and_replay(client, account, monkeypatch, tmp_path):
+        from generic_agents.models import now
+        from tests.test_fire_alarm_areas_browser import _picture
+        from tests.test_industry_video import _station, process, worker
+
+        # Deliberately composed sequence of unrelated captures, no claim of a real incident.
+        first, second = _picture(False), _picture(True)
+        lost = (Path(os.environ['GA_FIRE_WORKBENCH_IMAGES'])/'lost.jpg').read_bytes()
+        assert sha256(lost).hexdigest() == '0e2378e5426e983855f087e677096eb37527c0c7983ab0b724a98f8b89c0e898'
+        digests = [sha256(data).hexdigest() for data in (first, second)]
+        (tmp_path/'originals').touch()
+        def capture(*args):
+            # Space the arrivals like successive video frames. Equal timestamps
+            # are intentionally handled as stale by the actual detector.
+            batch = []
+            for raw in (first, lost, first, second):
+                time.sleep(.04)
+                batch.append((now(), raw))
+            return batch
+
+        monkeypatch.setattr(worker, 'capture', capture)
+        for active in _station(client, account):
+            wid, _, current, _, _ = active
+            with _duty_browser(client, account, active, monkeypatch, tmp_path, late=digests,
+                               viewer=__file__) as (actor, _):
+                assert worker.watch_once(wid) and not current()['issue']
+                assert current()['latest']['count'] == 4
+                process(wid)
+                process(wid)
+            _verify(client, active, tmp_path, actor, digests)
