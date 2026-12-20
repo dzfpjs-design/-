@@ -14,21 +14,23 @@ from scripts import fire_blind_compare as compare, fire_blind_store as store
 from scripts.fire_blind_archive import Clip, _first_minute
 from scripts.fire_blind_infer import ARMS, Sequence, cached, check, digest, freeze
 from scripts.fire_blind_server import private_folder
+from scripts.fire_blind_time import difference, plus, valid_seconds
 
 
 def _band(seconds):
     return "before_60" if seconds < 60 else "at_60" if seconds == 60 else "over_60"
 
 
-def _interval(gap, elapsed, *, available, unresolved):
+def _interval(gap, elapsed, *, available, unresolved, truncated=False):
     """The unknown onset is bracketed by last clear and first visible, if both exist."""
     if elapsed is None:
         status = (
-            "unresolved" if unresolved else "no_match" if available else "unavailable"
+            "unresolved" if unresolved else "unavailable" if not available else "truncated" if truncated else "no_match"
         )
         return dict(status=status, from_visible=None, from_clear=None)
-    check(available and type(elapsed) is int and elapsed >= 0)
-    upper = elapsed + gap if gap is not None else None
+    check(available and valid_seconds(elapsed))
+    check(gap is None or valid_seconds(gap))
+    upper = plus(elapsed, gap) if gap is not None else None
     status = (
         "no_clear_bound"
         if upper is None
@@ -48,7 +50,7 @@ def _sequence(case):
         "Review is not closed",
     )
     check(case["field_evidence"] is False and case["acceptance"] is False)
-    times = tuple(case["start_epoch"] + t for t in case["times"])
+    times = tuple(plus(case["start_epoch"], t) for t in case["times"])
     if answer["verdict"] == "smoke":
         i, j = answer["first"], answer["last_clear"]
         check(
@@ -61,7 +63,7 @@ def _sequence(case):
         check(
             first == case["first_visible_epoch"]
             and case["last_clear_epoch"] == clear
-            and case["gap_seconds"] == (None if clear is None else first - clear)
+            and case["gap_seconds"] == (None if clear is None else difference(first, clear))
             and case["first_minute"] == _first_minute(times, answer),
             "Review clock changed",
         )
@@ -117,7 +119,7 @@ def _checked_score(folder, review):
     return result
 
 
-def _window(detail, scope):
+def _window(detail, scope, truncated=False):
     table = {}
     for arm in ARMS:
         point = detail[scope][arm]
@@ -126,6 +128,7 @@ def _window(detail, scope):
             point["iou50"],
             available=point["available"] > 0,
             unresolved=detail["unresolved"] > 0,
+            truncated=truncated,
         )
     return table
 
@@ -152,14 +155,15 @@ def summarize(folder, review):
         key = case["id"]
         detail = scored["details"][key]
         window = case["first_minute"]
+        end = plus(case["start_epoch"], case["times"][-1])
+        truncated = difference(end, detail["first"]) < 60
         views[key] = dict(
             block=case["group"],
             gap=detail["gap"],
             unresolved=detail["unresolved"],
             no_following_capture=len(window) == 1,
-            ends_before_60=case["start_epoch"] + case["times"][-1]
-            < detail["first"] + 60,
-            **{scope: _window(detail, scope) for scope in ("all", "common")},
+            ends_before_60=truncated,
+            **{scope: _window(detail, scope, truncated) for scope in ("all", "common")},
         )
     return dict(
         comparison=digest(scored),

@@ -9,6 +9,8 @@ import re
 import sqlite3
 import tempfile
 
+from scripts.fire_blind_time import difference, valid_seconds
+
 
 class Error(Exception):
     def __init__(self, status, message):
@@ -78,7 +80,7 @@ def _manifest(value):
         seen.add(item["id"].lower())
         times = item["times"]
         if (not isinstance(times, list) or not times or times[0] != 0
-                or any(type(t) is not int for t in times)
+                or any(not valid_seconds(t) for t in times)
                 or any(t >= u for t, u in zip(times, times[1:]))):
             raise Error(422, "画面时间需从零秒开始，按先后顺序排列。")
     return _json(value)
@@ -96,18 +98,19 @@ def _boxes(boxes):
 def _followup(answer, times, *, submit, legacy=False):
     first = answer["first"]
     marks = answer.get("followup", [])
-    if not isinstance(marks, list) or len(marks) > 60:
+    if not isinstance(marks, list) or len(marks) >= len(times):
         raise Error(422, "请检查首分钟的逐帧标记。")
     if answer["verdict"] != "smoke" or first is None:
         if marks:
             raise Error(422, "请先标记首次可见画面。")
         return
-    frames = [i for i in range(first + 1, len(times)) if times[i] - times[first] <= 60]
+    frames = [i for i in range(first + 1, len(times)) if difference(times[i], times[first]) <= 60]
+    eligible = set(frames)
     previous = first
     for mark in marks:
         _fields(mark, "frame verdict boxes")
         i, verdict, boxes = mark["frame"], mark["verdict"], mark["boxes"]
-        if type(i) is not int or i <= previous or i not in frames:
+        if type(i) is not int or i <= previous or i not in eligible:
             raise Error(422, "请按拍摄时间逐张核对首分钟画面。")
         if verdict not in ("smoke", "clear", "uncertain", "pending"):
             raise Error(422, "请确认该画面是否有可辨烟雾。")
@@ -365,6 +368,8 @@ class Store:
             if previous:
                 if previous != values:
                     raise Error(409, "保存请求已用于其他内容，请刷新后重试。")
+                if current["version"] != previous[2]:
+                    raise Error(409, "其他页面已保存新内容，请刷新后核对。")
                 return current
             if current["state"] == "done":
                 raise Error(409, "该样本已提交，无法修改。")

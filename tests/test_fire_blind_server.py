@@ -101,6 +101,19 @@ class Endpoint(unittest.TestCase):
         self.assertIn("HttpOnly", value)
         return value.split(";")[0]
 
+    def test_unsafe_credentials_fail_closed_before_listen(self):
+        for bad in ("",self.keys["b"]):
+            with self.assertRaises(ValueError):
+                ReviewServer(self.archive,self.store,{**self.keys, "a":bad})
+        key = self.state / "a.key"
+        key.chmod(0o644)
+        with self.assertRaises(ValueError):
+            credentials(self.state)
+        key.unlink()
+        key.symlink_to(self.state / "b.key")
+        with self.assertRaises(ValueError):
+            credentials(self.state)
+
     def test_origin_session_logout_and_stale_tab(self):
         self.request("/api/queue", 401)
         self.request(self.case + "/frames/0", 401)
@@ -164,6 +177,30 @@ class Endpoint(unittest.TestCase):
         self.assertEqual(saved["answer"]["followup"], followup)
         body["answer"]["note"] = "x" * 65000
         self.request(self.case, 413, cookie, "a", body)
+
+    def test_high_frequency_first_minute_retains_every_frame_on_restart(self):
+        archive = fixture(self.media, 121, dense=True)
+        case = archive.manifest["cases"][0]
+        case["times"] = [n/2 for n in range(121)]
+        archive.clips[self.cid] = Clip(self.media, archive.clips[self.cid].digest,
+                                       tuple(case["times"]))
+        state = self.root / "fractional"
+        self.server.archive = archive
+        self.server.store = store = provision(state,self.key,archive)
+        boxes = [[0.0023456789123456 + i/10, 0.1212121212121212,
+                  0.0712345678912345 + i/10, 0.5555555555555555] for i in range(8)]
+        followup = [dict(frame=i, verdict="smoke", boxes=boxes) for i in range(1,121)]
+        body = dict(version=0, request_id=secrets.token_hex(16), submit=True,
+                    answer=dict(frame=120, verdict="smoke", first=0, last_clear=None,
+                                boxes=boxes, note="", seen=list(range(121)), followup=followup))
+        self.assertGreater(len(json.dumps(body)),65536)
+        cookie = self.login("a")
+        for i in range(120):
+            store.delivered("a", self.cid, i)
+        self.request(self.case, 422, cookie, "a", body)
+        store.delivered("a", self.cid, 120)
+        self.request(self.case, 200, cookie, "a", body)
+        self.assertEqual(reopen(state,archive).get("a", self.cid)["answer"], body["answer"])
 
     def test_media_errors_are_private_and_judge_cannot_read(self):
         a, j = self.login("a"), self.login("judge")

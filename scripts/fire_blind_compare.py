@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from scripts.fire_blind_time import difference, plus
 from scripts.fire_blind_infer import (
     ARMS,
     PARTS,
@@ -63,6 +64,7 @@ def history_labels(root):
 
 
 def closed(archive, store):
+    check(getattr(archive, "allow_model_access", True), "Review-only footage")
     snapshot = archive.snapshot(store)
     check(
         snapshot["cases"]
@@ -76,22 +78,23 @@ def closed(archive, store):
 
 
 def review_labels(snapshot):
+    check(snapshot.get("allow_model_access", True), "Review-only footage")
     labels = {}
     for c in snapshot["cases"]:
         kind = c["answer"]["verdict"]
         check(kind in ("clear", "uncertain", "smoke"))
-        times = [c["start_epoch"] + t for t in c["times"]]
+        times = [plus(c["start_epoch"], t) for t in c["times"]]
         frames = {t: (kind if kind != "smoke" else "unknown", [], None) for t in times}
         if kind == "smoke":
             first = c["first_visible_epoch"]
             check(
                 [x["epoch"] for x in c["first_minute"]]
-                == [t for t in times if first <= t <= first + 60]
+                == [t for t in times if 0 <= difference(t, first) <= 60]
             )
             for x in c["first_minute"]:
                 check(
                     times[x["frame"]] == x["epoch"]
-                    and x["elapsed"] == x["epoch"] - first
+                    and x["elapsed"] == difference(x["epoch"], first)
                 )
                 frames[x["epoch"]] = (x["verdict"], x["boxes"], None)
             check(frames[first][0] == "smoke")
@@ -139,7 +142,7 @@ def window(rows, origin, common):
     candidates = [
         r
         for r in rows
-        if origin <= r["epoch"] <= origin + 60
+        if 0 <= difference(r["epoch"], origin) <= 60
         and r["verdict"] == "smoke"
         and (not common or r["complete"])
     ]
@@ -148,7 +151,7 @@ def window(rows, origin, common):
         eligible = [r for r in candidates if r[arm] is not None]
         delays = {
             name: min(
-                (r["epoch"] - origin for r in eligible if r[arm][i]), default=None
+                (difference(r["epoch"], origin) for r in eligible if r[arm][i]), default=None
             )
             for i, name in enumerate(MEASURES)
         }
@@ -217,7 +220,7 @@ def score(packets, labels, mode):
                     48 <= gap <= 72
                     and past != p["sha256"]
                     and any(
-                        sha == past and abs(when - t - gap) < 1e-6
+                        sha == past and abs(difference(when, t) - gap) < 1e-6
                         for t, sha in per_view.items()
                     ),
                     "Unmatched prior frame",
@@ -256,7 +259,7 @@ def score(packets, labels, mode):
         if kind != "smoke":
             continue
         start = min(r["epoch"] for r in rows if r["verdict"] == "smoke")
-        minute = [r for r in rows if start <= r["epoch"] <= start + 60]
+        minute = [r for r in rows if 0 <= difference(r["epoch"], start) <= 60]
         for arm in ARMS:
             earlier = [
                 r[arm] for r in rows if r["epoch"] < start and r[arm] is not None
@@ -275,7 +278,7 @@ def score(packets, labels, mode):
             if gap > 60
             else "bracketed"
         ] += 1
-        timing["ends_before_60"] += int(rows[-1]["epoch"] < start + 60)
+        timing["ends_before_60"] += int(difference(rows[-1]["epoch"], start) < 60)
         timing["no_following_capture"] += int(len(minute) == 1)
         timing["unresolved_within_minute"] += int(
             any(r["verdict"] not in ("clear", "smoke") for r in minute)
@@ -369,6 +372,7 @@ def compare(root, folder, workers, *, archive=None, store=None):
                 "fire_blind_compare.py",
                 "fire_blind_store.py",
                 "fire_blind_archive.py",
+                "fire_blind_time.py",
                 "fire_crop_localization.py",
             )
         },

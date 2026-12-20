@@ -45,6 +45,8 @@ class Frames:
             raise Error(404, "画面不存在")
         with self.lock:
             try:
+                if hasattr(clip, "verified_frame"):
+                    return clip.verified_frame(index)
                 import av
 
                 st = clip.path.stat()
@@ -177,7 +179,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def parse_body(self):
+    def parse_body(self, *, saving=False):
         if (
             self.headers.get_content_type() != "application/json"
             or "Transfer-Encoding" in self.headers
@@ -185,7 +187,8 @@ class Handler(BaseHTTPRequestHandler):
         ):
             raise Error(400, "请求格式有误")
         length = self.headers["Content-Length"]
-        if not re.fullmatch("[0-9]{1,5}", length) or not 2 <= int(length) <= 65536:
+        maximum = 8 * 1024**2 if saving else 16384
+        if not re.fullmatch("[0-9]{1,7}", length) or not 2 <= int(length) <= maximum:
             raise Error(413, "本次保存内容过长，请检查备注和标记后重试")
         try:
             data = json.loads(self.rfile.read(int(length)).decode())
@@ -195,7 +198,9 @@ class Handler(BaseHTTPRequestHandler):
             answer = data.get("answer")
             if int(length) > 16384 and not (isinstance(answer, dict)
                                             and isinstance(answer.get("followup"), list)
-                                            and answer["followup"]):
+                                            and answer["followup"]
+                                            and int(length) <= max(65536, 16384 + min(6000, len(answer["followup"])) * 1300)
+                                            and len(str(answer.get("note", ""))) <= 500):
                 raise Error(413, "本次保存内容过长，请检查备注和标记后重试")
             json.dumps(data, allow_nan=False, ensure_ascii=False).encode()
             return data
@@ -217,14 +222,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(app.page, "text/html; charset=utf-8")
         cookies = SimpleCookie(self.headers.get("Cookie", ""))
         session = cookies[app.cookie].value if app.cookie in cookies else ""
-        body = self.parse_body() if post else None
         if self.path == "/api/login" and post:
+            body = self.parse_body()
             return self.reply(dict(ok=True), cookie=app.login(body.get("key"), session))
         role = app.role(session)
         expected = self.headers.get("X-Review-Role")
         if (expected is not None or post) and expected != role:
             raise Error(401, "登录身份已切换，请重新登录")
         if self.path == "/api/logout" and post:
+            self.parse_body()
             with app.lock:
                 app.sessions.pop(session, None)
             return self.reply(dict(ok=True), cookie="")
@@ -237,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
         if post:
             if index is not None:
                 raise Error(405, "画面只可查看")
-            return self.reply(app.store.save(role, cid, body))
+            return self.reply(app.store.save(role, cid, self.parse_body(saving=True)))
         case = app.store.get(role, cid)
         if index is None:
             return self.reply(case)
@@ -300,7 +306,13 @@ def reopen(state, archive):
 
 def credentials(state):
     private_folder(state)
-    return {r: (state / (r + ".key")).read_text().strip() for r in ROLES}
+    keys = {}
+    for role in ROLES:
+        path = state / (role + ".key")
+        if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+            raise ValueError("请检查复核口令文件及权限")
+        keys[role] = path.read_text().strip()
+    return keys
 
 
 def main():
@@ -309,6 +321,7 @@ def main():
         "action", choices=("check", "init", "serve", "backup", "export")
     )
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--collection", choices=("hpwren", "projectx"), default="hpwren")
     parser.add_argument("--state", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--port", type=int, default=0)
@@ -322,7 +335,12 @@ def main():
         key = (state / "mapping").read_bytes()
     else:
         key = secrets.token_bytes(32)
-    archive = load_pack(opt.root, key, verify_bytes=opt.action != "serve")
+    loader = load_pack
+    if opt.collection == "projectx":
+        from scripts.fire_projectx_review import load_views
+        loader = load_views
+    verify = opt.action != "serve" and not (opt.collection == "projectx" and opt.action == "export")
+    archive = loader(opt.root, key, verify_bytes=verify)
     if opt.action == "check":
         print(f"已校验 {len(archive.clips)} 段录像，未解码画面。")
         return

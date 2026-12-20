@@ -35,7 +35,66 @@ def grid_limit(views, tiles):
     )
 
 
-def load(root, folder, path, regions=None):
+def reset_inputs(folder, plan, result, sequences, packets, labels):
+    """Read two already sealed runs. Never start inference from the inspection page."""
+    from scripts import fire_blind_restart as restart
+
+    def verified(name):
+        path = folder / (name + ".json")
+        infer.check(not path.is_symlink() and path.is_file())
+        return json.loads(path.read_bytes())
+
+    cut, truth = [], {}
+    for seq in sequences:
+        if labels[seq.key]["kind"] != "unmarked":
+            part, tags = restart.cut(seq, labels[seq.key])
+            cut.append(part)
+            truth[seq.key] = tags
+    other, index, report = map(verified, ("plan", "index", "restart"))
+    binding = dict(
+        mode="development",
+        rule=restart.RULE,
+        continuous_plan=infer.digest(plan),
+        labels=infer.digest(truth),
+        script=sha256(Path(restart.__file__).read_bytes()).hexdigest(),
+    )
+    infer.check(
+        other["binding"] == binding == report["binding"]
+        and other["recipe"] == plan["recipe"]
+        and other["inputs"] == [s.identity() for s in cut]
+        and index["run"] == infer.digest(other)
+        and report["continuous"] == infer.digest(result)
+        and report["index"] == infer.digest(index)
+        and report["acceptance"] is False
+        and report["field_evidence"] is False
+    )
+    cold = {s.key: infer.cached(folder, s, index["run"]) for s in cut}
+    infer.check(
+        all(cold.values())
+        and index["views"] == {k: infer.digest(v) for k, v in cold.items()}
+    )
+    refs = {k: packets[k] for k in cold}
+    matched = restart.matched(refs, cold, truth)
+    infer.check(report["detail"] == matched)
+    stats = restart.summary(matched, "interference")
+    controls = {}
+    for mode in ("warm", "cold"):
+        controls[mode] = {
+            arm: dict(
+                views=stats["views"],
+                eligible_views=m["available"][mode],
+                responding_views=m["response"][mode],
+            )
+            for arm, m in stats["arms"].items()
+        }
+    reduced = {k: {r["epoch"]: r for r in batch} for k, batch in cold.items()}
+    return reduced, dict(
+        metrics=compare.score(cold, truth, "development")["first_minute"],
+        controls=controls,
+    )
+
+
+def load(root, folder, path, regions=None, reset=None):
     from scripts import fire_sage as sage
 
     def read(name):
@@ -64,6 +123,12 @@ def load(root, folder, path, regions=None):
         and all(result[k] == v for k, v in scored.items())
     )
     infer.check(not path.is_symlink() and path.resolve().is_relative_to(root.resolve()))
+    infer.check(not (regions and reset))
+    cold, changes = (
+        ({}, None)
+        if not reset
+        else reset_inputs(reset, plan, result, sequences, packets, labels)
+    )
     views = []
     columns = list(infer.ARMS)
     recovered = {}
@@ -106,7 +171,13 @@ def load(root, folder, path, regions=None):
         rows = []
         for name, p, raw in zip(s.files, packets[s.key], s.frames(), strict=True):
             t = p["epoch"]
-            if not control and not first <= t <= first + 60:
+            if reset and t not in cold[s.key]:
+                continue
+            if (
+                not reset
+                and not control
+                and not 0 <= compare.difference(t, first) <= 60
+            ):
                 continue
             source = (s.folder / name).resolve()
             infer.check(raw and source.is_relative_to(root.resolve()))
@@ -117,8 +188,8 @@ def load(root, folder, path, regions=None):
                 guess = follow.predict(proposals.get(p["sha256"]), selected)
                 p = {**p, "refined": follow.followup(p, guess)}
 
-            def arm(a):
-                mark = p[a]
+            def arm(a, packet):
+                mark = packet[a]
                 fitted = compare.match(mark, boxes)
                 if fitted is None:
                     return dict(text="无可比前帧")
@@ -148,12 +219,22 @@ def load(root, folder, path, regions=None):
                     url=url,
                     t=round(t - first, 2),
                     marks=boxes,
-                    arms=[arm(a) for a in columns],
+                    arms=[arm(a, p) for a in columns],
+                    after=[arm(a, cold[s.key][t]) for a in columns] if reset else None,
                 )
             )
+        lost = None
+        if reset and not control:
+            marked = [r for r in rows if r["marks"]]
+            if not any(r["after"][0].get("box") for r in marked):
+                lost = next((r["t"] for r in marked if r["arms"][0].get("box")), None)
         views.append(
             dict(
-                title=title, control=control, rows=rows, recovered=recovered.get(s.key)
+                title=title,
+                control=control,
+                rows=rows,
+                lost=lost,
+                recovered=recovered.get(s.key),
             )
         )
     views.sort(key=lambda v: (v["control"], v["title"]))
@@ -166,6 +247,7 @@ def load(root, folder, path, regions=None):
     return dict(
         grid=geometry,
         refinement=regions is not None,
+        changes=changes,
         views=views,
         metrics=scored["first_minute"],
         control=scored["controls"]["interference"],
@@ -176,9 +258,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("root", "folder", "path"):
         parser.add_argument(arg, type=Path)
-    parser.add_argument("--regions", type=Path)
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--regions", type=Path)
+    choice.add_argument("--reset", type=Path)
     args = parser.parse_args()
-    data = load(args.root, args.folder, args.path, args.regions)
+    data = load(args.root, args.folder, args.path, args.regions, args.reset)
     template = Path(__file__).with_suffix(".html").read_text()
     body = template.replace(
         "<!--PAYLOAD-->", escape(infer.encode(data).decode(), quote=False)

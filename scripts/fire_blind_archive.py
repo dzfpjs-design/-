@@ -6,6 +6,7 @@ import hmac
 import json
 from pathlib import Path
 
+from scripts.fire_blind_time import difference
 from scripts.fire_archive_clips import CLIPS, chronology, read, require
 
 HOLDOUT = "7aaa621794986c1a34f7780cedcab4a79cbc44a004e220bbad39a182bc438bf6"
@@ -15,7 +16,7 @@ HOLDOUT = "7aaa621794986c1a34f7780cedcab4a79cbc44a004e220bbad39a182bc438bf6"
 class Clip:
     path: Path
     digest: str
-    epochs: tuple[int, ...]
+    epochs: tuple[int | float, ...]
 
 
 def _first_minute(epochs, answer):
@@ -26,7 +27,7 @@ def _first_minute(epochs, answer):
     marks[first] = answer
     rows = []
     for frame in range(first, len(epochs)):
-        elapsed = epochs[frame] - epochs[first]
+        elapsed = difference(epochs[frame], epochs[first])
         if elapsed > 60:
             break
         mark = marks.pop(frame, None)
@@ -58,7 +59,7 @@ class Archive:
             ref = expected[case["id"]]
             require(case["group"] == ref["group"])
             answer = case["answer"]
-            require(case["times"] == ref["times"] == [v - clip.epochs[0] for v in clip.epochs])
+            require(case["times"] == ref["times"] == [difference(v, clip.epochs[0]) for v in clip.epochs])
             case.update(
                 source_sha256=clip.digest,
                 start_epoch=clip.epochs[0],
@@ -75,7 +76,7 @@ class Archive:
                 case["first_minute"] = _first_minute(clip.epochs, answer)
                 if answer["last_clear"] is not None:
                     last = clip.epochs[answer["last_clear"]]
-                    case.update(last_clear_epoch=last, gap_seconds=first - last)
+                    case.update(last_clear_epoch=last, gap_seconds=difference(first, last))
         return report
 
 

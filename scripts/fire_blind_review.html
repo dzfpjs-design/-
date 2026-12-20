@@ -272,7 +272,7 @@ const roleNames = {a:'独立复核', b:'独立复核', judge:'分歧裁定'};
 const path = id => '/api/cases/' + encodeURIComponent(id);
 const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('fire-review-session') : null;
 let epoch = 0, queue, item, index = 0, answer, locked = false;
-let writing, failure, dirty = false, saveTimer;
+let writing, failure, dirty = false, saveTimer, inFlight, suspended;
 let playing = false, playTimer, playLimit, comparison = false, drawing = false, gesture;
 let scale = 1, center = [.5,.5];
 const frozen = () => locked || !item || item.state === 'done' || !!failure;
@@ -281,8 +281,10 @@ const valid = () => answer.verdict !== 'pending' && (answer.verdict !== 'smoke' 
 const fresh = () => ({frame:0,seen:[],verdict:'pending',first:null,last_clear:null,boxes:[],note:''});
 const choices = [...document.querySelectorAll('#frameChoice button')];
 const entry = n => answer.followup?.find(r => r.frame === n);
+const hundredths = n => Math.round(item.times[n] * 100);
+const elapsed = (end, start) => (hundredths(end) - hundredths(start)) / 100;
 const inWindow = n => answer.verdict === 'smoke' && answer.first !== null &&
-  n > answer.first && item.times[n] - item.times[answer.first] <= 60;
+  n > answer.first && elapsed(n, answer.first) <= 60;
 function windowFrames() {
   const frames = [];
   if (answer.first !== null) {
@@ -307,9 +309,9 @@ function followLabel(mark) {
 }
 function time(n) {
   if (n === null) return '';
-  const sec = item.times[n], pad = x => String(Math.floor(x)).padStart(2,'0');
+  const ticks = hundredths(n), sec = Math.floor(ticks/100), pad = x => String(Math.floor(x)).padStart(2,'0');
   return (sec >= 3600 ? pad(sec/3600) + ':' : '') + pad(sec/60%60) + ':' + pad(sec%60)
-    + (sec % 1 ? String(sec%1).slice(1,4) : '');
+    + (ticks % 100 ? '.' + pad(ticks % 100) : '');
 }
 function summary(a) {
   const lines = [labels[a.verdict]];
@@ -365,7 +367,7 @@ function wipeCase() {
   stop(false);
   cancelGesture();
   clearTimeout(saveTimer);
-  item = answer = writing = failure = null;
+  item = answer = writing = failure = inFlight = null;
   dirty = drawing = comparison = false;
   for (const id of ['view','referenceView']) {
     const view = $(id), img = view.querySelector('img');
@@ -400,10 +402,19 @@ function signOut(reason = '') {
   $('reconnect').hidden = true;
   $('key').focus();
 }
-if (channel) channel.onmessage = () => signOut('登录状态已变更，请重新登录。');
+// Keep an unacknowledged request in this tab only. A different role or a different
+// opaque case list must never see the previous reader's answer, even on the same PC.
+function suspend(reason) {
+  if (queue && item && answer && (dirty || inFlight || failure)) {
+    suspended = {role:queue.role, id:item.id, answer:structuredClone(answer), dirty:dirty && !!(inFlight || failure),
+      payload:failure?.payload || inFlight || request(false), err:failure?.err};
+  }
+  signOut(suspended ? '请用原口令重新登录，继续保存。' : reason);
+}
+if (channel) channel.onmessage = () => suspend('登录状态已变更，请重新登录。');
 function expired(err) {
   if (err.status !== 401) return false;
-  signOut('登录已失效，请重新登录。');
+  suspend('登录已失效，请重新登录。');
   return true;
 }
 function nav() {
@@ -432,6 +443,10 @@ async function enter(key) {
     }
     const result = await api('/api/queue');
     if (stamp !== epoch) return;
+    if (suspended && (result.role !== suspended.role || !result.items.some(c=>c.id===suspended.id))) {
+      signOut('有尚未保存的修改，请使用原复核身份登录。');
+      return;
+    }
     queue = result;
     $('key').value = '';
     $('gate').hidden = true;
@@ -453,6 +468,7 @@ async function enter(key) {
       const previous = queue.items.findIndex(c => c.id === saved);
       if (previous >= 0 && queue.items[previous].state !== 'done') start = previous;
     } catch {}
+    if (suspended) start = queue.items.findIndex(c=>c.id===suspended.id);
     loadCase(Math.max(0,start));
   } catch (err) {
     if (stamp !== epoch) return;
@@ -484,6 +500,14 @@ async function loadCase(i) {
     locked = false;
     sync(result);
     answer = structuredClone(item.answer || fresh());
+    if (suspended && queue.role === suspended.role && item.id === suspended.id) {
+      const saved = suspended;
+      suspended = null;
+      answer = saved.answer;
+      dirty = saved.dirty;
+      failure = {payload:saved.payload,err:saved.err || Error('登录已恢复，请重试保存。')};
+      nav();
+    }
     answer.seen ??= [];
     $('empty').hidden = true;
     $('review').hidden = false;
@@ -551,12 +575,13 @@ async function write(payload) {
     return false;
   } finally {
     if (stamp === epoch) {
-      writing = null;
+      writing = inFlight = null;
       paint();
     }
   }
 }
 function send(payload) {
+  inFlight = payload;
   writing = write(payload);
   paint();
   return writing;
@@ -608,7 +633,7 @@ $('retry').onclick = async () => {
   if (locked || !failure) return;
   const {payload,err} = failure, stamp = epoch;
   failure = null;
-  if (err.status === 422 || err.status === 400) {
+  if ([400,413,422].includes(err.status)) {
     dirty = true;
     nav();
     paint();
@@ -662,7 +687,7 @@ $('submit').onclick = () => {
     () => afterSave(async () => { if (await send(request(true))) advance(); }));
 };
 window.addEventListener('beforeunload',e => {
-  if (dirty || writing || failure) { e.preventDefault(); e.returnValue = ''; }
+  if (dirty || writing || failure || suspended) { e.preventDefault(); e.returnValue = ''; }
 });
 document.addEventListener('visibilitychange',() => {
   if (document.hidden) { stop(); if (dirty) flush(); }
@@ -782,7 +807,7 @@ function paint() {
   $('compare').textContent = comparison ? '退出对照' : '对照';
   $('tag').hidden = !comparison && !opinionBoxes && !(following && (!done || a.followup));
   $('tag').textContent = opinionBoxes ? '复核意见 · 点击画面返回'
-    : following ? '首烟后 ' + (item.times[a.frame] - item.times[a.first]) + ' 秒' : '首次可见 ' + time(a.first);
+    : following ? '首烟后 ' + elapsed(a.frame, a.first) + ' 秒' : '首次可见 ' + time(a.first);
   for (const radio of verdicts) {
     radio.checked = radio.value === a.verdict;
     radio.disabled = !canEdit;
@@ -821,7 +846,7 @@ function paint() {
   $('status').textContent = failure ? '未保存' : writing ? '保存中…' : dirty ? '等待保存'
     : done ? (queue.done === queue.total ? '已提交 · 全部完成' : '已提交') : item.state === 'draft' ? '已保存' : '待复核';
   $('retry').hidden = !failure || failure.err.status === 409;
-  $('retry').textContent = [400,422].includes(failure?.err.status) ? '继续修改' : '重试保存';
+  $('retry').textContent = [400,413,422].includes(failure?.err.status) ? '继续修改' : '重试保存';
   $('reload').hidden = !failure || failure.err.status !== 409;
   $('error').textContent = !failure ? '' : failure.err.status === 409 ? '此项已在其他页面更新，未覆盖已有结果。' : failure.err.message;
   const boxes = opinionBoxes || ownBoxes || [];

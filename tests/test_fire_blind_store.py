@@ -263,7 +263,8 @@ class BlindStoreTests(unittest.TestCase):
         restored.backup(backup)
         before = restored.export()
         final = restored.save("a", X, request("smoke", version=1))
-        self.assertEqual(restored.save("a", X, draft), final)
+        self.fails(409, restored.save, "a", X, draft)
+        self.assertEqual(restored.get("a", X), final)
         self.fails(409, restored.save, "a", X, request(version=2))
         self.fails(409, restored.backup, backup)
         self.fails(409, restored.backup, self.path)
@@ -361,7 +362,8 @@ os._exit(0)
         rollback = request("pending", submit=False, seen=[0, 1], version=1)
         self.fails(409, store.save, "a", X, rollback)
         final = store.save("a", X, request("smoke", seen=[0, 1, 2, 3], version=1))
-        self.assertEqual(store.save("a", X, draft), final)
+        self.fails(409, store.save, "a", X, draft)
+        self.assertEqual(store.get("a", X), final)
 
     def test_only_empty_matching_legacy_archive_is_upgraded(self):
         def remove_table(table):

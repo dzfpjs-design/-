@@ -150,6 +150,7 @@ class CaptureIntervals(unittest.TestCase):
         )
         view = report["views"][X]
         self.assertTrue(view["no_following_capture"] and view["ends_before_60"])
+        self.assertEqual(report["views"][Y]["all"]["temporal"]["status"], "truncated")
         self.assertEqual(
             view["all"]["temporal"],
             dict(status="crosses_60", from_visible=0, from_clear=81),

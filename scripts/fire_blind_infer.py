@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 
 from scripts.fire_blind_server import Frames, private_folder, publish
+from scripts.fire_blind_time import difference
 
 NEGATIVE = "d52baa6939f3f85c698ae001a00c361fa5d1a9fe8df2c6d1fd0033fe7a51745f"
 PARTS = ("timeline", "fresh", "extra", "negative")
@@ -70,7 +71,8 @@ class Sequence:
             )
         else:
             check(
-                self.video.epochs == self.epochs
+                getattr(self.video, "allow_model_access", True)
+                and self.video.epochs == self.epochs
                 and self.hashes == (self.video.digest,)
                 and not self.files
             )
@@ -78,6 +80,7 @@ class Sequence:
 
     def frames(self):
         if self.video is not None:
+            check(getattr(self.video, "allow_model_access", True), "Review-only footage")
             decoder = Frames()
             try:
                 for frame in range(len(self.epochs)):
@@ -145,7 +148,8 @@ def recipe(video):
         pillow=PIL.__version__,
     )
     sources = bench._pin()["sources"]
-    files = [Path(__file__), Path(sage.__file__), Path(weights.__file__)]
+    files = [Path(__file__), Path(sage.__file__), Path(weights.__file__),
+             Path(__file__).with_name("fire_blind_time.py")]
     if video:
         import av
 
@@ -187,9 +191,9 @@ def prior(history, stamp, size, fingerprint):
     options = (
         v
         for v in history
-        if 48 <= stamp - v[0] <= 72 and v[1] == size and v[2] != fingerprint
+        if 48 <= difference(stamp, v[0]) <= 72 and v[1] == size and v[2] != fingerprint
     )
-    return min(options, key=lambda v: (abs(stamp - v[0] - 60), v[0]), default=None)
+    return min(options, key=lambda v: (abs(difference(difference(stamp, v[0]), 60)), v[0]), default=None)
 
 
 def specialist(current, previous):
@@ -231,13 +235,13 @@ def predict(sequence):
             check(im.format == "JPEG" and im.width * im.height <= 16000000)
             size = im.size
             current = np.asarray(im.convert("RGB").resize(sage.SIZE))
-        while history and stamp - history[0][0] > 72:
+        while history and difference(stamp, history[0][0]) > 72:
             history.popleft()
         previous = prior(history, stamp, size, fingerprint)
         smoke = None
         if previous is not None:
             smoke = specialist(current, previous[3])
-            smoke.update(gap=stamp - previous[0], previous=previous[2])
+            smoke.update(gap=difference(stamp, previous[0]), previous=previous[2])
         history.append((stamp, size, fingerprint, current))
         hit = result["smoke_probability"] >= bench.THRESHOLD
         output.append(

@@ -18,8 +18,8 @@ def review_archive(work):
     original = fixture(work / "clip.mp4")
     ((cid, clip),) = original.clips.items()
     times = original.manifest["cases"][0]["times"].copy()
-    # Include three observations after first smoke at 45s; exclude the one at +61s.
-    times[2:6] = [65, 85, 105, 106]
+    # 105.01 - 45.01 can round up. Include +59.99 and +60.00, exclude +60.01.
+    times[1:6] = [45.01, 65.07, 105, 105.01, 105.02]
     cases = [{**original.manifest["cases"][0], "times": times}]
     key = sha256(json.dumps([clip.digest, cases]).encode()).hexdigest()
     marked = Clip(clip.path, clip.digest, tuple(clip.epochs[0] + t for t in times))
@@ -155,6 +155,25 @@ def exercise(python, media, shots):
             expect(a.locator("#boxes rect")).to_have_count(1)
             expect(a.locator("#status")).to_have_text("已保存")
 
+            # A server restart invalidates the session. A different reader must
+            # never inherit the pending edit, even when using this very tab.
+            a.context.clear_cookies()
+            a.fill("#note", "尚未确认的修改")
+            expect(a.locator("#key")).to_be_visible()
+            expect(a.locator("#note")).to_have_value("")
+            a.fill("#key", (work / "records" / "b.key").read_text().strip())
+            a.click("#login")
+            expect(a.locator("#loginError")).to_contain_text("原复核身份")
+            expect(a.locator("#note")).to_have_value("")
+            a.fill("#key", (work / "records" / "a.key").read_text().strip())
+            a.click("#login")
+            expect(a.locator("#note")).to_have_value("尚未确认的修改")
+            expect(a.locator("#retry")).to_be_visible()
+            a.click("#retry")
+            expect(a.locator("#status")).to_have_text("已保存")
+            a.reload()
+            expect(a.locator("#note")).to_have_value("尚未确认的修改")
+
             stale = login(url, "a")
             expect(stale.locator("#boxes rect")).to_have_count(1)
 
@@ -198,7 +217,7 @@ def exercise(python, media, shots):
             expect(a.locator("#followFrame option")).to_have_count(4)
             expect(a.locator("#submit")).to_have_text("判断后续画面")
             a.click("#submit")
-            expect(a.locator("#time")).to_have_text("01:05")
+            expect(a.locator("#time")).to_have_text("01:05.07")
             expect(a.locator("#boxes rect")).to_have_count(0)
             expect(a.locator("#submit")).to_be_disabled()
             a.click('[data-choice="smoke"]')
@@ -216,7 +235,7 @@ def exercise(python, media, shots):
             a.click("#first")
             expect(a.locator("#promptBody")).to_contain_text("后续")
             a.click("#cancel")
-            expect(a.locator("#gotoFirst")).to_have_text("00:45")
+            expect(a.locator("#gotoFirst")).to_have_text("00:45.01")
             a.click("[name=verdict][value=clear]")
             expect(a.locator("#promptBody")).to_contain_text("后续")
             a.click("#cancel")
@@ -231,7 +250,7 @@ def exercise(python, media, shots):
             expect(a.locator("#submit")).to_be_in_viewport(ratio=1)
             snap(a, "后续画面")
             a.select_option("#followFrame", "4")
-            expect(a.locator("#time")).to_have_text("01:45")
+            expect(a.locator("#time")).to_have_text("01:45.01")
             a.click('[data-choice="uncertain"]')
             expect(a.locator("#followCount")).to_have_text("待判 1 / 3")
             expect(a.locator("#status")).to_have_text("已保存")
@@ -243,7 +262,7 @@ def exercise(python, media, shots):
                 "aria-pressed", "true"
             )
             a.click("#nextPending")
-            expect(a.locator("#time")).to_have_text("01:25")
+            expect(a.locator("#time")).to_have_text("01:45")
             a.click('[data-choice="clear"]')
             expect(a.locator("#followCount")).to_have_text("已完成 3 帧")
             expect(a.locator("#submit")).to_have_text("提交复核")
@@ -285,8 +304,8 @@ def exercise(python, media, shots):
             judge.locator("#opinions article").first.locator("button").first.click()
             expect(judge.locator("#boxes rect")).to_have_count(1)
             expect(judge.locator("#frame")).to_be_visible()
-            judge.locator("#opinions button").filter(has_text="01:05").click()
-            expect(judge.locator("#time")).to_have_text("01:05")
+            judge.locator("#opinions button").filter(has_text="01:05.07").click()
+            expect(judge.locator("#time")).to_have_text("01:05.07")
             expect(judge.locator("#boxes rect")).to_have_attribute(
                 "x", re.compile(r"0\.2[45]")
             )
