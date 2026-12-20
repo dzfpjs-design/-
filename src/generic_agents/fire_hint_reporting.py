@@ -22,6 +22,7 @@ from .services import scoped
 from .video_read_boundary import checked
 
 _WINDOW = timedelta(minutes=15)
+_CONTEXT_REFRESH_SECONDS = 8
 _CONTEXT = {'sensor': {'smoke_concentration', 'smoke_detected', 'fire_weather'},
             'satellite': {'thermal_anomaly'}}
 _INVALID = CHECK_ERRORS + (AttributeError, OverflowError)
@@ -133,6 +134,7 @@ def _satellite_check(db, p, grant, at, expires):
 def _related(db, p, app, grant, key, frame, at, expires):
     # An object binding, not a similar name or camera coordinates, bounds this comparison.
     rows, plans = [], []
+    can_refresh = False
     for other in db.scalars(_grants(p, app).filter_by(bound=True, entity_id=grant.entity_id)):
         try:
             data = other.data
@@ -143,9 +145,14 @@ def _related(db, p, app, grant, key, frame, at, expires):
             automatic = data.get('himawari') and data['metric']=='thermal_anomaly'
             if automatic and not _intersects(other,view):
                 continue
+            # A new sensor reading can arrive independently of the satellite schedule.
+            # This is only a re-read of committed observations for the open photo.
+            can_refresh = True
             row = _nearby(db,p,other,frame,at,view)
             if row:
-                rows.append(row)
+                until = datetime.fromisoformat(row['at']) + timedelta(seconds=data['max_age_seconds'])
+                if until > at:
+                    rows.append((row, (until - at).total_seconds()))
             if automatic and (not row or row['kind']=='gap'):
                 plan = _satellite_check(db,p,other,at,expires)
                 if plan:
@@ -153,10 +160,16 @@ def _related(db, p, app, grant, key, frame, at, expires):
         except _INVALID:
             continue
     priority = {'alert': 2, 'watch': 1, 'info': 0}
-    best = {}
-    for row in sorted(rows, key=lambda r: (priority[r['level']], r['at']), reverse=True):
-        best.setdefault(row['kind'], row)
+    best, valid_for = {}, {}
+    for row, ttl in sorted(rows, key=lambda pair: (priority[pair[0]['level']], pair[0]['at']), reverse=True):
+        if row['kind'] not in best:
+            best[row['kind']] = row
+            valid_for[row['kind']] = ttl
     result = dict(related=list(best.values()))
+    if valid_for:
+        result['related_valid_for'] = valid_for
+    if can_refresh:
+        result['context_refresh_in'] = min((_CONTEXT_REFRESH_SECONDS, *valid_for.values()))
     if plans and 'thermal' not in best:
         next_attempt = min((datetime.fromisoformat(v['next_attempt']) for v in plans
                             if v.get('next_attempt')),default=None)

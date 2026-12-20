@@ -122,9 +122,16 @@ def preview():
             task, = parse_qs(urlsplit(task_url).query)['task']
             sign.click()
             expect(signed).to_be_visible()
-            with page.expect_response(lambda r: r.url.endswith('/alerts') and r.ok) as after:
+            # A poll started by the signing page may finish as reload begins.
+            # Verify the new document's own request and its response body.
+            navigated = []
+            page.once('framenavigated', lambda frame: navigated.append(frame))
+            with page.expect_request(lambda req: bool(navigated) and req.frame == page.main_frame
+                                     and req.url.endswith('/alerts') and req.method == 'GET') as after:
                 page.reload()
-            assert after.value.json()['total'] == 0
+            assert navigated == [page.main_frame]
+            inbox = after.value.response()
+            assert inbox is not None and inbox.ok and inbox.json()['total'] == 0
             expect(page).to_have_url(task_url)
             expect(signed).to_be_visible()
             expect(sign).to_have_count(0)

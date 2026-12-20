@@ -48,6 +48,61 @@ def browser():
         page.locator('form button').first.click()
         review = open_queue()
         frame = review.locator('.ivr-frame')
+        if sys.argv[1:] == ['--sensor']:
+            expect(frame.locator('.ivr-related')).to_have_count(0)
+            click('有烟',frame)
+            saved = review.locator('.ivr-recent-hint')
+            click('上报烟情',saved)
+            confirm = saved.get_by_role('button',name='确认上报')
+            expect(confirm).to_be_enabled()
+            expect(saved.locator('.ivr-satellite')).to_have_count(0)
+            check_image(saved.locator('.ia-thumb img'))
+            (Path(folder)/'opened').touch()
+            alarm = saved.locator('.ivr-related > div[data-level="alert"]')
+            expect(alarm).to_contain_text('烟感',timeout=12000)
+            expect(confirm).to_be_enabled()
+            snapshot('sensor-arrived', saved)
+            # A failed re-read hides stale sensor evidence, never submits a report.
+            page.route('**/hint/*/context',lambda route:route.fulfill(status=503,body=''),times=1)
+            expect(alarm).to_have_count(0,timeout=9000)
+            expect(confirm).to_be_enabled()
+            expect(alarm).to_contain_text('烟感',timeout=18000)
+            (Path(folder)/'recovered').touch()
+            expect(alarm).to_have_count(0,timeout=9000)
+            expect(confirm).to_be_enabled()
+            click('取消',saved)
+            click('收起画面复核',review)
+            expect(saved).to_have_count(0)
+            expect(review.get_by_role('button',name=re.compile('^画面复核与抽查'))).to_be_visible()
+            requests = []
+            page.on('request',lambda req:requests.append(req.method) if req.url.endswith('/context') else None)
+            page.wait_for_timeout(2600)
+            assert not requests and not errors
+            # A response whose remaining camera lifetime elapsed in transit must
+            # never briefly re-enable manual reporting, even after reopening.
+            def slow_context(route):
+                import time
+                reply = route.fetch()
+                body = reply.json()
+                assert body['active'] and body['confirmation']
+                body['expires_in'] = .15
+                time.sleep(.35)
+                route.fulfill(response=reply,json=body)
+            page.route('**/hint/*/context',slow_context,times=1)
+            page.evaluate("""() => {
+                window.seenReport = false;
+                new MutationObserver(()=>{
+                  if([...document.querySelectorAll('.ivr-context button')].some(b=>b.textContent==='上报烟情'))
+                    window.seenReport = true;
+                }).observe(document.body,{childList:true,subtree:true});
+            }""")
+            review.get_by_role('button',name=re.compile('^画面复核与抽查')).click()
+            click('补查线索',review)
+            click('有烟 1',review)
+            expect(review.locator('.ivr-context')).to_contain_text('已留档')
+            assert not page.evaluate("window.seenReport") and not errors
+            chrome.close()
+            return
         if sys.argv[1:] and sys.argv[1] in ('--satellite','--revised'):
             wait = frame.locator('.ivr-satellite')
             expect(wait).to_contain_text('下一次尝试接收卫星影像')
@@ -173,6 +228,35 @@ else:
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires the built workbench')
     def test_report_lost_acknowledgement_and_open_evidence(client, station, account, monkeypatch, tmp_path):
         _exercise(client, station, account, monkeypatch, tmp_path)
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Requires the built workbench')
+    def test_sensor_update_retry_and_revocation_preserve_open_confirmation(client, station, account, monkeypatch, tmp_path):
+        import time
+        from generic_agents import fire_hint_reporting
+        monkeypatch.setattr(fire_hint_reporting,'_CONTEXT_REFRESH_SECONDS',2)
+        wid, url, _, _, sensor = station
+        _shoot(wid,monkeypatch,13)
+        with _workbench(station,monkeypatch) as desk:
+            args = [desk,account[0],account[1],sha256(_media(13)).hexdigest(),str(tmp_path)]
+            cmd = [os.environ['GA_PLAYWRIGHT_PYTHON'],__file__,'--sensor']
+            with subprocess.Popen(cmd,stdin=subprocess.PIPE,text=True) as ui:
+                try:
+                    ui.stdin.write(json.dumps(args))
+                    ui.stdin.close()
+                    def wait(name):
+                        deadline = time.monotonic()+30
+                        while not (tmp_path/name).exists():
+                            assert ui.poll() is None and time.monotonic()<deadline
+                            time.sleep(.1)
+                    wait('opened')
+                    _ingest(client,sensor,dict(smoke_concentration=88))
+                    wait('recovered')
+                    _ok(client.put(url+'/observation-grants',json=dict(sensor,version=1,bound=False)))
+                    assert ui.wait(timeout=25)==0
+                finally:
+                    if ui.poll() is None:
+                        ui.kill()
+        assert not _ok(client.get(url+'/tasks'))['items']
 
     @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_CUE_PHOTO', 'GA_PLAYWRIGHT_PYTHON',
                                                        'GA_SMOKE_PYTHON')), reason='Requires original and local models')

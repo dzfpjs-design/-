@@ -200,6 +200,34 @@ def test_confirmation_expires_after_correction_or_camera_generation_change(clien
     assert not _ok(client.get(url + '/tasks'))['items']
 
 
+def test_sensor_refresh_before_and_after_arrival_and_expiry(client, station, lead, monkeypatch):
+    from generic_agents import fire_hint_reporting
+    _, url, _, _, sensor = station
+    _, _, read, vote = lead
+    token = vote()
+    initial = read()
+    assert not initial['related'] and 'satellite_check' not in initial
+    assert 0 < initial['context_refresh_in'] <= 10
+    _ingest(client, sensor, dict(smoke_concentration=89), age=sensor['max_age_seconds']-6)
+    stamp = now()
+    monkeypatch.setattr(fire_hint_reporting, 'now', lambda: stamp)
+    engine().dispose()
+    active = read()
+    sensor_row, = active['related']
+    assert sensor_row['kind'] == 'sensor' and sensor_row['level'] == 'alert'
+    assert 0 < active['context_refresh_in'] <= active['related_valid_for']['sensor'] <= 6
+    assert active['confirmation'] == token
+    monkeypatch.setattr(fire_hint_reporting, 'now', lambda: stamp+timedelta(seconds=7))
+    cleared = read()
+    assert cleared['confirmation'] == token and cleared['active'] and not cleared['related']
+    assert 0 < cleared['context_refresh_in'] <= 10
+    _ok(client.put(url+'/observation-grants', json=dict(sensor, version=1, bound=False)))
+    revoked = read()
+    assert revoked['confirmation'] == token and not revoked['related']
+    assert 'context_refresh_in' not in revoked and 'related_valid_for' not in revoked
+    assert not _ok(client.get(url+'/tasks'))['items']
+
+
 def test_context_only_uses_fresh_authorized_observations_and_never_issues_a_task(client, station, lead):
     _, url, _, _, sensor = station
     _, _, read, _ = lead

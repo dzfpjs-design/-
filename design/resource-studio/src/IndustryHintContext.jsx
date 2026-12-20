@@ -11,28 +11,53 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
   const path=url+'/hint/'+frame.id;
   useEffect(()=>{
     const ctrl=new AbortController();
-    let expiry,poll,expired=false;
+    let expiry,poll,expired=false,generation=0;
+    const validity=[];
+    const clearValidity=()=>{validity.splice(0).forEach(id=>clearTimeout(id));};
     show(null);warn('');ask(false);
     async function read(initial){
+      if(ctrl.signal.aborted||expired)return;
       try{
+        const started=performance.now();
         const result=await requestJSON(path+'/context',{signal:ctrl.signal,cache:'no-store'});
         if(ctrl.signal.aborted||expired)return;
         if(!initial&&sending.current){
           poll=setTimeout(()=>read(false),2000);
           return;
         }
-        show(prev=>prev?.report?{...result,report:prev.report,confirmation:null}:result);
-        ask(open=>open===result.confirmation?open:false);
-        clearTimeout(expiry);
-        if(!result.active)return;
+        // A sensor may expire long before the photo. Remove stale readings even if
+        // a refresh stalls, without disturbing a manual report in progress.
+        clearTimeout(expiry);clearValidity();
+        const version=++generation;
+        const current=()=>version===generation&&!ctrl.signal.aborted&&!expired;
+        const elapsed=performance.now()-started;
+        const lifetime=result.expires_in*1000-elapsed;
+        const remaining=kind=>(result.related_valid_for?.[kind]??Infinity)*1000-elapsed;
+        const active=result.active&&lifetime>0;
+        const next=active?{...result,related:result.related.filter(row=>remaining(row.kind)>0)}
+          :{...result,related:[],satellite_check:null,active:false,confirmation:null};
+        show(prev=>prev?.report?{...next,report:prev.report,confirmation:null}:next);
+        ask(open=>open===next.confirmation?open:false);
+        if(!active){expired=true;return;}
+        for(const {kind} of next.related){
+          const ms=remaining(kind);
+          if(ms<lifetime){
+            validity.push(setTimeout(()=>{
+              if(current())show(prev=>prev&&{...prev,related:prev.related.filter(row=>row.kind!==kind)});
+            },ms));
+          }
+        }
         expiry=setTimeout(()=>{
-          expired=true;clearTimeout(poll);ask(false);
+          if(!current())return;
+          expired=true;clearTimeout(poll);clearValidity();ask(false);
           show(prev=>prev&&{...prev,related:[],satellite_check:null,active:false,confirmation:null});
-        },result.expires_in*1000);
-        const wait=result.satellite_check?.refresh_in;
-        if(wait>0&&wait<result.expires_in)poll=setTimeout(()=>read(false),wait*1000);
+        },lifetime);
+        const wait=Math.min(result.context_refresh_in??Infinity,result.satellite_check?.refresh_in??Infinity);
+        const delay=Math.max(250,wait*1000-elapsed);
+        if(wait>0&&delay<lifetime)poll=setTimeout(()=>{if(current())read(false);},delay);
       }catch(e){
         if(ctrl.signal.aborted||expired)return;
+        clearValidity();
         if(initial||[401,403,404,409,422].includes(e?.status)){
           ask(false);show(null);warn('暂时无法核对观测');
         }else{
@@ -43,7 +68,7 @@ export default function HintContext({frame,url,requestJSON,openTask,locked,setBu
       }
     }
     read(true);
-    return ()=>{ctrl.abort();clearTimeout(expiry);clearTimeout(poll);};
+    return ()=>{ctrl.abort();clearTimeout(expiry);clearTimeout(poll);clearValidity();};
   },[path,frame.label,requestJSON,attempt]);
   async function send(){
     if(locked||!confirm||confirm!==data?.confirmation||sending.current)return;
