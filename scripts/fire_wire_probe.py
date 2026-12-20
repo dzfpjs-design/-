@@ -52,7 +52,7 @@ def encode(encoder,video,encoded):
 def freeze(root, output, name, variant):
     import av
     import PIL
-    if av.__version__!='16.1.0' or variant not in ('source','relay'):
+    if av.__version__!='16.1.0' or variant not in ('source','relay','relay90'):
         raise ValueError('Unexpected decoder or variant')
     row,video,clock = source(root,name)
     target = output/name/variant
@@ -69,7 +69,7 @@ def freeze(root, output, name, variant):
             raise ValueError('Invalid frame count')
         return
     with TemporaryDirectory(dir=target) as folder:
-        if variant=='relay':
+        if variant in ('relay','relay90'):
             encoded = Path(folder)/'relay.mkv'
             encode(encoder,video,encoded)
             video=encoded
@@ -81,11 +81,17 @@ def freeze(root, output, name, variant):
                 exposure(i,frame.pts,origin,frame.time_base,clock,Fraction(row['time_base']))
                 if frame.width!=row['width'] or frame.height!=row['height']:
                     raise ValueError('Changed geometry')
-                image=frame.to_image()
-                image.thumbnail((1280,720))
-                data=BytesIO()
-                image.save(data,format='JPEG',quality=72,optimize=False)
-                raw=data.getvalue()
+                extra = {}
+                if variant == 'relay90':
+                    from generic_agents.instance_live_video_runner import picture
+                    extra['paired'] = sha256(picture(frame)).hexdigest()
+                    raw = picture(frame, quality=90)
+                else:
+                    image=frame.to_image()
+                    image.thumbnail((1280,720))
+                    data=BytesIO()
+                    image.save(data,format='JPEG',quality=72,optimize=False)
+                    raw=data.getvalue()
                 tag=sha256(raw).hexdigest()
                 path=target/f'{i:06}.jpg'
                 if path.exists():
@@ -94,7 +100,7 @@ def freeze(root, output, name, variant):
                     tmp=path.with_suffix('.part')
                     tmp.write_bytes(raw)
                     tmp.replace(path)
-                frames.append(dict(index=i,pts=clock[i],jpeg=tag,bytes=len(raw)))
+                frames.append(dict(index=i,pts=clock[i],jpeg=tag,bytes=len(raw),**extra))
     if len(frames)!=len(clock):
         raise ValueError('Incomplete playback')
     save_receipt(lock,save(target/'frames.json',frames))
@@ -155,14 +161,15 @@ def scores(job):
     return name+'/'+variant,digest
 
 
-def run(root,output,names,workers):
+def run(root,output,names,workers,*,detail=False):
     if not names or len(names)!=len(set(names)) or not 1<=workers<=4:
         raise ValueError('Use distinct clips and one to four model processes')
-    jobs=[(root,output,n,v) for n in names for v in ('source','relay')]
+    variants = ('relay90',) if detail else ('source','relay')
+    jobs=[(root,output,n,v) for n in names for v in variants]
     output.mkdir(parents=True,exist_ok=True,mode=0o700)
     with ProcessPoolExecutor(max_workers=workers,initializer=prepare) as pool:
         locked=dict(pool.map(scores,jobs))
-    save(output/('lock-'+sha256(','.join(names).encode()).hexdigest()[:12]+'.json'),locked)
+    save(output/(('detail-' if detail else 'lock-')+sha256(','.join(names).encode()).hexdigest()[:12]+'.json'),locked)
 
 
 if __name__=='__main__':
@@ -170,7 +177,7 @@ if __name__=='__main__':
     _,mode,src,dest,*args=sys.argv
     if mode=='freeze':
         freeze(Path(src).resolve(),Path(dest).resolve(),*args)
-    elif mode=='probe':
-        run(Path(src).resolve(),Path(dest).resolve(),args[1:] or GROUP,int(args[0]))
+    elif mode in ('probe','detail'):
+        run(Path(src).resolve(),Path(dest).resolve(),args[1:] or GROUP,int(args[0]),detail=mode=='detail')
     else:
         raise SystemExit('Expected probe or freeze')

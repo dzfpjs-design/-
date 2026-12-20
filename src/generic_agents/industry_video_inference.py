@@ -75,6 +75,18 @@ def infer(batch, context, pins, validate=None):
         _lanes.release()
 
 
+def inspect_detail(stamp, data, context, pins, validate):
+    """Use only an available inference slot. No waiting or main sequence history."""
+    if not _lanes.acquire(blocking=False):
+        raise TimeoutError("No optional inference slot")
+    try:
+        independent = {k: context[k] for k in ('scope_id', 'source_id', 'view_id', 'threshold')}
+        result, = _infer([(stamp, data)], independent, pins, validate)
+        return dict(primary=result['smoke_probability'], box=result.get('box'))
+    finally:
+        _lanes.release()
+
+
 def _infer(batch, context, pins, validate):
     python, _, config = runtime()
     if pins != [config[k] for k in _PINS]:

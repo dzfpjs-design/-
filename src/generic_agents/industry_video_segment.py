@@ -14,12 +14,12 @@ from .industry_video_inference import runtime
 _MAX_BATCH_WAIT = 1.5
 
 
-def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=None, interval_review=False):
+def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=None, interval_review=False, quality=None):
     """Watch the authority even while the camera stalls. Never silently skip a batch."""
     from .instance_live_video import _read_frame
     from .fire_media_clock import Capture
     from .fire_adjacent import CameraPipe
-    reader = CameraPipe(adjacent,timestamp,interval_review=interval_review) if clocked else None
+    reader = CameraPipe(adjacent,timestamp,interval_review=interval_review,quality=quality) if clocked else None
     pending, batch = [], Capture() if clocked else []
     flush_at = deadline
     expiry = time.monotonic()+8
@@ -93,7 +93,7 @@ def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=
                 submit(batch)
 
 
-def read_segment(gateway,channel,deadline,permit,submit):
+def read_segment(gateway,channel,deadline,permit,submit,*,quality=None):
     from .config import settings
     from .media import stream_url
     from .instance_live_video import _stop
@@ -102,9 +102,13 @@ def read_segment(gateway,channel,deadline,permit,submit):
     deadline = min(deadline,permit.deadline)
     if time.monotonic() >= deadline:
         raise TimeoutError('No read time remaining')
+    inspector = quality.inspector if quality else None
+    fd = inspector.child.fileno() if inspector else None
     proc = subprocess.Popen([str(decoder),'-u',str(Path(__file__).with_name('instance_live_video_runner.py'))],
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,close_fds=True,
-        env={'PATH':os.defpath,'LANG':'C.UTF-8'})
+        env={'PATH':os.defpath,'LANG':'C.UTF-8'}, **({'pass_fds':(fd,)} if inspector else {}))
+    if inspector:
+        inspector.child.close()
     # This independent timer also closes the network if a database check stalls.
     def close():
         if proc.poll() is None:
@@ -133,13 +137,23 @@ def read_segment(gateway,channel,deadline,permit,submit):
                 proc.stdin.write(json.dumps(dict(url=stream_url(gateway,channel),adjacent=adjacent,
                                               interval_review=extended,
                                               parent_pid=os.getpid(),watch=True,deadline=deadline,
-                                              segmented=True,media_clock=True)).encode()+b'\n')
-                proc.stdin.close()
+                                              segmented=True,media_clock=True,
+                                              **(dict(picture_mode=quality.mode, picture_fd=fd) if quality else {}))).encode()+b'\n')
+                if quality and quality.mode == 'adaptive':
+                    proc.stdin.flush()
+                    quality.attach(proc.stdin)
+                else:
+                    proc.stdin.close()
                 batches(proc,deadline,submit,clocked=True,adjacent=adjacent,timestamp=permit.stamp,
-                        interval_review=extended)
+                        interval_review=extended,quality=quality)
             finally:
                 stopped.set()
                 guard_task.result()
     finally:
         timer.cancel()
-        _stop(proc)
+        try:
+            if quality:
+                quality.fd = None
+                proc.stdin.close()
+        finally:
+            _stop(proc)

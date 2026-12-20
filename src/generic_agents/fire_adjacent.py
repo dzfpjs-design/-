@@ -15,7 +15,8 @@ _FLAG = 1 << 31
 
 class CameraPipe:
     """Consume one bounded chunk per readiness signal so partial frames cannot block a flush."""
-    def __init__(self, adjacent=False, timestamp=None, *, interval_review=False):
+    def __init__(self, adjacent=False, timestamp=None, *, interval_review=False, quality=None):
+        self.quality = quality
         self.timestamp = timestamp
         self.enabled = adjacent
         self.extended = adjacent and interval_review
@@ -46,6 +47,10 @@ class CameraPipe:
         pts, number, prior = self.header
         if not self.payload:
             size, = _LENGTH.unpack_from(self.buf, self.target-_LENGTH.size)
+            if self.quality is not None:
+                from .fire_video_quality import HIGH, FALLBACK
+                self.flag = size & (HIGH | FALLBACK)
+                size &= ~(HIGH | FALLBACK)
             if not 0 < size <= 1024*1024:
                 raise ValueError('frame size exceeded')
             self.target += size
@@ -55,6 +60,8 @@ class CameraPipe:
         raw = bytes(memoryview(self.buf)[start:])
         if not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):
             raise ValueError('invalid JPEG')
+        if self.quality is not None:
+            self.quality.record(self.flag, len(raw), prior)
         if prior:
             epoch, _ = _SKIPPED.unpack_from(self.buf, HEADER.size)
         self.buf.clear()

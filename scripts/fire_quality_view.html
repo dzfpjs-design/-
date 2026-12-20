@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>历史视频 · 烟雾疑点复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f6;color:#142e34;font:15px/1.6 system-ui,"PingFang SC",sans-serif}
+main{width:min(1140px,96%);margin:auto;padding:20px 0}header,nav,.row,.bar,figcaption{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+header,.row,figcaption{justify-content:space-between}header{border-bottom:1px solid #d4e0df;padding-bottom:13px}
+h1,h2,p,figure{margin:0}h1{font-size:23px}h2{font-size:19px}span,small,footer{color:#516769}
+button{font:inherit;padding:7px 15px;background:white;border:1px solid #cbdada;border-radius:8px;color:#1e4144;cursor:pointer}
+button:hover{border-color:#057563}button[aria-pressed=true]{color:white;background:#006852;border-color:#006852}
+button:focus-visible{outline:3px solid #d99a25;outline-offset:2px}
+nav{margin:17px 0}nav button:first-child{font-weight:650}section{border:1px solid #dce6e4;background:white;padding:19px;border-radius:14px}
+.frames{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;margin:12px 0 16px}
+figcaption{font-weight:650;margin:3px 0 8px}figcaption span{font-weight:450;font-variant-numeric:tabular-nums}
+.stage{position:relative;overflow:hidden;cursor:zoom-in;border-radius:8px;background:#142e34}
+img{display:block;width:100%;height:auto}i{position:absolute;outline:2px dashed #ffe355;box-shadow:0 0 0 3px #0008;pointer-events:none}
+#summary{margin-top:5px}#time{font-weight:600;font-variant-numeric:tabular-nums}
+footer{font-size:13px;margin:14px 0}dialog{width:min(1150px,98%);max-height:96vh;padding:14px;border:0;border-radius:13px}
+dialog .stage{cursor:zoom-out;margin-top:10px}dialog::backdrop{background:#091c20d9}
+@media(max-width:700px){.frames{grid-template-columns:1fr}main{width:94%;padding:12px 0}section{padding:12px}nav,.bar{gap:6px}button{padding:6px 10px}nav{margin:12px 0}header{gap:4px}h1{font-size:21px}}
+</style></head>
+<body><main>
+<header><h1>烟雾疑点复核</h1><span>FIRESENSE 历史视频　·　同一帧两种截图</span></header>
+<nav aria-label="选择片段"></nav>
+<section><div class="row"><h2 id="name"></h2><span id="time"></span></div>
+<p id="summary"></p>
+<div class="frames">
+<figure><figcaption>常规截图<span></span></figcaption><div class="stage" role="button" tabindex="0" aria-label="放大常规截图"><img alt="常规画质"><i></i></div></figure>
+<figure><figcaption>高清复查<span></span></figcaption><div class="stage" role="button" tabindex="0" aria-label="放大高清复查图"><img alt="高清画质"><i></i></div></figure>
+</div>
+<div class="row"><div class="bar" id="moments"><button>前一秒</button><button>关键画面</button><button>后一秒</button></div>
+<button id="boxes">隐藏定位框</button></div>
+</section>
+<footer>共 5 处候选，均来自固定采样。黄色虚线显示模型判断的位置。视频只标明整段有烟，具体位置和首次可见时间尚未核实。评分达到 0.50 表示越过模型阈值。<br>N. Grammalidis、K. Dimitropoulos、E. Cetin（2017） · <a href="https://doi.org/10.5281/zenodo.836749" target="_blank" rel="noreferrer">FIRESENSE</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a> · 截图经 H.264 和 JPEG 编码，叠加模型框</footer>
+</main>
+<dialog><div class="row"><b></b><button id="back">返回对照</button></div><div id="expanded"></div></dialog>
+<script>
+const items=__EXPOSURES__, q=s=>document.querySelector(s),qa=s=>Array.from(document.querySelectorAll(s));
+let index=0, moment=1, boxes=true;
+const time=ms=>(ms/1000).toFixed(2)+' 秒', clip=n=>'片段 '+String(n).padStart(2,'0');
+const dialog=q('dialog');
+function render(){
+ const current=items[index],frame=current.context[moment];
+ qa('nav button').forEach((b,i)=>b.setAttribute('aria-pressed',i===index));
+ qa('#moments button').forEach((b,i)=>b.setAttribute('aria-pressed',i===moment));
+ q('#name').textContent=clip(current.number)+(current.broad?'　大范围疑点':'　局部疑点');
+ q('#time').textContent='片内 '+time(frame.ms);
+ const when=current.context[1].ms;
+ q('#summary').textContent=current.first===null?'常规截图全片没有触发主报警。高清复查发现一处需要核对的疑点。':
+  '主报警首次出现在片内 '+time(current.first)+'，关键画面比它'+(when<current.first?'早 ':'晚 ')+time(Math.abs(when-current.first))+'。';
+ qa('figure').forEach((figure,i)=>{
+  const view=frame.pair[i], marker=figure.querySelector('i');
+  figure.querySelector('img').src='data:image/jpeg;base64,'+view.image;
+  figure.querySelector('span').textContent='模型评分 '+view.score.toFixed(3);
+  marker.hidden=!boxes||!view.box;
+  if(!marker.hidden){const [a,b,c,d]=view.box;Object.assign(marker.style,{left:a*100+'%',top:b*100+'%',width:(c-a)*100+'%',height:(d-b)*100+'%'});}
+ });
+ q('#boxes').textContent=boxes?'隐藏定位框':'显示定位框';
+}
+items.forEach((v,i)=>{
+ const b=document.createElement('button');b.textContent=clip(v.number)+(v.first===null?' · 新增疑点':'');
+ b.onclick=()=>{index=i;moment=1;render()};q('nav').append(b);
+});
+qa('#moments button').forEach((b,i)=>b.onclick=()=>{moment=i;render()});
+qa('figure .stage').forEach((el,i)=>{
+ el.onclick=()=>{const copy=el.cloneNode(true);copy.removeAttribute('tabindex');copy.removeAttribute('role');copy.removeAttribute('aria-label');
+  copy.onclick=()=>dialog.close();q('#expanded').replaceChildren(copy);
+  q('dialog b').textContent=clip(items[index].number)+(i?' · 高清复查':' · 常规截图');dialog.showModal()};
+ el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();el.click()}};
+});
+q('#boxes').onclick=()=>{boxes=!boxes;render()};
+q('#back').onclick=()=>dialog.close();
+document.addEventListener('keydown', e=>{if(!dialog.open && ['ArrowLeft','ArrowRight'].includes(e.key)){
+ moment=Math.max(0,Math.min(2,moment+(e.key==='ArrowLeft'?-1:1)));render()}});
+render();
+</script></body></html>

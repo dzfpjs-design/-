@@ -39,7 +39,9 @@ def _geometry(frame):
     return (*shape, angle) if angle else shape
 
 
-def picture(frame):
+def picture(frame, *, quality=72, retain=None):
+    if type(quality) is not int or quality not in (72, 90):
+        raise ValueError('invalid picture quality')
     if frame.width <= 0 or frame.height <= 0 or frame.width * frame.height > 16000000:
         raise ValueError('invalid dimensions')
     image = frame.to_image()
@@ -52,14 +54,30 @@ def picture(frame):
                                  270: Image.Transpose.ROTATE_270}[angle])
     image.thumbnail((1280, 720))
     buffer = io.BytesIO()
-    image.save(buffer, format='JPEG', quality=72, optimize=False)
+    image.save(buffer, format='JPEG', quality=quality, optimize=False)
     data = buffer.getvalue()
     if not 0 < len(data) <= 1024 * 1024:
         raise ValueError('frame size')
+    if retain is not None:
+        retain(data, image)
     return data
 
 
-def preceding(skipped, current, clock, last, pts, through, *, opening=False):
+def encoded(frame, detail):
+    if not detail:
+        return picture(frame), 0
+    if __package__:
+        from .fire_video_quality import HIGH, FALLBACK
+    else:
+        from fire_video_quality import HIGH, FALLBACK
+    try:
+        return picture(frame, quality=90), HIGH
+    except (OSError, ValueError, OverflowError):
+        # The optional encoder cannot take away a usable standard frame.
+        return picture(frame), FALLBACK
+
+
+def preceding(skipped, current, clock, last, pts, through, *, opening=False, detail=None):
     if not skipped or through is None or clock-last > 2:
         return None
     frame, tick, epoch = skipped
@@ -70,7 +88,9 @@ def preceding(skipped, current, clock, last, pts, through, *, opening=False):
             or not (shape := _geometry(frame)) or shape != _geometry(current)):
         return None
     try:
-        return prior, epoch, picture(frame)
+        if detail is None:
+            return prior, epoch, picture(frame)
+        return prior, epoch, *encoded(frame, detail)
     except Exception:
         # Optional JPEG failures must not cost the scheduled frame.
         return None
@@ -124,6 +144,20 @@ def main():
     clocked = request.get('media_clock') is True and request.get('segmented') is True
     adjacent = clocked and request.get('watch') is True and request.get('adjacent') is True
     extended = adjacent and request.get('interval_review') is True
+    mode = request.get('picture_mode') if clocked and request.get('watch') is True else None
+    window = originals = None
+    if mode == 'same':
+        if __package__:
+            from .fire_frame_detail import start_child, key
+        else:
+            from fire_frame_detail import start_child, key
+        originals = start_child(request['picture_fd'], request['deadline'])
+    if mode == 'adaptive':
+        if __package__:
+            from .fire_video_quality import Window
+        else:
+            from fire_video_quality import Window
+        window = Window(sys.stdin.fileno(), request['deadline'])
     skipped = deque(maxlen=3 if extended else 1)
     interval = .25 if request.get('watch') is True and request.get('segmented') is True else .5
     options = {'rtsp_transport': 'tcp', 'allowed_media_types': 'video',
@@ -138,17 +172,26 @@ def main():
         for ordinal,frame in enumerate(incoming.decode(incoming.streams.video[0]),1):
             clock = time.monotonic()
             if clock - started > 75: break
-            if adjacent:
+            if adjacent or window or originals:
                 previous_frame, valid = consecutive(previous_frame, frame)
-                unbroken = unbroken and valid
+                if not valid and originals:
+                    originals.reset()
+                if adjacent:
+                    unbroken = unbroken and valid
+            detail = window.active(clock, valid) if window else mode == 'high'
             if clock - previous < interval:
                 if adjacent and unbroken:
-                    record = ordinal, (frame, clock, round(clock*1_000_000))
+                    record = ordinal, (frame, clock, round(clock*1_000_000)), detail
                     skipped.append(record)
                     if extended and ordinal == 2:
                         opening = record
                 continue
-            data = picture(frame)
+            if originals:
+                def retain(data, image, tick=clock, idx=ordinal, stamp=media_time(frame)):
+                    originals.put(tick, key(stamp, idx, data), image)
+                data, flag = picture(frame, retain=retain), 0
+            else:
+                data, flag = encoded(frame, detail)
             if clocked:
                 pts = media_time(frame)
                 if adjacent:
@@ -156,19 +199,19 @@ def main():
                         items = list(skipped)
                         if opening and opening[0]<items[0][0]:
                             items.insert(0,opening)
-                        for number,record in items:
+                        for number,record,prior_detail in items:
                             item = preceding(record,frame,clock,previous,pts,through,
-                                             opening=extended and number==2)
+                                             opening=extended and number==2,detail=prior_detail)
                             if item:
-                                prior, epoch, raw = item
+                                prior, epoch, raw, prior_flag = item
                                 # The parent maps this monotonic tick to database time.
                                 sys.stdout.buffer.write(struct.pack('>qIqI',prior,number | (1<<31),
-                                                                    epoch,len(raw)) + raw)
+                                                                    epoch,len(raw) | prior_flag) + raw)
                     through, opening = pts, None
                     skipped.clear()
                     unbroken = pts != -(1<<63)
                 sys.stdout.buffer.write(struct.pack('>qI',pts,ordinal))
-            sys.stdout.buffer.write(struct.pack('>I', len(data)) + data)
+            sys.stdout.buffer.write(struct.pack('>I', len(data) | flag) + data)
             sys.stdout.buffer.flush()
             previous = clock
 

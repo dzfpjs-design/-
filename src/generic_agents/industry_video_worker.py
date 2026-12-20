@@ -952,7 +952,9 @@ def _duration(db,row,node=None):
     return cap
 
 
-def watch_once(workspace, *, yield_at=None, node=None, review_lane=None):
+def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture_mode=None):
+    if picture_mode not in (None, 'adaptive', 'high', 'same'):
+        raise ValueError('Unknown picture mode')
     claim = _claim(workspace, node) if node else _claim(workspace)
     if not claim:
         return False
@@ -1000,6 +1002,10 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None):
             from .fire_watch_coverage import ContinuousRead
             coverage = ContinuousRead()
             timeline=Timeline()
+            quality = None
+            if picture_mode:
+                from .fire_video_quality import Controller
+                quality = Controller(picture_mode, deadline)
             neighbors = {}
             interval = (fire_interval.Review() if settings().video_watch_adjacent and
                         settings().video_watch_interval_review else None)
@@ -1064,6 +1070,18 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None):
                             logger.warning('Video coverage unavailable for this batch')
                     else:
                         coverage.reset()
+                if (quality and context['threshold'] == .5 and isinstance(batch, Capture)
+                        and not timeline.broken and not supplement):
+                    try:
+                        if quality.inspector:
+                            from .industry_video_inference import inspect_detail
+                            def evaluate(stamp, data):
+                                return inspect_detail(stamp, data, context, pins, validate)
+                            quality.inspector.offer(batch, results, validate, evaluate)
+                        else:
+                            quality.committed(results, received+(batch[-1][0]-at).total_seconds())
+                    except Exception as exc:
+                        logger.warning('Picture quality request unavailable (%s)', type(exc).__name__)
                 # Only a committed hint can be reviewed. The primary reader never waits for its result.
                 if review_lane is not None and isinstance(batch, Capture) and not timeline.broken and not supplement:
                     try:
@@ -1077,12 +1095,21 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None):
                     raise HTTPException(409)
                 for section in timeline.sections(batch):
                     score_section(section)
-            read_segment(gateway,channel,deadline,permit,submit)
+            if picture_mode == 'same':
+                from .fire_frame_detail import Inspector
+                quality.inspector = Inspector(deadline, quality.counts)
+            try:
+                read_segment(gateway,channel,deadline,permit,submit,**({'quality':quality} if quality else {}))
+            finally:
+                if quality and quality.inspector:
+                    quality.inspector.close()
             with Session(engine()) as db, db.begin():
                 row,_,_,_,_ = _authorized_read(db,p,identity,lease,receipt,node)
                 if not serial:
                     raise EOFError('Empty segment')
                 if row.data.get('capture'):
+                    if quality:
+                        row.data = {**row.data, 'capture':dict(row.data['capture'], jpeg=dict(quality.counts))}
                     audit(db,p,'industry.video.captured',row.id,row.data['capture'])
                 row.data = {**row.data,'lease':None,'stream_until':None,'plume':None,'repeat_track':None}
                 row.due = media_monitor.clock(db)
