@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟雾影像复核</title>
+<style>
+*{box-sizing:border-box}
+:root{color:#172b32;background:#eff4f3;font:14px/1.45 system-ui,-apple-system,"PingFang SC",sans-serif;--edge:#d9e4e2;--accent:#006456}
+body{margin:0;height:100vh;height:100dvh;display:grid;grid-template-rows:54px minmax(0,1fr)}
+button,select{font:inherit;color:inherit;background:white;border:1px solid var(--edge);border-radius:8px;min-height:34px;padding:5px 11px;cursor:pointer}
+button:hover,select:hover{border-color:#078171}
+button[aria-pressed=true]{color:#00594d;background:#e1f4ee;border-color:#72bfb1}
+button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible{outline:3px solid #c69320;outline-offset:1px}
+header,.bar,.actions,.legend,.steps{display:flex;align-items:center;gap:8px}
+header{padding:0 20px;background:white;border-bottom:1px solid var(--edge)}
+h1,h2{padding:0;margin:0;font-size:17px;font-weight:680;line-height:1.3}
+h1{display:flex;align-items:center;gap:9px}
+header span{color:#59736d;font-size:13px;border-left:1px solid #c8d9d5;padding-left:12px;margin-left:6px}
+nav{margin-left:auto;display:flex;gap:6px}
+nav button{border-color:transparent}
+main{display:grid;grid-template-columns:minmax(174px,242px) minmax(0,1fr);min-height:0;gap:14px;padding:14px;max-width:1720px;width:100%;margin:auto;height:100%}
+aside,article{background:white;border:1px solid var(--edge);border-radius:14px;min-width:0;min-height:0;padding:12px;display:grid;gap:10px}
+aside{grid-template-rows:auto minmax(0,1fr)}
+#filter,#compact{width:100%;min-width:0}
+#compact{display:none}
+#list{min-height:0;overflow-y:auto;padding:2px}
+#list button{display:block;width:100%;text-align:left;border:1px solid transparent;margin-bottom:4px;padding:10px}
+#list button[aria-pressed=true]{border-color:#83caba}
+#list button{font-variant-numeric:tabular-nums}
+@media(min-width:721px) and (max-width:950px){#list button{font-size:12px;padding:10px 4px}}
+#list small, #info{display:block;color:#60736f;font-size:13px;margin-top:3px}
+article{grid-template-rows:auto minmax(0,1fr) auto auto;gap:10px}
+#stage{position:relative;min-height:0;overflow:hidden;border-radius:10px;background:#132524}
+canvas{display:block;width:100%;height:100%}
+#message{position:absolute;inset:0;display:grid;place-content:center;color:white;pointer-events:none}
+#message:empty{display:none}
+#time{position:absolute;top:10px;left:10px;border-radius:6px;background:#061817c9;color:#fff;padding:4px 9px;font-variant-numeric:tabular-nums}
+.bar{justify-content:space-between}
+.bar>div:first-child{min-width:0}
+#info{white-space:normal}
+.actions{flex-shrink:0}
+.legend{gap:13px;font-size:13px}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.legend span:before{content:"";width:10px;height:8px;border:2px solid var(--tone);border-radius:2px}
+#status{font-weight:650;color:#005c50}
+.steps{min-width:0}
+#strip{display:flex;gap:6px;overflow-x:auto;min-width:0;flex:1;padding:2px}
+#strip button{min-width:76px;flex-shrink:0;font-variant-numeric:tabular-nums;display:grid;gap:1px;padding:2px;background:#f3f6f6}
+#strip button[aria-pressed=true]{background:#006456;color:white}
+#strip img{width:75px;height:43px;object-fit:cover;border-radius:5px;background:#dfe8e4}
+#strip small{font-size:12px}
+.steps>button{font-size:20px;min-width:35px;padding:2px 7px}
+@media(max-width:950px){
+ main{grid-template-columns:180px minmax(0,1fr);padding:8px;gap:8px}
+ aside,article{padding:9px;gap:8px}
+ h2{font-size:15px}.legend{gap:8px}#status{font-size:13px}.bar{flex-wrap:wrap;gap:4px}
+}
+@media(max-width:720px){
+ body{grid-template-rows:50px minmax(0,1fr)}
+ main{grid-template-rows:auto minmax(0,1fr);grid-template-columns:100%;padding:6px;gap:6px}
+ aside{grid-template-columns:1fr 1.15fr;grid-template-rows:auto;gap:5px;padding:6px}
+ header{padding:0 9px}header span, #list{display:none}
+ #compact{display:block}button,select{padding:5px 8px;font-size:13px}
+ h1{font-size:15px}h1 svg{display:none}nav{gap:3px}
+ .legend{font-size:12px}.steps{gap:4px}
+ .actions button{min-height:30px}#strip img{height:38px;width:63px}#strip button{min-width:64px}
+ .legend span{gap:3px}#info{font-size:12px}
+}
+@media(max-height:510px){body{height:auto;min-height:510px}main{height:460px}}
+</style>
+<header><h1><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="#006456" stroke-width="1.9" stroke-linejoin="round"><path d="M2 17 8 6l4 7 4-10 6 14H2ZM4 21h16"/></svg>烟雾影像复核</h1><span>历史录像与照片</span>
+<nav><button id="forest">林区首烟</button><button id="clips">疑似误检</button></nav></header>
+<main>
+<aside><select id="filter" aria-label="筛选结果"></select><select id="compact" aria-label="选择片段"></select><div id="list" aria-label="片段"></div></aside>
+<article>
+<div class="bar"><div><h2 id="title"></h2><div id="info"></div></div><div class="actions"><button id="zoom">放大局部</button><button id="boxes">隐藏标框</button></div></div>
+<div id="stage"><canvas aria-label="原始观测与烟雾位置"></canvas><span id="time"></span><div id="message" role="status"></div></div>
+<div class="bar"><div id="legend" class="legend"></div><div id="status" aria-live="polite"></div></div>
+<div class="steps"><button id="back" aria-label="上一帧">‹</button><div id="strip"></div><button id="next" aria-label="下一帧">›</button></div>
+</article></main>
+<script>
+"use strict";
+const groups=__STUDY__, by=id=>document.getElementById(id), canvas=document.querySelector("canvas");
+const filters={gain:"补查后找到",early:"更早发现",miss:"仍未定位",before:"标注前有提示",same:"定位时间相同",all:"全部林区片段",clip:"录像补查片段"};
+const colors=["#50d997","#ffbc39","#6a9bff","#fb83ba","#fd8055"];
+let subset=[], current, n, frame, picture, mode, zoom=false, outlined=true;
+const isClip=()=>mode==="clip";
+const framePath=p=>"复核画面/"+p.key+".jpg";
+function format(t){return t===null?"未定位":t===0?"首次标注":(t>0?"+":"")+t+" 秒"}
+const timeText=t=>isClip()?Number(t.toFixed(2))+" 秒":format(t);
+const number=g=>String(groups.indexOf(g)+1).padStart(2,"0");
+const heading=g=>g.category==="clip"?g.title:"片段 "+number(g)+" · "+g.day;
+const describe=g=>g.category==="clip"?"查看录像局部":filters[g.category];
+const focusGroup=(k,g)=>k==="all"?g.category!=="clip":k==="before"?g.prior>=0:g.category===k;
+const pressed=(b,on)=>b.setAttribute("aria-pressed",String(on));
+function switchMode(clips){
+ pressed(by("clips"),clips);pressed(by("forest"),!clips);by("filter").replaceChildren();
+ for(const [key,label] of Object.entries(filters)){
+  if((key==="clip")!==clips)continue;
+  const count=groups.filter(g=>focusGroup(key,g)).length;
+  if(count)by("filter").add(new Option(label+" · "+count,key));
+ }
+ by("filter").disabled=clips; fill();
+}
+function fill(){
+ mode=by("filter").value;subset=groups.filter(g=>focusGroup(mode,g));by("list").replaceChildren();by("compact").replaceChildren();
+ subset.forEach((g,i)=>{
+  const b=document.createElement("button"),cap=document.createElement("small");
+  b.textContent=heading(g);cap.textContent=describe(g);b.append(cap);b.onclick=()=>pick(i);by("list").append(b);
+  by("compact").add(new Option(heading(g),String(i)));
+ });
+ pick(0);
+}
+function pick(i){
+ current=subset[i];by("compact").selectedIndex=i;zoom=window.innerWidth<=720 && !isClip();
+ [...by("list").children].forEach((b,k)=>pressed(b,k===i));
+ by("list").children[i].scrollIntoView({block:"nearest"});
+ by("title").textContent=heading(current);
+ by("info").textContent=isClip()?"录像仅有片段标签，框选位置待核":"首次定位　原方案 "+format(current.original)+"　补查后 "+format(current.result);
+ by("strip").replaceChildren();
+ current.items.forEach((p,j)=>{
+  const b=document.createElement("button"),thumb=document.createElement("img"),cap=document.createElement("small");
+  thumb.src=framePath(p);thumb.alt="";cap.textContent=timeText(p.t);b.append(thumb,cap);b.onclick=()=>select(j);by("strip").append(b);
+ });
+ select(mode==="before"?current.prior:current.start);
+}
+function layers(){
+ const rows=[];
+ if(isClip()){
+  ["old","new","extra","joint","history"].forEach((k,i)=>{
+   if(frame[k])rows.push([["原补查","新补查","增训","同帧","连续"][i],frame[k],colors[i]]);
+  });
+ }else{
+  for(const box of frame.marks)rows.push(["人工标注",box,colors[0]]);
+  if(frame.base)rows.push(["原值守",frame.base,colors[1]]);
+  if(frame.proposed)rows.push(["补查位置",frame.proposed,colors[1]]);
+ }
+ return rows;
+}
+function select(i){
+ if(!Number.isInteger(i)||i<0||i>=current.items.length)return;
+ n=i;frame=current.items[n];by("back").disabled=n===0;by("next").disabled=n===current.items.length-1;
+ [...by("strip").children].forEach((b,k)=>pressed(b,k===n));
+ by("strip").children[n].scrollIntoView({block:"nearest",inline:"nearest"});
+ by("time").textContent=timeText(frame.t);by("legend").replaceChildren();
+ const list=layers(), seen=new Set();
+ for(const [label,,color] of list){
+  if(seen.has(label))continue;seen.add(label);const chip=document.createElement("span");
+  chip.textContent=label;chip.style.setProperty("--tone",color);by("legend").append(chip);
+ }
+ const has=frame.base||frame.proposed;
+ by("status").textContent=isClip()?(list.length?"请对照实际位置":"相邻画面"):frame.hit?"位置吻合":frame.t<0?(has?"标注前提示，待核":"标注前无提示"):has?"位置偏离":"未提示";
+ picture=new Image();const target=picture;by("message").textContent="读取画面…";paint();
+ target.onload=()=>{if(picture===target){by("message").textContent="";paint()}};
+ target.onerror=()=>{if(picture===target)by("message").textContent="无法读取画面，请检查本地资料后重试"};
+ target.src=framePath(frame);
+}
+function paint(){
+ const w=canvas.clientWidth,h=canvas.clientHeight,d=window.devicePixelRatio||1,ctx=canvas.getContext("2d");
+ canvas.width=Math.round(w*d);canvas.height=Math.round(h*d);ctx.setTransform(d,0,0,d,0,0);
+ by("zoom").textContent=zoom?"恢复全图":"放大局部";
+ by("boxes").textContent=outlined?"隐藏标框":"显示标框";
+ if(!picture?.naturalWidth||!w||!h)return;
+ const iw=picture.naturalWidth,ih=picture.naturalHeight,rows=layers();
+ let scale=Math.min(w/iw,h/ih),cx=.5,cy=.5;
+ if(zoom){
+  const all=rows.map(r=>r[1]);
+  if(all.length){
+   const [x,y,r,b]=[0,1,2,3].map(k=>(k<2?Math.min:Math.max)(...all.map(v=>v[k])));
+   cx=(x+r)/2;cy=(y+b)/2;
+   scale=Math.max(scale,Math.min(w/iw/Math.max(.14,2.3*(r-x)),h/ih/Math.max(.14,2.3*(b-y))));
+  }else scale*=2;
+ }
+ const W=iw*scale,H=ih*scale;
+ function align(space,length,mid){return length<space?(space-length)/2:Math.max(space-length,Math.min(0,space/2-length*mid))}
+ const x=align(w,W,cx),y=align(h,H,cy);
+ ctx.drawImage(picture,x,y,W,H);
+ if(!outlined)return;
+ for(const [label,[l,t,r,b],color] of rows){
+  ctx.strokeStyle=color;ctx.lineWidth=2;ctx.setLineDash(label==="人工标注"?[5,3]:[]);
+  ctx.shadowColor="#06130f";ctx.shadowBlur=3;
+  ctx.strokeRect(x+l*W,y+t*H,(r-l)*W,(b-t)*H);
+ }
+}
+by("filter").onchange=fill;by("compact").onchange=()=>pick(by("compact").selectedIndex);
+by("clips").onclick=()=>switchMode(true);by("forest").onclick=()=>switchMode(false);
+by("zoom").onclick=()=>{zoom=!zoom;paint()};by("boxes").onclick=()=>{outlined=!outlined;paint()};
+by("back").onclick=()=>select(n-1);by("next").onclick=()=>select(n+1);
+document.addEventListener("keydown",e=>{
+ if(e.target.tagName==="SELECT")return;
+ if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();select(n+(e.key==="ArrowLeft"?-1:1))}
+});
+switchMode(false);new ResizeObserver(paint).observe(canvas);
+</script>
+</html>
