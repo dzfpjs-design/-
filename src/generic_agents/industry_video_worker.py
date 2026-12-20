@@ -362,7 +362,8 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
 
 
 def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence, *,
-                   multiple=False, plume=None, matched=False, extra=None, requested_view=None, single=False):
+                   multiple=False, plume=None, matched=False, extra=None, requested_view=None, single=False,
+                   separate_area=False):
     """Keep each alarm on the same authenticated path, including its original and review."""
     from .evidence import save_evidence
     from .fire_repeat import advance
@@ -393,7 +394,8 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
         **(dict(supplement_task=requested_view['task_id'], supplement_key=requested_view['key'],
                 supplement_grant=grant.id, supplement_version=grant.version)
            if requested_view and (extra or alarm) else {}),
-        **(alarm_areas(row, grant, signal, photo, result, stamp, multiple=multiple, single=single) if alarm and not extra else {}),
+        **(alarm_areas(row, grant, signal, photo, result, stamp,
+                       multiple=multiple or separate_area, single=single) if alarm and not extra else {}),
         **(dict(signal_missing=True) if missing else {}),
         **(dict(view_changed=True) if changed else {}),
         **(dict(repeat_of=repeat) if repeat else {}),
@@ -535,7 +537,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     interrupted = gap_before or row.data.get('alarm_interrupted', bool(row.data.get('issue')) or
                                (row.data.get('latest') or {}).get('alarm') is False)
     new_plume = (plume or row.data.get('plume')) and not (plume or {}).get('last')
-    restarted = alarm and (interrupted or new_plume or _new_location(last,result))
+    returning = (stable and data.get('alarm_peers') and
+                 locations.returning_preview(data, last, result, marker(row, grant)))
+    restarted = alarm and (interrupted or new_plume or returning or _new_location(last,result))
     if (len(known) > 1 or data.get('alarm_peers')) and locations.present(_alarm_box(result), known):
         # A surviving small region has no single-plume predecessor. Its own
         # unexpired multi-location receipt still proves it was delivered.
@@ -620,8 +624,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             plume = None
         else:
             if not signals:
+                # Only one new original may be due in a multi-location read. The
+                # surviving position already has its own photo and reminder clock.
+                # Bind the new primary region without changing repeat tracking.
+                separate_area = alarm and bool(returning or (multi and known and all(
+                    locations.distinct(_alarm_box(result), prior['box']) for prior in known)))
                 signals[index] = _publish_photo(db,p,row,grant,app,data,stamp,image,result,sequence,
-                    plume=plume, matched=matched, extra=extra, requested_view=requested_view,
+                    plume=plume, matched=matched, extra=extra, requested_view=requested_view, separate_area=separate_area,
                     single=bool(sequence and len(batch)==1 and not (manual or checking or others or requested_view)))
             item['signal'] = signal = signals[index]
             if result.get('learned') and not alarm:
@@ -792,11 +801,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             logger.warning('Camera recheck receipt failed (%s)',type(exc).__name__)
             data = recheck.fail(data,'复查结果未保存，请重新复查。')
     data['plume'] = plume
-    # A replayed frame after a reconnect must not silence the first new photo.
+    # A replayed frame after a reconnect or a returning preview must not
+    # silence the first new photo. Surviving peers keep their own clocks.
     if gap_after:
         data.pop('repeat_track', None)
         data.pop('last_temporal', None)
-    data['alarm_interrupted'] = gap_after or not alarm or (interrupted and 'signal' not in item)
+    data['alarm_interrupted'] = gap_after or not alarm or (
+        (interrupted or bool(returning and not known)) and 'signal' not in item)
     if sequence is not None:
         row.data = {**data, 'lease':row.data['lease'], 'segment_batch':sequence,
                     'received_through':batch[-1][0].isoformat()}

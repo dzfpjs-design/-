@@ -274,6 +274,73 @@ def test_unchanged_peer_keeps_its_deadline_even_when_head_disappears(station, wa
     assert len(_read(wid, observe, 185, (6, RIGHT, .85))) == 3
 
 
+@pytest.mark.parametrize('head,return_score', [(LEFT, .97), (LEFT, .78), (RIGHT, .78)],
+                         ids=['preview-strongest', 'preview-weaker', 'other-weaker'])
+def test_returning_independent_alarm_gets_new_original_without_repeating_survivor(
+        client, station, watch, head, return_score):  # noqa: F811
+    wid, url, _, _, _ = station
+    observe, _ = watch
+    first = _read(wid, observe, 0, (1, LEFT, .96 if head == LEFT else .80),
+                  (2, RIGHT, .79 if head == LEFT else .98))
+    assert len(set(first.values())) == 2
+    assert _read(wid, observe, 35, (3, RIGHT, .84)) == first
+    # The camera preview can still be the first left photo. Only the right
+    # position has actually been present in every intervening read.
+    after = _read(wid, observe, 70, (4, LEFT, return_score), (5, RIGHT, .90))
+    assert len(after) == 3 and first.items() <= after.items()
+    (signal, task), = after.items() - first.items()
+    assert task not in first.values()
+    assert _original(client, url, task, signal) == _media(4)
+    assert _read(wid, observe, 105, (6, LEFT, .79), (7, RIGHT, .98)) == after
+    # The new left receipt must not postpone the original right reminder.
+    due = _read(wid, observe, 185, (8, LEFT, .96), (9, RIGHT, .79))
+    (signal, task), = due.items() - after.items()
+    assert _original(client, url, task, signal) == _media(9)
+
+
+@pytest.mark.parametrize('survivor', [True, False])
+def test_returning_preview_requires_new_bytes_even_when_only_it_returns(
+        client, station, watch, survivor):  # noqa: F811
+    wid, url, _, _, _ = station
+    observe, _ = watch
+    first = _read(wid, observe, 0, (1, LEFT, .96), (2, RIGHT, .79))
+    assert _read(wid, observe, 35, (3, RIGHT, .84)) == first
+    # A replay of the original left JPEG cannot revive its old track.
+    extra = [(4, RIGHT, .91)] if survivor else []
+    assert _read(wid, observe, 70, (1, LEFT, .96), *extra) == first
+    after = _read(wid, observe, 105, (5, LEFT, .92))
+    (signal, task), = after.items() - first.items()
+    assert task not in first.values()
+    assert _original(client, url, task, signal) == _media(5)
+    assert _read(wid, observe, 140, (6, LEFT, .94)) == after
+
+
+def test_returning_preview_needs_a_verified_independent_survivor():
+    from generic_agents import fire_batch_locations as areas
+    from tests.test_fire_wide_position import SMALL_LEFT
+    stamp = datetime.fromisoformat("2026-01-01T10:00:00+08:00")
+    last = dict(signal='primary', at=stamp.isoformat(), box=SMALL_LEFT, alarm=True)
+    left = dict(alarm=True, category='alert', follow_up_box=SMALL_LEFT)
+    right = dict(left, follow_up_box=SMALL_RIGHT)
+    for shared in [False, True]:
+        data = dict(sent=last)
+        known = []
+        areas.delivered(known, 0, {0:[SMALL_RIGHT]} if shared else {}, left, stamp, 'primary')
+        if not shared:
+            areas.delivered(known, 1, {}, right, stamp, 'second')
+        areas.remember(data, known, 'camera')
+        # The right mark on a common original preserves the left as well.
+        visible = areas.visible(data, last, [right], stamp + timedelta(seconds=35), 180, 'camera')
+        areas.remember(data, visible, 'camera')
+        assert len(visible) == (2 if shared else 1)
+        assert areas.returning_preview(data, last, left, 'camera') is (not shared)
+        assert not areas.returning_preview(data, last, left, 'other camera')
+        assert not areas.returning_preview(data, last, right, 'camera')
+        for changes in [dict(observation_issue='frozen'), dict(observation_issue='stale'),
+                        dict(signal_missing=True), dict(view_changed=True), dict(adjacent={}, view_stable=False)]:
+            assert not areas.returning_preview(data, last, {**left, **changes}, 'camera')
+
+
 def test_retry_one_interrupted_photo_within_the_same_read(client, station, watch, monkeypatch):  # noqa: F811
     wid, url, _, _, _ = station
     observe, _ = watch

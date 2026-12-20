@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -41,7 +42,7 @@ def journey():
                 if (!response.ok) throw new Error('Cannot retrieve the original')
                 return Array.from(new Uint8Array(await response.arrayBuffer()))
             }""")
-            side = '左侧' if sha256(bytes(data)).hexdigest() == digests[0] else '右侧'
+            side = '左侧' if sha256(bytes(data)).hexdigest() != digests[1] else '右侧'
             expect(page.locator('.ia-photo-zone')).to_have_text('画面' + side)
             expected = .03 if side == '左侧' else .56
             mark = dialog.locator('.ia-smoke-box[data-kind=primary]')
@@ -60,7 +61,12 @@ def journey():
 
         (folder/'ready').touch()
         seen = {}
-        for remaining, width in [(2, 807), (1, 390)]:
+        rounds = [(2, 807), (1, 390)]
+        if len(digests) == 3:
+            rounds.append((1, 390))
+        for remaining, width in rounds:
+            if len(seen) == 2:
+                (folder/'signed-both').touch()
             if width == 390:
                 page.set_viewport_size(dict(width=390, height=680))
             expect(bell).to_contain_text(f'待签收 {remaining}', timeout=18000)
@@ -78,9 +84,12 @@ def journey():
             task, = parse_qs(urlsplit(task_url).query)['task']
             if dest := os.environ.get('GA_FIRE_BATCH_SCREEN'):
                 expect(zoom.locator('rect[data-kind=primary]')).to_be_visible()
-                page.screenshot(path=Path(dest)/f'batch-{width}.png')
+                name = 'return' if len(seen) == 2 else f'batch-{width}'
+                page.screenshot(path=Path(dest)/f'{name}.png')
             digest = photo()
             assert task not in seen and digest in digests and digest not in seen.values()
+            if len(seen) == 2:
+                assert digest == digests[2]
             seen[task] = digest
             sign.click()
             expect(signed).to_be_visible()
@@ -112,21 +121,30 @@ else:
     from tests.test_setup_trial import _ok
 
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Needs the built duty UI and Chromium')
-    @pytest.mark.parametrize('requested', [False, True], ids=['automatic','requested'])
+    @pytest.mark.parametrize('mode', ['automatic', 'requested', 'returning'])
     def test_sign_both_new_locations_in_one_read(client, account, station, watch,  # noqa: F811
-                                                 monkeypatch, tmp_path, requested):
+                                                 monkeypatch, tmp_path, mode):
         wid, url, current, change, _ = station
         observe, _ = watch
         digests = [sha256(_media(i)).hexdigest() for i in (1, 2)]
+        if mode == 'returning':
+            digests.append(sha256(_media(4)).hexdigest())
         with _duty_browser(client, account, station, monkeypatch, tmp_path,
-                           late=digests, viewer=__file__) as (actor, _):
-            if requested:
+                           late=digests, viewer=__file__) as (actor, proc):
+            if mode == 'requested':
                 _ok(change('check'))
-            _read(wid, observe, 0, (1, LEFT, .91), (2, RIGHT, .81))
+            first = _read(wid, observe, 0, (1, LEFT, .91), (2, RIGHT, .81))
+            if mode == 'returning':
+                end = time.monotonic() + 35
+                while not (tmp_path/'signed-both').exists():
+                    assert proc.poll() is None and time.monotonic() < end
+                    time.sleep(.05)
+                assert _read(wid, observe, 35, (3, RIGHT, .84)) == first
+                assert len(_read(wid, observe, 70, (4, LEFT, .80), (5, RIGHT, .97))) == 3
         engine().dispose()
         opened = json.loads((tmp_path/'opened.json').read_bytes())
         tasks = alarms(wid)
-        assert len(tasks) == 2 and set(tasks.values()) == set(opened)
+        assert len(tasks) == len(digests) and set(tasks.values()) == set(opened)
         duty = client if _ok(client.get('/api/me'))['user_id'] == actor else current.staff
         for signal, task in tasks.items():
             frame = duty.get(f'{url}/tasks/{task}/frames/{signal}')
@@ -134,5 +152,5 @@ else:
         with Session(engine()) as db:
             signed = db.scalars(select(IndustryTask).where(IndustryTask.id.in_(list(opened)),
                                 IndustryTask.workspace_id == wid)).all()
-            assert len(signed) == 2
+            assert len(signed) == len(digests)
             assert all(t.status == 'in_progress' and t.accepted_by == actor for t in signed)

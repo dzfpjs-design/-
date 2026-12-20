@@ -31,22 +31,44 @@ def additions(positions, known):
             if (count := sum(all(distinct(box, p['box']) for p in known) for box in boxes))}
 
 
+def _tracked(data, last, marker):
+    peers = data.get('alarm_peers')
+    if (isinstance(peers, dict) and isinstance(peers.get('positions'), list)
+            and len(peers['positions']) <= 20 and peers.get('key') == digest(
+                [marker, last.get('signal'), peers['positions']])):
+        return peers['positions']
+
+
+def _usable(result):
+    return (not result.get('view_changed') and result.get('observation_issue') not in ('stale', 'frozen')
+            and ('adjacent' not in result or result.get('view_stable')))
+
+
+def returning_preview(data, last, result, marker):
+    """A retained preview can outlive its position in the preceding read."""
+    box = primary(result)
+    head = _box((last or {}).get('box'))
+    if not (box and head and _usable(result) and _aligned(box, head, .5)):
+        return False
+    # Only a verified set of separate surviving positions proves the gap.
+    # Same-photo companions stay in that set through a brief dropout.
+    prior = _tracked(data, last, marker)
+    return bool(prior) and all(isinstance(p, dict) and distinct(box, _box(p.get('box'))) for p in prior)
+
+
 def visible(data, last, results, end, window, marker, positions=None):
     """Keep the original, non-sliding reminder deadline for each visible location."""
     if not last or not last.get('alarm') or last.get('view_changed') or last.get('signal_missing'):
         return []
     boxes = [box for result in results if (box := primary(result))]
     boxes.extend(box for group in (positions or {}).values() for box in group)
-    peers = data.get('alarm_peers')
-    previous = [last]
-    if (isinstance(peers, dict) and isinstance(peers.get('positions'), list)
-            and len(peers['positions']) <= 20 and peers.get('key') == digest(
-                [marker, last.get('signal'), peers['positions']])):
-        previous = peers['positions']
-    elif len(boxes) < 2:
-        return []
-    elif last.get('other_wide'):
-        previous.append(last['other_wide'])
+    previous = _tracked(data, last, marker)
+    if previous is None:
+        if len(boxes) < 2:
+            return []
+        previous = [last]
+        if last.get('other_wide'):
+            previous.append(last['other_wide'])
     known, unseen = [], []
     for entry in previous:
         try:
@@ -111,9 +133,7 @@ def select(batch, results, index, known, old, threshold, positions=None):
     boxes, photos = {}, {}
     for i, result in enumerate(results):
         box = primary(result)
-        if (not box or result['smoke_probability'] < threshold
-                or result.get('observation_issue') in ('stale', 'frozen')
-                or ('adjacent' in result and not result.get('view_stable'))):
+        if not box or result['smoke_probability'] < threshold or not _usable(result):
             continue
         boxes[i] = box
         photos[i] = sha256(batch[i][1]).hexdigest()
