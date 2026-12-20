@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟雾复核优先次序</title>
+<style>
+*{box-sizing:border-box}
+body{background:#f4f6f4;color:#14342e;margin:0;font:14px/1.45 system-ui,"PingFang SC",sans-serif}
+main{max-width:1520px;margin:auto;padding:14px clamp(12px,2.5vw,34px)}
+header,.line,nav,.buttons,.legend,.foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.line,.foot{justify-content:space-between}header{border-bottom:1px solid #d4ded9;padding-bottom:12px}
+h1{margin:0;font-size:21px}small,footer{color:#516e66;font-size:12px}
+button,select{cursor:pointer;background:white;color:inherit;border:1px solid #cbd8d4;border-radius:8px;font:inherit;padding:6px 10px}
+button:hover{border-color:#086957}button[aria-pressed=true]{background:#065b48;border-color:#065b48;color:#fff}
+button:disabled{opacity:.45;cursor:default}
+#scores{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin:12px 0}
+#scores button{text-align:left;padding:10px 13px;border-radius:10px}
+#scores button[aria-pressed=true]{background:#e5f5ed;color:#065b48;box-shadow:inset 0 0 0 1px #065b48}
+#scores b{display:block;font-size:16px;margin-bottom:4px}
+#scores span{white-space:nowrap;display:inline-block;margin-right:10px;font-size:13px}
+#scores strong{font-variant-numeric:tabular-nums;font-size:17px}
+#scores i{display:flex;height:5px;gap:2px;margin-top:7px}
+#scores em{border-radius:3px;background:#10805e}#scores em:nth-child(2){background:#cb8930}#scores em:nth-child(3){background:#a6b5b8}
+#scores em[style*="flex-grow: 0;"]{display:none}
+.grid{display:grid;grid-template-columns:224px minmax(0,1fr);gap:12px;margin-top:10px}
+aside{border:1px solid #d5dfda;background:white;border-radius:10px;display:flex;flex-direction:column;overflow:hidden}
+aside select{margin:9px}
+#queue{display:block;min-height:0;overflow:auto;padding:0 8px 8px;flex:1;height:0;margin:0}
+@media(min-width:681px){aside{min-height:0;max-height:calc(clamp(265px,52vh,610px) + 44px)}
+@media(max-height:720px),(max-width:900px){aside{max-height:calc(48vh + 44px)}}}
+#queue button{display:flex;align-items:center;gap:9px;width:100%;text-align:left;margin:2px 0;padding:5px;font-size:13px;border-color:transparent}
+#queue img{object-fit:cover;height:35px;width:57px;border-radius:4px}
+#queue b{min-width:20px;text-align:center}
+#queue button:not([aria-pressed=true]) .correct{color:#096247}
+#queue button:not([aria-pressed=true]) .off_target{color:#865512}
+#scene{height:clamp(265px,52vh,610px);overflow:hidden;position:relative;background:#162721;border-radius:10px}
+#photo,#photo img,svg,#error{position:absolute;left:0;top:0;width:100%;height:100%}
+#error{display:grid;place-items:center;color:white;pointer-events:none}#error button{pointer-events:auto;color:#14342e}
+rect{vector-effect:non-scaling-stroke;stroke:#49efff;stroke-width:2.5;fill:none;filter:drop-shadow(0 0 1px #141b21)}rect.mark{stroke-dasharray:6 4;stroke:#ffe46a}
+#caption{font-size:15px}.foot{margin-top:9px}
+.legend:before{content:"";width:16px;border-top:3px dashed #c38f09}.legend i{width:16px;border-top:3px solid #009cbe}
+footer{margin-top:10px}
+@media(max-height:720px),(max-width:900px){
+main{padding:8px 12px}header{padding-bottom:7px}body{font-size:13px}h1{font-size:18px}
+#scores{margin:8px 0;gap:7px}#scores button{padding:7px 9px}#scores b{font-size:14px;margin:0}#scores strong{font-size:14px}#scores span{margin-right:7px;font-size:12px}
+button,select{padding:5px 8px}.grid{grid-template-columns:187px minmax(0,1fr);gap:9px}#scene{height:48vh}
+}
+@media(max-width:680px){
+header small{display:none}#scores button{padding:7px}#scores span{display:block}#scores b{font-size:13px}
+.grid{display:flex;flex-direction:column-reverse}
+#queue{display:flex;flex:none;flex-wrap:nowrap;height:auto;overflow:auto;gap:5px}#queue button{flex:none;width:112px;display:grid;grid-template-columns:1fr 3fr;gap:4px;text-align:center;padding:2px}
+#queue img{grid-row:1;grid-column:1/3;width:100%}aside select{margin:6px}
+#scene{height:36vh;min-height:196px}#caption{font-size:14px}.line{gap:4px}.legend{font-size:12px}
+}
+</style>
+<main>
+<header><h1>烟雾复核优先次序</h1><small>已归档照片 · 1,218 张有标注</small>
+<label>每组复核 <select id="cap" aria-label="复核数量"><option>12</option><option selected>25</option><option>48</option></select> 张</label></header>
+<div id="scores" aria-label="比较方案"></div>
+<div class="line"><b id="caption"></b><div class="buttons">
+<button id="back">上一张</button><button id="next">下一张</button></div></div>
+<div class="grid">
+<aside><select id="kind" aria-label="筛选"><option value="">全部画面</option><option value="correct">定位准确</option><option value="off_target">有烟，位置偏差</option><option value="clear">已确认无烟</option></select><nav id="queue" aria-label="复核列表"></nav></aside>
+<article>
+<div id="scene"><div id="photo" hidden><img id="picture" alt="原图"><svg id="marks" viewBox="0 0 10000 10000" preserveAspectRatio="none" aria-hidden="true"></svg></div><div id="error"></div></div>
+<div class="foot"><div class="legend">人工标注<i></i>模型提示</div><div class="buttons"><button id="zoom">放大局部</button><button id="outline">隐藏标框</button></div></div>
+</article></div>
+<footer>仅在原模型未提示的照片中按得分排序。位置偏差表示有烟且模型框与任一标注框的交并比均低于 50%。相同数量用于离线比较。<br>Pyro-SDIS v2 · PyroNear</footer>
+</main>
+<div hidden id="data">{{RECORDS}}</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),{catalog,methods}=JSON.parse($("data").textContent);
+const names={prior:"上轮方案",contrast:"站点轮换",contrast_extra:"加入补充图"},tags={correct:"准确",off_target:"偏差",clear:"无烟"};
+let mode="contrast",list=[],focusIndex=0,shot,zoom=false,outline=true;
+function button(on,click){const b=document.createElement("button");b.onclick=click;b.setAttribute("aria-pressed",String(on));return b}
+function setup(){
+ const cap=+$("cap").value,filter=$("kind").value,last=shot?.id;
+ $("scores").replaceChildren(...Object.entries(names).map(([key,label])=>{
+  const b=button(mode===key,()=>{mode=key;setup()}),items=methods[key].slice(0,cap);
+  const head=document.createElement("b");head.textContent=label;b.append(head);
+  const graph=document.createElement("i");
+  for(const [tag,text] of Object.entries(tags)){
+   const count=items.filter(r=>r.status===tag).length;
+   const s=document.createElement("span"),x=document.createElement("strong");x.textContent=count;
+   s.append(text+" ",x);b.append(s);
+   const bar=document.createElement("em");bar.style.flexGrow=count;graph.append(bar)
+  }
+  b.append(graph);return b
+ }));
+ list=methods[mode].slice(0,cap).map((r,i)=>({...r,position:i+1})).filter(r=>!filter||r.status===filter);
+ $("queue").replaceChildren(...list.map((r,i)=>{
+  const b=button(false,()=>choose(i)),thumb=document.createElement("img"),title=document.createElement("span"),index=document.createElement("b");
+  index.textContent=r.position;thumb.src=catalog[r.id].url;thumb.alt="";title.textContent=tags[r.status];title.className=r.status;
+  b.append(index,thumb,title);return b
+ }));
+ choose(Math.max(0,list.findIndex(r=>r.id===last)))
+}
+function choose(i){
+ if(list.length&&(i<0||i>=list.length))return;
+ focusIndex=i;shot=list[i];$("back").disabled=i===0;$("next").disabled=i+1>=list.length;
+ $("photo").hidden=true;$("caption").textContent=names[mode];
+ if(!shot){$("error").textContent="这一组没有符合条件的照片";return}
+ Array.from($("queue").children).forEach((b,j)=>b.setAttribute("aria-pressed",String(j===i)));
+ const area=$("queue"),rect=area.getBoundingClientRect(),item=area.children[i].getBoundingClientRect();
+ area.scrollTop+=Math.max(0,item.bottom-rect.bottom)+Math.min(0,item.top-rect.top);
+ area.scrollLeft+=Math.max(0,item.right-rect.right)+Math.min(0,item.left-rect.left);
+ $("caption").textContent=names[mode]+"　·　第 "+shot.position+" 张　"+({correct:"定位准确",off_target:"有烟，位置偏差",clear:"已确认无烟"})[shot.status];
+ $("error").textContent="加载中";$("picture").src=catalog[shot.id].url;
+}
+function paint(){
+ const image=$("picture"),scene=$("scene");if(!shot||!image.complete||!image.naturalWidth)return;
+ const a=catalog[shot.id],b=a.boxes[0]||shot.box,sw=scene.clientWidth,sh=scene.clientHeight;
+ const size=Math.min(sw/image.naturalWidth,sh/image.naturalHeight);
+ const scale=zoom?Math.max(size,Math.min(sw/Math.max(.13,3*(b[2]-b[0]))/image.naturalWidth,sh/Math.max(.13,3*(b[3]-b[1]))/image.naturalHeight)):size;
+ const w=scale*image.naturalWidth,h=scale*image.naturalHeight;
+ function start(s,v,k){return v<=s?(s-v)/2:Math.min(0,Math.max(s-v,s/2-k*v))}
+ Object.assign($("photo").style,{width:w+"px",height:h+"px",left:start(sw,w,(b[0]+b[2])/2)+"px",top:start(sh,h,(b[1]+b[3])/2)+"px"});
+ $("marks").replaceChildren();
+ function mark(box,ref){const r=document.createElementNS("http://www.w3.org/2000/svg","rect");
+ [box[0],box[1],box[2]-box[0],box[3]-box[1]].forEach((v,i)=>r.setAttribute(["x","y","width","height"][i],10000*v));
+ if(ref)r.classList.add("mark");$("marks").append(r)}
+ if(outline){mark(shot.box,false);a.boxes.forEach(x=>mark(x,true))}
+}
+$("picture").onload=()=>{if(shot){$("error").textContent="";$("photo").hidden=false;paint()}};
+$("picture").onerror=()=>{const b=button(false,()=>choose(focusIndex));b.textContent="无法读取，重试";$("error").replaceChildren(b)};
+$("cap").onchange=setup;$("kind").onchange=setup;
+$("back").onclick=()=>choose(focusIndex-1);$("next").onclick=()=>choose(focusIndex+1);
+$("zoom").onclick=()=>{zoom=!zoom;$("zoom").textContent=zoom?"恢复全图":"放大局部";paint()};
+$("outline").onclick=()=>{outline=!outline;$("outline").textContent=outline?"隐藏标框":"显示标框";paint()};
+window.addEventListener("resize",paint);
+document.addEventListener("keydown",e=>{if(e.target.tagName==="SELECT"||e.ctrlKey||e.metaKey||e.altKey)return;
+ if(e.key==="ArrowRight")choose(focusIndex+1);if(e.key==="ArrowLeft")choose(focusIndex-1)});
+setup()
+</script>
+</html>
