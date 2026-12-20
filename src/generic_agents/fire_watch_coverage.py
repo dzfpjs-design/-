@@ -1,0 +1,158 @@
+"""Measured picture coverage within one authorization for continuous video.
+
+Use committed decoder intervals, never the lease, frame count, or last heartbeat.
+Only counters and the high-water mark survive a new read. Times are integer
+milliseconds from the epoch. Day boundaries are in China Standard Time.
+"""
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+
+from .fire_media_clock import MAX_INTERVAL_US, UNKNOWN
+
+_ZONE = timezone(timedelta(hours=8))
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_DAY = 86_400_000
+_OFFSET = 8 * 3_600_000
+_KEEP = 31
+_FIELDS = ("clear_ms", "limited_ms", "frozen_ms", "unverified_ms")
+_CLEAR, _LIMITED, _FROZEN, _UNCERTAIN = range(4)
+
+
+def _ms(at):
+    if at.utcoffset() is None:
+        raise ValueError("Missing capture timezone")
+    return (at - _EPOCH) // timedelta(milliseconds=1)
+
+
+def _day(t):
+    return (t + _OFFSET) // _DAY
+
+
+def _midnight(day):
+    return day * _DAY - _OFFSET
+
+
+def begin(data, at):
+    start = _ms(at)
+    return dict(activation=data["activation"], since=start, through=start, totals={})
+
+
+def _valid(data, ledger):
+    if not isinstance(ledger, dict) or ledger.get("activation") != data.get("activation"):
+        return False
+    first, last, totals = (ledger.get(k) for k in ("since", "through", "totals"))
+    if (type(first) is not int or type(last) is not int or first > last
+            or not isinstance(totals, dict) or len(totals) > _KEEP):
+        return False
+    try:
+        if first < _ms(datetime.fromisoformat(data["started_at"])):
+            return False
+        for key, amounts in totals.items():
+            day = int(key)
+            if (str(day) != key or not _day(last) - _KEEP < day <= _day(last)
+                    or not isinstance(amounts, list) or len(amounts) != len(_FIELDS)
+                    or any(type(v) is not int or v < 0 for v in amounts)
+                    or sum(amounts) > min(last, _midnight(day + 1)) - max(first, _midnight(day))):
+                return False
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+    return True
+
+
+def _state(result):
+    issue = result.get("observation_issue")
+    if issue == "frozen":
+        return _FROZEN
+    if (result.get("comparison_failed") or result.get("view_changed")
+            or result.get("view_stable") is False or result.get("adjacent")
+            or issue in ("stale", "auxiliary_unavailable")):
+        return _UNCERTAIN
+    if (issue == "low_detail" or result.get("signal_missing")
+            or result.get("lower_detail_only") or result.get("visibility") == "limited"):
+        return _LIMITED
+    return _CLEAR if result.get("visibility") == "detail" else _UNCERTAIN
+
+
+def _interval(a, b, cut, drift):
+    start, pts, n, pixels, left = a
+    end, tick, ordinal, frame, right = b
+    wall = (end - start) // timedelta(microseconds=1)
+    if not 0 < wall <= MAX_INTERVAL_US:
+        return None, 0
+    if cut or pts == UNKNOWN or tick == UNKNOWN or n >= ordinal:
+        return _UNCERTAIN, 0
+    media = tick - pts
+    delta = wall - media
+    drift += delta
+    if not 0 < media <= MAX_INTERVAL_US or max(abs(delta), abs(drift)) > 500_000:
+        return _UNCERTAIN, drift
+    if pixels == frame or _FROZEN in (left, right):
+        return _FROZEN, drift
+    return max(left, right), drift
+
+
+class ContinuousRead:
+    """One instance per receipt. Never join the last frame to a new read."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.last = None
+        self.drift = 0
+
+    def record(self, data, batch, results):
+        old = data.get("coverage")
+        if old is None:
+            # Upgrades have no historical frame pairs. Begin at the first
+            # measured image instead of backfilling the entire old watch.
+            old = begin(data, batch[0][0])
+        if not _valid(data, old):
+            self.last = None
+            return old
+        through = old["through"]
+        totals = dict(old["totals"])
+        for i, ((at, jpeg), (pts, ordinal), result) in enumerate(zip(batch, batch.media, results, strict=True)):
+            end = _ms(at)
+            if end < through:
+                self.last = None
+                self.drift = 0
+                continue
+            current = (at, pts, ordinal, sha256(jpeg).digest(), _state(result))
+            if self.last is not None and _ms(self.last[0]) == through:
+                kind, self.drift = _interval(self.last, current, i in batch.cuts, self.drift)
+                if kind is not None:
+                    while through < end:
+                        day = _day(through)
+                        stop = min(end, _midnight(day + 1))
+                        amounts = list(totals.get(str(day), [0] * len(_FIELDS)))
+                        amounts[kind] += stop - through
+                        totals[str(day)] = amounts
+                        through = stop
+            through = end
+            self.last = current
+        kept = {k: v for k, v in totals.items() if int(k) > _day(through) - _KEEP}
+        return {**old, "through": through, "totals": kept}
+
+
+def summary(data, at, *, history=False):
+    ledger = data.get("coverage")
+    if not data.get("continuous") or not _valid(data, ledger):
+        return None
+    now, first = _ms(at), ledger["since"]
+    if now < ledger["through"]:
+        return None
+    current = _day(now)
+    days = []
+    for day in range(current, max(_day(first) - 1, current - (_KEEP if history else 1)), -1):
+        start = _midnight(day)
+        elapsed = min(now, start + _DAY) - max(first, start)
+        amounts = ledger["totals"].get(str(day), [0] * len(_FIELDS))
+        date = (_EPOCH + timedelta(days=day)).date().isoformat()
+        days.append(dict(date=date, elapsed_ms=elapsed, gap_ms=elapsed - sum(amounts),
+                         **dict(zip(_FIELDS, amounts, strict=True))))
+    since = (_EPOCH + timedelta(milliseconds=first)).astimezone(_ZONE)
+    report = dict(since=since.isoformat(), as_of=at.astimezone(_ZONE).isoformat(), today=days[0])
+    if history:
+        report["days"] = days
+    return report

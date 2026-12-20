@@ -119,7 +119,29 @@ else:
                     assert receipt.data['receipt']['request']['mode'] == 'automatic'
                     assert frame.data['segment_batch'] >= 1
                     assert frame.data['category'] in ('alert','broad')
-                stop(client, url+'/video-watch', channels[subject])
+                # The worker is gone. Its paired observations must still be
+                # present, while elapsed time alone cannot create new coverage.
+                watch = url + '/video-watch'
+                def exposure():
+                    active, = [r for r in _ok(client.get(watch))['rows']
+                               if r['channel_id'] == channels[subject]]
+                    return active['coverage']
+                before = exposure()
+                assert before and before['today']['elapsed_ms'] > 0
+                time.sleep(.25)
+                engine().dispose()
+                after = exposure()
+                if before['today']['date'] == after['today']['date']:
+                    assert before['today']['clear_ms'] == after['today']['clear_ms']
+                    assert after['today']['gap_ms'] > before['today']['gap_ms']
+                (tmp_path/'coverage.json').write_text(json.dumps(dict(before=before, after=after)))
+                stop(client, watch, channels[subject])
+                with Session(engine()) as db:
+                    events = db.scalars(select(Audit).filter_by(workspace_id=wid, action='industry.video.stop'))
+                    closed, = [e.data['coverage'] for e in events if e.data.get('coverage')]
+                    assert closed['since'] == before['since']
+                    assert sum(d['clear_ms'] for d in closed['days']) > 0
+                assert exposure() is None
                 engine().dispose()
                 assert _ok(client.get(endpoint))['status'] == 'in_progress'
                 print('Matched authorized video receipt, signed task and browser original', digest[:12])

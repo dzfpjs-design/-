@@ -48,6 +48,24 @@ def exercise():
                 expect(lines.last).to_contain_text('2024/12/26')
             assert target.evaluate('document.documentElement.scrollWidth <= innerWidth')
         dest = Path(directory)
+        if phase == -3:
+            for size in (1240, 390):
+                page.set_viewport_size(dict(width=size, height=840))
+                if size == 390:
+                    page.reload()
+                box(page).locator('.ih-summary').click()
+                for text in ('1 处复测受限','上次热异常','本次复测受限','温度与周边对比结果不一致'):
+                    expect(box(page)).to_contain_text(text)
+                expect(box(page)).not_to_contain_text('待复核')
+                expect(box(page)).not_to_contain_text('待复测')
+                expect(box(page).get_by_role('table',name='上次热异常观测').locator('tbody tr')).to_have_count(1)
+                expect(box(page).locator('fieldset')).to_have_count(0)
+                expect(button(page,'保存意见')).to_have_count(0)
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+                box(page).screenshot(path=dest/f'interrupted-{size}.png')
+            assert not errors
+            browser.close()
+            return
         if phase<0:
             for attempt in range(2):
                 if attempt:
@@ -98,7 +116,7 @@ def exercise():
             button(page,'保存意见').click()
             expect(box(page)).to_contain_text('复核意见已保存')
             expect(box(page).locator('summary')).to_have_count(0)
-            page.route('**/himawari/reviews?include_recent=true', lambda route: route.abort(), times=1)
+            page.route('**/himawari/reviews?include_recent=true&include_interrupted=true', lambda route: route.abort(), times=1)
             page.evaluate("window.dispatchEvent(new Event('focus'))")
             page.get_by_text('卫星观测暂未更新',exact=False).first.wait_for()
             page.locator('.ih-error button').click()
@@ -115,10 +133,10 @@ else:
     import uvicorn
     from generic_agents.api import app as service
     from generic_agents.config import settings
-    from tests.test_fire_himawari_reviews import inbox, engine
+    from tests.test_fire_himawari_reviews import inbox, engine  # noqa: F401
 
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'),reason='Needs the real browser and built workbench')
-    def test_satellite_review_after_relogin_and_fresh_scan(inbox, account, monkeypatch, tmp_path):
+    def test_satellite_review_after_relogin_and_fresh_scan(inbox, account, monkeypatch, tmp_path):  # noqa: F811
         app, _, _, _, _, _, scan, read, _ = inbox
         for i in range(3):
             scan(i)

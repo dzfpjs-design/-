@@ -283,3 +283,41 @@ def test_recent_clears_on_missing_band_cloud_and_unprocessed_scan(client, monkey
     assert _early_inbox(client, endpoint) == empty
     assert scan(5)['consecutive'] == 1
     assert len(_early_inbox(client, endpoint)['recent'][0]['scans']) == 1
+
+
+@pytest.mark.parametrize("change", ["valid", "first", "last", "expired", "failed", "revoke"])
+def test_interrupted_is_read_only_tied_to_both_slots_and_temporary(client, monkeypatch, inbox, change):
+    _, ws, _, grants, body, endpoint, scan, read, clock = inbox
+    scan(0)
+    scan(1)
+    previous, = _early_inbox(client, endpoint)["recent"]
+    sample = worker.thermal_sample
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "thermal_sample", lambda *args: replace(sample(*args), cloud_masked=True))
+        assert scan(2)["quality"] == "possibly_obscured"
+    path = endpoint + "?include_recent=true&include_interrupted=true"
+    assert _early_inbox(client, endpoint) == dict(pending=0, items=[], recent=[])
+    row, = _ok(client.get(path))["interrupted"]
+    at = row["interrupted_at"]
+    assert row == dict(previous, interrupted_at=at, reason="可能有云层遮挡")
+    assert at > previous["observed_at"]
+    assert client.post(endpoint+"/"+row["id"], json=dict(decision="verify", version=0)).status_code == 409
+    assert read() == dict(pending=0, items=[])
+    if change == "valid":
+        engine().dispose()
+        assert _ok(client.get(path))["interrupted"] == [row]
+        assert scan(3)["consecutive"] == 1
+        assert len(_early_inbox(client, endpoint)["recent"]) == 1
+    elif change == "expired":
+        clock[0] += timedelta(minutes=10, seconds=1)
+    elif change == "revoke":
+        _ok(client.put(grants, json={**body, "version":1, "bound":False}))
+    else:
+        with Session(engine()) as db, db.begin():
+            first, _, last = db.scalars(select(Receipt).filter_by(workspace_id=ws).order_by(Receipt.slot))
+            if change == "failed":
+                db.get(Observation, last.observation_id).status = "failed"
+            else:
+                target = first if change == "first" else last
+                target.data = dict(target.data, b13_sha256='0'*64)
+    assert _ok(client.get(path))["interrupted"] == []

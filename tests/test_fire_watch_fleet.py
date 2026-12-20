@@ -44,7 +44,7 @@ def populate(workspace,total):
             proof = video.authority(db,p,channel,gateway,'automatic')
             assert proof['scope']=='standalone_source_validation'
             data = dict(watch.data,grant=binding.version,proof=video.digest(proof),endpoint=proof['source_key'],
-                        monitoring_consent=video._consent(binding,proof))
+                        monitoring_consent=video._consent(binding,proof,watch.data.get('continuous',False)))
             if i==293:
                 stamp = now().isoformat()
                 data.update(analyzed_through=stamp,latest=dict(at=stamp,count=5,score=.02,alarm=False,
@@ -146,3 +146,32 @@ def test_compact_rebind_and_revocation(client,station):  # noqa: F811
     assert command(rows[b],rows[b]['channels'][0]).status_code in (403,409)
     _ok(command(after[a]))
     assert not status()[a]['active']
+
+
+@pytest.mark.skipif(os.getenv('GA_WATCH_FLEET')!='1', reason='Isolated fleet, synthetic coverage counters')
+def test_month_for_one_continuous_channel_among_295(client, station):  # noqa: F811
+    """Query and authorization load only. This does not start 295 camera streams."""
+    from generic_agents.fire_watch_coverage import begin
+    from tests.test_fire_continuous_watch import start
+    wid, current, _ = start(client, station)
+    endpoint = station[1]+'/video-watch?compact=true'
+    grant = current()['grant_id']
+    populate(wid, 295)
+    with Session(engine()) as db, db.begin():
+        at = now() - timedelta(days=32)
+        for number, row in enumerate(db.scalars(select(video.IndustryVideoWatch).filter_by(workspace_id=wid))):
+            data = dict(row.data, started_at=at.isoformat())
+            ledger = begin(data, at)
+            ledger['through'] += 32*86400000
+            today = (ledger['through']+8*3600000)//86400000
+            ledger['totals'] = {str(today-d):[42000000+number, 0, 60000, 0] for d in range(1, 31)}
+            row.data = dict(data, coverage=ledger)
+    engine().dispose()
+    status, original = measure(client, endpoint)
+    assert len(status)==295 and len({r['grant_id'] for r in status})==295
+    assert all(r['current'] and r['continuous'] and 'days' not in r['coverage'] for r in status)
+    detail, expanded = measure(client, endpoint+'&coverage_for='+grant)
+    assert expanded <= original + 1 and len(detail)==295
+    selected, = [r for r in detail if 'days' in r['coverage']]
+    assert selected['grant_id']==grant and len(selected['coverage']['days'])==31
+    assert all(day['clear_ms'] >= 42000000 for day in selected['coverage']['days'][1:])

@@ -14,19 +14,37 @@ from .services import audit
 
 _REVIEW = 'industry.himawari.review'
 _CHANGED = '观测资料或复核意见已更新，请刷新后核对。'
+_INTERRUPTED = {
+    'possibly_obscured': '可能有云层遮挡',
+    'twilight': '晨昏交界，温度变化较大',
+    'insufficient_background': '可供对照的周边观测不足',
+    'suspect': '本次观测无法确认热异常',
+}
+_SUSPECT = {
+    '绝对温度与背景判读尚不一致，请复核。': '温度与周边对比结果不一致',
+    '可能受太阳反射影响，请调看其他观测。': '可能有阳光反射',
+    '像元位于水面，请核对岸线和反射干扰。': '可能有水面反射',
+}
 
 
 def _utc(value):
     return value.astimezone(timezone.utc).isoformat()
 
 
-def _evidence(db, p, grant, lock, *, archived=None, recent_id=None):
+def _evidence(db, p, grant, lock, *, archived=None, recent_id=None,
+              include_interrupted=False, followed_by=None):
     """Validate the same receipt chain for display and review. Short runs are read-only."""
     query = select(Receipt, Observation).join(Observation, Observation.id == Receipt.observation_id).where(
         Receipt.workspace_id == p.workspace_id, Receipt.grant_id == grant.id,
         Receipt.grant_version == grant.version, Observation.workspace_id == p.workspace_id,
         Observation.status == 'processed')
-    if archived:
+    if followed_by:
+        # Never walk backwards over missing slots, or reuse historical evidence
+        # as the present scan. This branch is only for a read-only comparison.
+        if lock or archived or include_interrupted:
+            return
+        query = query.where(Receipt.slot == followed_by[0].slot - timedelta(minutes=10))
+    elif archived:
         query = query.where(Observation.id == archived[-1])
     else:
         # A later pair still being processed must not make an existing prompt
@@ -40,10 +58,29 @@ def _evidence(db, p, grant, lock, *, archived=None, recent_id=None):
             1800, grant.data['max_age_seconds']):
         return
     reading = _reading(db, p, grant, last, predecessor=True)
-    if (not reading or reading.get('context', {}).get('anomaly') is not True
-            or receipt.data.get('satellite') != 'Himawari-9'):
+    if not reading or receipt.data.get('satellite') != 'Himawari-9':
         return
-    persistent = reading['context']['persistent']
+    context = reading.get('context') or {}
+    quality = last.data['attributes'].get('quality')
+    if (include_interrupted and not lock and not archived and last.id == recent_id
+            and context.get('kind') == 'gap' and quality in _INTERRUPTED):
+        previous = _evidence(db, p, grant, False, followed_by=(receipt, last))
+        if previous:
+            reason = _INTERRUPTED[quality]
+            if quality == 'suspect':
+                reason = _SUSPECT.get(last.data['attributes'].get('reason'), reason)
+            return dict(previous, interrupted_at=_utc(last.observed_at), reason=reason)
+        return
+    if context.get('anomaly') is not True:
+        return
+    persistent = context['persistent']
+    if followed_by:
+        successor, scan = followed_by
+        interval = (scan.observed_at - last.observed_at).total_seconds()
+        if (persistent or not 540 <= interval <= 660
+                or any(receipt.data[k] != successor.data[k] for k in ('satellite', 'segment', 'pixel'))):
+            return
+        recent_id = last.id
     if not persistent and (lock or archived or last.id != recent_id):
         return
     support = []
@@ -90,7 +127,7 @@ def _item(db, p, grant, triple, lock):
                 reviewed_scans=reviewed['scans'] if reviewed else []), ids
 
 
-def reviews(db, p, app, episode=None, body=None, *, include_recent=False):
+def reviews(db, p, app, episode=None, body=None, *, include_recent=False, include_interrupted=False):
     lock = body is not None
     query = _grants(p, app).join(Watch, Watch.grant_id == Grant.id).where(
         Watch.workspace_id == p.workspace_id, Watch.enabled.is_(True), Grant.bound.is_(True),
@@ -102,6 +139,9 @@ def reviews(db, p, app, episode=None, body=None, *, include_recent=False):
     items = []
     recent = []
     extra = dict(recent=recent) if include_recent and not lock else {}
+    interrupted = []
+    if extra and include_interrupted:
+        extra['interrupted'] = interrupted
     if not settings_for(db, app, p.workspace_id).enabled:
         if lock:
             raise HTTPException(409, _CHANGED)
@@ -113,13 +153,16 @@ def reviews(db, p, app, episode=None, body=None, *, include_recent=False):
                     or not _valid(db, p, grant) or not suitable(db, p, grant.source_id, grant.extractor_id)):
                 continue
             recent_id = watch.data.get('last') if extra and watch.data.get('state')=='pending' else None
-            triple = _evidence(db, p, grant, lock, recent_id=recent_id)
+            triple = _evidence(db, p, grant, lock, recent_id=recent_id,
+                               include_interrupted=bool(recent_id and include_interrupted))
             if not triple or (lock and triple['id'] != episode):
                 continue
             if len(triple['scans']) < 3:
-                if recent_id and not lock and triple['id'] == recent_id:
+                limited = 'interrupted_at' in triple
+                if recent_id and not lock and (limited or triple['id'] == recent_id):
                     triple.pop('ids')
-                    recent.append(dict(triple, subject=grant.data['subject'],
+                    bucket = interrupted if limited else recent
+                    bucket.append(dict(triple, subject=grant.data['subject'],
                                        observed_at=triple['scans'][-1]['observed_at']))
                 continue
             item, ids = _item(db, p, grant, triple, lock)
@@ -136,4 +179,5 @@ def reviews(db, p, app, episode=None, body=None, *, include_recent=False):
         raise HTTPException(409, _CHANGED)
     items.sort(key=lambda i: (i['decision'] is None, i['observed_at'], i['id']), reverse=True)
     recent.sort(key=lambda i: (i['observed_at'],i['id']),reverse=True)
+    interrupted.sort(key=lambda i: (i['interrupted_at'],i['id']),reverse=True)
     return dict(pending=sum(i['decision'] is None for i in items), items=items, **extra)

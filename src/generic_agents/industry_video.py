@@ -13,7 +13,7 @@ from .industry_automation import settings_for
 from .industry_observation import IndustryObservationGrant, _excluded, _grants, _recipients, _valid
 from .industry_preview import load_app
 from .industry_video_inference import runtime, _PINS
-from . import fire_stream_recheck as recheck, media_monitor
+from . import fire_stream_recheck as recheck, fire_watch_coverage, media_monitor
 from .models import (Base, Capability, MediaChannel, MediaGateway, Payload, Row, Scoped)
 from .services import audit, published, require, scoped
 from .setup_api import DB, P
@@ -143,7 +143,7 @@ def freshness(data,at):
 
 @router.get('')
 def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = False,
-             select_for: UUID | None = None):
+             select_for: UUID | None = None, coverage_for: UUID | None = None):
     from . import fire_hints
     from .fire_review import _scope
     from .fire_sampling import pending_counts
@@ -232,6 +232,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             streaming=bool(current and not lost and data.get('continuous') and data.get('lease')
                            and data.get('stream_until') and data['stream_until'] > at.timestamp()),
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
+            coverage=fire_watch_coverage.summary(data, at, history=grant.id == str(coverage_for)),
             review_scope=scopes.get(grant.id),requested=review['state']=='pending' if review else bool(data.get('requested')),
             recheck=review, recheck_wait_ms=_recheck_delay(data,at),
             latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'),
@@ -330,10 +331,15 @@ def change(app_id: str, body: Command, p: P, db: DB):
             row.due = media_monitor.clock(db)
             if body.action=='start':
                 row.data = {**row.data,'started_at':row.due.isoformat()}
+                if body.continuous:
+                    row.data = {**row.data, 'coverage': fire_watch_coverage.begin(row.data, row.due)}
+    # Preserve de-identified daily totals for the completed authorization.
+    closed = fire_watch_coverage.summary(row.data, row.due, history=True) if body.action == 'stop' else None
     db.flush()
     audit(db, p, 'industry.video.'+body.action, row.id, dict(channel=row.channel_id, grant=grant.id,
                                                             revision=row.version,consent=body.monitoring_consent,
-                                                            continuous=body.continuous, retain_before=body.retain_before))
+                                                            continuous=body.continuous, retain_before=body.retain_before,
+                                                            **({'coverage':closed} if closed else {})))
     db.commit()
     return {'ok': True}
 

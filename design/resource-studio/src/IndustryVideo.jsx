@@ -33,7 +33,56 @@ function useRecheckRemaining(row,checking){
   return seconds;
 }
 
-function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJSON,setBusy,checkError,openTask}){
+const coverageRate=day=>{
+  if(!day.elapsed_ms)return '等待统计';
+  const points=Math.floor(day.clear_ms*10000/day.elapsed_ms);
+  return !points&&day.clear_ms?'<0.01%':points/100+'%';
+};
+function duration(ms){
+  if(ms>0&&ms<1000)return '不足 1 秒';
+  const seconds=Math.floor(ms/1000),minutes=Math.floor(seconds/60),hours=Math.floor(minutes/60);
+  return (hours?hours+' 时 ':'')+(minutes?minutes%60+' 分 ':'')+seconds%60+' 秒';
+}
+const spans=[['elapsed_ms','值守时长'],['clear_ms','可分析'],['limited_ms','视野受限'],
+  ['frozen_ms','画面停滞'],['unverified_ms','未核实'],['gap_ms','未覆盖']];
+
+function CoverageDays({days,asOf}){
+  const [date,pick]=useState('');
+  const selected=days.find(day=>day.date===date)||days[0];
+  return <>
+    <div className="iv-coverage-head"><strong>{selected.date} · {coverageRate(selected)}</strong>
+      <span>北京时间 · 更新于 {time(asOf)}</span></div>
+    <dl>{spans.map(([key,name])=><div key={key}><dt>{name}</dt><dd>{duration(selected[key])}</dd></div>)}</dl>
+    {days.length>1&&<div className="iv-coverage-list" role="group" aria-label="按日查看画面覆盖">
+      {days.map(day=><button type="button" key={day.date} aria-pressed={day===selected} onClick={()=>pick(day.date)}>
+        <span>{day.date}</span>
+        <span className="iv-coverage-track" aria-hidden="true">
+          <span style={{width:(day.elapsed_ms?day.clear_ms/day.elapsed_ms*100:0)+'%'}}/>
+        </span>
+        <span>{coverageRate(day)}</span>
+      </button>)}
+    </div>}
+  </>;
+}
+
+function Coverage({coverage,open,toggle,busy,stale,retry}){
+  if(!coverage?.today)return <small>今日画面覆盖 · 暂无记录</small>;
+  return <div className="iv-coverage">
+    <button type="button" className="iv-coverage-toggle" onClick={toggle}
+      aria-expanded={open} disabled={busy||(!open&&stale)}>
+      <span>今日画面覆盖 <strong>{stale?'待更新':coverageRate(coverage.today)}</strong></span>
+      <span>{open?'收起':'按日查看'}</span>
+    </button>
+    {open&&<section aria-label="画面覆盖明细">
+      {stale||coverage.days?.length===0?<p>暂时无法读取明细<button type="button" disabled={busy} onClick={retry}>重试</button></p>:
+        !coverage.days?<p role="status">正在读取明细…</p>:
+        <CoverageDays days={coverage.days} asOf={coverage.as_of}/>}
+    </section>}
+  </div>;
+}
+
+function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJSON,setBusy,checkError,openTask,
+  coverageOpen,toggleCoverage,retryCoverage}){
   const [chosen,select]=useState(null),[pending,ask]=useState(null);
   const [streamChannel,stream]=useState(null);
   const [keepFor,keep]=useState(null);
@@ -157,6 +206,8 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
             {checking?'复查已安排':cooldown?cooldown+' 秒后可复查':'立即复查'}</button>}</>:
         <button disabled={busy||!canStart} className="ia-primary" onClick={()=>ask(confirmation)}>开启值守</button>}
     </div>
+    {active&&current&&continuous&&<Coverage coverage={row.coverage} open={coverageOpen}
+      toggle={toggleCoverage} busy={busy} stale={stale} retry={retryCoverage}/>}
     {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading:reading||stale||!!cooldown,checkError,openTask}}
       check={()=>act('check')}/>}
   </article>;
@@ -166,6 +217,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
   const [info,set]=useState(null),[error,warn]=useState(''),[retry,refresh]=useState(0),[note,say]=useState('');
   const [failure,fail]=useState(null);
   const [channelFor,choose]=useState('');
+  const [expanded,expand]=useState(null);
   const stopped=useRef('');
   const [updated,mark]=useState(null);
   const [query,search]=useState('');
@@ -183,6 +235,19 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
     ['limited','unknown','partial'].includes(r.latest?.visibility)));
   const size=12,count=Math.ceil(matching.length/size),page=Math.min(offset,Math.max(count-1,0));
   const visible=matching.slice(page*size,(page+1)*size);
+  const coverageKey=row=>JSON.stringify([base,row.grant_id,row.channel_id,row.review_scope,row.coverage?.since]);
+  const coverageFor=expanded&&visible.find(row=>row.active&&row.current&&row.continuous&&row.coverage?.today&&
+    coverageKey(row)===expanded)?.grant_id;
+  function showCoverage(key){
+    expand(key);
+    set(prev=>prev&&({...prev,rows:prev.rows.map(row=>{
+      if(!row.coverage?.days)return row;
+      const coverage={...row.coverage};
+      delete coverage.days;
+      return {...row,coverage};
+    })}));
+  }
+  useEffect(()=>{if(expanded&&!coverageFor)showCoverage(null);},[expanded,coverageFor]);
   function locate(id){
     const index=items.findIndex(row=>row.grant_id===id);
     if(index<0)return;
@@ -193,7 +258,8 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
   useEffect(()=>{
     const n=++generation.current;
     let timer,deadline,readController;
-    const api=url+'?compact=true'+(channelFor?'&select_for='+encodeURIComponent(channelFor):'');
+    const api=url+'?compact=true'+(channelFor?'&select_for='+encodeURIComponent(channelFor):'')+
+      (coverageFor?'&coverage_for='+encodeURIComponent(coverageFor):'');
     const read=async()=>{
       if(n!==generation.current)return;
       const ctrl=new AbortController();
@@ -240,7 +306,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
     };
     read();
     return ()=>{generation.current++;clearTimeout(timer);clearTimeout(deadline);readController?.abort();};
-  },[url,requestJSON,retry,channelFor]);
+  },[url,requestJSON,retry,channelFor,coverageFor]);
   async function save(body){
     generation.current++;setBusy(true);say('');fail(null);
     try{
@@ -291,6 +357,8 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
         </div>
       </div>}
       {visible.map(row=><Camera key={row.grant_id+':'+(row.review_scope||row.version)} ready={info.ready&&info.enabled}
+        coverageOpen={coverageFor===row.grant_id} retryCoverage={()=>refresh(v=>v+1)}
+        toggleCoverage={()=>showCoverage(coverageFor===row.grant_id?null:coverageKey(row))}
         checkError={failure?.action==='check'&&failure.id===row.grant_id?failure.text:''}
         {...{row,stale,choose,busy,save,url,Photo,requestFile,requestJSON,setBusy,openTask}}/>)}
     </>)}

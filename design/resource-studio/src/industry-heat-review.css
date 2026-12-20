@@ -14,6 +14,11 @@
 .ih-place,.ih-meta,.ih-choices{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .ih-place span,.ih-meta{color:#49617b;font-size:14px}
 .ih-meta strong{color:#236651;margin-left:auto}
+.ih-interrupted{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;font-size:14px;color:#45617b}
+.ih-interrupted>div{display:flex;flex-wrap:wrap;align-items:center;gap:5px 12px}
+.ih-interrupted>div:first-child{padding:9px 10px;border-radius:7px;background:#fff6e6;color:#804707}
+.ih-interrupted>div:first-child span{font-weight:600}
+.ih-interrupted time{font-variant-numeric:tabular-nums}
 .ih-choices button.ia-primary{margin-left:auto}
 .ih-choices button[aria-pressed=true]{color:#0757aa;background:#e8f2ff;border-color:#2165af}
 .ih-evidence summary{cursor:pointer;color:#155fa7}

@@ -119,12 +119,22 @@ def test_second_area_is_visible_and_reviewable_without_an_alarm(client, station,
 @pytest.mark.parametrize('mode', ['alarm', 'blind'])
 def test_primary_wins_and_no_bonus_during_blind_sampling(client, station, monkeypatch, mode):  # noqa: F811
     wid, current, _, path, _ = _stream(client, station, monkeypatch, mode)
-    assert _hint_images(client, path, current) == [_media(4), _media(1)]
+    hints = _hint_images(client, path, current)
     if mode == 'alarm':
+        assert hints == [_media(4), _media(1)]
         (signal, task), = alarms(wid).items()
         assert _original(client, station[1], task, signal) == _media(10)
         assert current()['latest']['alarm']
     else:
+        # An independently sampled original belongs only in blind review.
+        # Its position in the first batch depends on the camera scope.
+        spot = _ok(client.get(path+'?view=spot'))
+        assert spot['spot'] == current()['pending_spot'] == 1
+        frame, = spot['frames']
+        original = client.get(path+'/spot/'+frame['id']).content
+        assert original in [_media(1), _media(2), _media(3)]
+        assert hints == [image for image in (_media(4), _media(1)) if image != original]
+        assert _media(6) not in hints
         assert not alarms(wid)
         assert 'focus' not in current()['frame']
 

@@ -985,6 +985,8 @@ def watch_once(workspace, *, yield_at=None, node=None):
             from .fire_media_clock import Capture, Timeline
             from . import fire_interval
             from .fire_onset import BeforeAlarm
+            from .fire_watch_coverage import ContinuousRead
+            coverage = ContinuousRead()
             timeline=Timeline()
             neighbors = {}
             interval = (fire_interval.Review() if settings().video_watch_adjacent and
@@ -1041,6 +1043,15 @@ def watch_once(workspace, *, yield_at=None, node=None):
                     _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1,**kwargs)
                     if isinstance(batch,Capture):
                         row.data = {**row.data,'capture':dict(timeline.data,receipt=receipt)}
+                        # A failed counter must never abort an alarm. The next
+                        # frame starts a new pair with the missed time uncovered.
+                        try:
+                            row.data = {**row.data, 'coverage': coverage.record(row.data, batch, results)}
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            coverage.reset()
+                            logger.warning('Video coverage unavailable for this batch')
+                    else:
+                        coverage.reset()
                 serial += 1
                 stage = 'capture'
             def submit(batch):
