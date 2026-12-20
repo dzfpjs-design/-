@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>首烟定位复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f5f5;color:#173747;font:15px/1.5 system-ui,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+button,select{font:inherit;color:inherit;cursor:pointer;background:white;border:1px solid #cddad9;border-radius:9px;padding:7px 12px;min-height:38px}button:hover{background:#edf6f3}button:disabled{opacity:.43;cursor:default}button[aria-pressed=true]{background:#126655;color:white;border-color:#126655}
+:focus-visible{outline:3px solid #dd861e;outline-offset:2px}header,nav,.line,.buttons,.legend{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+header{background:white;padding:13px max(18px,calc((100vw - 1390px)/2));border-bottom:1px solid #d7e3e2}header strong{font-size:20px}small{font-size:13px;color:#627880}nav{margin-left:auto}
+main{max-width:1426px;margin:auto;padding:14px 18px}.line{justify-content:space-between;margin-bottom:12px}.layout{display:grid;grid-template-columns:244px minmax(0,1fr);gap:14px}article,aside{background:white;border:1px solid #d5e2e1;border-radius:15px;min-width:0;overflow:hidden}
+aside{display:flex;flex-direction:column}aside select{margin:12px}#cases{overflow:auto;max-height:calc(100dvh - 240px);min-height:212px;padding:0 10px 10px}#cases button{display:flex;width:100%;align-items:center;justify-content:space-between;gap:4px;margin:3px 0;text-align:left;border-color:transparent;font-size:14px}
+#cases span{font-size:12px;white-space:nowrap}#pick{display:none}
+article{padding:13px 16px}.legend[aria-pressed=true]{background:none;color:#4d6372}.legend{font-size:13px;color:#4d6372;cursor:pointer;border:0;padding:0;background:none}.legend[aria-pressed=false]{text-decoration:line-through;opacity:.7}
+#stage.unmarked i{display:none}.legend b:before{content:"";display:inline-block;border:2px solid #1bd5a3;width:11px;height:9px;margin-right:5px}.legend b:last-child:before{border-color:#ea9510;border-style:dashed}
+figure{margin:0;position:relative;background:#0b2232;border-radius:9px;overflow:hidden;display:grid;place-items:center;height:min(52dvh,620px)}
+#stage{position:relative;max-width:100%;line-height:0;cursor:zoom-in;touch-action:manipulation}
+#stage.magnified{cursor:zoom-out}
+#stage.magnified i{border-width:1px;box-shadow:none}
+#stage.magnified i.ref{border-width:1px;box-shadow:none}
+#zone{padding:5px 8px;font-size:13px;min-height:32px}
+#strip{overflow:auto;cursor:zoom-in}
+#strip.expanded{cursor:zoom-out}
+#strip.expanded #evidence{width:1920px;max-width:none}
+#subtitle{font-size:12px;text-wrap:balance}
+@media(max-width:600px){.legend{gap:5px}.legend b{font-size:11px}#arm{max-width:116px}#zone{font-size:12px;padding:3px 5px}}
+#photo{display:block;width:100%;height:100%;object-fit:contain}
+#stage i{position:absolute;pointer-events:none;box-shadow:0 0 0 1px #13293699,inset 0 0 0 1px #13293688;border:3px solid #17ffc1}
+#stage i.ref{border:2px dashed #ffc94a;box-shadow:0 0 0 1px #613c08}
+#evidence{display:block;width:100%;height:auto;min-height:18px;object-fit:contain;background:#050709}
+#caption{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:9px;align-items:center}
+#verdict{font-weight:650;color:#0c6a54}#track{width:100%;margin:7px 0;accent-color:#14735f;cursor:pointer}
+.buttons{justify-content:space-between}.buttons div{display:flex;gap:6px;align-items:center}#info{font-size:14px;color:#47616d;margin:11px 0 0;padding:9px 12px;background:#eff6f5;border-radius:9px}
+[hidden]{display:none!important}#failure{position:absolute;color:white}.big .layout{display:block}.big aside,.big header,.big main>.line{display:none}.big figure{height:calc(100dvh - 220px)}.big main{max-width:none;padding:5px}
+@media(max-width:950px){.layout{grid-template-columns:minmax(0,1fr);gap:10px}aside{display:grid;grid-template-columns:1fr 1.25fr;gap:6px;padding:8px}aside select{min-width:0;margin:0}#cases{display:none}#pick{display:block}figure{height:auto;aspect-ratio:16/9}#stage{width:100%}header{padding:10px 13px}main{padding:10px}article{padding:11px}article .line{gap:6px}.big figure{height:60dvh;aspect-ratio:auto}}
+@media(max-width:600px){body{font-size:14px}header strong{font-size:18px}nav{margin:0}header{justify-content:space-between}header small{display:none}nav button,button,select{padding:6px 8px}.buttons{gap:6px}#info{font-size:13px}#verdict{font-size:14px}.legend{font-size:12px}#caption{gap:3px}main>.line{gap:2px}#count{width:100%}#zoom{display:none}}
+</style>
+<header><strong>首烟定位复核</strong><small>历史影像</small><nav><button id="fr">首分钟</button><button id="us">录像时钟</button></nav></header>
+<main>
+<div class="line"><strong id="count"></strong><small id="subtitle"></small></div>
+<div class="layout">
+<aside><select aria-label="筛选" id="filter"></select><select aria-label="选择片段" id="pick"></select><div id="cases"></div></aside>
+<article>
+<div class="line"><select id="arm" aria-label="识别方案"></select><button class="legend" id="boxes" title="显示或隐藏位置框" aria-pressed="true"><b>模型位置</b><b id="label">原标注</b></button><button id="zone">看局部</button><button id="zoom">放大</button></div>
+<figure><div id="stage"><img alt="观测原图" id="photo"></div><div id="failure" hidden>原图读取失败，请检查本地档案。</div></figure>
+<div id="strip"><img id="evidence" alt="摄像机原始时间条" hidden></div>
+<div id="caption"><strong id="time"></strong><span id="verdict"></span></div>
+<input type="range" min="0" aria-label="画面顺序" id="track" value="0">
+<div class="buttons"><div><button id="prev">上一帧</button><button id="next">下一帧</button></div><small id="step"></small><div><button id="zero">首个标注</button><button id="switch">切换原方案</button></div></div>
+<div id="info"></div>
+</article>
+</div>
+</main>
+<script type="application/json" id="dataset">__CLOCK_REPORT__</script>
+<script>
+"use strict"
+const data=JSON.parse(document.getElementById("dataset").textContent)
+const $=id=>document.getElementById(id)
+const methods=["原时序","弱线索补查","整图补查","整图单模型","单帧识别","分区识别","双尺度补查"]
+const groups={early:"提前定位",gain:"新增定位",miss:"仍未定位",same:"同时定位",separate:"排除旧日期",all:"全部"}
+let detail=false,center=null
+function focusOn(point){
+ const frame=current.rows[idx]
+ const marked=frame.marks[0]||frame.boxes[arm]
+ const c=point||(marked?.length?[(marked[0]+marked[2])/2,(marked[1]+marked[3])/2]:[.5,.5])
+ const pct=n=>Math.min(100,Math.max(0,100*(n*5-.5)/4))+"%"
+ $("stage").style.transformOrigin=c.map(pct).join(" ")
+ $("stage").style.transform=detail?"scale(5)":"none"
+ $("stage").classList.toggle("magnified",detail)
+ $("zone").textContent=detail?"看全图":"看局部"
+}
+function toggle(point){detail=!detail;center=detail?point:null;focusOn(center)}
+$("zone").onclick=()=>toggle(null)
+$("boxes").onclick=()=>{
+ const hide=$("stage").classList.toggle("unmarked")
+ $("boxes").setAttribute("aria-pressed",String(!hide))
+}
+$("stage").onclick=e=>{
+ const rect=$("stage").getBoundingClientRect()
+ toggle([(e.clientX-rect.left)/rect.width,(e.clientY-rect.top)/rect.height])
+}
+$("strip").onclick=()=>{
+ const el=$("strip")
+ if(el.classList.toggle("expanded"))el.scrollLeft=Math.max(0,1150-el.clientWidth*.55)
+}
+const label=x=>x.group==="early"?"提前 "+(x.old-x.new)+" 秒":groups[x.group]
+let video=false,list=[],current,idx=0,arm=1,compare=1
+function report(){
+ const v=current.rows[idx]
+ const name=methods[arm]
+ const b=v.boxes[arm]
+ const time=(v.offset>0?"+":"")+v.offset+" 秒"
+ $("verdict").textContent=b===null?"缺少同视角前图":!b.length?"未提示":"已提示"
+ $("time").textContent=v.stamp.replace("T"," ")+"　"+time
+ $("step").textContent=(idx+1)+" / "+current.rows.length
+ $("track").value=String(idx)
+ $("prev").disabled=idx===0
+ $("next").disabled=idx===current.rows.length-1
+ $("switch").textContent=arm?"切换原方案":"返回"+methods[compare]
+ $("label").hidden=video||!v.marks.length
+ $("stage").querySelectorAll("i").forEach(n=>n.remove())
+ function draw(box,kind){
+  const n=document.createElement("i")
+  n.className=kind
+  const [a,y,c,h]=box
+  Object.assign(n.style,{left:a*100+"%",top:y*100+"%",width:(c-a)*100+"%",height:(h-y)*100+"%"})
+  $("stage").append(n)
+ }
+ if(b?.length)draw(b,"model")
+ v.marks.forEach(m=>draw(m,"ref"))
+ $("evidence").hidden=!video
+ if(video){
+  $("evidence").src=v.strip
+  $("info").textContent="原片第 "+v.frame+" 帧　云台 "+v.pose.split("/").join(" · ")+"　同序号起算，候选起点相差 "+current.span+" 秒。原片尚未逐帧核准。"
+ }else{
+  const fmt=x=>x===null?"未定位":x+" 秒"
+  $("info").textContent="首次准确定位　原时序 "+fmt(current.old)+"　弱线索补查 "+fmt(current.new)+(v.offset<0?"　这张图没有标注，烟雾情况待核。":"　时间从该机位首张标注图算起。")
+ }
+ if($("photo").getAttribute("src")!==v.src){
+  $("stage").style.visibility="hidden"
+  $("failure").hidden=true
+  $("photo").src=v.src
+ }
+ focusOn(center)
+ $("photo").alt=name+" · "+v.stamp
+}
+function fit(){
+ const rect=document.querySelector("figure").getBoundingClientRect()
+ const size=Math.min(rect.width,rect.height*16/9)
+ Object.assign($("stage").style,{width:size+"px",height:(size*9/16)+"px"})
+}
+$("photo").onload=()=>{fit();$("stage").style.visibility="visible"}
+$("photo").onerror=()=>{$("failure").hidden=false}
+new ResizeObserver(fit).observe(document.querySelector("figure"))
+function step(i){idx=Math.min(current.rows.length-1,Math.max(i,0));report()}
+function select(i){
+ current=list[i]
+ center=null
+ $("pick").selectedIndex=i
+ Array.from($("cases").children).forEach((node,j)=>node.setAttribute("aria-pressed",String(i===j)))
+ $("track").max=current.rows.length-1
+ step(current.focus)
+}
+function matches(x,k){return k==="separate"?x.separate:x.group===k||k==="all"}
+function refresh(){
+ const group=$("filter").value
+ list=video?data.videos.filter(x=>group==="all"||x.poses>1):data.france.filter(x=>matches(x,group))
+ if(!video){
+  const subset=group==="separate"?list:data.france
+  $("count").textContent=subset.length+" 组观测　"+subset.filter(x=>x.group==="early").length+" 组提前　"+subset.filter(x=>x.group==="gain").length+" 组新增"
+ }
+ $("cases").replaceChildren()
+ $("pick").replaceChildren()
+ list.forEach((x,i)=>{
+  const stamp=x.rows[x.focus].stamp
+  const text=stamp.slice(0,10)+(list.filter(y=>y.rows[y.focus].stamp.slice(0,10)===stamp.slice(0,10)).length>1?" "+stamp.slice(11,16):"")
+  const tip=video?x.poses+" 个视角":label(x)
+  const button=document.createElement("button")
+  button.append(text)
+  const span=document.createElement("span")
+  span.textContent=tip
+  button.append(span)
+  button.onclick=()=>select(i)
+  $("cases").append(button)
+  $("pick").add(new Option(text+" "+tip,String(i)))
+ })
+ $("cases").scrollTop=0
+ select(0)
+}
+function mode(next){
+ video=next
+ $("fr").setAttribute("aria-pressed",String(!next))
+ $("us").setAttribute("aria-pressed",String(next))
+ if(next)$("count").textContent="10 段原片 · 摄像机时间"
+ $("subtitle").textContent=next?"时间来自画面底部，未采用播放进度":"两日对照机位　原时序 "+data.burden[0]+" 张　弱线索补查 "+data.burden[1]+" 张　整图补查 "+data.burden[2]+" 张"
+ $("zero").textContent=video?"对照起点":"首个标注"
+ $("filter").replaceChildren()
+ const filters=video?{all:"全部原片",moving:"起点有转向"}:groups
+ for(const [k,t] of Object.entries(filters)){
+  const count=video?data.videos.filter(x=>k==="all"||x.poses>1).length:data.france.filter(x=>matches(x,k)).length
+  $("filter").add(new Option(t+" · "+count,k))
+ }
+ refresh()
+}
+function choose(i){arm=i;if(i)compare=i;$("arm").selectedIndex=i;report()}
+methods.forEach((v,i)=>$("arm").add(new Option(v,String(i))))
+$("arm").selectedIndex=1
+$("arm").onchange=e=>choose(Number(e.target.value))
+$("switch").onclick=()=>choose(arm?0:compare)
+$("filter").onchange=refresh
+$("pick").onchange=e=>select(e.target.selectedIndex)
+$("prev").onclick=()=>step(idx-1)
+$("next").onclick=()=>step(idx+1)
+$("zero").onclick=()=>step(current.rows.findIndex(v=>v.offset>=0))
+$("track").oninput=e=>step(Number(e.target.value))
+$("fr").onclick=()=>mode(false)
+$("us").onclick=()=>mode(true)
+function zoom(on){document.body.classList.toggle("big",on);$("zoom").textContent=on?"还原":"放大";fit()}
+$("zoom").onclick=()=>zoom(!document.body.classList.contains("big"))
+window.onkeydown=e=>{
+ if(e.key==="Escape"){if(detail)toggle(null);else zoom(false)}
+ if(["SELECT","INPUT"].includes(e.target.tagName))return
+ if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();step(idx+(e.key==="ArrowRight"?1:-1))}
+}
+mode(false)
+</script>
+</html>
