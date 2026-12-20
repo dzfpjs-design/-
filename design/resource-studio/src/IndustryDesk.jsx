@@ -195,6 +195,7 @@ function smokeView(region){
 }
 
 function SmokePreview({src,label,regions,neighbor}){
+  const [ratio,setRatio]=useState(null);
   const [marked,mark]=useState(true);
   const [state,setState]=useState('loading');
   const [focus,choose]=useState(null);
@@ -208,8 +209,11 @@ function SmokePreview({src,label,regions,neighbor}){
     {selected&&<button type="button" className="ia-smoke-reset" onClick={()=>choose(null)}>恢复全图</button>}
     {state==='failed'?<p role="status">画面读取失败。 <button type="button" onClick={()=>setState('loading')}>
       重试查看</button></p>:<div className="ia-smoke-map">
-      <img src={src} alt={label+'大图'} onLoad={()=>setState('ready')} onError={()=>setState('failed')}
-        style={selected?{transform:'translate('+pct(x)+','+pct(y)+') scale('+scale+')'}:undefined}/>
+      <img src={src} alt={label+'大图'} onLoad={({currentTarget:img})=>{
+        setRatio(img.naturalWidth/img.naturalHeight);
+        setState('ready');
+      }} onError={()=>setState('failed')}
+        style={{'--photo-ratio':ratio,transform:selected?'translate('+pct(x)+','+pct(y)+') scale('+scale+')':undefined}}/>
       {state==='ready'&&marked&&regions.map(({kind,box:[l,t,r,b]},i)=>
         <span className="ia-smoke-box" key={i} data-kind={kind}
           data-number={numbered&&kind==='primary'?i+1:undefined}

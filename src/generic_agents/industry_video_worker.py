@@ -538,7 +538,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                                (row.data.get('latest') or {}).get('alarm') is False)
     new_plume = (plume or row.data.get('plume')) and not (plume or {}).get('last')
     returning = (stable and data.get('alarm_peers') and
-                 locations.returning_preview(data, last, result, marker(row, grant)))
+                 locations.returning_preview(data, last, result, marker(row, grant), stamp, window))
     restarted = alarm and (interrupted or new_plume or returning or _new_location(last,result))
     if (len(known) > 1 or data.get('alarm_peers')) and locations.present(_alarm_box(result), known):
         # A surviving small region has no single-plume predecessor. Its own

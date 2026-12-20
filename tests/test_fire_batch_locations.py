@@ -298,6 +298,26 @@ def test_returning_independent_alarm_gets_new_original_without_repeating_survivo
     assert _original(client, url, task, signal) == _media(9)
 
 
+def test_new_local_alarm_inside_vanished_wide_preview_reaches_operator(
+        client, station, watch):  # noqa: F811
+    from tests.test_fire_wide_position import SMALL_LEFT
+    wid, url, _, _, _ = station
+    observe, _ = watch
+    first = _read(wid, observe, 0, (1, LEFT, .96), (2, RIGHT, .91))
+    assert len(first) == 2
+    assert _read(wid, observe, 35, (3, RIGHT, .94)) == first
+    # The old wide left preview is no longer visible. A smaller primary
+    # inside it is separate from the only position that actually persisted.
+    after = _read(wid, observe, 70, (4, SMALL_LEFT, .90), (5, RIGHT, .91))
+    assert len(after) == 3 and first.items() <= after.items()
+    (signal, task), = after.items() - first.items()
+    assert _original(client, url, task, signal) == _media(4)
+    assert _read(wid, observe, 105, (6, SMALL_LEFT, .79), (7, RIGHT, .98)) == after
+    due = _read(wid, observe, 185, (8, SMALL_LEFT, .96), (9, RIGHT, .79))
+    (signal, task), = due.items() - after.items()
+    assert _original(client, url, task, signal) == _media(9)
+
+
 @pytest.mark.parametrize('survivor', [True, False])
 def test_returning_preview_requires_new_bytes_even_when_only_it_returns(
         client, station, watch, survivor):  # noqa: F811
@@ -333,12 +353,50 @@ def test_returning_preview_needs_a_verified_independent_survivor():
         visible = areas.visible(data, last, [right], stamp + timedelta(seconds=35), 180, 'camera')
         areas.remember(data, visible, 'camera')
         assert len(visible) == (2 if shared else 1)
-        assert areas.returning_preview(data, last, left, 'camera') is (not shared)
-        assert not areas.returning_preview(data, last, left, 'other camera')
-        assert not areas.returning_preview(data, last, right, 'camera')
+        now = stamp + timedelta(seconds=70)
+        assert areas.returning_preview(data, last, left, 'camera', now, 180) is (not shared)
+        assert not areas.returning_preview(data, last, left, 'other camera', now, 180)
+        assert not areas.returning_preview(data, last, right, 'camera', now, 180)
         for changes in [dict(observation_issue='frozen'), dict(observation_issue='stale'),
                         dict(signal_missing=True), dict(view_changed=True), dict(adjacent={}, view_stable=False)]:
-            assert not areas.returning_preview(data, last, {**left, **changes}, 'camera')
+            assert not areas.returning_preview(data, last, {**left, **changes}, 'camera', now, 180)
+
+
+def test_resizing_requires_an_unexpired_independent_position_and_clear_view():
+    from generic_agents import fire_batch_locations as areas
+    from tests.test_fire_wide_position import SMALL_LEFT
+    stamp = datetime.fromisoformat('2026-01-01T10:00:00+08:00')
+    last = dict(signal='preview', at=stamp.isoformat(), box=LEFT, alarm=True)
+    result = dict(alarm=True, category='alert', follow_up_box=SMALL_LEFT, visibility='detail')
+    survivor = dict(at=stamp.isoformat(), box=RIGHT)
+    data = dict(sent=last)
+
+    def returns(marker='camera', elapsed=70, **changes):
+        now = stamp + timedelta(seconds=elapsed)
+        return areas.returning_preview(data, last, {**result, **changes}, marker, now, 180)
+
+    assert not returns()
+    areas.remember(data, [last, survivor], 'camera')
+    assert not returns()  # Still visible. Changing size cannot rearm the alert.
+    areas.remember(data, [survivor], 'camera')
+    assert returns()
+    assert not returns('replaced grant')
+    for seconds in (-1, 0, 180, 181):
+        assert not returns(elapsed=seconds)
+    for issue in ('low_detail', 'frozen', 'stale'):
+        assert not returns(observation_issue=issue)
+    for visibility in ('limited', 'unknown'):
+        assert not returns(visibility=visibility)
+    assert not returns(view_changed=True)
+    assert not returns(signal_missing=True)
+    assert not returns(adjacent={}, view_stable=False)
+    assert not returns(follow_up_box=[.19, .20, .56, .60])  # touches the survivor
+    data['alarm_peers']['key'] = 'corrupt'
+    assert not returns()
+    for change in (dict(at='bad'), dict(box=None), dict(photo='preview'),
+                   dict(box=[.33, .22, .49, .43])):  # survivor overlaps the old wide area
+        areas.remember(data, [{**survivor, **change}], 'camera')
+        assert not returns()
 
 
 def test_retry_one_interrupted_photo_within_the_same_read(client, station, watch, monkeypatch):  # noqa: F811

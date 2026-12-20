@@ -9,7 +9,10 @@
   position:relative;width:fit-content;overflow:hidden;margin:10px auto 0;background:#11263a
 }
 :is(.ia-camera-frame,.ia-pair-pane) .ia-photo dialog .ia-smoke-map img {
-  display:block;width:auto;height:auto;max-width:min(calc(96vw - 24px),calc(100vw - 56px));max-height:calc(96dvh - 126px);
+  --photo-room:max(72px,calc(96dvh - 126px));
+  display:block;height:auto;max-width:min(calc(96vw - 24px),calc(100vw - 56px));
+  /* Size the image itself so percentage marks follow the painted pixels. */
+  width:calc(var(--photo-room) * var(--photo-ratio));max-height:var(--photo-room);
   margin:0;image-orientation:none;transform-origin:0 0
 }
 :is(.ia-camera-frame,.ia-pair-pane) [data-kind=primary] {--smoke-border:2px solid #ffbd42}
@@ -49,6 +52,6 @@
 .ia-smoke-box[data-side=left]::after {left:auto;right:calc(100% + 3px)}
 @media(max-width:620px) {
   .ia-photo dialog:has(.ia-smoke-legend button:nth-child(3)) .ia-smoke-map img {
-    max-height:calc(96dvh - 202px)
+    --photo-room:max(72px,calc(96dvh - 202px))
   }
 }

@@ -13,6 +13,7 @@ def journey():
 
     url, user, password, directory, digests, _ = json.load(sys.stdin)
     folder = Path(directory)
+    resized = (folder/'resized').exists()
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page(viewport=dict(width=807, height=636), locale='zh-CN')
@@ -44,10 +45,21 @@ def journey():
             }""")
             side = '左侧' if sha256(bytes(data)).hexdigest() != digests[1] else '右侧'
             expect(page.locator('.ia-photo-zone')).to_have_text('画面' + side)
-            expected = .03 if side == '左侧' else .56
+            small = resized and sha256(bytes(data)).hexdigest() == digests[2]
+            expected = .18 if small else (.03 if side == '左侧' else .56)
             mark = dialog.locator('.ia-smoke-box[data-kind=primary]')
             expect(mark).to_be_visible()
             assert abs(mark.evaluate('n=>parseFloat(n.style.left)') - 100*expected) < .01
+            if small:
+                # The enlarged image must use the available space, even for a small source.
+                expected_width = min(page.viewport_size['width'] - 56,
+                                     (.96 * page.viewport_size['height'] - 126) * 4 / 3)
+                bounds = original.bounding_box()
+                assert abs(bounds['width'] - expected_width) < 1
+                assert abs(bounds['height'] * 4 / 3 - bounds['width']) < 1
+                assert abs(mark.evaluate('n=>parseFloat(n.style.width)') - 9) < .01
+                if dest := os.environ.get('GA_FIRE_BATCH_SCREEN'):
+                    page.screenshot(path=Path(dest)/'resized-zoom.png')
             dialog.get_by_role('button', name='关闭大图', exact=True).click()
             # Verify the thumbnail position against the visible (letterboxed) image.
             ratio = zoom.evaluate("""el => {
@@ -84,7 +96,7 @@ def journey():
             task, = parse_qs(urlsplit(task_url).query)['task']
             if dest := os.environ.get('GA_FIRE_BATCH_SCREEN'):
                 expect(zoom.locator('rect[data-kind=primary]')).to_be_visible()
-                name = 'return' if len(seen) == 2 else f'batch-{width}'
+                name = ('resized' if resized else 'return') if len(seen) == 2 else f'batch-{width}'
                 page.screenshot(path=Path(dest)/f'{name}.png')
             digest = photo()
             assert task not in seen and digest in digests and digest not in seen.values()
@@ -117,30 +129,33 @@ else:
     from tests.test_fire_alert_arrival_browser import _duty_browser
     from tests.test_fire_batch_locations import _read
     from tests.test_fire_continuity import alarms
-    from tests.test_fire_wide_position import LEFT, RIGHT, watch, station, _media  # noqa: F401
+    from tests.test_fire_wide_position import LEFT, RIGHT, SMALL_LEFT, watch, station, _media  # noqa: F401
     from tests.test_setup_trial import _ok
 
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Needs the built duty UI and Chromium')
-    @pytest.mark.parametrize('mode', ['automatic', 'requested', 'returning'])
+    @pytest.mark.parametrize('mode', ['automatic', 'requested', 'returning', 'resized'])
     def test_sign_both_new_locations_in_one_read(client, account, station, watch,  # noqa: F811
                                                  monkeypatch, tmp_path, mode):
         wid, url, current, change, _ = station
         observe, _ = watch
         digests = [sha256(_media(i)).hexdigest() for i in (1, 2)]
-        if mode == 'returning':
+        if mode in ('returning', 'resized'):
             digests.append(sha256(_media(4)).hexdigest())
+        if mode == 'resized':
+            (tmp_path/'resized').touch()
         with _duty_browser(client, account, station, monkeypatch, tmp_path,
                            late=digests, viewer=__file__) as (actor, proc):
             if mode == 'requested':
                 _ok(change('check'))
             first = _read(wid, observe, 0, (1, LEFT, .91), (2, RIGHT, .81))
-            if mode == 'returning':
+            if mode in ('returning', 'resized'):
                 end = time.monotonic() + 35
                 while not (tmp_path/'signed-both').exists():
                     assert proc.poll() is None and time.monotonic() < end
                     time.sleep(.05)
                 assert _read(wid, observe, 35, (3, RIGHT, .84)) == first
-                assert len(_read(wid, observe, 70, (4, LEFT, .80), (5, RIGHT, .97))) == 3
+                box = SMALL_LEFT if mode == 'resized' else LEFT
+                assert len(_read(wid, observe, 70, (4, box, .80), (5, RIGHT, .97))) == 3
         engine().dispose()
         opened = json.loads((tmp_path/'opened.json').read_bytes())
         tasks = alarms(wid)

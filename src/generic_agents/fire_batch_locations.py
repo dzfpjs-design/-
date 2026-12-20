@@ -44,16 +44,35 @@ def _usable(result):
             and ('adjacent' not in result or result.get('view_stable')))
 
 
-def returning_preview(data, last, result, marker):
+def returning_preview(data, last, result, marker, stamp, window):
     """A retained preview can outlive its position in the preceding read."""
     box = primary(result)
     head = _box((last or {}).get('box'))
-    if not (box and head and _usable(result) and _aligned(box, head, .5)):
+    if not (box and head and _usable(result) and _aligned(box, head, 0)
+            and last.get('alarm') and last.get('signal') and not last.get('signal_missing')
+            and not last.get('view_changed')):
         return False
-    # Only a verified set of separate surviving positions proves the gap.
-    # Same-photo companions stay in that set through a brief dropout.
     prior = _tracked(data, last, marker)
-    return bool(prior) and all(isinstance(p, dict) and distinct(box, _box(p.get('box'))) for p in prior)
+    if not prior or data['alarm_peers'].get('head') != last['signal']:
+        return False
+    # A small plume can return inside an old broad preview. When the box
+    # has changed, require both locations to be separate from every survivor.
+    # A resized box alone does not establish that the old plume disappeared.
+    resized = not _aligned(box, head, .5)
+    if resized and (result.get('visibility', 'detail') != 'detail'
+                    or result.get('observation_issue') == 'low_detail'):
+        return False
+    for entry in prior:
+        try:
+            age = (stamp - datetime.fromisoformat(entry['at'])).total_seconds()
+            survivor = _box(entry['box'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        if not (0 < age < window and distinct(box, survivor)):
+            return False
+        if resized and (not distinct(head, survivor) or entry.get('photo') == last['signal']):
+            return False
+    return True
 
 
 def visible(data, last, results, end, window, marker, positions=None):
