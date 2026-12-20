@@ -142,7 +142,7 @@ def combine(readings, records, flight, *, has_location):
     missing=False
     changed=False
     limited=False
-    weather=None
+    weather=False
     visibility_limited=False
     satellite=False
     fixed_review=False
@@ -168,9 +168,11 @@ def combine(readings, records, flight, *, has_location):
                 satellite=True
                 if item.get('persistent'):
                     sources.add('卫星热异常')
-            elif 'exposure' in item and weather is None:
-                weather=item['exposure']
-                visibility_limited=item.get('low_visibility',False)
+            elif 'exposure' in item:
+                # Only relate() supplies exposure within the incident window.
+                # Independent stations can report different hazards at once.
+                weather |= item['exposure']
+                visibility_limited |= item.get('low_visibility',False)
             continue
         if item['verdict']!='alarm':
             continue
@@ -194,7 +196,7 @@ def combine(readings, records, flight, *, has_location):
     if weather:
         reasons.append('同期有低湿或较强风记录')
     if visibility_limited:
-        reasons.append('气象站能见度偏低，请核对烟感或热红外观测')
+        reasons.append('同期有低能见度记录，请核对烟感或热红外观测')
     if flight and flight.get('superseded'):
         reasons.append('无人机授权配置已变化，请重新核查')
     elif flight:
@@ -202,11 +204,14 @@ def combine(readings, records, flight, *, has_location):
         if flight['aligned'] and flight['verdict']=='alarm':
             sources.add('无人机')
         label={'alarm':'发现异常','clear':'未见异常，仍需地面核实','unknown':'画面无法判明'}[flight['verdict']]
-        if not flight['aligned']:
-            label+='，航线与当前位置尚未核对'
-        reasons.append('无人机回报'+label)
         if flight.get('prior_alarm'):
-            reasons.append('飞行中曾报告异常，与降落回报不一致，请重新核查')
+            landing = '未见异常' if flight['verdict']=='clear' else '无法判明'
+            report = '无人机飞行中曾报告异常，降落时回报' + landing
+        else:
+            report = '无人机回报' + label
+        if not flight['aligned']:
+            report += '，航线与当前位置尚未核对'
+        reasons.append(report)
     field=next((r['findings']['field'] for r in reversed(records) if r.get('findings',{}).get('field')),None)
     if field:
         reasons.append('现场反馈'+{'alarm':'发现异常','clear':'未见异常','unknown':'暂无法判断'}[field])

@@ -563,10 +563,13 @@ def receipt(service_id: UUID, body: ServiceReceipt, request: Request, db: DB):
         data['finding'] = body.finding
         data['flight_observation'] = dict(finding=body.finding, at=now().isoformat(),
             route=data.get('route_digest'), receipt=signature, revision=link.revision)
-        # A later report cannot attach a different interpretation to earlier
-        # pictures or silently retract an alarm already seen by the dispatcher.
-        if previous.get('images') and previous['finding'] == 'alarm' and body.finding != 'alarm':
-            data['flight_observation']['prior_alarm'] = True
+        # Images are optional. Keep the earlier signed alarm for this order
+        # and route, without transferring its pictures to the landing report.
+        if (body.status == 'landed' and body.finding != 'alarm'
+                and previous.get('finding') == 'alarm' and previous.get('revision') == link.revision
+                and previous.get('route') == body.route_digest and previous.get('receipt') in data['receipts']):
+            data['flight_observation'].update(prior_alarm=True, prior_receipt=previous['receipt'],
+                                              prior_at=previous['at'])
     data.update(evidence_digest=body.evidence_digest, receipts=[*data['receipts'], signature])
     order.data, order.status = data, body.status
     link.last_seen = now()

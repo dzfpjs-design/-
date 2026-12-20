@@ -432,7 +432,7 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
     </div>
     {stale&&<p role="alert">观测已更新，请刷新材料后重新核对。</p>}
     {error&&<p role="alert">{error}</p>}
-    {!stale&&!error&&evidence?.fusion&&<div className="ia-fusion">
+    {!stale&&!error&&evidence?.fusion&&<div className={evidence.fusion.conflict?'ia-fusion is-conflict':'ia-fusion'}>
       <strong>{evidence.fusion.title}</strong>
       {evidence.fusion.sources.length>0&&<small>异常来源　{evidence.fusion.sources.join('、')}</small>}
       {evidence.fusion.reasons.length>0&&<span>{evidence.fusion.reasons.join('。')}</span>}

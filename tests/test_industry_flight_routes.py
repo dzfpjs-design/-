@@ -189,7 +189,9 @@ def _fire_app(client):
 
 
 @pytest.mark.parametrize('site', [_fire_app], indirect=True)
-def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(client, routes, site):
+@pytest.mark.parametrize('landing', ['alarm', 'clear', 'unknown', None])
+def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(
+        client, routes, site, landing, account, tmp_path, monkeypatch):
     from uuid import uuid4
     from generic_agents.industry_worker import process_app
     from tests.test_industry_camera_views import VIEW
@@ -239,7 +241,14 @@ def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(client, ro
     _ok(machine.post(receipt, json=result))
     start = send('start')
     flying = dict(result, status='flying', plan=None, request_id=start['request_id'], evidence_digest='2'*64)
+    early = landing != 'alarm'
+    if early:
+        flying['finding'] = 'alarm'
     _ok(machine.post(receipt, json=flying))
+    if early:
+        engine().dispose()
+        observed = read()['incident_evidence']
+        assert 'flight_images' not in observed and '无人机' in observed['fusion']['sources']
 
     # Withdraw the detector grant. The new flight report must be sufficient
     # by itself to challenge the signed clear camera and ground observations.
@@ -257,12 +266,17 @@ def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(client, ro
     assert tick()
     assert sign()['coordination']['stage'] == 'field'
     advance('现场未见烟雾', findings={'field': 'clear'})
-    assert tick() and tick()
-    before = sign()['incident_evidence']
-    assert 'exclude' in before['fire']['choices']
-    assert not before['fusion']['sources'] and not before['conflict']
+    if early:
+        # Finish the flight before assessment, so a changed assessment token
+        # cannot independently protect the decision from losing this alarm.
+        before = read()['incident_evidence']
+    else:
+        assert tick() and tick()
+        before = sign()['incident_evidence']
+        assert 'exclude' in before['fire']['choices']
+        assert not before['fusion']['sources'] and not before['conflict']
 
-    landed = dict(flying, status='landed', grounded=True, finding='alarm', evidence_digest='3'*64)
+    landed = dict(flying, status='landed', grounded=True, finding=landing, evidence_digest='3'*64)
     assert client.post(receipt, json=landed).status_code == 401
     assert machine.post(receipt, json=dict(landed, route_digest='0'*64)).status_code == 409
     assert read()['incident_evidence']['token'] == before['token']
@@ -270,17 +284,42 @@ def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(client, ro
     _ok(machine.post(receipt, json=landed))
     _ok(machine.post(receipt, json=dict(landed, status='ended', finding=None, evidence_digest='4'*64)))
     _ok(client.post(path+'/aircraft/reconcile', json={}))
+    if early:
+        _ok(machine.post(receipt, json=flying))
+        assert tick() and tick()
+        sign()
     engine().dispose()
     row = read()
     current = row['incident_evidence']
-    assert current['fusion']['sources'].count('无人机') == 1
+    disputed = landing in ('clear', 'unknown')
+    assert current['fusion']['sources'].count('无人机') == int(not disputed)
+    assert any('飞行中曾报告异常' in r for r in current['fusion']['reasons']) == disputed
+    if disputed:
+        label = '未见异常' if landing == 'clear' else '无法判明'
+        assert '无人机飞行中曾报告异常，降落时回报'+label in current['fusion']['reasons']
+    assert 'flight_images' not in current
     assert current['fusion']['conflict'] and current['conflict']
-    assert current['token'] != before['token']
+    if landing is not None:
+        assert current['token'] != before['token']
     assert 'exclude' not in current['fire']['choices'] and 'recheck' in current['fire']['choices']
     for token in (before['token'], current['token']):
         cmd = _command(row, 'advance', note='按原反馈排除', evidence_token=token, fire_action='exclude')
         assert client.post(path, json=cmd).status_code == 409
     assert read()['version'] == row['version']
+
+    if landing == 'clear':
+        import os
+        import subprocess
+        from pathlib import Path
+        if runtime := os.getenv('GA_PLAYWRIGHT_PYTHON'):
+            from tests.test_fire_hint_browser import _workbench
+            active = workspace, path.split('/tasks/')[0], None, None, None
+            with _workbench(active, monkeypatch) as desk:
+                data = [desk, *account[:2], str(tmp_path), None]
+                subprocess.run([runtime, str(Path(__file__).with_name('flight_pair_browser.py'))],
+                               input=json.dumps(data), text=True, check=True, timeout=75)
+            engine().dispose()
+            assert read()['incident_evidence']['token'] == current['token']
 
     release = site[3]['release_id']
     revoke = dict(request_id=str(uuid4()), revision=1, enabled=False, release_id=release)
@@ -289,3 +328,4 @@ def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(client, ro
     revoked = read()['incident_evidence']
     assert revoked['token'] != current['token']
     assert '无人机' not in revoked['fusion']['sources']
+    assert not any('飞行中曾报告异常' in r for r in revoked['fusion']['reasons'])

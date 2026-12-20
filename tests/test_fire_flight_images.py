@@ -157,7 +157,7 @@ def test_inflight_return_does_not_control_aircraft_or_erase_alarm(
         _ok(machine.post(endpoint, json=report))
         revised = evidence()
         assert revised['flight_images']['id'] != current['flight_images']['id']
-        assert '飞行中曾报告异常，与降落回报不一致，请重新核查' in revised['fusion']['reasons']
+        assert '无人机飞行中曾报告异常，降落时回报未见异常' in revised['fusion']['reasons']
         assert '无人机' not in revised['fusion']['sources']
 
 

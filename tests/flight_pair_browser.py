@@ -21,11 +21,33 @@ def run():
         rows = page.locator('button.ia-row').filter(has_text='紧急')
         pair = page.get_by_role('region', name='无人机回传')
 
-        def open_incident():
-            rows.first.or_(pair).first.wait_for()
-            if not pair.is_visible():
+        def open_incident(target=pair):
+            rows.first.or_(target).first.wait_for()
+            if not target.is_visible():
                 rows.first.click()
-            expect(pair).to_be_visible()
+            expect(target).to_be_visible()
+
+        if digests is None:
+            result = page.locator('.ia-fusion')
+            for width, height in ((807, 636), (390, 844)):
+                page.set_viewport_size(dict(width=width, height=height))
+                if width == 390:
+                    page.reload()
+                open_incident(result)
+                expect(result).to_contain_text('现场反馈与异常线索不一致')
+                expect(result).to_contain_text('无人机飞行中曾报告异常，降落时回报未见异常')
+                expect(result).not_to_contain_text('仍需地面核实')
+                assert result.evaluate("el => el.classList.contains('is-conflict')")
+                expect(result).not_to_contain_text('异常来源　无人机')
+                expect(pair).to_have_count(0)
+                expect(page.get_by_role('button', name='派人复查')).to_be_visible()
+                expect(page.get_by_role('button', name='排除并归档')).to_have_count(0)
+                assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth")
+                assert result.evaluate("el => el.scrollWidth <= el.clientWidth+1")
+                result.screenshot(path=str(Path(folder)/f'conflict-{width}.png'))
+            assert not errors
+            browser.close()
+            return
 
         page.route('**/flight-images/*/thermal', lambda route: route.fulfill(status=503), times=1)
         open_incident()

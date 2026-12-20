@@ -35,3 +35,21 @@ def test_station_visibility_can_only_request_additional_checks():
                         dict(weather,review_only=True)):
         result = combine([alternative,camera],[],None,has_location=True)
         assert result['sources']==['摄像头'] and not result['reasons']
+
+
+def test_concurrent_stations_contribute_independent_conditions_in_any_order():
+    from itertools import permutations
+
+    stamp = now()
+    basic = dict(wind_m_s=2, humidity_pct=70, visibility_m=2000)
+    observations = [_read('fire_weather', dict(basic, **extra), stamp, stamp)
+                    for extra in ({}, {'wind_m_s': 9}, {'visibility_m': 300})]
+    for ordered in permutations(observations):
+        result = combine([*ordered, *ordered], [{'findings': {'field': 'clear'}}],
+                         None, has_location=True)
+        assert not result['sources'] and not result['conflict']
+        assert sum('较强风' in r for r in result['reasons']) == 1
+        assert sum('能见度' in r for r in result['reasons']) == 1
+    stale = _read('fire_weather', dict(basic, wind_m_s=9), stamp - timedelta(seconds=901), stamp)
+    ignored = [observations[0], stale, dict(observations[2], review_only=True)]
+    assert not combine(ignored, [], None, has_location=True)['reasons']
