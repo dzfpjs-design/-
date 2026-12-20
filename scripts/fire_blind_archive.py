@@ -18,6 +18,28 @@ class Clip:
     epochs: tuple[int, ...]
 
 
+def _first_minute(epochs, answer):
+    """Use only the mark for that capture. A legacy review stopped at first smoke."""
+    first = answer["first"]
+    marks = {mark["frame"]: mark for mark in answer.get("followup", [])}
+    require(len(marks) == len(answer.get("followup", [])) and first not in marks)
+    marks[first] = answer
+    rows = []
+    for frame in range(first, len(epochs)):
+        elapsed = epochs[frame] - epochs[first]
+        if elapsed > 60:
+            break
+        mark = marks.pop(frame, None)
+        require(mark is not None or "followup" not in answer)
+        rows.append(dict(
+            frame=frame, epoch=epochs[frame], elapsed=elapsed,
+            verdict=mark["verdict"] if mark else "missing",
+            boxes=[box.copy() for box in mark["boxes"]] if mark else [],
+        ))
+    require(not marks)
+    return rows
+
+
 @dataclass(frozen=True)
 class Archive:
     manifest: dict
@@ -27,16 +49,21 @@ class Archive:
         """Offline custodian export. Preserve uncertainty, never infer fire identity."""
         report = store.export()
         require(report["seal"] == self.manifest["seal"])
-        require(len(report["cases"]) == len(self.clips))
+        expected = {c["id"]: c for c in self.manifest["cases"]}
+        require(len(report["cases"]) == len(self.manifest["cases"]) == len(self.clips))
+        require(expected.keys() == self.clips.keys() == {c["id"] for c in report["cases"]})
         report.update(acceptance=False, field_evidence=False, independent_fires=None)
         for case in report["cases"]:
             clip = self.clips[case["id"]]
+            ref = expected[case["id"]]
+            require(case["group"] == ref["group"])
             answer = case["answer"]
-            require(case["times"] == [v - clip.epochs[0] for v in clip.epochs])
+            require(case["times"] == ref["times"] == [v - clip.epochs[0] for v in clip.epochs])
             case.update(
                 source_sha256=clip.digest,
                 start_epoch=clip.epochs[0],
                 first_visible_epoch=None,
+                first_minute=[],
                 last_clear_epoch=None,
                 gap_seconds=None,
                 acceptance=False,
@@ -45,6 +72,7 @@ class Archive:
             if answer and answer["verdict"] == "smoke":
                 first = clip.epochs[answer["first"]]
                 case["first_visible_epoch"] = first
+                case["first_minute"] = _first_minute(clip.epochs, answer)
                 if answer["last_clear"] is not None:
                     last = clip.epochs[answer["last_clear"]]
                     case.update(last_clear_epoch=last, gap_seconds=first - last)

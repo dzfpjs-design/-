@@ -185,12 +185,18 @@ class Handler(BaseHTTPRequestHandler):
         ):
             raise Error(400, "请求格式有误")
         length = self.headers["Content-Length"]
-        if not re.fullmatch("[0-9]{1,5}", length) or not 2 <= int(length) <= 16384:
-            raise Error(413, "请缩短备注后重试")
+        if not re.fullmatch("[0-9]{1,5}", length) or not 2 <= int(length) <= 65536:
+            raise Error(413, "本次保存内容过长，请检查备注和标记后重试")
         try:
             data = json.loads(self.rfile.read(int(length)).decode())
             if not isinstance(data, dict):
                 raise ValueError()
+            # Only a dense first minute with multiple marks may need more than the old limit.
+            answer = data.get("answer")
+            if int(length) > 16384 and not (isinstance(answer, dict)
+                                            and isinstance(answer.get("followup"), list)
+                                            and answer["followup"]):
+                raise Error(413, "本次保存内容过长，请检查备注和标记后重试")
             json.dumps(data, allow_nan=False, ensure_ascii=False).encode()
             return data
         except (ValueError, RecursionError):

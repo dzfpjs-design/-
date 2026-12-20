@@ -76,6 +76,13 @@ section+section,footer{border-top:1px solid var(--edge)}
 .pin strong{font-size:14px}
 .pin button{font-size:14px}
 .pin button.text{display:block;padding:0;min-height:22px;font-variant-numeric:tabular-nums}
+#follow{grid-column:1/-1;background:#edf8f5;padding:8px;border-radius:9px;min-width:0;gap:6px}
+#follow select{width:100%;padding:5px;font-size:14px}
+#follow .row{gap:5px}
+#follow button{min-height:34px;font-size:14px;padding:5px}
+#frameChoice button{flex:1}
+#followTitle{font-size:14px;color:var(--green)}
+#opinions button{white-space:normal;text-align:left;margin:2px 4px 0 0}
 textarea{width:100%;padding:10px;resize:vertical;display:block;min-height:64px}
 #opinions article{padding:10px;background:#f4f8f8;border-radius:9px;font-size:14px;overflow-wrap:anywhere;white-space:pre-wrap}
 #status{color:var(--green);font-size:14px}
@@ -121,6 +128,12 @@ dialog .row{justify-content:flex-end}
  #decisions>.pin button{padding:4px;font-size:13px}
  #decisions>.pin button.text{padding:0}
  .options label{padding:7px 0}
+ #judgment{display:flex;align-items:center}
+ #judgment h2{font-size:14px}
+ #judgment .options{flex:1}
+ main:has(#follow:not([hidden])) figure:not(:has(#referenceView:not([hidden]))){
+   height:clamp(246px,min(39dvh,calc(100dvh - 565px)),530px)
+ }
  #form section:last-child{display:flex;align-items:center}
  #note{flex:1;min-height:39px;height:39px;resize:none;padding:8px}
  #note:focus,#note:disabled{height:74px}
@@ -194,8 +207,8 @@ dialog .row{justify-content:flex-end}
 <aside>
  <div id="form">
   <section id="opinions" class="stack" hidden></section>
-  <section class="stack">
-   <h2>判断结果</h2>
+  <section class="stack" id="judgment">
+   <h2>整段判断</h2>
    <div class="options">
     <label><input type="radio" name="verdict" value="smoke">可见烟雾</label>
     <label><input type="radio" name="verdict" value="clear">未见烟雾</label>
@@ -212,7 +225,20 @@ dialog .row{justify-content:flex-end}
     <div class="grow"><strong>首次可见</strong><button class="text" id="gotoFirst">未标记</button></div>
     <button id="first">标为首次可见</button>
    </div>
-   <div class="row"><button class="grow" id="draw" aria-pressed="false">框选烟羽</button><span id="boxCount" class="muted"></span><button id="undo">撤销</button></div>
+   <div class="stack" id="follow" hidden>
+    <div class="row spread">
+     <strong id="followTitle">首烟后 60 秒</strong>
+     <span class="muted num" id="followCount"></span>
+    </div>
+    <div class="row">
+     <select class="grow" id="followFrame" aria-label="首烟后续画面"></select>
+     <button id="nextPending">下一张待判</button>
+    </div>
+    <div class="row" id="frameChoice" role="group" aria-label="当前画面判断" hidden>
+     <button data-choice="smoke">有烟</button><button data-choice="clear">未见烟</button><button data-choice="uncertain">不确定</button>
+    </div>
+   </div>
+   <div class="row" id="drawingTools"><button class="grow" id="draw" aria-pressed="false">框选烟羽</button><span id="boxCount" class="muted"></span><button id="undo">撤销</button></div>
    <p id="hint" role="status"></p>
   </section>
   <section class="stack">
@@ -253,6 +279,32 @@ const frozen = () => locked || !item || item.state === 'done' || !!failure;
 const valid = () => answer.verdict !== 'pending' && (answer.verdict !== 'smoke' ||
   (answer.first !== null && answer.boxes.length && (answer.last_clear === null || answer.last_clear < answer.first)));
 const fresh = () => ({frame:0,seen:[],verdict:'pending',first:null,last_clear:null,boxes:[],note:''});
+const choices = [...document.querySelectorAll('#frameChoice button')];
+const entry = n => answer.followup?.find(r => r.frame === n);
+const inWindow = n => answer.verdict === 'smoke' && answer.first !== null &&
+  n > answer.first && item.times[n] - item.times[answer.first] <= 60;
+function windowFrames() {
+  const frames = [];
+  if (answer.first !== null) {
+    for (let n=answer.first+1; n<item.times.length && inWindow(n); n++) frames.push(n);
+  }
+  return frames;
+}
+function outstanding(n) {
+  const mark = entry(n);
+  return !mark || mark.verdict === 'pending' || (mark.verdict === 'smoke' && !mark.boxes.length)
+    || !answer.seen.includes(n);
+}
+function currentBoxes() {
+  if (answer.frame === answer.first) return answer.boxes;
+  const mark = entry(answer.frame);
+  return mark?.verdict === 'smoke' ? mark.boxes : null;
+}
+function followLabel(mark) {
+  if (!mark) return labels.pending;
+  return mark.verdict === 'smoke' ? (mark.boxes.length ? '有烟 · ' + mark.boxes.length + ' 框' : '待框选')
+    : labels[mark.verdict];
+}
 function time(n) {
   if (n === null) return '';
   const sec = item.times[n], pad = x => String(Math.floor(x)).padStart(2,'0');
@@ -263,6 +315,10 @@ function summary(a) {
   const lines = [labels[a.verdict]];
   if (a.last_clear !== null) lines.push('最后未见 ' + time(a.last_clear));
   if (a.first !== null) lines.push('首次可见 ' + time(a.first) + ' · ' + a.boxes.length + ' 个烟羽框');
+  if (a.followup?.length) {
+    const counts = ['smoke','clear','uncertain'].map(k => a.followup.filter(r => r.verdict === k).length);
+    lines.push('后续 ' + a.followup.length + ' 帧 · 有烟 ' + counts[0] + ' · 未见烟 ' + counts[1] + ' · 不确定 ' + counts[2]);
+  }
   if (a.note) lines.push(a.note);
   return lines.join('\n');
 }
@@ -320,6 +376,9 @@ function wipeCase() {
   }
   $('referenceView').hidden = $('tag').hidden = true;
   $('boxes').replaceChildren();
+  $('followFrame').replaceChildren();
+  $('followCount').textContent = '';
+  $('follow').hidden = true;
   $('opinions').replaceChildren();
   $('note').value = '';
   for (const radio of verdicts) radio.checked = false;
@@ -445,6 +504,12 @@ async function loadCase(i) {
           btn.textContent = '查看标记';
           btn.onclick = () => jump(a.first,a.boxes);
           block.append(document.createElement('br'),btn);
+          for (const mark of a.followup || []) {
+            const open = document.createElement('button');
+            open.textContent = time(mark.frame) + ' · ' + followLabel(mark);
+            open.onclick = () => jump(mark.frame,mark.boxes);
+            block.append(open);
+          }
         }
         $('opinions').append(block);
       });
@@ -592,6 +657,7 @@ $('submit').onclick = () => {
     paint();
     return;
   }
+  if (windowFrames().some(outstanding)) { nextPending(); return; }
   ask('提交第 ' + (index+1) + ' 项？', summary(answer) + '\n\n提交后无法修改。','确认提交',
     () => afterSave(async () => { if (await send(request(true))) advance(); }));
 };
@@ -606,6 +672,59 @@ window.addEventListener('pagehide',() => signOut());
 window.addEventListener('pageshow',e => { if (e.persisted) enter(); });
 
 let opinionBoxes = null;
+function nextPending() {
+  const todo = windowFrames().filter(outstanding);
+  if (!todo.length) return;
+  jump(todo.find(n => n > answer.frame) ?? todo[0]);
+  $('view').scrollIntoView({block:'nearest'});
+}
+$('nextPending').onclick = nextPending;
+$('followFrame').onchange = () => {
+  if ($('followFrame').value !== '') jump(Number($('followFrame').value));
+};
+for (const btn of choices) {
+  btn.onclick = () => {
+    const frame = answer.frame, verdict = btn.dataset.choice;
+    if (!inWindow(frame) || frozen() || opinionBoxes || !loaded('view')) return;
+    const existing = entry(frame);
+    const update = () => edit(() => {
+      if (!existing) {
+        answer.followup ??= [];
+        answer.followup.push({frame,verdict,boxes:[]});
+        answer.followup.sort((a,b) => a.frame-b.frame);
+      } else {
+        existing.verdict = verdict;
+        if (verdict !== 'smoke') existing.boxes = [];
+      }
+      drawing = verdict === 'smoke';
+    });
+    if (existing?.boxes.length && verdict !== 'smoke') ask('更改当前画面判断？','将移除这张画面的烟羽框。','更改判断',update);
+    else update();
+  };
+}
+function paintFollow(blocked, done, paused) {
+  const frames = windowFrames();
+  const legacy = done && !answer.followup;
+  $('follow').hidden = !frames.length || legacy;
+  if (!frames.length || legacy) return false;
+  const todo = frames.filter(outstanding), current = inWindow(answer.frame);
+  $('followCount').textContent = todo.length ? '待判 ' + todo.length + ' / ' + frames.length : '已完成 ' + frames.length + ' 帧';
+  const select = $('followFrame');
+  const options = [new Option('查看后续画面','')];
+  options[0].disabled = true;
+  for (const n of frames) options.push(new Option(time(n)+' · '+followLabel(entry(n)),String(n)));
+  select.replaceChildren(...options);
+  select.value = current ? String(answer.frame) : '';
+  select.disabled = paused;
+  $('nextPending').hidden = !todo.length || (todo.length === 1 && current && outstanding(answer.frame));
+  $('nextPending').disabled = paused;
+  $('frameChoice').hidden = !current || done;
+  for (const btn of choices) {
+    btn.disabled = blocked;
+    btn.setAttribute('aria-pressed',btn.dataset.choice === entry(answer.frame)?.verdict);
+  }
+  return !!todo.length;
+}
 const loaded = id => !$(id).querySelector('.plane').hidden;
 function requiredEnd() {
   return answer.verdict === 'smoke' ? answer.first : item.times.length-1;
@@ -642,7 +761,10 @@ function paint() {
   const done = item.state === 'done', blocked = !canEdit || !ready || playing || !!opinionBoxes;
   const visible = a.first !== null, before = a.last_clear !== null;
   const atFirst = a.frame === a.first;
-  const n = a.boxes.length;
+  const following = inWindow(a.frame);
+  const ownBoxes = currentBoxes();
+  const n = ownBoxes?.length || 0;
+  const unfinished = paintFollow(blocked, done, paused);
   $('seek').value = a.frame;
   $('seek').disabled = paused;
   $('time').textContent = time(a.frame);
@@ -658,8 +780,9 @@ function paint() {
   $('compare').disabled = paused || !before || !visible;
   $('compare').setAttribute('aria-pressed',comparison);
   $('compare').textContent = comparison ? '退出对照' : '对照';
-  $('tag').hidden = !comparison && !opinionBoxes;
-  $('tag').textContent = opinionBoxes ? '复核意见标记 · 点击画面返回' : '首次可见 ' + time(a.first);
+  $('tag').hidden = !comparison && !opinionBoxes && !(following && (!done || a.followup));
+  $('tag').textContent = opinionBoxes ? '复核意见 · 点击画面返回'
+    : following ? '首烟后 ' + (item.times[a.frame] - item.times[a.first]) + ' 秒' : '首次可见 ' + time(a.first);
   for (const radio of verdicts) {
     radio.checked = radio.value === a.verdict;
     radio.disabled = !canEdit;
@@ -671,15 +794,16 @@ function paint() {
   $('gotoLast').disabled = paused || !before;
   $('gotoFirst').disabled = paused || !visible;
   $('first').disabled = blocked || atFirst;
-  $('last').disabled = blocked;
+  $('last').disabled = blocked || (visible && a.frame >= a.first);
   $('last').textContent = a.frame === a.last_clear ? '取消标记' : '标为最后未见';
   $('resetPins').disabled = !canEdit || (!visible && !before);
+  $('drawingTools').hidden = done || (following && !ownBoxes);
   $('boxCount').textContent = n + ' / 8';
-  if (!canEdit || playing || !atFirst || n === 8 || opinionBoxes) drawing = false;
-  $('draw').disabled = !canEdit || !visible || n >= 8;
+  if (!canEdit || playing || !ownBoxes || n === 8 || opinionBoxes) drawing = false;
+  $('draw').disabled = blocked || !visible || n >= 8;
   $('draw').setAttribute('aria-pressed',drawing);
-  $('draw').textContent = drawing ? '结束框选' : '框选烟羽';
-  $('undo').disabled = !canEdit || !n;
+  $('draw').textContent = drawing ? '结束框选' : ownBoxes || !visible ? '框选烟羽' : '返回首帧框选';
+  $('undo').disabled = blocked || !n;
   for (const id of ['first','last','resetPins','draw','undo','boxCount']) $(id).hidden = done;
   $('view').classList.toggle('draw',drawing);
   $('view').classList.toggle('pan',!drawing && scale > 1);
@@ -687,9 +811,12 @@ function paint() {
   $('hint').textContent = done ? '' : opinionBoxes ? '点击画面返回自己的标记。'
     : drawing ? '在画面上拖动，框出可见烟羽。'
     : a.verdict === 'smoke' && !visible ? '请标记首次可见的画面。'
-    : a.verdict === 'smoke' && !n ? '请在首次可见画面框选烟羽。' : '';
-  $('submit').textContent = firstMissing() !== null ? '查看漏看画面' : '提交复核';
-  $('submit').disabled = !canEdit || !valid() || !ready || playing || !!opinionBoxes || (comparison && !loaded('referenceView'));
+    : visible && !a.boxes.length ? '请在首次可见画面框选烟羽。'
+    : following && ownBoxes && !n ? '请在当前画面框选烟羽。' : '';
+  const missing = firstMissing() !== null;
+  const here = following && outstanding(a.frame);
+  $('submit').textContent = missing ? '查看漏看画面' : unfinished ? (here ? '请完成当前画面' : '判断后续画面') : '提交复核';
+  $('submit').disabled = blocked || !valid() || (!missing && here) || (comparison && !loaded('referenceView'));
   $('submit').hidden = done;
   $('status').textContent = failure ? '未保存' : writing ? '保存中…' : dirty ? '等待保存'
     : done ? (queue.done === queue.total ? '已提交 · 全部完成' : '已提交') : item.state === 'draft' ? '已保存' : '待复核';
@@ -697,7 +824,7 @@ function paint() {
   $('retry').textContent = [400,422].includes(failure?.err.status) ? '继续修改' : '重试保存';
   $('reload').hidden = !failure || failure.err.status !== 409;
   $('error').textContent = !failure ? '' : failure.err.status === 409 ? '此项已在其他页面更新，未覆盖已有结果。' : failure.err.message;
-  const boxes = opinionBoxes || (atFirst ? a.boxes : []);
+  const boxes = opinionBoxes || ownBoxes || [];
   $('boxes').replaceChildren(...boxes.map(coords => {
     const rect = document.createElementNS('http://www.w3.org/2000/svg','rect');
     outline(rect,coords);
@@ -714,6 +841,7 @@ function say(text) { $('hint').textContent = text; }
 function clearPins() {
   answer.first = answer.last_clear = null;
   answer.boxes = [];
+  delete answer.followup;
   drawing = false;
   closeComparison();
 }
@@ -734,7 +862,7 @@ for (const radio of verdicts) {
     });
     if (value !== 'smoke' && (answer.first !== null || answer.last_clear !== null)) {
       paint();
-      ask('改为“' + labels[value] + '”？','将一并移除当前时间标记和烟羽框。','更改判断',set);
+      ask('改为“' + labels[value] + '”？','将移除时间标记、烟羽框和后续画面判断。','更改判断',set);
     } else set();
   };
 }
@@ -743,7 +871,7 @@ $('note').oninput = () => {
   answer.note = $('note').value;
   changed();
 };
-$('resetPins').onclick = () => ask('清除时间标记？','两个时间标记和烟羽框会一并移除。','清除标记',() => edit(clearPins));
+$('resetPins').onclick = () => ask('清除时间标记？','将移除时间标记、烟羽框和后续画面判断。','清除标记',() => edit(clearPins));
 $('last').onclick = () => {
   if (answer.first !== null && answer.frame >= answer.first) {
     say('最后未见应早于首次可见。请切换到更早的画面。');
@@ -760,22 +888,23 @@ $('first').onclick = () => {
     answer.first = answer.frame;
     answer.verdict = 'smoke';
     answer.boxes = [];
+    answer.followup = [];
     drawing = true;
   });
-  if (answer.boxes.length) ask('更改首次可见时间？','需要在新画面重新框选烟羽。','更改时间',set);
+  if (answer.boxes.length || answer.followup?.length)
+    ask('更改首次可见时间？','将移除原烟羽框和后续画面判断，请重新标记。','更改时间',set);
   else set();
 };
 $('gotoLast').onclick = () => jump(answer.last_clear);
 $('gotoFirst').onclick = () => jump(answer.first);
 $('draw').onclick = () => {
-  if (answer.frame !== answer.first || opinionBoxes) jump(answer.first);
+  if (!currentBoxes()) jump(answer.first);
   stop();
   drawing = !drawing;
   paint();
 };
 $('undo').onclick = () => {
-  if (answer.frame !== answer.first || opinionBoxes) jump(answer.first);
-  edit(() => { answer.boxes.pop(); drawing = true; });
+  edit(() => { currentBoxes().pop(); drawing = true; });
 };
 
 function readImage(viewId, n) {
@@ -937,7 +1066,7 @@ for (const id of ['view','referenceView']) {
     if (locked || gesture || !e.isPrimary || e.button !== 0 || !loaded(id) || !item) return;
     stop();
     if (opinionBoxes) { opinionBoxes = null; paint(); watchFrame(); return; }
-    const draw = id === 'view' && drawing && !frozen() && answer.first === answer.frame;
+    const draw = id === 'view' && drawing && !frozen() && !!currentBoxes();
     if (!draw && scale === 1) return;
     const rect = view.querySelector('img').getBoundingClientRect();
     const start = relative(rect,e);
@@ -960,10 +1089,10 @@ for (const id of ['view','referenceView']) {
   };
   view.onpointerup = e => {
     if (gesture?.pointer !== e.pointerId) return;
-    if (gesture.draw && !frozen() && answer.boxes.length < 8) {
+    if (gesture.draw && !frozen() && currentBoxes()?.length < 8) {
       const box = dragBox(e);
       if ((box[2]-box[0])*gesture.rect.width >= 3 && (box[3]-box[1])*gesture.rect.height >= 3) {
-        answer.boxes.push(box);
+        currentBoxes().push(box);
         changed();
       } else say('请按住并拖动，框出烟羽。');
     }

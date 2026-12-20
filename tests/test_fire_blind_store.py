@@ -13,6 +13,7 @@ from threading import Barrier
 import unittest
 from uuid import uuid4
 
+from scripts.fire_blind_archive import Archive, Clip
 from scripts.fire_blind_store import Error, Store
 
 
@@ -26,6 +27,13 @@ MANIFEST = {
 }
 
 
+def archive(manifest=MANIFEST):
+    return Archive(manifest, {
+        c["id"]: Clip(Path("unused"), c["id"] * 2, tuple(1000 + t for t in c["times"]))
+        for c in manifest["cases"]
+    })
+
+
 def request(verdict="clear", *, version=0, submit=True, **changes):
     smoke = verdict == "smoke"
     answer = {
@@ -33,6 +41,13 @@ def request(verdict="clear", *, version=0, submit=True, **changes):
         "last_clear": 1 if smoke else None, "boxes": [[0, 0, 1, 1]] if smoke else [],
         "note": "", "seen": [0, 1, 2, 3], **changes,
     }
+    if smoke and "followup" not in changes and submit and answer["first"] in (0, 1, 2):
+        first = answer["first"]
+        times = MANIFEST["cases"][0]["times"]
+        answer["followup"] = [
+            dict(frame=i, verdict="clear", boxes=[])
+            for i in range(first + 1, len(times)) if times[i] - times[first] <= 60
+        ]
     return {"version": version, "request_id": uuid4().hex, "submit": submit, "answer": answer}
 
 
@@ -52,6 +67,104 @@ class BlindStoreTests(unittest.TestCase):
             action(*args)
         self.assertEqual(caught.exception.status, status)
         self.assertTrue(str(caught.exception))
+
+    def test_followup_tracks_actual_times_and_requires_a_decision_per_frame(self):
+        manifest = deepcopy(MANIFEST)
+        manifest["cases"][0]["times"] = [0, 30, 34, 90, 91, 121]
+        store = Store(self.path.with_name("window.db"), manifest)
+        for i in range(6):
+            store.delivered("a", X, i)
+        packet = request("smoke", first=1, last_clear=0, seen=list(range(6)))
+        answer = packet["answer"]
+        answer.pop("followup", None)
+        self.fails(422, store.save, "a", X, packet)
+        def part(i, verdict="clear", boxes=None):
+            return dict(frame=i, verdict=verdict, boxes=[] if boxes is None else boxes)
+        for records in [
+            [part(2)], [part(2),part(4)], [part(2),part(3),part(4)],
+            [part(2),part(3,"pending")], [part(2),part(3,"smoke")],
+            [part(2),part(3,"clear",[[0,0,1,1]])], [part(2),part(2)],
+            [part(3),part(2)], [part(1),part(3)], [part(True),part(3)],
+            [part(2),part(3,"smoke",[[0,0,1,True]])], [part(2),{**part(3),"guess":1}],
+        ]:
+            answer["followup"] = records
+            self.fails(422, store.save,"a",X,packet)
+        answer["followup"]=[part(2,"uncertain"),part(3,"smoke",[[.1,.2,.3,.4]])]
+        answer["seen"]=[0,1,2,4,5]
+        self.fails(422,store.save,"a",X,packet)
+        answer["seen"]=[0,1,2,3]
+        final = store.save("a",X,packet)
+        self.assertEqual(final["answer"],answer)
+        self.assertEqual(store.save("a",X,packet),final)
+        pack = archive(manifest)
+        self.assertEqual(pack.snapshot(store)["cases"][0]["first_minute"], [])
+        for i in range(4):
+            store.delivered("b", X, i)
+        store.save("b", X, {**packet, "request_id": uuid4().hex})
+        case = pack.snapshot(store)["cases"][0]
+        self.assertEqual(case["first_minute"], [
+            dict(frame=1, epoch=1030, elapsed=0, verdict="smoke", boxes=[[0, 0, 1, 1]]),
+            dict(frame=2, epoch=1034, elapsed=4, verdict="uncertain", boxes=[]),
+            dict(frame=3, epoch=1090, elapsed=60, verdict="smoke", boxes=[[.1, .2, .3, .4]]),
+        ])
+        self.assertEqual((case["gap_seconds"], case["last_clear_epoch"]), (30, 1000))
+
+    def test_old_locked_submissions_retry_without_inventing_later_smoke(self):
+        # Reproduce the prior on-disk schema and a client that missed the save response.
+        payload = request("smoke", seen=[0, 1, 2])
+        del payload["answer"]["followup"]
+        original = json.dumps(payload["answer"], sort_keys=True, separators=(",", ":"))
+        for role in ("a", "b"):
+            self.deliver(role, X, range(3))
+            payload["request_id"] = uuid4().hex
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute(
+                    "INSERT INTO revisions(role,case_id,version,request_id,submitted,answer)"
+                    " VALUES (?,?,1,?,1,?)", (role, X, payload["request_id"], original),
+                )
+        reopened = Store(self.path, MANIFEST)
+        before = archive().snapshot(reopened)
+        case = before["cases"][0]
+        self.assertEqual(case["decision"], "agreement")
+        self.assertEqual(case["first_minute"][-1], dict(
+            frame=3, epoch=1073, elapsed=16, verdict="missing", boxes=[],
+        ))
+        self.assertEqual(reopened.save("b", X, payload)["answer"], payload["answer"])
+        changed = deepcopy(payload)
+        changed["answer"]["note"] = "修改"
+        self.fails(409, reopened.save, "b", X, changed)
+        self.deliver("b", Y)
+        self.fails(422, reopened.save, "b", Y, {**payload, "request_id": uuid4().hex})
+        self.assertEqual(archive().snapshot(Store(self.path, MANIFEST)), before)
+
+    def test_snapshot_verifies_manifest_even_if_seal_reused(self):
+        for name, value in (("group", Z), ("times", [0, 21, 57, 73]), ("id", Z)):
+            manifest = deepcopy(MANIFEST)
+            manifest["cases"][0][name] = value
+            with self.assertRaises(ValueError):
+                Archive(manifest, archive().clips).snapshot(self.store)
+
+    def test_disagreement_on_followup_only_goes_to_judge_and_survives_backup(self):
+        for actor in ("a","b","judge"):
+            self.deliver(actor,X)
+            if actor=="a":
+                draft=request("smoke",submit=False,followup=[dict(frame=3,verdict="pending",boxes=[])])
+                self.store.save("a",X,draft)
+                self.assertEqual(Store(self.path,MANIFEST).get("a",X)["answer"], draft["answer"])
+                self.assertIsNone(self.store.get("b",X)["answer"])
+            boxes = [[0,.1,.2,.3]] if actor=="a" else [[.6,.1,.8,.3]]
+            packet=request("smoke",version=int(actor=="a"),followup=[dict(frame=3,verdict="smoke",boxes=boxes)])
+            self.store.save(actor,X,packet)
+            if actor=="b":
+                exp=self.store.export()["cases"][0]
+                self.assertEqual((exp["decision"],exp["answer"]),("conflict",None))
+                self.assertEqual(len(self.store.get("judge",X)["opinions"]),2)
+        backup=self.path.with_name("restored.db")
+        self.store.backup(backup)
+        out=Store(backup,MANIFEST).export()["cases"][0]
+        self.assertEqual((out["decision"],out["answer"]),("adjudicated",packet["answer"]))
+        reviewed = archive().snapshot(Store(backup, MANIFEST))["cases"][0]
+        self.assertEqual(reviewed["first_minute"][-1]["boxes"], [[.6, .1, .8, .3]])
 
     def test_isolated_roles_groups_and_adjudication(self):
         store = self.store
@@ -106,7 +219,7 @@ class BlindStoreTests(unittest.TestCase):
             for actor in ("a", "b"):
                 self.deliver(actor, key)
         # First box matches either, but the second one matches only the first.
-        a = request("smoke", seen=[0, 1, 2], boxes=[[0, 0, .8, 1], [0, 0, .4, 1]])
+        a = request("smoke", seen=[0, 1, 2, 3], boxes=[[0, 0, .8, 1], [0, 0, .4, 1]])
         b = request("smoke", boxes=[[0, 0, .6, 1], [.3, 0, .8, 1]], frame=3, note="已核对")
         store.save("a", X, a)
         store.save("b", X, b)
@@ -247,7 +360,7 @@ os._exit(0)
         self.assertEqual(store.get("a", X)["answer"]["seen"], [0, 2])
         rollback = request("pending", submit=False, seen=[0, 1], version=1)
         self.fails(409, store.save, "a", X, rollback)
-        final = store.save("a", X, request("smoke", seen=[0, 1, 2], version=1))
+        final = store.save("a", X, request("smoke", seen=[0, 1, 2, 3], version=1))
         self.assertEqual(store.save("a", X, draft), final)
 
     def test_only_empty_matching_legacy_archive_is_upgraded(self):

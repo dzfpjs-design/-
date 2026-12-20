@@ -1,18 +1,35 @@
 """Run against a throwaway 21-frame developer MP4. No holdout paths, labels or keys."""
 
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import os
+import re
 import subprocess
 import sys
 
 
-def serve(work):
+def review_archive(work):
+    from scripts.fire_blind_archive import Archive, Clip
     from tests.test_fire_blind_server import fixture
+
+    original = fixture(work / "clip.mp4")
+    ((cid, clip),) = original.clips.items()
+    times = original.manifest["cases"][0]["times"].copy()
+    # Include three observations after first smoke at 45s; exclude the one at +61s.
+    times[2:6] = [65, 85, 105, 106]
+    cases = [{**original.manifest["cases"][0], "times": times}]
+    key = sha256(json.dumps([clip.digest, cases]).encode()).hexdigest()
+    marked = Clip(clip.path, clip.digest, tuple(clip.epochs[0] + t for t in times))
+    return Archive(dict(seal=key, cases=cases), {cid: marked})
+
+
+def serve(work):
     from scripts.fire_blind_server import ReviewServer, credentials, provision, reopen
 
-    archive = fixture(work / "clip.mp4")
+    archive = review_archive(work)
     state = work / "records"
     if state.exists():
         store = reopen(state, archive)
@@ -24,10 +41,9 @@ def serve(work):
 
 
 def verify(work):
-    from tests.test_fire_blind_server import fixture
     from scripts.fire_blind_server import provision, reopen
 
-    archive = fixture(work / "clip.mp4")
+    archive = review_archive(work)
     state = work / "records"
     store = reopen(state, archive)
     provision(work / "backup", (state / "mapping").read_bytes(), archive, store)
@@ -50,6 +66,15 @@ def verify(work):
     assert all(
         abs(x - y) < 0.01 for x, y in zip(a["boxes"][0], [0.51, 0.76, 0.81, 0.996])
     )
+    smoke, clear, unsure = a["followup"]
+    assert smoke["frame"] == 2 and smoke["verdict"] == "smoke"
+    assert len(smoke["boxes"]) == 1
+    assert all(
+        abs(x - y) < 0.01 for x, y in zip(smoke["boxes"][0], [0.25, 0.31, 0.61, 0.55])
+    )
+    assert clear == dict(frame=3, verdict="clear", boxes=[])
+    assert unsure == dict(frame=4, verdict="uncertain", boxes=[])
+    assert set(range(5)).issubset(a["seen"])
     assert row["reviews"]["b"]["answer"]["verdict"] == "clear"
     for role in ("b", "judge"):
         assert row["reviews"][role]["answer"]["seen"] == list(range(21))
@@ -169,13 +194,76 @@ def exercise(python, media, shots):
             a.click("#compare")
             a.set_viewport_size({"width": 807, "height": 636})
             snap(a, "窄屏复核")
+            expect(a.locator("#followCount")).to_have_text("待判 3 / 3")
+            expect(a.locator("#followFrame option")).to_have_count(4)
+            expect(a.locator("#submit")).to_have_text("判断后续画面")
+            a.click("#submit")
+            expect(a.locator("#time")).to_have_text("01:05")
+            expect(a.locator("#boxes rect")).to_have_count(0)
+            expect(a.locator("#submit")).to_be_disabled()
+            a.click('[data-choice="smoke"]')
+            expect(a.locator("#submit")).to_be_disabled()
+            box = a.locator("#frame").bounding_box()
+            point(0.25, 0.31)
+            a.mouse.down()
+            point(0.61, 0.55)
+            a.mouse.up()
+            expect(a.locator("#boxes rect")).to_have_count(1)
+            expect(a.locator("#followCount")).to_have_text("待判 2 / 3")
+            a.click('[data-choice="clear"]')
+            a.click("#cancel")
+            expect(a.locator("#boxes rect")).to_have_count(1)
+            a.click("#first")
+            expect(a.locator("#promptBody")).to_contain_text("后续")
+            a.click("#cancel")
+            expect(a.locator("#gotoFirst")).to_have_text("00:45")
+            a.click("[name=verdict][value=clear]")
+            expect(a.locator("#promptBody")).to_contain_text("后续")
+            a.click("#cancel")
+            expect(a.locator("#status")).to_have_text("已保存")
+            a.reload()
+            expect(a.locator("#followFrame")).to_have_value("2")
+            expect(a.locator("#boxes rect")).to_have_count(1)
+            expect(a.locator("#boxes rect")).to_have_attribute(
+                "x", re.compile(r"0\.2[45]")
+            )
+            a.set_viewport_size({"width": 390, "height": 844})
+            expect(a.locator("#submit")).to_be_in_viewport(ratio=1)
+            snap(a, "后续画面")
+            a.select_option("#followFrame", "4")
+            expect(a.locator("#time")).to_have_text("01:45")
+            a.click('[data-choice="uncertain"]')
+            expect(a.locator("#followCount")).to_have_text("待判 1 / 3")
+            expect(a.locator("#status")).to_have_text("已保存")
+            a.close()
+        with service(python, work) as url:
+            a = login(url, "a")
+            expect(a.locator("#followFrame")).to_have_value("4")
+            expect(a.locator('[data-choice="uncertain"]')).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            a.click("#nextPending")
+            expect(a.locator("#time")).to_have_text("01:25")
+            a.click('[data-choice="clear"]')
+            expect(a.locator("#followCount")).to_have_text("已完成 3 帧")
+            expect(a.locator("#submit")).to_have_text("提交复核")
+            a.click("#gotoFirst")
+            expect(a.locator("#boxes rect")).to_have_attribute(
+                "x", re.compile(r"0\.5[01]")
+            )
             submit(a)
+            a.select_option("#followFrame", "2")
+            expect(a.locator("#frameChoice")).not_to_be_visible()
+            expect(a.locator("#draw")).not_to_be_visible()
+            expect(a.locator("#boxes rect")).to_have_count(1)
             a.click("#logout")
             expect(a.locator("#key")).to_be_visible()
             a.close()
             b = login(url, "b")
             expect(b.locator("#note")).to_have_value("")
             expect(b.locator("#opinions article")).to_have_count(0)
+            expect(b.locator("#follow")).not_to_be_visible()
+            expect(b.locator("#followFrame option")).to_have_count(0)
             expect(b.locator("#seenCount")).to_contain_text("1 帧")
             b.route(
                 "**/frames/1", lambda route: route.fulfill(status=503, body=""), times=1
@@ -194,9 +282,15 @@ def exercise(python, media, shots):
             b.close()
             judge = login(url, "judge")
             expect(judge.locator("#opinions article")).to_have_count(2)
-            judge.click("#opinions button")
+            judge.locator("#opinions article").first.locator("button").first.click()
             expect(judge.locator("#boxes rect")).to_have_count(1)
             expect(judge.locator("#frame")).to_be_visible()
+            judge.locator("#opinions button").filter(has_text="01:05").click()
+            expect(judge.locator("#time")).to_have_text("01:05")
+            expect(judge.locator("#boxes rect")).to_have_attribute(
+                "x", re.compile(r"0\.2[45]")
+            )
+            expect(judge.locator("#seenCount")).to_contain_text("1 帧")
             snap(judge, "分歧裁定")
             judge.locator("#view").click()
             judge.check("[name=verdict][value=uncertain]")

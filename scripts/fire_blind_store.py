@@ -84,13 +84,53 @@ def _manifest(value):
     return _json(value)
 
 
-def _validate(data, count):
+def _boxes(boxes):
+    if not isinstance(boxes, list) or len(boxes) > 8:
+        raise Error(422, "每张画面最多标记 8 个区域。")
+    for box in boxes:
+        if (not isinstance(box, list) or len(box) != 4
+                or any(type(v) not in (float, int) or not 0 <= v <= 1 for v in box)
+                or box[0] >= box[2] or box[1] >= box[3]):
+            raise Error(422, "请在画面内重新框选烟雾区域。")
+
+def _followup(answer, times, *, submit, legacy=False):
+    first = answer["first"]
+    marks = answer.get("followup", [])
+    if not isinstance(marks, list) or len(marks) > 60:
+        raise Error(422, "请检查首分钟的逐帧标记。")
+    if answer["verdict"] != "smoke" or first is None:
+        if marks:
+            raise Error(422, "请先标记首次可见画面。")
+        return
+    frames = [i for i in range(first + 1, len(times)) if times[i] - times[first] <= 60]
+    previous = first
+    for mark in marks:
+        _fields(mark, "frame verdict boxes")
+        i, verdict, boxes = mark["frame"], mark["verdict"], mark["boxes"]
+        if type(i) is not int or i <= previous or i not in frames:
+            raise Error(422, "请按拍摄时间逐张核对首分钟画面。")
+        if verdict not in ("smoke", "clear", "uncertain", "pending"):
+            raise Error(422, "请确认该画面是否有可辨烟雾。")
+        _boxes(boxes)
+        if boxes and verdict != "smoke":
+            raise Error(422, "请核对当前画面的判断和烟雾区域。")
+        if submit and (verdict == "pending" or (verdict == "smoke" and not boxes)):
+            raise Error(422, "请完成首分钟内每张画面的判断和框选。")
+        previous = i
+    if submit and not legacy and [m["frame"] for m in marks] != frames:
+        raise Error(422, "还有首分钟画面未复核，请逐张确认。")
+    return (frames[-1] if frames and not legacy else first) + 1
+
+
+def _validate(data, times, *, legacy=False):
+    count = len(times)
     _fields(data, "version request_id submit answer")
     if (type(data["version"]) is not int or data["version"] < 0
             or not _hex(data["request_id"]) or type(data["submit"]) is not bool):
         raise Error(422, "保存请求无效，请重新打开当前样本。")
     answer = data["answer"]
-    _fields(answer, "frame verdict first last_clear boxes note seen")
+    extra = " followup" if isinstance(answer, dict) and "followup" in answer else ""
+    _fields(answer, "frame verdict first last_clear boxes note seen" + extra)
     seen = answer["seen"]
     if (not isinstance(seen, list) or len(seen) > count
             or any(type(i) is not int or not 0 <= i < count for i in seen)
@@ -107,13 +147,8 @@ def _validate(data, count):
             continue
         if type(index) is not int or not 0 <= index < count:
             raise Error(422, "请选择当前样本中的画面。")
-    if not isinstance(boxes, list) or len(boxes) > 8:
-        raise Error(422, "每张画面最多标记 8 个区域。")
-    for box in boxes:
-        if (not isinstance(box, list) or len(box) != 4
-                or any(type(v) not in (float, int) or not 0 <= v <= 1 for v in box)
-                or box[0] >= box[2] or box[1] >= box[3]):
-            raise Error(422, "请在画面内重新框选烟雾区域。")
+    _boxes(boxes)
+    window_end = _followup(answer, times, submit=data["submit"], legacy=legacy)
     if data["submit"]:
         first, clear = answer["first"], answer["last_clear"]
         if verdict == "pending":
@@ -125,7 +160,7 @@ def _validate(data, count):
                 raise Error(422, "最后无烟画面应早于首次可见烟雾的画面。")
         elif boxes or first is not None or clear is not None:
             raise Error(422, "请清除烟雾区域和时间标记后再提交。")
-        required = first + 1 if verdict == "smoke" else count
+        required = window_end if verdict == "smoke" else count
         if len(seen) < required or seen[required - 1] != required - 1:
             raise Error(422, "还有画面未查看，请看完后再提交。")
     return _json(answer)
@@ -142,6 +177,13 @@ def _overlap(a, b):
 def _agree(a, b):
     if any(a[k] != b[k] for k in ("verdict", "first", "last_clear")):
         return False
+    left, right = a.get("followup", []), b.get("followup", [])
+    return (len(left) == len(right) and _same_boxes(a, b)
+            and all(x["frame"] == y["frame"] and x["verdict"] == y["verdict"] and _same_boxes(x, y)
+                    for x, y in zip(left, right, strict=True)))
+
+
+def _same_boxes(a, b):
     if len(a["boxes"]) != len(b["boxes"]):
         return False
     # Reassign earlier matches if a later box has only one possible partner.
@@ -308,13 +350,18 @@ class Store:
     def save(self, role, case_id, payload):
         with self._connect(write=True) as db:
             current = self._get(db, role, case_id)
-            answer = _validate(payload, len(current["times"]))
+            _fields(payload, "version request_id submit answer")
+            if not _hex(payload["request_id"]):
+                raise Error(422, "保存请求无效，请重新打开当前样本。")
             request = payload["request_id"].lower()
-            values = (role, case_id, payload["version"] + 1, int(payload["submit"]), answer)
             previous = db.execute(
                 "SELECT role,case_id,version,submitted,answer FROM revisions WHERE request_id=?",
                 (request,),
             ).fetchone()
+            # A lost response from the old client may be retried, but cannot create a new incomplete review.
+            legacy = previous is not None and "followup" not in json.loads(previous[-1])
+            answer = _validate(payload, current["times"], legacy=legacy)
+            values = (role, case_id, payload["version"] + 1, int(payload["submit"]), answer)
             if previous:
                 if previous != values:
                     raise Error(409, "保存请求已用于其他内容，请刷新后重试。")

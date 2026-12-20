@@ -24,10 +24,12 @@ from scripts.fire_blind_server import (
 from scripts.fire_blind_store import Error
 
 
-def fixture(path, count=21):
+def fixture(path, count=21, *, dense=False):
     # Test-only, artificial intervals intentionally include gaps over 60 s.
     digest = sha256(path.read_bytes()).hexdigest()
-    times = [i * 45 + 30 * (i // 3) for i in range(count)]
+    times = (
+        list(range(count)) if dense else [i * 45 + 30 * (i // 3) for i in range(count)]
+    )
     cid = sha256(b"unrelated-fixture").hexdigest()[:32]
     cases = [dict(id=cid, group="b" * 32, times=times)]
     seal = sha256(json.dumps([digest, cases]).encode()).hexdigest()
@@ -122,6 +124,47 @@ class Endpoint(unittest.TestCase):
         self.request("/api/logout", 200, b, "b", {})
         self.request(self.case, 401, b)
 
+    def test_dense_first_minute_persists_every_mark(self):
+        archive = fixture(self.media, 61, dense=True)
+        state = self.root / "dense"
+        store = provision(state, self.key, archive)
+        self.server.store = store
+        self.server.archive = archive
+        marks = [
+            [
+                0.0012345678901234 + i * 0.1,
+                0.123456789012345,
+                0.053456789012345 + i * 0.1,
+                0.234567890123456,
+            ]
+            for i in range(8)
+        ]
+        followup = [dict(frame=i, verdict="smoke", boxes=marks) for i in range(1, 61)]
+        body = dict(
+            version=0,
+            request_id=secrets.token_hex(16),
+            submit=True,
+            answer=dict(
+                frame=60,
+                verdict="smoke",
+                first=0,
+                last_clear=None,
+                boxes=marks,
+                note="",
+                seen=list(range(61)),
+                followup=followup,
+            ),
+        )
+        self.assertGreater(len(json.dumps(body)), 16384)
+        cookie = self.login("a")
+        for i in range(61):
+            store.delivered("a", self.cid, i)
+        self.request(self.case, 200, cookie, "a", body)
+        saved = reopen(state, archive).get("a", self.cid)
+        self.assertEqual(saved["answer"]["followup"], followup)
+        body["answer"]["note"] = "x" * 65000
+        self.request(self.case, 413, cookie, "a", body)
+
     def test_media_errors_are_private_and_judge_cannot_read(self):
         a, j = self.login("a"), self.login("judge")
         _, case = self.request(self.case, 200, a)
@@ -151,13 +194,14 @@ class Endpoint(unittest.TestCase):
                     last_clear=2,
                     boxes=[[0, 0, 0.5, 0.5]],
                     note="",
-                    seen=[0, 1, 2, 3],
+                    seen=[0, 1, 2, 3, 4],
+                    followup=[dict(frame=4, verdict="uncertain", boxes=[])],
                 ),
             )
             cookie = self.login(role)
             self.request(self.case, 422, cookie, role, packet)
             with patch.object(self.server.frames[role], "get", return_value=b"test"):
-                for n in range(4):
+                for n in range(5):
                     self.request(f"{self.case}/frames/{n}", 200, cookie)
             self.request(self.case, 200, cookie, role, packet)
 
