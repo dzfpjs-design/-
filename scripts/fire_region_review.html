@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>首烟定位复核</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f5;color:#162522;font:14px/1.5 system-ui,"PingFang SC",sans-serif}
+main{margin:auto;padding:16px clamp(12px,3vw,46px);max-width:1800px}
+header,.row,.tools,nav,.caption,.legend{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.row,.caption{justify-content:space-between}
+h1{font-size:21px;margin:0;letter-spacing:.03em}
+header span,.meta,footer{color:#596961}
+header{border-bottom:1px solid #dce3de;padding-bottom:12px}
+nav{margin:14px 0;gap:6px}
+button,select{font:inherit;cursor:pointer;border:1px solid #c9d6cf;border-radius:8px;padding:6px 11px;background:#fff;color:inherit}
+button:hover:not(:disabled),select:hover{border-color:#06755b}
+button[aria-pressed=true]{background:#075c4a;border-color:#075c4a;color:white}
+button:disabled{opacity:.47;cursor:default}
+button:focus-visible,select:focus-visible{outline:3px solid #289dcb;outline-offset:1px}
+select{max-width:100%;font-weight:550}
+.caption{font-variant-numeric:tabular-nums}
+.caption strong{font-size:16px}
+.caption span{font-size:13px;font-weight:600;border-radius:5px;background:#f3f0e9;color:#724921;padding:3px 9px}
+.caption span.ok{background:#e0f5eb;color:#045744}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:12px 0}
+article{min-width:0;border:1px solid #d6dfda;overflow:hidden;border-radius:12px;background:white}
+.caption{padding:10px 13px}
+.scene{overflow:hidden;position:relative;aspect-ratio:1.5;background:#202b2c;color:white}
+.photo,img,svg,.message{position:absolute;inset:0;width:100%;height:100%}
+.message{display:grid;place-items:center}
+.message:empty{display:none}
+svg rect{vector-effect:non-scaling-stroke;fill:none;stroke-width:2.5;stroke:#38ebff;filter:drop-shadow(0 0 1px #001e27)}
+svg rect.truth{stroke:#ffda44;stroke-dasharray:7 4}
+.legend{gap:16px}
+.legend span{display:flex;align-items:center;gap:6px}
+.legend span:before{content:"";width:16px;border-top:3px solid #039cae}
+.legend span:first-child:before{border-top:3px dashed #c78c00}
+footer{font-size:12px;margin-top:18px}
+footer p{margin:4px 0}
+#hint{font-size:13px}
+@media(min-width:701px) and (max-height:720px){
+main{padding-top:8px}header{padding-bottom:7px}nav{margin:8px 0}button,select{padding:5px 8px}
+.pair{margin:8px 0;gap:9px}footer{margin-top:9px}}
+@media(max-width:700px){
+main{padding-top:10px}h1{font-size:18px}
+header span{font-size:12px}button,select{padding:5px 8px;font-size:13px}nav{margin:9px 0}
+.caption{padding:6px 10px}.caption strong{font-size:14px}.pair{grid-template-columns:1fr;gap:9px}
+#hint{order:3;width:100%}.meta{font-size:12px}.legend{font-size:12px;gap:8px}.tools{gap:6px}}
+</style>
+<main>
+<header><h1>首烟定位复核</h1><span>历史回放 · 50 段 · 94 张标注画面</span><select id="compare" aria-label="选择对照方案"></select></header>
+<nav id="filters" aria-label="片段筛选"></nav>
+<div class="row">
+<div class="tools">
+<button id="prev" aria-label="上一段">上一段</button><select id="picker" aria-label="选择片段"></select><button id="next" aria-label="下一段">下一段</button>
+</div>
+<div class="tools" id="times" role="group" aria-label="画面时间"></div>
+</div>
+<div class="pair" id="pair"></div>
+<div class="row">
+<div class="legend"><span>人工标注</span><span>模型提示</span></div>
+<div class="tools"><button id="zoom" aria-pressed="false">放大烟区</button><button id="boxes" aria-pressed="true">显示标框</button></div>
+</div>
+<footer>
+<p id="hint" aria-live="polite"></p>
+<p>仅比较首分钟内的已标注画面。同帧提示框与标注框交并比达到 50% 计为准确。小烟羽指首张标注框均不超过画面的 0.1%。等比图按长边缩放。</p>
+<p lang="en">Data courtesy of HPWREN, University of California San Diego (https://www.hpwren.ucsd.edu/). Copyright © The Regents of the University of California.</p>
+</footer>
+</main>
+<div hidden id="data">{{CASES}}</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), rows=JSON.parse($("data").textContent);
+const modes={square:"方图 1024",wide:"等比 1792",fit1024:"等比 1024",square1792:"方图 1792"};
+const options=[["square","square1792"],["fit1024","wide"],["square","fit1024"],["square1792","wide"],["square","wide"],["fit1024","square1792"]];
+let pair=options[0];
+const labels={gains:"仅右侧准",losses:"仅左侧准",retained:"两者都准",neither:"两者均未准确定位"};
+const filters=[["全部",()=>true],...Object.entries(labels).map(([k,v])=>[v,r=>r.change===k]),["小烟羽",r=>r.small],["训练外站码",r=>r.outside]];
+let list=[],n=0,t=0,zoom=false,visible=true;
+function button(text,fn){
+ const b=document.createElement("button");b.textContent=text;b.onclick=fn;return b
+}
+function active(el,state){el.setAttribute("aria-pressed",String(state))}
+function compare(index,initial=false){
+ const prior=list[n],time=t;
+ pair=options[index];
+ for(const row of rows){
+  const [a,b]=pair.map(m=>row.frames.some(f=>f[m].ok));
+  row.change=a?(b?"retained":"losses"):(b?"gains":"neither");
+ }
+ $("filters").replaceChildren(...filters.map(([name,f],i)=>{
+  const total=rows.filter(f).length,b=button(name+" "+total,()=>group(i));
+  b.disabled=!total;return b
+ }));
+ if(initial)group(1);
+ else{group(0);choose(list.indexOf(prior));t=time;display()}
+}
+function group(i){
+ list=rows.filter(filters[i][1]);
+ Array.from($("filters").children).forEach((b,j)=>active(b,i===j));
+ $("picker").replaceChildren(...list.map((r,j)=>new Option((j+1)+" / "+list.length+"　"+r.date.slice(0,4)+"-"+r.date.slice(4,6)+"-"+r.date.slice(6)+" · "+r.site.toUpperCase(),j)));
+ choose(0)
+}
+function choose(i){
+ if(i<0||i>=list.length)return;
+ n=i;const r=list[n];$("picker").value=n;
+ $("prev").disabled=!n;$("next").disabled=n===list.length-1;
+ let index=r.frames.findIndex(f=>r.change==="losses"?f[pair[0]].ok:f[pair[1]].ok);
+ t=Math.max(0,index);
+ $("times").replaceChildren(...r.frames.map((f,i)=>button(f.time===0?"起始画面":"第 "+f.time+" 秒",()=>{t=i;display()})));
+ display()
+}
+function windowFor(truth){
+ if(!zoom)return [0,0,1];
+ const low=[0,1].map(i=>Math.min(...truth.map(b=>b[i]))),high=[2,3].map(i=>Math.max(...truth.map(b=>b[i])));
+ const size=Math.min(1,Math.max(.15,(high[0]-low[0])*3,(high[1]-low[1])*3));
+ return [...low.map((v,i)=>Math.min(1-size,Math.max(0,(v+high[i]-size)/2))),size]
+}
+function panel(mode,frame){
+ const {ok,box}=frame[mode], [x,y,size]=windowFor(frame.truth);
+ const outside=box&&(box[2]<=x||box[3]<=y||box[0]>=x+size||box[1]>=y+size);
+ const el=document.createElement("article");
+ el.innerHTML='<div class="caption"><strong></strong><span></span></div><div class="scene"><div class="photo"><img><svg viewBox="0 0 10000 10000" preserveAspectRatio="none" aria-hidden="true"></svg></div><div class="message">加载中</div></div>';
+ el.querySelector("strong").textContent=modes[mode];
+ const badge=el.querySelector("span");badge.classList.toggle("ok",ok);
+ badge.textContent=ok?"定位准确":!box?"未提示":outside?"提示框在放大区外":"位置偏差";
+ const img=el.querySelector("img"),message=el.querySelector(".message"),picture=el.querySelector(".photo"),svg=el.querySelector("svg");
+ Object.assign(picture.style,{left:-100*x/size+"%",top:-100*y/size+"%",width:100/size+"%",height:100/size+"%"});
+ picture.hidden=true;
+ img.alt=modes[mode]+"　"+badge.textContent;
+ img.onload=()=>{el.querySelector(".scene").style.aspectRatio=img.naturalWidth+"/"+img.naturalHeight;picture.hidden=false;message.textContent=""};
+ img.onerror=()=>{message.replaceChildren(button("无法读取原图，重试",()=>{message.textContent="加载中";img.src=frame.url}))};
+ img.src=frame.url;
+ function outline(b,truth){
+  const rect=document.createElementNS("http://www.w3.org/2000/svg","rect");
+  [b[0],b[1],b[2]-b[0],b[3]-b[1]].forEach((v,i)=>rect.setAttribute(["x","y","width","height"][i],10000*v));
+  if(truth)rect.classList.add("truth");svg.append(rect)
+ }
+ if(visible){if(box)outline(box,false);frame.truth.forEach(b=>outline(b,true))}
+ return el
+}
+function display(){
+ const row=list[n],frame=row.frames[t];
+ Array.from($("times").children).forEach((b,i)=>active(b,i===t));
+ $("pair").replaceChildren(...pair.map(m=>panel(m,frame)));
+ $("hint").textContent="本段　"+labels[row.change]+"　·　"+(row.outside?"训练和校准中未见该站码":"训练或校准中有该站码");
+ $("zoom").textContent=zoom?"恢复全图":"放大烟区";active($("zoom"),zoom);active($("boxes"),visible)
+}
+$("compare").replaceChildren(...options.map((p,i)=>new Option(p.map(m=>modes[m]).join("　/　"),i)));
+$("compare").onchange=e=>compare(+e.target.value);
+$("picker").onchange=e=>choose(+e.target.value);
+$("prev").onclick=()=>choose(n-1);$("next").onclick=()=>choose(n+1);
+$("zoom").onclick=()=>{zoom=!zoom;display()};$("boxes").onclick=()=>{visible=!visible;display()};
+document.addEventListener("keydown",e=>{if(e.target.tagName==="SELECT"||e.metaKey||e.ctrlKey||e.altKey)return;
+ if(e.key==="ArrowRight")choose(n+1);if(e.key==="ArrowLeft")choose(n-1)});
+compare(0,true)
+</script>
+</html>
