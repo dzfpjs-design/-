@@ -12,6 +12,7 @@ from .industry_observation import IndustryObservationGrant
 from .industry_preview import _ACTIVE, _app, _check_reviewers, _member_names, _need
 from .industry_sources import IndustrySourceGrant
 from .industry_task_models import IndustryTask
+from .fire_joint_dispatch import independent
 from .industry_tasks import _current
 from .industry_versions import _content
 from .models import Audit, DomainInstance, InstanceRelease, Membership, User
@@ -56,9 +57,10 @@ def _granted(db, p, app):
 
 
 def _snapshot(db, p, instance, *, lock=False):
-    # Only releases with open work may receive this override. A completed
-    # release is neither a reason to retain access nor a source of new access.
-    tasks = select(IndustryTask).filter_by(workspace_id=p.workspace_id, app_id=instance.id).where(
+    # Transfer the right to restore a linked intake as well, without assigning
+    # a second duty or reopening either alarm. Never transfer a signed task.
+    tasks = select(IndustryTask, independent()).where(
+        IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == instance.id,
         IndustryTask.status != 'completed').order_by(IndustryTask.id)
     people = select(User.id, User.username, Membership.role, User.active).join(
         Membership, Membership.user_id == User.id).where(
@@ -68,8 +70,9 @@ def _snapshot(db, p, instance, *, lock=False):
         people = people.with_for_update(read=True)
     active = {uid: dict(id=uid, name=name, role=role) for uid, name, role, live in db.execute(people)
               if live and role in ('admin', 'operator')}
-    rows = db.scalars(tasks).all()
-    ids = {instance.active_release_id, *(t.release_id for t in rows)}
+    pending = db.execute(tasks).all()
+    rows = [row for row, separate in pending if separate]
+    ids = {instance.active_release_id, *(row.release_id for row, _ in pending)}
     releases = db.scalars(select(InstanceRelease).filter_by(
         workspace_id=p.workspace_id, instance_id=instance.id).where(
         InstanceRelease.id.in_(ids)).order_by(InstanceRelease.release_number)).all()

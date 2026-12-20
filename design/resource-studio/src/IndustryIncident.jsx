@@ -51,8 +51,8 @@ export function AckStatus({alert}){
 }
 
 const exactTime=value=>value&&Number.isFinite(Date.parse(value))?cameraClock.format(new Date(value)):'';
-const alertTime=item=>item.alert.escalated_at||item.alert.started_at;
-const alertKey=item=>item&&[item.id,item.alert.stage,item.alert.escalated,alertTime(item)].join(':');
+const alertTime=item=>item.alert.escalated_at||item.alert.restored_at||item.alert.started_at;
+const alertKey=item=>item&&[item.id,item.alert.stage,item.alert.split_version,item.alert.escalated,alertTime(item)].join(':');
 
 // Only a user gesture may create or resume the audio context. Never persist
 // consent, play the current backlog on enable, or keep sound alive after exit.
@@ -292,7 +292,7 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
   }
   const entry=item=><button key={item.id} className="ia-alert-item" disabled={locked} onClick={()=>view(item)}>
     <AlertTitle as="b" item={item} show={show}>{item.title}</AlertTitle>
-    <small>{exactTime(item.alert.started_at)} {item.subject} · {item.can_handle?'待我签收':item.current_step_name}</small>
+    <small>{exactTime(item.alert.started_at)} {item.subject} · {item.alert.restored_at&&'恢复独立处置 · '}{item.can_handle?'待我签收':item.current_step_name}</small>
     <AckStatus alert={item.alert}/>
   </button>;
   return <div ref={root} className="ia-alerts">
@@ -309,7 +309,7 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
       <div className="ia-scene-alert" role="alert">
         {shown.length?shown.map(item=><div className="ia-scene-row" key={alertKey(item)}>
           <AlertTitle as="span" item={item} show={show}>
-            {item.alert.escalated?'告警升级':'待签收'} {exactTime(item.alert.started_at).slice(-8)} · {alertCaption(item)}
+            {item.alert.escalated?'告警升级':item.alert.restored_at?'恢复独立处置':'待签收'} {exactTime(item.alert.restored_at||item.alert.started_at).slice(-8)} · {alertCaption(item)}
           </AlertTitle>
           <button type="button" onClick={()=>defer(item)}>收起提醒</button>
         </div>):<div className="ia-scene-row">
@@ -320,7 +320,7 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
       </div>,scene)}
     {!scene&&!expanded&&shown.length>0&&<section className="ia-inbox ia-arrival" role="alert">
       {shown.map(item=><article key={alertKey(item)}>
-        <b>{item.alert.escalated?'告警升级':'新告警'} · {exactTime(item.alert.started_at)}</b>
+        <b>{item.alert.escalated?'告警升级':item.alert.restored_at?'恢复独立处置':'新告警'} · {exactTime(item.alert.restored_at||item.alert.started_at)}</b>
         <AlertTitle as="p" item={item} show={show}>{alertCaption(item)}</AlertTitle>
         <button type="button" onClick={()=>defer(item)}>稍后</button>
         <button type="button" disabled={locked} onClick={()=>view(item)}>查看告警</button>
@@ -381,6 +381,7 @@ export function useIncident({task,base,requestJSON,locked,deny,recheck}){
         const deciding=(task.coordination?.stage==='decide'||(task.coordination?.stage==='field'&&snapshot.incident_evidence?.fire))&&task.can_handle&&task.status==='in_progress';
         const canUpdate=allowChanges||!changed||!deciding;
         setSnapshot(previous=>({...previous,alert:fresh.alert,aircraft_review:fresh.aircraft_review,
+          dispatch_group:fresh.dispatch_group,
           ...(canUpdate?{incident_evidence:fresh.incident_evidence,coordination:fresh.coordination}:{})}));
         if(changed&&deciding)markUpdated(true);
         if(allowChanges){
@@ -411,7 +412,7 @@ export function useIncident({task,base,requestJSON,locked,deny,recheck}){
   const needsReview=deciding&&task.status==='in_progress'&&task.can_handle&&!!evidence&&
     (updated||(reviewing?evidence.fire.revised:evidence.conflict||evidence.changed));
   const reviewed=!!evidence?.token&&checked===evidence.token;
-  return {alert:snapshot.alert,coordination:snapshot.coordination,aircraft:snapshot.aircraft_review,evidence,needsReview,reviewed,
+  return {alert:snapshot.alert,dispatchGroup:snapshot.dispatch_group,coordination:snapshot.coordination,aircraft:snapshot.aircraft_review,evidence,needsReview,reviewed,
     confirm:value=>check(value?evidence.token:null),stale,reload,busy,error,
     block:deciding&&(stale||needsReview&&!reviewed||busy||(!reviewing&&snapshot.aircraft_review?.pending)),
     token:deciding?evidence?.token:null};

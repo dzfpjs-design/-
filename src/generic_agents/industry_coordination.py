@@ -54,6 +54,8 @@ def _record(db, row):
 
 
 def require_flight(db, app, row):
+    from .fire_joint_dispatch import guard
+    guard(db, row)
     record = _record(db, row)
     if not record or record.stages.get(row.current_step_id) != 'dispatch':
         raise HTTPException(409, '请在调度步骤办理无人机任务。')

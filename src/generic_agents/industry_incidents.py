@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from .industry_preview import load_app
 from .industry_task_models import IndustryIncident, IndustryObjectRecord, IndustryTask
+from .fire_joint_dispatch import independent
 from .models import Membership, User, now
 from .services import audit
 
@@ -60,7 +61,7 @@ def correlate(db, p, app, key, subject, *, observed_at=None, origin=None):
         return None
     at = now()
     from .fire_notice import live_case
-    query = select(IndustryTask).where(live_case(IndustryTask),
+    query = select(IndustryTask).where(live_case(IndustryTask), independent(),
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
         IndustryTask.business_key == key, IndustryTask.status != 'completed',
         IndustryTask.subject == subject.strip(), IndustryTask.created_at >= at - MERGE_WINDOW)
@@ -149,13 +150,14 @@ def _live_frame(db, p, watch, grant, signal, proof, first, *, successor=None, hi
         return stamp, box, receipt.id, photo['sha'], frame.get('segment_batch')
 
 
-def _camera_history(db, p, row, sign):
+def _camera_history(db, p, row, sign, *, linked=None):
     """Only observations from this camera can establish its track."""
     from .industry_automation import IndustryAlarm
     from .models import Observation
     return (select(IndustryAlarm.signal_id).join(Observation, Observation.id == IndustryAlarm.signal_id)
             .where(IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == row.release_id,
-                   IndustryAlarm.task_id == row.id, Observation.workspace_id == p.workspace_id,
+                   IndustryAlarm.task_id.in_([row.id, linked] if linked else [row.id]),
+                   Observation.workspace_id == p.workspace_id,
                    Observation.source_id == sign['source_id'], Observation.entity_id == sign['entity_id'])
             .order_by(Observation.observed_at.desc(), IndustryAlarm.created_at.desc()))
 
@@ -264,6 +266,14 @@ def _match_alarm(db, p, app, key, sign):
     previous = None
     if match:
         row, _ = match
+        if sign['startup_mode'] == 'automatic' and sign['metric'] == 'smoke_probability':
+            from .fire_joint_dispatch import groups
+            group = groups(db, p.workspace_id, app['id'], [row.id]).get(row.id)
+            if group:
+                # A human joined two openings. That decision is not evidence
+                # that another alarm is the same plume. Prove its own track.
+                verified = continuing_video(db, p, app, key, sign, within=match, group=group)
+                return (verified, 'continuation') if verified else (None, 'separate')
         previous = db.scalar(_camera_history(db, p, row, sign).limit(1))
         if not previous:
             conflict = _view_conflict(db, p, app, row, sign)
@@ -345,7 +355,7 @@ def _on_active_track(db, p, watch, signal, first):
     return False
 
 
-def continuing_video(db, p, app, key, sign, *, within=None):
+def continuing_video(db, p, app, key, sign, *, within=None, group=None):
     """Extend an existing dispatch only along an uninterrupted, audited camera track."""
     from .contracts import digest
     from .industry_automation import IndustryAlarm, settings_for
@@ -361,10 +371,24 @@ def continuing_video(db, p, app, key, sign, *, within=None):
     from .fire_notice import live_case
     delayed = bool(sign.get('delayed'))
     live = live_case(IndustryTask)
-    row = db.scalar(select(IndustryTask).filter_by(workspace_id=p.workspace_id, app_id=app['id'],
-        business_key=key, subject=sign['subject'].strip()).where(~live if delayed else live)
-        .order_by(IndustryTask.created_at.desc(), IndustryTask.id).limit(1).with_for_update())
-    if (not row or (within and row.id != within[0].id)
+    latest = db.execute(select(IndustryTask, independent()).where(
+        IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
+        IndustryTask.business_key == key, IndustryTask.subject == sign['subject'].strip(),
+        ~live if delayed else live).order_by(
+        IndustryTask.created_at.desc(), IndustryTask.id).limit(1).with_for_update()).first()
+    if not latest:
+        return None
+    row, separate = latest
+    linked = None
+    if group:
+        if (separate or delayed or not within or row.id != group.secondary_id
+                or group.primary_id != within[0].id or group.release_id != app['release_id']
+                or row.status != 'pending' or row.history or row.accepted_by):
+            return None
+        linked, row = row.id, within[0]
+    elif not separate:
+        return None
+    if ((within and row.id != within[0].id)
             or (not delayed and not within and row.created_at >= now()-MERGE_WINDOW) or row.release_id != app['release_id']
             or (delayed and (row.status != 'pending' or row.history or row.accepted_by))
             or row.status not in ('pending', 'in_progress') or (not within and row.created_by != p.user_id)
@@ -381,10 +405,12 @@ def continuing_video(db, p, app, key, sign, *, within=None):
         if not track or not track['previous']:
             return None
         previous, first = track['previous'], track['first']
-        history = _camera_history(db, p, row, sign)
+        history = _camera_history(db, p, row, sign, linked=linked)
         if db.scalar(history.limit(1)) != previous or not first:
             return None
         origin_here = db.scalar(history.where(IndustryAlarm.signal_id == first).limit(1)) == first
+        if linked and not origin_here:
+            return None
         if delayed:
             # Combine only adjacent, authenticated frames of the very same
             # unacknowledged historical track. Never borrow a live dispatch.
@@ -503,7 +529,33 @@ def _waiting(app, row):
     return app['coordination'][row.business_key].get(row.current_step_id) in ('intake','dispatch','field','decide')
 
 
-def _notice_key(row):
+def _split_events(db, workspace, app_id, ids):
+    """Fetch all restoration rounds in one query, including same-clock retries."""
+    from .models import Audit
+
+    if not ids:
+        return {}
+    events = {}
+    query = select(Audit.object_id, Audit.data['release_id'].as_string(),
+                   Audit.data['version'].as_integer(), Audit.created_at).where(
+        Audit.workspace_id == workspace, Audit.action == 'industry.fire.split',
+        Audit.data['app_id'].as_string() == app_id, Audit.object_id.in_(ids))
+    for task, release, version, at in db.execute(query):
+        if version is not None:
+            events.setdefault((task, release), []).append((version, at))
+    for history in events.values():
+        history.sort()
+    return events
+
+
+def _restore_rounds(row, events):
+    return [item for item in events.get((row.id, row.release_id), ()) if item[0] <= row.version]
+
+
+def _notice_key(row, restored=None):
+    # Use the version recorded by the split, never a subsequent draft or handover version.
+    if restored:
+        return f'split/{restored[0]}/{row.current_step_id}'
     # A field recheck is a new handoff. Keep all earlier escalation receipts.
     count = sum(h.get('fire_action') == 'recheck' for h in row.history)
     return f'{count}/{row.current_step_id}' if count else row.current_step_id
@@ -515,14 +567,20 @@ def escalate(db, p, app):
     due = select(IndustryTask, IndustryIncident).outerjoin(IndustryIncident,
         (IndustryIncident.task_id == IndustryTask.id) & (IndustryIncident.workspace_id == p.workspace_id)
     ).where(IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
-            IndustryTask.status == 'pending', IndustryTask.urgent.is_(True),
+            independent(), IndustryTask.status == 'pending', IndustryTask.urgent.is_(True),
             IndustryTask.created_at <= at - ACK_WINDOW)
     versions = {app['release_id']: app}
     recipients = None
     sent = False
-    for row, entry in db.execute(due):
+    candidates = db.execute(due).all()
+    splits = _split_events(db, p.workspace_id, app['id'],
+                           [row.id for row, _ in candidates if not row.history and row.version > 1])
+    for row, entry in candidates:
         step = row.current_step_id
-        if (entry and _notice_key(row) in entry.escalations) or at < _started(row) + ACK_WINDOW:
+        rounds = _restore_rounds(row, splits)
+        restored = rounds[-1] if rounds else None
+        key = _notice_key(row, restored)
+        if (entry and key in entry.escalations) or at < _started(row) + ACK_WINDOW:
             continue
         if row.release_id not in versions:
             versions[row.release_id] = load_app(db, p, app['id'], release_id=row.release_id)
@@ -536,10 +594,11 @@ def escalate(db, p, app):
         if not recipients:
             continue
         record = entry or _record(db, row)
-        record.escalations = {**record.escalations, _notice_key(row): dict(at=_iso(at), recipients=recipients, step=step)}
+        record.escalations = {**record.escalations, key: dict(at=_iso(at), recipients=recipients, step=step)}
         audit(db, p, 'industry.alert.escalated', row.id, dict(
             app_id=row.app_id, release_id=row.release_id, step_id=step, recipients=recipients,
-            due_at=_iso(_started(row)+ACK_WINDOW), delivered_at=_iso(at)))
+            due_at=_iso(_started(row)+ACK_WINDOW), delivered_at=_iso(at),
+            **({'split_version': restored[0]} if restored else {})))
         sent = True
     return sent
 
@@ -549,14 +608,14 @@ def alert_details(db, workspace, app_id, ids):
     from .industry_alert_display import first_displays
 
     if not ids:
-        return {}, {}
+        return {}, {}, {}
     entries = {item.task_id: item for item in db.scalars(select(IndustryIncident).where(
         IndustryIncident.workspace_id == workspace, IndustryIncident.task_id.in_(ids)
     ))}
-    return entries, first_displays(db, workspace, app_id, ids)
+    return entries, first_displays(db, workspace, app_id, ids), _split_events(db, workspace, app_id, ids)
 
 
-def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None, show_hints=False):
+def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None, show_hints=False, splits=None):
     if not is_smoke(app, row.business_key):
         return None
     stages = app['coordination'][row.business_key]
@@ -566,10 +625,12 @@ def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None, sho
     if detail:
         if notices is None:
             notices = alert_details(db, row.workspace_id, row.app_id, [row.id])
-        entries, displays = notices
+        entries, displays, splits = notices
         entry = entries.get(row.id)
+    rounds = _restore_rounds(row, splits or {})
+    restored = rounds[-1] if rounds and stage == 'intake' and not row.history else None
     notices = entry.escalations if entry else {}
-    notice = notices.get(_notice_key(row), {})
+    notice = notices.get(_notice_key(row, restored), {})
     history = {stages.get(r['step_id']): r for r in row.history}
     result = dict(stage=stage, role=step['role'] if step else '', waiting=waiting,
         started_at=_iso(started), deadline_at=_iso(started+ACK_WINDOW) if waiting else None,
@@ -580,10 +641,13 @@ def alert_view(db, app, row, step, *, detail=True, entry=None, notices=None, sho
             (_iso(row.accepted_at) if stage == 'intake' else None),
         dispatched_at=history.get('dispatch', {}).get('completed_at'),
         field_at=history.get('field', {}).get('completed_at'), reports=[], timeline=[])
+    if restored:
+        result.update(restored_at=_iso(restored[1]), split_version=restored[0])
     if not detail:
         return result
     result['reports'] = _project_reports(db, entry, show_hints)
     events = [dict(label='警报登记', at=result['reported_at'], role='')]
+    events.extend(dict(label='恢复独立处置', at=_iso(at), role='') for _, at in rounds)
     first = displays.get(row.id, {})
     for viewer, label in (('assigned', '值班页面首次显示'), ('admin', '管理页面首次显示')):
         if viewer in first:
@@ -609,7 +673,9 @@ def pending_alerts(db, p, app, responsible, offset=0):
     candidates = db.execute(select(IndustryTask, IndustryIncident).outerjoin(IndustryIncident,
         (IndustryIncident.task_id == IndustryTask.id) & (IndustryIncident.workspace_id == p.workspace_id)
     ).where(IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
-            IndustryTask.status == 'pending', IndustryTask.urgent.is_(True)))
+            independent(), IndustryTask.status == 'pending', IndustryTask.urgent.is_(True))).all()
+    splits = _split_events(db, p.workspace_id, app['id'],
+                           [row.id for row, _ in candidates if not row.history and row.version > 1])
     items = []
     for row, entry in candidates:
         if row.release_id not in versions:
@@ -629,11 +695,11 @@ def pending_alerts(db, p, app, responsible, offset=0):
             continue
         items.append(dict(id=row.id, title=row.title, subject=row.subject, version=row.version,
             current_step_name=step['name'], can_handle=can_handle,
-            alert=alert_view(db, pinned, row, step, detail=False, entry=entry)))
+            alert=alert_view(db, pinned, row, step, detail=False, entry=entry, splits=splits)))
     items.sort(key=lambda item: (not item['alert']['escalated'], item['alert']['started_at'], item['id']))
     # Oldest outstanding handoffs lead the queue. A fresh alarm must also
     # reach a duty officer who is looking at another page or writing a report.
-    recent = max(items, key=lambda item: (item['alert']['escalated_at'] or
+    recent = max(items, key=lambda item: (item['alert']['escalated_at'] or item['alert'].get('restored_at') or
                  item['alert']['started_at'], item['id']), default=None)
     start = min(offset // 20, max(len(items)-1, 0) // 20) * 20
     feed = dict(items=items[start:start+20], total=len(items), offset=start, recent=recent,

@@ -39,7 +39,11 @@ def _base(db, p, app_id, task_id, write=False):
     frozen = load_task_app(db, p, app_id, task_id, for_write=write, task_only=True)
     if frozen.get('execution') != 'agents':
         raise HTTPException(404, '当前应用未启用智能办理。')
-    return frozen, _one(db, frozen, p, task_id, lock=write)
+    row = _one(db, frozen, p, task_id, lock=write)
+    if write and row.urgent:
+        from .fire_joint_dispatch import guard
+        guard(db, row)
+    return frozen, row
 
 
 def _records(p, task, kind):

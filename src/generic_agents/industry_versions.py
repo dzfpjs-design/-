@@ -53,10 +53,12 @@ def _existing(db, p, identity, expected):
     return instance, previous, _app(instance, previous, p)
 
 
-def _pending(p, identity):
-    return select(IndustryTask.release_id, func.count()).where(
+def _pending(p, identity, *, retain_linked=False):
+    from .fire_joint_dispatch import independent
+    query = select(IndustryTask.release_id, func.count()).where(
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == identity,
         IndustryTask.status != 'completed').group_by(IndustryTask.release_id)
+    return query if retain_linked else query.where(independent())
 
 
 def _unchanged_assignments(old, new):
@@ -70,7 +72,7 @@ def _live_access(db, p, instance, current, frozen):
     from .industry_sources import IndustrySourceGrant
 
     ensure_can_publish(db, p, current)
-    if db.scalar(_pending(p, instance.id).limit(1)):
+    if db.scalar(_pending(p, instance.id, retain_linked=True).limit(1)):
         _need(_unchanged_assignments(current['roles'], frozen['roles']),
               '还有在办任务，请保留原岗位和人员，或待相关任务办结后调整。')
     same_scope = (current['roles'] == frozen['roles'] and current['domain'] == frozen['domain']

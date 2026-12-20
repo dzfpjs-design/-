@@ -10,13 +10,16 @@ const gap=seconds=>seconds===0?'拍摄相隔不足 1 秒':'拍摄相隔 '+second
 
 function checked(result,taskId,pair){
   const {items,token,can_edit,decision,decided_at}=result;
-  const cross=pair.cross_camera===true;
-  if((result.cross_camera===true)!==cross||
+  const cross=result.cross_camera===true;
+  if((!pair.restoreOnly&&(pair.cross_camera===true)!==cross)||
      !Array.isArray(items)||![0,2].includes(items.length)||typeof can_edit!=='boolean'||
      !validDecision(decision)||typeof token!=='string'||!/^[a-f\d]{64}$/.test(token)||
      (decided_at!=null&&!Number.isFinite(Date.parse(decided_at))))throw Error();
+  const order=pair.direction==='previous'?[pair.peer,taskId]:[taskId,pair.peer];
+  const group=result.dispatch;
+  if(group&&(group.primary!==order[0]||group.secondary!==order[1]||
+    !['joined','available'].includes(group.state)||typeof group.can_change!=='boolean'||decision!=='same'))throw Error();
   if(items.length){
-    const order=pair.direction==='previous'?[pair.peer,taskId]:[taskId,pair.peer];
     if(items[0].frame===items[1].frame||items.some((item,i)=>item.task!==order[i]||!uuid.test(item.frame)||
        typeof item.view_changed!=='boolean'||!Number.isFinite(Date.parse(item.observed_at)))||
        (!cross&&Date.parse(items[0].observed_at)>Date.parse(items[1].observed_at)))throw Error();
@@ -24,16 +27,17 @@ function checked(result,taskId,pair){
   return result;
 }
 
-function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,deny,close,update,Photo}){
+function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,deny,close,update,Photo,dispatchChanged,dirty}){
   const url=base+'/camera-pairs/'+pair.peer;
   const dialog=useRef(null),pending=useRef(null);
   const [data,setData]=useState(null),[loaded,setLoaded]=useState({});
   const [error,warn]=useState(''),[retry,remember]=useState(null),[saving,save]=useState(false);
   const [status,tell]=useState('');
+  const [confirm,ask]=useState(null);
   const unavailable=useCallback(code=>{
     pending.current?.abort();
     pending.current=null;
-    setData(null);remember(null);save(false);tell('');
+    setData(null);remember(null);save(false);tell('');ask(null);
     if(code===401||code===403)deny();
     else warn('当前报警画面已不可用。');
   },[deny]);
@@ -48,7 +52,7 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     pending.current=ctrl;
     const timer=window.setTimeout(()=>ctrl.abort(),20000);
     if(!checking){
-      warn('');tell('');remember(null);
+      warn('');tell('');remember(null);ask(null);
       if(body)save(true);
       else{setData(null);setLoaded({});}
     }
@@ -59,6 +63,21 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
       const result=checked(response,taskId,pair);
       if(!result.items.length)setLoaded({});
       setData(result);
+      if(body?.decision==='join'||body?.decision==='split'){
+        const joined=result.dispatch?.state==='joined';
+        if(joined!==(body.decision==='join')){
+          tell('处置方式已变化，请重新核对。');return;
+        }
+        const primary=pair.direction==='previous'?pair.peer:taskId;
+        close();
+        dispatchChanged(joined?primary:(primary===taskId?pair.peer:taskId),joined);
+        return;
+      }
+      if(pair.restoreOnly&&!checking&&!body&&result.dispatch?.state==='joined'&&result.dispatch.can_change)
+        ask({action:'split',token:result.token});
+      if(checking&&confirm&&confirm.token!==result.token){
+        ask(null);tell('报警记录已更新，请重新核对。');
+      }
       update(result.decision,!!body);
       if(body){
         const applied=result.decision===(body.decision==='undo'?null:body.decision);
@@ -67,7 +86,7 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     }catch(e){
       if(pending.current!==ctrl)return;
       if(body&&e?.status===403){
-        setData(null);warn('当前已无法标记，请刷新对比。');return;
+        setData(null);warn('办理权限已变化，请刷新对比。');return;
       }
       if([401,403,404].includes(e?.status)){unavailable(e.status);return;}
       if(body&&(!e?.status||e.status>=500||[408,429].includes(e.status))){
@@ -101,7 +120,17 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     return ()=>window.clearTimeout(timer);
   },[data,saving,retry]);
   const ready=data?.items.length===2&&data.items.every(item=>loaded[item.task]===item.frame);
-  const cross=pair.cross_camera===true;
+  const cross=data?data.cross_camera===true:pair.cross_camera===true;
+  const joined=data?.dispatch?.state==='joined';
+  const changeable=data?.dispatch?.can_change&&dispatchChanged;
+  const action=joined?'split':'join';
+  const confirming=changeable&&confirm?.action===action&&confirm.token===data.token;
+  const blocked=locked||saving||!!retry||dirty||(!joined&&!ready);
+  function change(){
+    if(blocked||!changeable)return;
+    if(!confirming){ask({action,token:data.token});tell('');return;}
+    request({request_id:crypto.randomUUID(),token:confirm.token,decision:action});
+  }
   // The API returns intake order. Keep the selected case on the left even
   // when the two cameras captured their frames in the opposite order.
   const items=data?.items||[];
@@ -111,11 +140,11 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     request({request_id:crypto.randomUUID(),token:data.token,decision});
   }
   return <dialog ref={dialog} className="ia-pair-dialog" aria-label="报警画面对比" data-cross-camera={cross||undefined}
-    onCancel={e=>{e.stopPropagation();if(saving)e.preventDefault();}}
+    onCancel={e=>{e.stopPropagation();if(saving||confirming)e.preventDefault();if(confirming&&!saving)ask(null);}}
     onClose={e=>{if(e.target===e.currentTarget&&!e.currentTarget.open)close();}}>
     <div className="ia-pair-head">
       <div><h2>{cross?'跨机位报警对比':'报警画面对比'}</h2>
-        <small>{subject} · {cross?gap(pair.seconds):'相隔 '+pair.seconds+' 秒'}</small>
+        <small>{subject}{Number.isInteger(pair.seconds)&&' · '+(cross?gap(pair.seconds):'相隔 '+pair.seconds+' 秒')}</small>
       </div>
       <button type="button" disabled={saving} onClick={()=>dialog.current.close()}>关闭对比</button>
     </div>
@@ -141,10 +170,22 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
       {retry&&<button type="button" disabled={locked||saving} onClick={()=>request(retry)}>重试保存</button>}
       <button type="button" disabled={locked||saving} onClick={()=>request()}>刷新对比</button>
     </div>}
-    {data&&<div className="ia-pair-tools">
+    {confirming?<div className="ia-pair-confirm" role="group" aria-label={joined?'恢复独立处置':'合并处置'}>
+      <div>{joined?'恢复后，两条报警将分别办理。':<>
+        保留较早接警的任务{items.length===2&&<>（{cross&&(items[0].task===taskId?'当前报警，':'其他机位报警，')}
+          <time dateTime={items[0].observed_at}>{time(items[0].observed_at)} 拍摄</time>）</>}，仅派单一次。两条报警记录均保留。
+      </>}</div>
+      <div className="ia-actions">
+        <button type="button" disabled={saving} onClick={()=>ask(null)}>取消</button>
+        <button type="button" className="ia-primary" disabled={blocked} onClick={change}>{joined?'确认恢复':'确认合并'}</button>
+      </div>
+    </div>:data&&<div className="ia-pair-tools">
       {cross&&!data.decision&&<b className="ia-pair-pending">待核</b>}
       {data.decision&&<b>{label[data.decision]}{data.decided_at&&' · '+time(data.decided_at)}</b>}
-      {data.can_edit&&!retry&&(data.decision?
+      {joined&&<b>已合并处置</b>}
+      {changeable&&!retry&&(dirty?<span>请先保存草稿</span>:
+        <button className={joined?'':'ia-primary'} type="button" disabled={blocked} onClick={change}>{joined?'恢复独立处置':'合并处置'}</button>)}
+      {!joined&&data.can_edit&&!retry&&(data.decision?
         <button type="button" disabled={locked||saving} onClick={()=>mark('undo')}>撤销标记</button>:
         data.items.length>0&&Object.entries(label).map(([value,text])=>
           <button key={value} type="button" disabled={!ready||locked||saving} onClick={()=>mark(value)}>{text}</button>))}
@@ -154,6 +195,28 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
         onClick={()=>{dialog.current.close();open(pair.peer);}}>{cross?'查看其他机位报警':'查看另一次报警'}</button>
     </div>}
   </dialog>;
+}
+
+export function DispatchGroup({task,group,requestJSON,requestFile,base,dirty,dispatchChanged,locked,open,deny,Photo}){
+  const [restore,start]=useState(false);
+  if(!group||!uuid.test(group.primary)||!uuid.test(group.secondary)||group.primary===group.secondary||
+     !['primary','secondary'].includes(group.role)||group[group.role]!==task.id)return null;
+  const primary=group.role==='primary';
+  const peer=primary?group.secondary:group.primary;
+  const pair={peer,direction:primary?'next':'previous',restoreOnly:true,cross_camera:group.cross_camera,seconds:group.seconds};
+  return <section className="ia-dispatch-group" data-role={group.role}>
+    <div><b>已合并处置</b><span>{primary?'当前为主任务':'随主任务办理'}</span></div>
+    <div className="ia-actions">
+      <button type="button" className={primary?'':'ia-primary'} disabled={locked} onClick={()=>open(peer)}>
+        {primary?'查看合并的报警':'查看主任务'}
+      </button>
+      {group.can_split&&(dirty?<small>请先保存草稿</small>:
+        <button type="button" disabled={locked} aria-haspopup="dialog" onClick={()=>start(true)}>恢复独立处置</button>)}
+    </div>
+    {restore&&<Compare key={peer} pair={pair} taskId={task.id} subject={task.subject}
+      {...{base,requestJSON,requestFile,locked,open,deny,dirty,dispatchChanged,Photo}}
+      update={()=>{}} close={()=>start(false)}/>}
+  </section>;
 }
 
 export default function IndustryCameraPair({incident,taskId,base,locked,finished,...props}){

@@ -32,7 +32,7 @@ def _utc(value):
 
 
 def _evidence(db, p, grant, lock, *, archived=None, recent_id=None,
-              include_interrupted=False, followed_by=None):
+              include_interrupted=False, followed_by=None, historical=False):
     """Validate the same receipt chain for display and review. Short runs are read-only."""
     query = select(Receipt, Observation).join(Observation, Observation.id == Receipt.observation_id).where(
         Receipt.workspace_id == p.workspace_id, Receipt.grant_id == grant.id,
@@ -54,7 +54,7 @@ def _evidence(db, p, grant, lock, *, archived=None, recent_id=None,
     if not pair:
         return
     receipt, last = pair
-    if not archived and not 0 <= (now()-last.observed_at).total_seconds() <= min(
+    if not archived and not (historical and followed_by) and not 0 <= (now()-last.observed_at).total_seconds() <= min(
             1800, grant.data['max_age_seconds']):
         return
     reading = _reading(db, p, grant, last, predecessor=True)
@@ -99,6 +99,78 @@ def _evidence(db, p, grant, lock, *, archived=None, recent_id=None,
     }) for obs in observations]
     return dict(id=receipt.data.get('episode', last.id), ids=ids, scans=scans, received_at=_utc(last.created_at),
                 **{k: last.data['attributes'][k] for k in ('latitude', 'longitude', 'uncertainty_m')})
+
+
+def _after_cloud(db, p, grant, latest_id, current):
+    """Compare up to two new night scans with the last short run before a cloud.
+
+    Never extend that run or offer its readings as a current observation.
+    The newest observation must still be fresh. Check every slot and receipt
+    before displaying any historical context.
+    """
+    rows = db.execute(select(Receipt, Observation).join(
+        Observation, Observation.id == Receipt.observation_id).where(
+        Receipt.workspace_id == p.workspace_id, Receipt.grant_id == grant.id,
+        Receipt.grant_version == grant.version, Observation.workspace_id == p.workspace_id,
+        Observation.status == 'processed').order_by(Receipt.slot.desc()).limit(4)).all()
+    if len(rows) < 3 or rows[0][1].id != latest_id:
+        return current
+    if not 0 <= (now()-rows[0][1].observed_at).total_seconds() <= min(1800, grant.data['max_age_seconds']):
+        return current
+    # One previous hot observation, a cloud, then one or two uninterrupted
+    # scans. Ambiguous runs, missing bands or a move to a different pixel stop here.
+    for n in (1, 2):
+        if len(rows) <= n+1:
+            break
+        gap, obscured = rows[n]
+        prior = rows[n+1][1]
+        if (obscured.data['attributes'].get('quality') != 'possibly_obscured'
+                or prior.data['attributes'].get('anomaly') is not True):
+            continue
+        if prior.data['attributes'].get('daylight') != 'night':
+            break
+        interval = rows[:n+1]
+        checks = []
+        for i, (receipt, obs) in enumerate(reversed(interval)):
+            attributes = obs.data['attributes']
+            if (attributes.get('daylight') != 'night'
+                    or receipt.slot != gap.slot + timedelta(minutes=10*i)
+                    or any(receipt.data[k] != gap.data[k] for k in ('satellite', 'segment', 'pixel'))):
+                return current
+            reading = _reading(db, p, grant, obs, predecessor=True)
+            if not reading or receipt.data.get('satellite') != 'Himawari-9':
+                return current
+            facts = reading.get('context') or {}
+            if not i:
+                if facts.get('kind') != 'gap':
+                    return current
+                stamp = obs.observed_at
+                continue
+            if not 540 <= (obs.observed_at-stamp).total_seconds() <= 660:
+                return current
+            stamp = obs.observed_at
+            if facts.get('kind') == 'thermal' and attributes['quality'] == 'usable':
+                state = 'hot' if facts['anomaly'] else 'quiet'
+            elif facts.get('kind') == 'gap' and attributes['quality'] in _INTERRUPTED:
+                state = 'limited'
+            else:
+                return current
+            if state == 'hot' and (i != n or not current or current['id'] != obs.id):
+                return current
+            checks.append(dict(observed_at=_utc(stamp), state=state))
+        previous = _evidence(db, p, grant, False, followed_by=(gap, obscured), historical=True)
+        if not previous or previous['id'] != prior.id:
+            return current
+        interrupted_at = _utc(obscured.observed_at)
+        reason = _INTERRUPTED['possibly_obscured']
+        follow = dict(previous_at=_utc(prior.observed_at), interrupted_at=interrupted_at,
+                      reason=reason, checks=checks)
+        if checks[-1]['state'] == 'hot':
+            return dict(current, follow_up=follow)
+        if not current:
+            return dict(previous, interrupted_at=interrupted_at, reason=reason, follow_up=follow)
+        break
+    return current
 
 
 def _item(db, p, grant, triple, lock):
@@ -155,6 +227,13 @@ def reviews(db, p, app, episode=None, body=None, *, include_recent=False, includ
             recent_id = watch.data.get('last') if extra and watch.data.get('state')=='pending' else None
             triple = _evidence(db, p, grant, lock, recent_id=recent_id,
                                include_interrupted=bool(recent_id and include_interrupted))
+            if (recent_id and include_interrupted and not lock and
+                    (not triple or (len(triple['scans']) == 1 and 'interrupted_at' not in triple))):
+                try:
+                    triple = _after_cloud(db, p, grant, recent_id, triple)
+                except CHECK_ERRORS + (AttributeError, IndexError, OverflowError):
+                    # A broken older receipt must never hide a fresh anomaly.
+                    pass
             if not triple or (lock and triple['id'] != episode):
                 continue
             if len(triple['scans']) < 3:

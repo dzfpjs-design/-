@@ -16,6 +16,7 @@ from .industry_observation import IndustryObservationGrant, list_smoke_signals, 
 from .industry_preview import _ACTIVE, _app, _member_names, _validate_source, load_app
 from .industry_sheets import create_sheet
 from .industry_task_models import IndustryTask
+from .fire_joint_dispatch import independent
 from .industry_tasks import _one
 from .models import DomainInstance, InstanceRelease, now
 from .services import audit
@@ -113,7 +114,7 @@ def _waiting(db, p, app):
     # Never replace a person's active draft on arrival of a new observation.
     q = select(IndustryWork, IndustryTask).join(IndustryTask,IndustryTask.id==IndustryWork.task_id).where(
         IndustryWork.workspace_id==p.workspace_id,IndustryWork.release_id==app['release_id'],
-        IndustryWork.state=='needs_input',IndustryWork.agent=='多模感知智能体',
+        independent(), IndustryWork.state=='needs_input',IndustryWork.agent=='多模感知智能体',
         IndustryTask.workspace_id==p.workspace_id,IndustryTask.app_id==app['id'],
         IndustryTask.release_id==app['release_id'],IndustryTask.status=='pending',
         IndustryTask.current_step_id==IndustryWork.step_id)
@@ -173,7 +174,7 @@ def process_app(workspace_id, app_id):
         q = select(IndustryWork).join(IndustryTask,IndustryTask.id==IndustryWork.task_id).where(
             IndustryWork.workspace_id==workspace_id, IndustryWork.app_id==app_id,
             IndustryTask.workspace_id==workspace_id, IndustryTask.app_id==app_id,
-            IndustryTask.release_id==IndustryWork.release_id, IndustryTask.status=='pending',
+            independent(), IndustryTask.release_id==IndustryWork.release_id, IndustryTask.status=='pending',
             IndustryTask.current_step_id==IndustryWork.step_id, IndustryWork.state=='queued').order_by(
             IndustryTask.urgent.desc(),IndustryWork.created_at,IndustryWork.id).limit(1)
         monitor = db.scalar(select(IndustryObservationGrant.id).where(
@@ -182,7 +183,7 @@ def process_app(workspace_id, app_id):
             IndustryObservationGrant.bound.is_(True)).limit(1))
         check_due = db.scalar(select(IndustryTask.id).where(
             IndustryTask.workspace_id == workspace_id, IndustryTask.app_id == app_id,
-            IndustryTask.urgent.is_(True), IndustryTask.status == 'pending',
+            independent(), IndustryTask.urgent.is_(True), IndustryTask.status == 'pending',
             IndustryTask.created_at <= now() - ACK_WINDOW).limit(1))
         if not monitor and not check_due and not db.scalar(q):
             if not opt.checked_at or now()-opt.checked_at > timedelta(minutes=1):

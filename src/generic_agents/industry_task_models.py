@@ -71,3 +71,16 @@ class IndustryObjectRecord(Row, Scoped, Base):
     root_id: Mapped[str] = mapped_column(ForeignKey('industry_tasks.id'))
     origin_id: Mapped[str | None] = mapped_column(ForeignKey('industry_tasks.id'))
     revisions: Mapped[list] = mapped_column(JSONB, default=list)
+
+
+class FireDispatchGroup(Row, Scoped, Base):
+    """One explicit two-task assignment. The original alarm/task bindings never move."""
+    __tablename__ = 'industry_fire_dispatch_groups'
+    app_id: Mapped[str] = mapped_column(ForeignKey('domain_instances.id'), index=True)
+    release_id: Mapped[str] = mapped_column(ForeignKey('domain_instance_releases.id'))
+    primary_id: Mapped[str] = mapped_column(ForeignKey('industry_tasks.id'), unique=True)
+    secondary_id: Mapped[str] = mapped_column(ForeignKey('industry_tasks.id'), unique=True)
+    comparison_id: Mapped[str] = mapped_column(ForeignKey('audit_events.id'))
+    cross_camera: Mapped[bool] = mapped_column(Boolean)
+    seconds: Mapped[int] = mapped_column(Integer)
+    __table_args__ = (CheckConstraint('primary_id <> secondary_id', name='ck_fire_dispatch_different_tasks'),)

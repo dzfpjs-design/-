@@ -44,3 +44,17 @@
   .ia-pair-tools>.ia-pair-open{margin-left:0}
   .ia-pair-launch{flex-grow:1}
 }
+.ia-pair-confirm,.ia-dispatch-group{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  border:1px solid #b8ded3;border-radius:10px;background:#f2faf7;
+  color:#134f46;padding:10px 12px;font-size:14px;line-height:1.45}
+.ia-dispatch-group{margin-top:12px}
+.ia-dispatch-group b{display:inline-block;margin-right:12px}
+.ia-pair-confirm>div:first-child{flex:1 1 286px}
+.ia-pair-confirm .ia-actions,.ia-dispatch-group .ia-actions{margin-left:auto}
+@media(max-width:600px){
+  .ia-pair-confirm,.ia-dispatch-group{padding:9px;gap:8px}
+  .ia-desk .ia-dispatch-group button{font-size:14px;padding:7px 8px}
+  .ia-dispatch-group .ia-actions{flex:1 1 100%;justify-content:flex-start}
+  .ia-dispatch-group .ia-actions button{flex-grow:1}
+}

@@ -9,6 +9,7 @@ from sqlalchemy import select, tuple_
 from sqlalchemy.orm import aliased
 
 from .contracts import Contract, digest
+from . import fire_joint_dispatch as joint
 from .fire_notice import authenticated, live_case, marker
 from .industry_automation import IndustryAlarm
 from .industry_camera_reports import references
@@ -26,7 +27,7 @@ _STALE = '报警记录已更新，请重新对比后再标记。'
 class CameraComparison(Contract):
     request_id: UUID
     token: str = Field(pattern=r'^[0-9a-f]{64}$')
-    decision: Literal['same', 'different', 'undo']
+    decision: Literal['same', 'different', 'undo', 'join', 'split']
 
 
 def _openings(p, row):
@@ -218,10 +219,12 @@ def _view(db, p, app, first, second, current, pictures=None):
                     and current(app, newer)[2]['user_id'] == p.user_id)
     token = digest([p.workspace_id, p.user_id, app['id'], newer.release_id, older.id, newer.id,
                     older.version, newer.version, first[1].id, second[1].id, items, hashes, last.id if last else None])
-    return (dict(items=items, token=token, decision=decision, can_edit=editable,
-                 **({'cross_camera':True} if cross else {}),
-                 decided_at=last.created_at.astimezone(timezone.utc).isoformat() if decision else None),
-            (items, hashes))
+    result = dict(items=items, token=token, decision=decision, can_edit=editable,
+                  **({'cross_camera':True} if cross else {}),
+                  decided_at=last.created_at.astimezone(timezone.utc).isoformat() if decision else None)
+    if decision == 'same':
+        joint.offer(db, p, app, first, second, current, result, hashes, last)
+    return result, (items, hashes)
 
 
 def _lock_source(db, p, *videos):
@@ -243,24 +246,44 @@ def _lock_source(db, p, *videos):
 def compare(db, p, app, task, peer, current, body=None):
     # Both tasks have been checked in the same workspace, application, release
     # and business. Serialise with the ordinary task writer via the app lock.
-    for first, second in _neighbours(db, p, app, task):
-        if peer.id in (first[0].id, second[0].id) and peer.id != task.id:
-            break
-    else:
-        raise HTTPException(404, '未找到可对比的报警。')
-    if body and body.decision != 'undo':
+    receipt = signature = None
+    if body:
+        request = str(body.request_id)
+        signature = digest(['camera-comparison', task.id, peer.id, body.model_dump(mode='json')])
+        receipt = db.scalar(select(IndustryTaskRequest).filter_by(workspace_id=p.workspace_id,
+                            app_id=app['id'], request_id=request))
+        if receipt and (receipt.actor_id != p.user_id or receipt.request_hash != signature):
+            raise HTTPException(409, _STALE)
+    try:
+        for first, second in _neighbours(db, p, app, task):
+            if peer.id in (first[0].id, second[0].id) and peer.id != task.id:
+                break
+        else:
+            raise HTTPException(404, '未找到可对比的报警。')
+    except HTTPException as exc:
+        if exc.status_code in (403, 404) and (not body or body.decision == 'split'):
+            recovery = joint.recovery(db, p, app, task, peer, current, body, signature, receipt)
+            if recovery:
+                return recovery
+        raise
+    if body is None or receipt:
+        # A retry reads the current authorised view even when the watch has
+        # since stopped. A new decision must still lock the live source.
+        return _view(db, p, app, first, second, current)[0]
+    if body.decision not in ('undo', 'split'):
         _lock_source(db, p, first.video, second.video)
     view, pictures = _view(db, p, app, first, second, current)
-    if body is None:
-        return view
-    request = str(body.request_id)
-    signature = digest(['camera-comparison', task.id, peer.id, body.model_dump(mode='json')])
-    receipt = db.scalar(select(IndustryTaskRequest).filter_by(workspace_id=p.workspace_id,
-                        app_id=app['id'], request_id=request))
-    if receipt:
-        if receipt.actor_id != p.user_id or receipt.request_hash != signature:
-            raise HTTPException(409, _STALE)
-        return view
+    if body.decision in ('join', 'split'):
+        older, newer = first[0], second[0]
+        last = _last(db, p, older, newer)
+        joint.apply(db, p, app, first, second, body, view, last)
+        db.add(IndustryTaskRequest(workspace_id=p.workspace_id, app_id=app['id'], task_id=newer.id,
+                                   actor_id=p.user_id, request_id=request, request_hash=signature))
+        result, _ = _view(db, p, app, first, second, current, pictures)
+        db.commit()
+        return result
+    if view.get('dispatch',{}).get('state') == 'joined':
+        raise HTTPException(409, '请先恢复独立处置，再更改标记。')
     if not view['can_edit']:
         raise HTTPException(403, '请由后接警任务的当前负责人核对。')
     if (body.token != view['token'] or (body.decision == 'undo') != bool(view['decision'])):

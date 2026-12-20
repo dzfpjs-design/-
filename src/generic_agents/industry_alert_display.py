@@ -62,7 +62,8 @@ def _openings(db, workspace, app_id, ids, *, pending=True):
         closed = select(prior.id).where(prior.workspace_id == workspace,
             prior.object_id == IndustryTask.id,
             prior.action.in_(('industry.task.accept', 'industry.task.handover'))).exists()
-        query = query.where(IndustryTask.status == 'pending', IndustryTask.history == [],
+        from .fire_joint_dispatch import independent
+        query = query.where(independent(), IndustryTask.status == 'pending', IndustryTask.history == [],
                             IndustryTask.accepted_at.is_(None), ~closed)
     origins = {}
     for task, version, release, signal, opening in db.execute(query):

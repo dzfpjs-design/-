@@ -13,6 +13,7 @@ from .industry_alert_display import DisplayReceipt, offer_displays, record_displ
 from .industry_camera_reports import CameraReport, frame, receive
 from .fire_neighbor_review import NeighborReview, access as neighbor_access
 from .fire_camera_pairs import CameraComparison, compare
+from . import fire_joint_dispatch as joint
 from .industry_incidents import (alert_details, alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
 from .industry_preview import load_app, load_task_app
@@ -117,7 +118,7 @@ def _return_target(app, row, step):
     return previous
 
 
-def _view(db, app, p, row, *, notices=None):
+def _view(db, app, p, row, *, notices=None, links=None):
     step, actor = _current(app, row)[1:] if row.status != 'completed' else (None, None)
     can_handle = actor is not None and actor['user_id'] == p.user_id
     private = can_handle and row.accepted_by == p.user_id
@@ -139,6 +140,10 @@ def _view(db, app, p, row, *, notices=None):
         result['alert'] = alert
     if private and (target := _return_target(app, row, step)):
         result['return_to'] = {'name': target['name'], 'role': target['role']}
+    if row.urgent:
+        if links is None:
+            links = joint.groups(db, p.workspace_id, app['id'], [row.id])
+        joint.describe(db, p, app, row, _current, result, links)
     return describe_work(db, app, p, row, result)
 
 
@@ -158,6 +163,8 @@ def _one(db, app, p, task_id, *, lock=False):
 
 
 def _advance(db, p, app, row, body):
+    if row.urgent:
+        joint.guard(db, row)
     if row.status == 'completed':
         raise HTTPException(409, '任务已归档，不能再次处理。')
     steps, step, actor = _current(app, row)
@@ -398,6 +405,8 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
     closed = IndustryTask.status == 'completed'
     if business_key is not None:
         query = query.where(IndustryTask.business_key == business_key)
+    if bucket in ('open', 'mine'):
+        query = query.where(joint.independent())
     if bucket != 'all':
         query = query.where(closed if bucket == 'completed' else ~closed)
     # Filter authorization *before* pagination. A workflow may reuse the
@@ -434,7 +443,8 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
     ).offset(offset).limit(limit + 1)).all()
     smoke_ids = [r.id for r in rows[:limit] if is_smoke(versions[r.release_id], r.business_key)]
     notices = alert_details(db, p.workspace_id, app_id, smoke_ids)
-    return {'items': [_view(db, versions[r.release_id], p, r, notices=notices) for r in rows[:limit]],
+    links = joint.groups(db, p.workspace_id, app_id, smoke_ids)
+    return {'items': [_view(db, versions[r.release_id], p, r, notices=notices, links=links) for r in rows[:limit]],
             'has_more': len(rows) > limit}
 
 

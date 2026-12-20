@@ -3,7 +3,7 @@ import {safePerson, roleName} from './industry-display.mjs';
 import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
 import {IncidentBell, AckStatus, CameraTimes, cameraSummary, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
-import IndustryCameraPair from './IndustryCameraPair';
+import IndustryCameraPair, {DispatchGroup} from './IndustryCameraPair';
 import IndustryNeighborViews from './IndustryNeighborViews';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import HeatReview from './IndustryHeatReview';
@@ -439,14 +439,17 @@ function CaseList({app,account,items,more,offset,bucket,businessKey,loading,chan
       {items.map(t=>{
         const previous=t.release_id&&t.release_id!==app.release_id;
         const step=previous?null:getStep(app,t),biz=previous?null:getBusiness(app,t);
+        const secondary=t.dispatch_group?.role==='secondary';
         return <button key={t.id} className="ia-row" onClick={()=>open(t.id)}>
-          <span><strong>{t.urgent&&t.status!=='completed'&&<em>紧急</em>}{t.title}</strong>
+          <span><strong>{!secondary&&t.urgent&&t.status!=='completed'&&<em>紧急</em>}{t.title}</strong>
             <small>{t.subject} · {t.business_name||biz?.name}{previous?' · 第 '+t.release_number+' 版':''}</small></span>
+          {secondary?<><span><b>已合并处置</b><small>随主任务办理</small></span>
+            <span><b>查看报警</b><small>{stamp(t.created_at)}</small></span></>:<>
           <span><b>{t.current_step_name||step?.name||'流程结束'}</b><small>{step?owner(app,step):t.current_step_id?safePerson(t.owner_name):'已办理 '+completedStepIds(t.history).size+' 步'}</small></span>
           <span><b className={t.can_handle?'ia-mine':''}>{correctionOf(t)?statusOf(t):t.automation?
             (t.can_handle&&t.automation.state==='needs_input'?'待我补充':statusOf(t)):
             t.can_handle?(t.status==='pending'?'待我签收':'由我办理'):status[t.status]}</b>
-            {t.alert?.waiting?<AckStatus alert={t.alert}/>:<small>{stamp(t.created_at)}</small>}<Due task={t}/></span><span aria-hidden="true">›</span>
+            {t.alert?.waiting?<AckStatus alert={t.alert}/>:<small>{stamp(t.created_at)}</small>}<Due task={t}/></span></>}<span aria-hidden="true">›</span>
         </button>;
       })}
     </div>}
@@ -499,7 +502,7 @@ function Timeline({task,biz,base,requestFile}){
   </div>;
 }
 
-function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,send,uploading,back,open,create,changed,setDirty,setError,deny,recheck}){
+function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,send,uploading,back,open,create,changed,setDirty,setError,deny,recheck,dispatchChanged}){
   const biz=getBusiness(app,task),step=getStep(app,task);
   const currentOrigin=task.object_record?.origin_token||null;
   const initial={...emptyDraft(task),...(task.draft_basis||(
@@ -554,14 +557,35 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   const [aircraftPending,hold]=useState(false);
   const [returning,setReturning]=useState(false);
   const finished=task.status==='completed',waiting=task.status==='pending';
+  const secondary=incident.dispatchGroup?.role==='secondary';
+  const group=incident.dispatchGroup&&<DispatchGroup group={incident.dispatchGroup} {...{task,requestJSON,requestFile,base,dirty,dispatchChanged,locked,open,deny,Photo}}/>;
   const cameras=<>
     <CameraFrames {...{incident,base,requestFile}}/>
-    {!incident.stale&&!incident.error&&requestFile&&incident.evidence?.neighbor_views?.length>0&&
+    {!secondary&&!incident.stale&&!incident.error&&requestFile&&incident.evidence?.neighbor_views?.length>0&&
       <IndustryNeighborViews key={task.id} {...{incident,base,requestFile,requestJSON,locked,deny,finished,task}}
         setBusy={uploading} Photo={Photo} stamp={stamp}/>}
     {!incident.stale&&!incident.error&&requestFile&&incident.evidence?.camera_pairs?.length>0&&
-      <IndustryCameraPair {...{incident,base,requestFile,requestJSON,locked,open,deny,finished}} taskId={task.id}
+      <IndustryCameraPair {...{incident,base,requestFile,requestJSON,locked,open,deny,finished,dispatchChanged,dirty}} taskId={task.id}
         subject={task.subject} Photo={Photo}/>}
+  </>;
+  if(secondary)return <>
+    <div className="ia-case">
+      <div className="ia-bar">
+        <div><h2>{task.title}</h2><small>{task.subject} · {stamp(task.created_at,true)} 接警</small></div>
+        <button disabled={locked} onClick={back}>返回任务清单</button>
+      </div>
+      {group}
+    </div>
+    <div className="ia-grid">
+      <section className="ia-card ia-work">
+        {cameras}
+        <IncidentEvidence {...{incident,locked,base,requestFile,Photo}}/>
+      </section>
+      <div>
+        <IncidentTrail alert={incident.alert}/>
+        {!!task.history.length&&<Timeline {...{task,biz,base,requestFile}}/>}
+      </div>
+    </div>
   </>;
   const dest=step?targetFor(biz.steps,step,draft.condition_met===false):null;
   const form=biz.sheet?.fields[biz.steps.indexOf(step)];
@@ -590,6 +614,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
           <small>{biz.name} · {task.subject} · {statusOf(task)}{app.has_history?' · 第 '+task.release_number+' 版':''}</small><Due task={task}/><AckStatus alert={incident.alert}/></div>
         <button disabled={locked} onClick={back}>返回任务清单</button>
       </div>
+      {group}
       <FlowPath steps={biz.steps} current={step} receipts={task.history}/>
     </div>
     <div className="ia-grid">
@@ -717,6 +742,8 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
   const [more,expandMenu]=useState(false);
   const [panel,setPanel]=useState('');
   const [alertRevision,bumpAlerts]=useState(0);
+  const [dispatchRevision,bumpDispatch]=useState(0);
+  const [reopen,setReopen]=useState('');
   const [askLeave,setAskLeave]=useState(null);
   const [recheck,refreshEvidence]=useState(0);
   const deny=useCallback(()=>{
@@ -740,9 +767,14 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
   }
   const focus=()=>{heading.current?.focus({preventScroll:true});heading.current?.scrollIntoView?.({block:'start'});};
   function showTask(t){
-    setTask(t);setDirty(false);setCreating(false);setAskLeave(null);url(t.id);focus();
+    setTask(t);setDirty(false);setCreating(false);setAskLeave(null);setReopen('');url(t.id);focus();
   }
-  async function read(id='',query=filter,boot=false){
+  function dispatchChanged(id,joined){
+    // A failed refresh must not leave an obsolete accept/dispatch button usable.
+    setTask(null);setList(null);url(id);setReopen(id);bumpDispatch(v=>v+1);
+    read(id,filter,false,joined?'已合并处置':'已恢复独立处置');
+  }
+  async function read(id='',query=filter,boot=false,afterDispatch=''){
     const turn=++seq.current;
     const current=()=>mounted.current&&turn===seq.current;
     setBusy(true);setError('');message('');
@@ -756,11 +788,19 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       if(id){
         if(!uuid.test(id))throw Error('请返回清单重新选择任务。');
         const row=await requestJSON(path+'/tasks/'+id,{cache:'no-store'});
-        if(current()&&row.id===id)showTask(row);
+        if(!current())return;
+        if(row.id!==id)throw Error('任务信息已变化，请重新读取。');
+        showTask(row);
+        if(afterDispatch){
+          message(afterDispatch);
+          requestJSON(pagePath(path,query),{cache:'no-store'}).then(page=>{
+            if(current()&&Array.isArray(page?.items))setList(page);
+          }).catch(()=>{}); // The list is read again when the user returns.
+        }
       }else{
         const page=await requestJSON(pagePath(path,query),{cache:'no-store'});
         if(!current())return;
-        setFilter(query);setList(page);setTask(null);setCreating(false);setDirty(false);setAskLeave(null);url();focus();
+        setFilter(query);setList(page);setTask(null);setCreating(false);setDirty(false);setAskLeave(null);setReopen('');url();focus();
       }
     }catch(e){
       if(!current())return;
@@ -900,7 +940,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <div className="ia-actions">
         {app?.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke'&&app.coordination?.[b.key])&&
           <IncidentBell key={scope} {...{path,requestJSON,locked,deny}} quiet={!!(task||creating)} currentId={task?.id}
-            version={task?.version} onArrival={bumpAlerts} open={id=>leave(()=>read(id))}/>}
+            version={dispatchRevision+':'+(task?.version||0)} onArrival={bumpAlerts} open={id=>leave(()=>read(id))}/>}
         {app?.execution==='agents'&&!creating&&<>
           {app.businesses.some(b=>b.sheet?.code==='risk')&&
             <button disabled={locked} onClick={()=>setPanel('risk')}>火险巡护</button>}
@@ -922,7 +962,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
         {app&&!task&&!creating&&<button className="ia-primary" disabled={locked} onClick={()=>{setCreating(true);message('');setError('');}}>发起任务</button>}
       </div>
     </div>
-    {error&&<div role="alert">{error} {!pending&&!task&&!creating&&<button disabled={busy} onClick={()=>read()}>重新读取清单</button>}</div>}
+    {error&&<div role="alert">{error} {!pending&&!task&&!creating&&<button disabled={busy} onClick={()=>read(reopen)}>{reopen?'重新读取任务':'重新读取清单'}</button>}</div>}
     {pending&&!busy&&<div className="ia-warn">{pending.aircraft?'设备请求状态待确认。':'上次提交还需核对，原内容已保留。'}
       <button onClick={()=>write(null,null,pending)}>{pending.aircraft?'核对设备请求':'核对并重试原请求'}</button></div>}
     {askLeave&&<div className="ia-warn">{creating?'暂存失败，离开将丢失未保存的内容。':'还有未保存的内容，请先保存草稿。'}
@@ -937,7 +977,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
         open={id=>{if(task?.id!==id)leave(()=>read(id));}}/>)}
     {app&&(creating?<StartTask {...{app,scope,locked,path,requestJSON,setDirty}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>leave(()=>setCreating(false))}/>:
       task?<CaseDetail key={task.id+':'+task.version+':'+flightRead} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError,deny,recheck}}
-        refresh={()=>read(task.id)} create={start} open={id=>leave(()=>read(id))} changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
+        refresh={()=>read(task.id)} dispatchChanged={dispatchChanged} create={start} open={id=>leave(()=>read(id))} changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
       list&&<>
         {account.role==='admin'&&app.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke')&&
           <HeatReview key={scope} base={path} {...{requestJSON,locked}}/>}

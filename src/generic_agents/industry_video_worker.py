@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .contracts import digest
+from .fire_joint_dispatch import independent
 from .config import settings
 from .db import engine
 from . import fire_batch_locations as locations
@@ -74,7 +75,7 @@ def _supplement(db, p, grant, data):
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == grant.app_id,
         IndustryTask.release_id == grant.release_id, IndustryTask.urgent.is_(True),
         IndustryTask.subject == grant.data['subject'], IndustryTask.status.in_(['pending', 'in_progress']),
-        live_case(IndustryTask))
+        live_case(IndustryTask), independent())
         .order_by(IndustryTask.created_at.desc()).limit(50))
     waiting = _waiting_supplements(data)
     for task in tasks:
@@ -141,7 +142,7 @@ def _urgent_candidates(workspace, ready):
     pending = select(IndustryTask.id).where(
         IndustryTask.workspace_id == workspace, IndustryTask.app_id == grant.app_id,
         IndustryTask.release_id == grant.release_id, IndustryTask.subject == grant.data['subject'].as_string(),
-        IndustryTask.urgent.is_(True), IndustryTask.status.in_(['pending', 'in_progress']),live_case(IndustryTask),
+        IndustryTask.urgent.is_(True), IndustryTask.status.in_(['pending', 'in_progress']),live_case(IndustryTask), independent(),
         select(Desk.id).where(Desk.workspace_id == workspace, Desk.task_id == IndustryTask.id,
             Desk.app_id == IndustryTask.app_id, Desk.kind == 'place').exists()).exists()
     return ready.join(grant).where(grant.workspace_id == workspace, grant.bound.is_(True),
