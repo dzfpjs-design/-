@@ -15,14 +15,14 @@ from scripts.fire_site_review import datasets, require, station, photo
 EVALUATION = "0f12c6c6e3760e1130b99187c467c238198de3c0a9d4bb97c9fed61ba679cb68"
 
 
-def cards(root, encoded, folder):
+def cards(root, encoded, folder, *, keyed=False):
     result = json.loads(checked(folder / "evaluation.json", EVALUATION))
     require(result["development_only"] and result["acceptance"] is False)
     samples = result["coverage"]["cases"]
     wanted = {(r["group"], r["stamp"]): r for r in samples}
     require(len(samples) == len(wanted))
     path, rows = datasets(root, encoded)["timeline"]
-    last, output = {}, []
+    last, output, mapping = {}, [], {}
     for item in sorted(rows, key=lambda r: r["stamp"]):
         group, stamp = item["group"], item["stamp"]
         past = last.get(group)
@@ -56,18 +56,22 @@ def cards(root, encoded, folder):
                 iou=row["iou"],
             )
         )
+        mapping[group, stamp] = output[-1]
     stats = result["coverage"]["windows"]["inclusive"]
     require(
         not wanted
         and len(output) == stats["frames"]
         and Counter(v["geometry"] for v in output) == stats["geometry"]
     )
-    return output
+    return mapping if keyed else output
 
 
-def render(data):
+def render(data, *, paired=False):
     payload = json.dumps(data, allow_nan=False).replace("<", r"\u003c")
-    return PAGE.replace("@@CASES@@", payload).encode()
+    page = PAGE.replace("@@PAIR@@", "true" if paired else "false")
+    if paired:
+        page = page.replace("首分钟烟羽定位对照", "烟羽位置修正前后")
+    return page.replace("@@CASES@@", payload).encode()
 
 
 PAGE = """<!doctype html><html lang="zh-CN">
@@ -108,7 +112,7 @@ i.truth{border:2px dashed #04867e}
 footer{margin-top:10px}.pager{gap:8px}#index{text-align:center;min-width:53px}
 @media(max-width:760px){main{padding:12px}article{padding:11px}header span{display:none}
 h1{font-size:21px}#site{font-size:16px}nav button{font-size:13px;padding:6px 8px}
-.pair{grid-template-columns:1fr}.pair figure:first-child{order:2}
+.pair{grid-template-columns:1fr}body:not(.paired) .pair figure:first-child{order:2}
 button,select{padding:7px 9px;font-size:14px}.row{gap:7px}.legend{gap:6px}.pager{width:100%;justify-content:space-between}
 #finding{font-size:14px}.actions{width:100%}}
 </style></head>
@@ -130,7 +134,7 @@ button,select{padding:7px 9px;font-size:14px}.row{gap:7px}.legend{gap:6px}.pager
 <label><input type="checkbox" id="show" checked><i></i><span id="legend">选中位置</span></label></div></div>
 </article><footer class="note">以各机位中最早的档案起点计时，时间为拍摄地当地时间。标注只用于事后核对。交并比达到 0.5 才算定位命中。每张照片独立显示，事件按起数统计。</footer>
 </main><script>
-const rows=@@CASES@@, $=s=>document.getElementById(s);
+const paired=@@PAIR@@, rows=@@CASES@@, $=s=>document.getElementById(s);
 const names={all:'全部',matched:'有合格框',centered:'中心命中但范围偏差',partial:'局部相交',disjoint:'完全偏离',missing:'缺少时序输入'};
 const why={matched:'已有候选框符合标注',centered:'候选中心落在标注内，范围偏差较大',partial:'部分重叠，候选中心偏离标注',disjoint:'所有候选位置都在标注外',missing:'时序输入不可用，未生成候选框'};
 let active='all', subset=rows, pos=0, zoom=true;
@@ -162,7 +166,7 @@ function frame(id,path,r,selected){
  const img=document.createElement('img');img.alt=id==='old'?'前一张画面':'当前画面';
  img.onerror=()=>{view.hidden=true;empty.textContent='原图不可用，请检查档案路径'};
  img.src=path;view.append(img);box.append(view);
- if(id==='old')return;
+ if(id==='old'&&!paired)return;
  function add(rect,cls){
   const [l,t,r,b]=rect, el=document.createElement('div');el.className='box '+cls;
   Object.assign(el.style,{left:pct(l),top:pct(t),width:pct(r-l),height:pct(b-t)});view.append(el)
@@ -182,7 +186,16 @@ function draw(){
  const lead=document.createElement('b');lead.textContent=why[r.geometry];
  const score=r.geometry==='missing'?'':'候选最高交并比 '+r.iou.toFixed(3)+(!best&&chosen?'　选中框 '+r.overlaps[k].toFixed(3):'');
  $('finding').replaceChildren(lead,score);
- frame('old',r.prior,r,null);frame('now',r.current,r,chosen)
+ if(paired){
+  $('legend').textContent='事后核对框';
+  $('before').textContent='修正前 · 交并比 '+r.overlap_before.toFixed(3);
+  $('after').textContent='修正后 · 交并比 '+r.overlap_after.toFixed(3);
+  lead.textContent='排在第 '+r.rank+' 位，未显示';
+  $('finding').replaceChildren(lead,'同一张图，事后按标注找到。两种排序均未提示。');
+  frame('old',r.current,r,r.original);frame('now',r.current,r,r.corrected);
+ }else{
+  frame('old',r.prior,r,null);frame('now',r.current,r,chosen)
+ }
 }
 $('prev').onclick=()=>{if(pos){pos--;draw()}};
 $('next').onclick=()=>{if(pos<subset.length-1){pos++;draw()}};
@@ -190,6 +203,9 @@ $('zoom').onclick=()=>{zoom=true;draw()};$('full').onclick=()=>{zoom=false;draw(
 for(const id of ['model','truth','show'])$(id).onchange=draw;
 document.onkeydown=e=>{if(['SELECT','INPUT'].includes(e.target.tagName)||e.altKey||e.metaKey||e.ctrlKey)return;
  if(e.key==='ArrowLeft')$('prev').click();if(e.key==='ArrowRight')$('next').click()};
+if(paired){
+ document.body.classList.add('paired');$('filters').hidden=true;$('model').hidden=true;
+}
 filter('all')
 </script></body></html>"""
 
