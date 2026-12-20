@@ -1,0 +1,62 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>首分钟烟羽核对</title><style>
+*{box-sizing:border-box}body{font:15px/1.5 system-ui;color:#15302d;background:#f2f5f4;margin:0;padding:clamp(10px,2vw,28px)}main{max-width:1400px;margin:auto}
+h1{font-size:22px;margin:0}header,nav,footer,.note{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:14px}
+button,select{background:white;border:1px solid #c8d7d2;border-radius:7px;font:inherit;color:#253f39;min-height:40px;padding:5px 12px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}select{max-width:100%}nav,footer{margin:10px 0}.models{margin-left:auto}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+figure{margin:0;border-radius:10px;background:#152823;overflow:hidden}
+figcaption{font-weight:500;color:white;padding:8px 14px}svg{display:block;width:100%;background:#122322}
+rect{fill:none;stroke-width:2;vector-effect:non-scaling-stroke}
+footer{justify-content:space-between}span{display:inline-block}#status{font-size:17px;font-weight:600}small{color:#536966;font-size:14px}
+.note{background:#fff;border-radius:9px;padding:12px 14px}
+#truth,#prediction{border-left:14px solid #00bb79;padding-left:6px;font-size:14px}#prediction{border-color:#fb8319}
+@media(max-width:720px){section{grid-template-columns:1fr}body{font-size:14px}h1{font-size:19px}.models{margin:0}nav{gap:6px}button,select{padding:5px 8px}.note{gap:6px}header{margin:0}}
+</style>
+<main><header><h1>首分钟烟羽核对</h1><small>HPWREN FIgLib · 14 组火情 · 25 张标注原图</small></header>
+<nav><button id="prev">上一张</button><select id="frame" aria-label="图像时间"></select><button id="next">下一张</button>
+<select id="method" class="models" aria-label="比较方案"><option>原定位模型</option><option>继续训练</option><option selected>后续画面辅助训练</option></select>
+<button id="wide">查看全图</button><button id="marks">隐藏标注</button></nav>
+<section><figure><figcaption id="prior"></figcaption><svg id="old"></svg></figure>
+<figure><figcaption id="now"></figcaption><svg id="new"></svg></figure></section>
+<footer><div id="status" aria-live="polite"></div><div><span id="truth">人工标注</span>　<span id="prediction">模型首选框</span></div></footer>
+<div class="note"><b id="size"></b><span id="details"></span></div>
+<p><small>两张原图显示相同范围，部分时段相机视角有变化。橙框来自值守图的最高分预测，未达到提示条件时也会显示。</small></p>
+</main><script>
+const images=/*IMAGES*/,items=/*LIST*/;
+const el=id=>document.getElementById(id),sel=el("frame"),meth=el("method");
+let wide=false,labels=true;
+items.forEach((v,i)=>{const d=v.event;sel.add(new Option(d.slice(0,4)+'-'+d.slice(4,6)+'-'+d.slice(6)+' · '+(v.lag?'第 60 秒':'起点'),i))});
+function put(svg,name,attrs){
+ const n=document.createElementNS('http://www.w3.org/2000/svg',name);
+ for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);svg.append(n)
+}
+function draw(){
+ const i=sel.selectedIndex,v=items[i],p=v.views[meth.selectedIndex];
+ el("prev").disabled=i===0;el("next").disabled=i===items.length-1;
+ const [w,h]=v.size,[a,b,r,t]=v.box,clamp=(x,f)=>Math.min(Math.max(x,0),f);
+ const side=wide?w:Math.min(w,Math.max(.12*w,(r-a)*w*2.6,(t-b)*h*3.6));
+ const height=side*h/w;
+ const x=clamp(w*(a+r)/2-side/2,w-side),y=clamp(h*(b+t)/2-height/2,h-height);
+ el("prior").textContent='前一张 · '+v.gap+' 秒前';
+ el("now").textContent='当前图 · '+(i+1)+' / '+items.length;
+ for (let k=0;k<2;++k){
+  const svg=el(k?'new':'old');svg.replaceChildren();svg.setAttribute('viewBox',[x,y,side,height].join(' '));
+  put(svg,'image',{href:images[v.id-1+k],width:w,height:h});
+  if(k&&labels){
+   for(const [box,c] of [[v.box,'#00ff9a'],[p.box,'#ff9529']]){
+    if(!box)continue;const [l,u,f,g]=box;
+    put(svg,'rect',{x:l*w,y:u*h,width:(f-l)*w,height:(g-u)*h,stroke:c});
+   }
+  }
+ }
+ const outside=p.box&&(p.box[0]*w>=x+side||p.box[2]*w<=x||p.box[1]*h>=y+height||p.box[3]*h<=y);
+ el("status").textContent=(!v.ready?'历史画面无法对齐':!v.allowed?'未开放补充提示':p.displayed?'定位吻合，达到提示条件':p.peak===1?'位置吻合，分数未达提示门槛':!p.box?'首选框超出可用范围':outside&&!wide?'首选位置在局部画面之外，可查看全图':'首选位置与标注重合不足');
+ el("size").textContent='标注范围 '+v.original_size.map(Math.round).join(' × ')+' 像素';
+ el("details").textContent='首选框交并比 '+p.iou.toFixed(3)+'　分数 '+p.score.toFixed(3)+'　提示门槛 '+p.threshold.toFixed(3);
+ el("wide").textContent=wide?'返回局部':'查看全图';el("marks").textContent=labels?'隐藏标注':'显示标注';
+}
+el('next').onclick=()=>{sel.selectedIndex++;draw()};el('prev').onclick=()=>{sel.selectedIndex--;draw()};sel.onchange=meth.onchange=draw;
+el('wide').onclick=()=>{wide=!wide;draw()};el('marks').onclick=()=>{labels=!labels;draw()};draw()
+</script></html>
