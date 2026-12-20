@@ -375,10 +375,9 @@ def change(app_id: str, body: Command, p: P, db: DB):
                 or not eligible(db,p,app,grant) or not consent_matches(row,grant,proof)
                 or (live_check and data.get('reader_lock') and data['reader_lock'] not in live_readers(db))):
             raise HTTPException(409, '值守已变化，请刷新后重试。')
-        if data.get('continuous'):
-            row.data = recheck.begin(data,at)
+        row.data = recheck.begin(data,at)
         if not live_check:
-            row.data = {**row.data, 'requested': True, 'lease': None, 'checked': at.isoformat()}
+            row.data = {**row.data, 'requested': True, 'lease': None}
     if not live_check:
         row.version += 1
         with db.no_autoflush:

@@ -1,4 +1,4 @@
-"""One operator-requested result from an already authorised continuous camera."""
+"""One operator-requested result from an already authorised camera."""
 from datetime import datetime, timedelta
 
 from .fire_notice import marker
@@ -11,6 +11,15 @@ def begin(data, at):
             'recheck': dict(state='pending', at=at.isoformat())}
 
 
+def _restore(data):
+    # Older poll requests only carried a queue bit and the operator's clock.
+    # Never infer a request from a task supplement or from a previous result.
+    if (data.get('requested') and data.get('checked') and not data.get('recheck')
+            and not data.get('continuous')):
+        return {**data, 'recheck': dict(state='pending', at=data['checked'])}
+    return data
+
+
 def pending(data):
     return (data.get('recheck') or {}).get('state') == 'pending'
 
@@ -21,17 +30,34 @@ def fail(data, reason='未取得新画面，请重新复查。'):
     return data
 
 
+def refresh(data, at, lost=False):
+    data = _restore(data)
+    if pending(data):
+        age = at - datetime.fromisoformat(data['checked'])
+        if lost:
+            return fail(data, '取图中断，请重新复查。')
+        if not timedelta(0) <= age < timedelta(minutes=1):
+            return fail(data, '复查超时，请重试。')
+    return data
+
+
 def status(data, at, lost=False):
-    if pending(data) and (lost or at-datetime.fromisoformat(data['checked']) >= timedelta(minutes=1)):
-        return fail(data)['recheck']
-    return data.get('recheck')
+    return refresh(data, at, lost).get('recheck')
 
 
-def due(data, batch, at):
-    """An in-flight batch may contain images from before the operator's click."""
-    if status(data, at)['state'] != 'pending':
-        return fail(data), False
+def due(data, batch, at, *, poll=False):
+    """Stream buffers can straddle a click. A polled read only has one chance."""
+    data = refresh(data, at)
+    if not pending(data):
+        return data, False
     start = datetime.fromisoformat(data['checked'])
+    if poll:
+        # Polls take a fresh fenced lease after the click, so equal timestamps
+        # are possible. Never carry a stale response over to the next read.
+        if not (data.get('requested') and data.get('receipt') and batch
+                and all(stamp >= start for stamp, _ in batch)):
+            return fail(data), False
+        return data, True
     return data, all(stamp > start for stamp,_ in batch)
 
 

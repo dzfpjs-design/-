@@ -218,6 +218,8 @@ def _claim(workspace, node=None):
         if head and row.id != head.id:
             head.data = {**head.data, 'yielded_to': sorted(yielded)}
         token = uid()
+        if row.data.get('requested'):
+            row.data = recheck.refresh(row.data, media_monitor.clock(db))
         if row.data.get('lease'):
             # Another node may have started after the scheduler's lock snapshot.
             # Check again with the camera row locked before displacing its owner.
@@ -227,7 +229,12 @@ def _claim(workspace, node=None):
             opened = bool(row.data.get('stream_until'))
             audit(db, _Authority(workspace,row.actor_id), 'industry.video.reclaimed', row.id,
                   dict(stage='reading' if opened else 'opening', receipt=row.data.get('receipt') if opened else None))
-            row.data = recheck.fail(break_track(row.data))
+            # An unassigned poll that stopped before its reservation has no
+            # camera read to replay. Keep its original deadline on reclaim.
+            data = break_track(row.data)
+            unopened = (not opened and not data.get('reader_lock') and not data.get('continuous')
+                        and data.get('requested') and recheck.pending(data))
+            row.data = data if unopened else recheck.fail(data)
         row.data = {**row.data, 'lease': token, 'stream_until': None,
                     'reader_lock':node.lock if node else None}
         row.data.pop('yielded_to', None)
@@ -459,8 +466,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         raise HTTPException(409)
     from .fire_review import boost
     checking = False
-    if sequence is not None and recheck.pending(row.data):
-        row.data, checking = recheck.due(row.data,batch,media_monitor.clock(db))
+    if recheck.pending(row.data) or (sequence is None and row.data.get('requested')):
+        row.data, checking = recheck.due(row.data, batch, media_monitor.clock(db), poll=sequence is None)
     manual = bool(extra or row.data.get('requested'))
     boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not r.get('view_changed')])
     from .fire_sampling import hide_suggestions
@@ -913,7 +920,7 @@ def _blocked(p, identity, lease, stage, exc):
         else:
             issue = {'permissions':'请核对值守权限、监测来源及设备限制', 'capture':'未取到稳定画面，请检查通道',
                      'detect':'识别服务暂不可用', 'save':'未能保存本次结果，请检查监测设置'}[stage]
-        row.data = {**recheck.fail(break_track(row.data)), 'lease': None, 'stream_until':None,
+        row.data = {**recheck.fail(break_track(row.data), issue), 'lease': None, 'stream_until':None,
                     'requested': False, 'issue': issue, 'attempts': attempts}
         audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__,
               **(dict(capture=row.data['capture']) if row.data.get('capture') and stage!='permissions' else {})))

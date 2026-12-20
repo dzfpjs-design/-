@@ -15,7 +15,7 @@ const stamp=value=>new Date(value).toLocaleString('zh-CN',{
   timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,
 });
 
-function Recheck({result,checkError,check,disabled,base,Photo,requestFile}){
+function Recheck({result,checkError,check,disabled,base,Photo,requestFile,cooldown,showIssue}){
   const [expanded,expand]=useState(false);
   const state=result?.state||(checkError?'failed':null);
   if(!state)return null;
@@ -26,14 +26,15 @@ function Recheck({result,checkError,check,disabled,base,Photo,requestFile}){
     {checkError&&state==='ready'&&<p role="alert">{checkError}</p>}
     {state==='pending'?<small role="status">复查中，等待新画面…</small>:
       state==='failed'?<div className="ia-actions">
-        <span role="alert">{checkError||result.reason||'复查未取得新画面。'}</span>
-        <button type="button" disabled={disabled} onClick={check}>重试复查</button>
+        {showIssue&&<span role="alert">{checkError||result.reason||'复查未取得新画面。'}</span>}
+        <button type="button" disabled={disabled} onClick={check}>
+          {cooldown?cooldown+' 秒后可复查':'重试复查'}</button>
       </div>:state==='ready'&&<div className={expanded?'iv-result':undefined}>
         {expanded&&photo&&<div>
           <Photo url={base+'/frame/'+encodeURIComponent(result.signal)} requestFile={requestFile} label="复查原图"/>
         </div>}
         <div className="ia-actions">
-          <small role="status">自动复查 · <time dateTime={result.at}>{stamp(result.at)}</time> · <strong className={result.alarm?'iv-alarm':''}>{conclusion}</strong></small>
+          <small role="status">复查结果 · <time dateTime={result.at}>{stamp(result.at)}</time> · <strong className={result.alarm?'iv-alarm':''}>{conclusion}</strong></small>
           {photo?<button type="button" aria-expanded={expanded} onClick={()=>expand(v=>!v)}>
             {expanded?'收起复查画面':'查看复查画面'}</button>:<small>复查原图暂不可用</small>}
         </div>
@@ -290,7 +291,7 @@ function Sampling({data,blocked,confirm,ask,submit}){
   </section>;
 }
 
-function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,hasHints,recheck,openTask}){
+function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,hasHints,recheck,retryCheck,openTask}){
   const [view,change]=useState('pending'), [index,position]=useState(0);
   const [data,replace]=useState(null), [confirm,ask]=useState(''), [error,warn]=useState('');
   const [notice,say]=useState(''), [retry,retryWith]=useState(null), [loading,wait]=useState(true);
@@ -405,7 +406,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       <small>{recentSmoke.subject} · {stamp(recentSmoke.at)}</small>
       <FireOnset frame={recentSmoke} url={endpoint} {...{requestFile,requestJSON}} locked={blocked}/>
     </div>}
-    {check&&(spot||hints)&&(flagged||frame?.label==='smoke')&&<div className="ia-actions">
+    {check&&!retryCheck&&(spot||hints)&&(flagged||frame?.label==='smoke')&&<div className="ia-actions">
       <button disabled={blocked||reading||!!confirm} className="ia-primary"
         onClick={async()=>{if(await check())say('');}}>复查当前画面</button>
     </div>}
@@ -429,12 +430,13 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   </>;
 }
 
-export default function IndustryVideoReview({row,url,checkError,...rest}){
+export default function IndustryVideoReview({row,url,checkError,cooldown,...rest}){
   const [opened,toggle]=useState(false);
   const base=url+'/'+row.grant_id,endpoint=base+'/review';
   const result=row.requested?{state:'pending'}:row.recheck;
   const recheck=<Recheck key={result?.signal||result?.at||result?.state}
-    {...{base,result,checkError}} check={rest.check} disabled={rest.busy||rest.reading}
+    {...{base,result,checkError,cooldown}} showIssue={!!checkError||!row.overdue||!row.issue||row.issue!==result?.reason}
+    check={rest.check} disabled={rest.busy||rest.reading}
     Photo={rest.Photo} requestFile={rest.requestFile}/>;
   return <section className="ivr-review" aria-label="画面复核">
     {opened?<Queue key={endpoint} endpoint={endpoint} hasHints={row.pending_hints>0} close={()=>toggle(false)} recheck={recheck} {...rest}/>:<>

@@ -90,6 +90,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   const selected=row.channels.find(c=>c.id===(active?row.channel_id:chosen??row.channel_id));
   const continuous=active?row.continuous:!!selected&&selected.id===streamChannel;
   const checking=row.requested||row.recheck?.state==='pending';
+  const retryCheck=!checking&&(row.recheck?.state==='failed'||(!row.recheck&&!!checkError));
   const cooldown=useRecheckRemaining(row,checking);
   const reading=checking||(row.reading&&!row.streaming);
   const seconds=Math.min(60,(active?row:selected)?.continuous_seconds??60);
@@ -171,7 +172,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
       {row.issue&&<>{row.issue}。<br/></>}
       {row.last_received?'最近画面 '+receivedTime(row.last_received):'尚无新画面'}，
       {reading?'请调看其他机位。':'请立即复查或调看其他机位。'}</p>:
-      row.issue&&<p className="ia-warn">{row.issue}{!stale&&!row.reading&&' · '+time(row.due)+' 后重试'}</p>}
+      row.issue&&!(retryCheck&&!checkError&&row.issue===row.recheck?.reason)&&<p className="ia-warn">{row.issue}{!stale&&!row.reading&&' · '+time(row.due)+' 后重试'}</p>}
     {row.window_error&&<p className="ia-warn">报警前画面保存失败，请检查存储。</p>}
     {row.window_full&&<p className="ia-warn">报警前画面暂存已满，旧图到期后自动恢复。报警照常发送。</p>}
     {latest&&<div className="iv-result" data-routine={!latest.alarm&&!detail&&!latest.quality&&!latest.processor_issue&&!latest.degraded}>
@@ -202,13 +203,13 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
         <button className="ia-primary" disabled={busy||(!active&&!canStart)} onClick={()=>act(active?'stop':'start')}>
           {active?'确认停止':'确认开启'}</button></>:active?
         <><button disabled={busy} onClick={()=>ask(confirmation)}>停止值守</button>
-          {current&&<button disabled={stale||busy||reading||!!cooldown} onClick={()=>act('check')}>
+          {current&&!retryCheck&&<button disabled={stale||busy||reading||!!cooldown} onClick={()=>act('check')}>
             {checking?'复查已安排':cooldown?cooldown+' 秒后可复查':'立即复查'}</button>}</>:
         <button disabled={busy||!canStart} className="ia-primary" onClick={()=>ask(confirmation)}>开启值守</button>}
     </div>
     {active&&current&&continuous&&<Coverage coverage={row.coverage} open={coverageOpen}
       toggle={toggleCoverage} busy={busy} stale={stale} retry={retryCoverage}/>}
-    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading:reading||stale||!!cooldown,checkError,openTask}}
+    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading:reading||stale||!!cooldown,checkError,cooldown,retryCheck,openTask}}
       check={()=>act('check')}/>}
   </article>;
 }
