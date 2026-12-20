@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟羽识别对照</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6f5;color:#173731;font:15px/1.45 system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:14px}
+header,.controls,footer,nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{justify-content:space-between}
+h1{font-size:21px;margin:0}header span,footer{font-size:13px;color:#546967}
+nav{margin:10px 0}nav button{flex:auto}
+article{background:white;border:1px solid #d2e2de;border-radius:12px;overflow:hidden}
+button,select{font:inherit;color:inherit;border-radius:8px;background:white;cursor:pointer;padding:7px 10px;border:1px solid #c5d7d0;min-height:36px;max-width:100%}
+button[aria-pressed=true]{color:white;background:#10695c;border-color:#10695c}
+button:disabled{opacity:.4;cursor:default}
+button:hover:not(:disabled),button:focus-visible{border-color:#10695c}
+select{flex:1;min-width:100px;text-overflow:ellipsis}
+.controls{padding:9px}
+#frame{position:relative;overflow:hidden;background:#0e191e;color:white;height:clamp(265px,calc(100dvh - 269px),885px);display:grid;place-items:center}
+#photo,#photo img,.mark{position:absolute}
+img{height:100%;width:100%}
+.mark{border:2px solid #ffe157;box-shadow:0 0 0 1px #0008}
+.guess{border-color:#31edff;border-style:dashed}
+#methods{margin-left:auto;display:flex;gap:6px}
+#zoom{margin-left:auto}
+input{accent-color:#10695c}
+footer{justify-content:space-between;margin-top:10px}
+#time{font-variant-numeric:tabular-nums}#step{display:flex;gap:6px}
+#step[hidden],#methods[hidden]{display:none}
+@media(max-width:1050px){body{font-size:13px}h1{font-size:19px}main{padding:9px}button,select{padding:6px 7px;min-height:34px}.controls{padding:7px;gap:6px}nav{gap:4px;margin:7px 0}#frame{height:clamp(200px,calc(100dvh - 242px),700px)}}
+@media(max-width:750px){main{padding:6px}nav{display:grid;grid-template-columns:repeat(3,1fr)}nav button{padding:4px}#frame{height:44dvh}#methods{width:100%}#methods button{flex:1}.controls{flex-wrap:wrap}footer{margin-top:4px}header span,footer{font-size:12px}#step{order:1}#time{order:2}}
+</style>
+<main>
+<header><h1>烟羽识别对照</h1><span>历史影像 · HPWREN / Pyro-SDIS</span></header>
+<nav aria-label="画面分组"></nav>
+<article>
+<div class="controls">
+<button id="prev">上一组</button><select id="choose" aria-label="选择样本"></select><button id="next">下一组</button>
+<div id="methods"><button id="a"></button><button id="b"></button></div>
+</div>
+<div id="frame"><span id="message" role="status"></span><div id="photo"></div></div>
+<div class="controls">
+<div id="step"><button id="first">首次画面</button><button id="later">下一帧</button></div>
+<label id="mark"><input type="checkbox" id="truth" checked>标注 · 黄框</label>
+<label><input type="checkbox" id="prediction" checked>定位 · 青框</label>
+<button id="zoom">放大对照</button>
+</div>
+</article>
+<footer><span id="note"></span><span id="time"></span></footer>
+</main>
+<div id="data" hidden><!--DATA--></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), content=JSON.parse($('data').textContent);
+const titles=['首分钟漏定位','减少误报','仍然误报','定位变化','复看请求','连续复看'];
+const notes=['重训并提高门槛后，50 段中有 3 段在首分钟不再准确定位。','当前检测器未提示的无烟画面，原补充方案误报，新方案未报。','新方案额外提示的无烟画面。','506 张有烟标注的图片中，新方案新增准确定位 1 张，失去 26 张。','按实际下一帧复看，缺少画面时保留未知。','连续两天，3 次复看有支持，新增 1 个复核时段。现场情况未知。'];
+let tab=0,i=0,mode=0,step=0,img=null,ready=false,zoom=false;
+const cases=()=>content[tab],item=()=>cases()[i],photo=()=>item().pictures[step];
+const press=(el,value)=>el.setAttribute('aria-pressed',String(value));
+const tabs=titles.map((name,k)=>{const btn=document.createElement('button');btn.textContent=name+' '+content[k].length;
+btn.onclick=()=>choose(k);document.querySelector('nav').append(btn);return btn});
+function choose(k){
+ tab=k;tabs.forEach((el,t)=>press(el,k===t));
+ $('choose').replaceChildren(...cases().map((r,n)=>new Option((n+1)+' / '+cases().length+'　'+r.title,n)));
+ $('note').textContent=notes[tab];openAt(0);
+}
+function openAt(n){
+ if(!cases()[n])return;
+ i=n;$('choose').selectedIndex=i;$('prev').disabled=!i;$('next').disabled=i===cases().length-1;
+ $('step').hidden=tab<4;$('methods').hidden=tab>=4;$('later').disabled=item().pictures.length<2;
+ frame(0);
+}
+function frame(n){
+ if(!item().pictures[n])return;
+ step=n;mode=tab>=4?n:(photo().boxes[0]?0:1);ready=false;zoom=false;
+ press($('first'),!n);press($('later'),n===1);
+ $('photo').replaceChildren();$('message').textContent='正在读取画面';
+ const pic=new Image();img=pic;pic.alt=photo().title;
+ pic.onload=()=>{if(img===pic){ready=true;$('message').textContent='';draw()}};
+ pic.onerror=()=>{if(img===pic)$('message').textContent='无法打开本地原图，请检查资料目录'};
+ pic.src=photo().url;draw();
+}
+function draw(){
+ const p=photo(),box=p.boxes[mode],marks=p.truth||[];
+ $('mark').hidden=marks.length===0;$('prediction').disabled=!box;
+ [$('a'),$('b')].forEach((el,k)=>{
+ const name=(tab>=4?['初筛','复看']:['原方案','新方案'])[k];
+ const state=p.states[k];
+ el.textContent=name+' · '+state;press(el,k===mode);
+ });
+ $('first').textContent='首次画面';
+ $('later').textContent=item().pictures.length>1?'下一帧 · '+item().pictures[1].states[1]:'缺少下一帧';
+ $('time').textContent=p.title;
+ const focus=($('truth').checked&&marks[0])||box||marks[0];
+ $('zoom').disabled=!ready||!focus;
+ if(!focus)zoom=false;
+ $('zoom').textContent=zoom?'还原全图':'放大对照';
+ if(!ready)return;
+ const w=$('frame').clientWidth,h=$('frame').clientHeight;
+ let ratio=Math.min(w/img.naturalWidth,h/img.naturalHeight),x=.5,y=.5;
+ if(zoom){let [l,t,r,b]=focus;x=(l+r)/2;y=(t+b)/2;ratio*=Math.max(1.5,Math.min(14,.48/Math.max(r-l,b-t)))}
+ const a=img.naturalWidth*ratio,b=img.naturalHeight*ratio;
+ const offset=(cap,side,focus)=>side<=cap?(cap-side)/2:Math.max(cap-side,Math.min(0,cap/2-focus*side));
+ const area=$('photo');area.replaceChildren(img);
+ Object.assign(area.style,{height:b+'px',width:a+'px',left:offset(w,a,x)+'px',top:offset(h,b,y)+'px'});
+ function show([l,t,r,b],name){
+   const mark=document.createElement('span');mark.className='mark '+name;
+   Object.assign(mark.style,{left:l*100+'%',top:t*100+'%',width:(r-l)*100+'%',height:(b-t)*100+'%'});area.append(mark)
+ }
+ if($('truth').checked)marks.forEach(b=>show(b,'reference'));
+ if(box&&$('prediction').checked)show(box,'guess');
+}
+$('choose').onchange=()=>openAt($('choose').selectedIndex);
+$('prev').onclick=()=>openAt(i-1);$('next').onclick=()=>openAt(i+1);
+$('a').onclick=()=>{mode=0;draw()};$('b').onclick=()=>{mode=1;draw()};
+$('first').onclick=()=>frame(0);$('later').onclick=()=>frame(1);
+$('zoom').onclick=()=>{zoom=!zoom;draw()};
+$('truth').onchange=$('prediction').onchange=draw;
+new ResizeObserver(draw).observe($('frame'));choose(0);
+</script>
+</html>
