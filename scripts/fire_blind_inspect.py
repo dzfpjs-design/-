@@ -35,7 +35,7 @@ def grid_limit(views, tiles):
     )
 
 
-def load(root, folder, path):
+def load(root, folder, path, regions=None):
     from scripts import fire_sage as sage
 
     def read(name):
@@ -65,6 +65,30 @@ def load(root, folder, path):
     )
     infer.check(not path.is_symlink() and path.resolve().is_relative_to(root.resolve()))
     views = []
+    columns = list(infer.ARMS)
+    recovered = {}
+    if regions:
+        from scripts import fire_sage_region_score as follow
+
+        lock = follow.summary(root, folder, regions)
+        infer.check(lock == json.loads((regions / "assessment.json").read_bytes()))
+        selected = lock["primary"]
+        after = lock["development"][selected]
+        before = lock["development"]["baseline"]
+        recovered = {
+            k: t
+            for k, t in after["all_positions"].items()
+            if k not in before["all_positions"]
+        }
+        _, local = follow.regions.load_archive(root, folder)
+        _, external = follow.regions.france(root)
+        _, proposals = follow.outputs(regions, local + external)
+        for key in ("all", "common"):
+            scored["first_minute"][key]["refined"] = after["first_minute"][key][
+                "temporal"
+            ]
+        scored["controls"]["interference"]["refined"] = after["interference"]
+        columns.append("refined")
     for s in sequences:
         detail = scored["details"].get(s.key)
         label = labels[s.key]
@@ -89,6 +113,10 @@ def load(root, folder, path):
             url = quote(os.path.relpath(source, path.parent))
             _, boxes, _ = label["frames"][t]
 
+            if regions:
+                guess = follow.predict(proposals.get(p["sha256"]), selected)
+                p = {**p, "refined": follow.followup(p, guess)}
+
             def arm(a):
                 mark = p[a]
                 fitted = compare.match(mark, boxes)
@@ -107,6 +135,12 @@ def load(root, folder, path):
                 )
                 if a == "temporal" and not mark["alarm"]:
                     status += " · 复核"
+                if a == "refined":
+                    return dict(
+                        text=status,
+                        box=mark["box"],
+                        added=not p["temporal"]["response"],
+                    )
                 return dict(text=status, box=mark["box"])
 
             rows.append(
@@ -114,10 +148,14 @@ def load(root, folder, path):
                     url=url,
                     t=round(t - first, 2),
                     marks=boxes,
-                    arms=[arm(a) for a in infer.ARMS],
+                    arms=[arm(a) for a in columns],
                 )
             )
-        views.append(dict(title=title, control=control, rows=rows))
+        views.append(
+            dict(
+                title=title, control=control, rows=rows, recovered=recovered.get(s.key)
+            )
+        )
     views.sort(key=lambda v: (v["control"], v["title"]))
     infer.check(
         plan["recipe"]["sources"]["fire_sage.py"]
@@ -127,6 +165,7 @@ def load(root, folder, path):
     infer.check(geometry["frames"] == scored["first_minute"]["all"]["marked_frames"])
     return dict(
         grid=geometry,
+        refinement=regions is not None,
         views=views,
         metrics=scored["first_minute"],
         control=scored["controls"]["interference"],
@@ -137,8 +176,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("root", "folder", "path"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--regions", type=Path)
     args = parser.parse_args()
-    data = load(args.root, args.folder, args.path)
+    data = load(args.root, args.folder, args.path, args.regions)
     template = Path(__file__).with_suffix(".html").read_text()
     body = template.replace(
         "<!--PAYLOAD-->", escape(infer.encode(data).decode(), quote=False)

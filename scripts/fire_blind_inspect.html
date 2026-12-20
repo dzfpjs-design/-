@@ -33,6 +33,7 @@ td,th{text-align:right;padding:6px 0;border-bottom:1px solid #e3ecea}td:first-ch
 footer{color:#4f6668;font-size:12px;margin-top:12px}
 @media(max-width:920px){#gallery{grid-template-columns:minmax(0,1fr)}#stage{height:43vh}aside{padding:12px}main,header{padding:10px}.model{display:inline-block;width:calc(33.33% - 4px);min-height:82px;vertical-align:top;font-size:14px;padding:6px}.model small{font-size:12px}#toolbar{font-size:13px;gap:5px}}
 @media(max-width:520px){#stage{height:34vh}button,select{font-size:14px;padding:6px 8px}#clock{font-size:13px}.nav{padding:6px}#toolbar{padding:8px}.row{gap:6px}header span{font-size:13px}#which{order:2}#prevCase{margin-left:0}}
+@media(max-width:920px){#models:has(button:nth-child(4)){display:grid;grid-template-columns:1fr 1fr;gap:6px}#models:has(button:nth-child(4)) .model{margin:0;width:100%;min-height:58px}}
 </style></head>
 <body>
 <header><h1>首分钟烟羽对照</h1><span>公开历史资料 · 不计入现场验收</span></header>
@@ -63,10 +64,19 @@ footer{color:#4f6668;font-size:12px;margin-top:12px}
 'use strict';
 const $=id=>document.getElementById(id), data=JSON.parse($('data').textContent);
 const names=['SmokeyNet','YOLO11n','双模型时序'], arms=['smokeynet','yolo11n','temporal'];
+if(data.refinement){
+  names.push('分区精定位');arms.push('refined');
+  const button=document.createElement('button');button.className='model';$('models').append(button);
+  $('basis').options[1].text='只比较各方案都能判断的画面';
+  const count=data.views.filter(v=>v.recovered!=null).length;
+  if(count)$('kind').add(new Option('新增定位 · '+count));
+}
 const buttons=[...document.querySelectorAll('.model')];
 let list, view, idx=0, r, selected=0, close=false, image;
 function sources(){
-  list=data.views.filter(a=>a.control===Boolean($('kind').selectedIndex));
+  const recovered=$('kind').selectedIndex===2;
+  list=data.views.filter(a=>recovered?a.recovered!=null:a.control===Boolean($('kind').selectedIndex));
+  if(recovered)selected=3;
   $('which').replaceChildren(...list.map((v,i)=>new Option((i+1)+' / '+list.length+'　'+v.title,i)));
   choose(0);
 }
@@ -74,12 +84,13 @@ function choose(n){
   if (!list[n]) return;
   view=list[n]; $('which').selectedIndex=n;
   $('prevCase').disabled=n===0; $('nextCase').disabled=n===list.length-1;
-  close=false; frame(0); summary();
+  const focused=$('kind').selectedIndex===2;
+  close=focused; frame(focused?view.rows.findIndex(f=>f.t===view.recovered):0); summary();
 }
 function summary(){
   const ctrl=view.control, metric=data.metrics[$('basis').selectedIndex?'common':'all'];
   $('basis').hidden=ctrl;
-  $('stats').textContent=ctrl?'干扰片段 · '+data.control.temporal.views+' 段':'首分钟 · '+metric.units+' 个机位序列';
+  $('stats').textContent=ctrl?'干扰片段 · '+data.control.temporal.views+' 段':'首分钟总体 · '+metric.units+' 个机位序列';
   $('head').innerHTML=ctrl?'<tr><th>方案</th><th>可判断</th><th>有提示</th></tr>':'<tr><th>方案</th><th>可判断</th><th>提示</th><th>覆盖</th><th>吻合</th></tr>';
   $('body').replaceChildren(...arms.map((key,i)=>{
     const a=ctrl?data.control[key]:metric[key], tr=document.createElement('tr');
@@ -110,7 +121,7 @@ function render(){
     b.appendChild(document.createElement('small')).textContent=r.arms[i].text;
   });
   $('caption').textContent=(view.control?'干扰片段。':r.marks.length?'':'该帧无位置标注。')+
-    [ctrlText(),'显示单帧报警位置。','包含单帧报警和建议人工复核的位置。'][selected];
+    [ctrlText(),'显示单帧报警位置。','包含单帧报警和建议人工复核的位置。',r.arms[3]?.added?'原方案未提示。分区放大后，模型找到了可核对的位置。':r.arms[3]?.box?'保留原提示位置。':'本帧未找到可补充的位置。'][selected];
   $('truth').disabled=!r.marks.length; $('model').disabled=!r.arms[selected].box;
   $('zoom').disabled=!(r.marks.length||r.arms[selected].box);
   draw();
