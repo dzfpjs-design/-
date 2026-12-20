@@ -920,19 +920,24 @@ def _blocked(p, identity, lease, stage, exc):
     logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
 
 
-def _duration(db,row):
+def _duration(db,row,node=None):
     if not row.data.get('continuous'):
         return SECONDS
-    # Never allow one busy group to reserve all workers for a minute
-    # while other due cameras in this workspace are waiting.
     cap = row.data['continuous_seconds']
     if type(cap) is not int or not SECONDS <= cap <= CONTINUOUS_SECONDS:
         raise HTTPException(409)
     capacity = settings().video_watch_readers
-    fleet = db.scalars(select(Watch.id).filter_by(workspace_id=row.workspace_id,enabled=True)
-                       .limit(capacity+1)).all()
+    # Count the same fleet this process can claim, including busy cameras
+    # and later turns. A dedicated reader cannot take over another gateway
+    # or model pair. The shared worker still counts the whole workspace.
+    ready = select(Watch.id).filter_by(workspace_id=row.workspace_id,enabled=True)
+    if node is not None:
+        ready = node.filter(db, row.workspace_id, ready)
+    fleet = db.scalars(ready.limit(capacity+1)).all()
     if len(fleet)>capacity:
         return SECONDS
+    if node is not None and row.id not in fleet:
+        raise HTTPException(409)
     if len(fleet)>_LONG_SEGMENT_LIMIT:
         # Only extend when all cameras fit. Leave time within a minute for
         # another reader to take over in case this process disappears.
@@ -950,7 +955,7 @@ def watch_once(workspace, *, yield_at=None, node=None):
         with Session(engine(), expire_on_commit=False) as db, db.begin():
             row, grant, app, channel, gateway = _authorized_read(db, p, identity, lease, node=node)
             continuous = row.data.get('continuous',False)
-            seconds = _duration(db,row)
+            seconds = _duration(db,row,node)
             reservation = reserve(db, p, channel, gateway, 'automatic', seconds, 'watch:'+lease)
             receipt = reservation.id
             began = reservation.created_at

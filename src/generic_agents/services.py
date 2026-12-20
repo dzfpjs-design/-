@@ -375,7 +375,11 @@ def publish(db, p, cap_id, expected, reason):
 
 
 def published(db, p, cap_id, kind=None):
-    cap = scoped(db, Capability, cap_id, p)
+    return validate_publication(scoped(db, Capability, cap_id, p), kind)
+
+
+def validate_publication(cap, kind=None):
+    """Same content checks for one scoped record or a workspace-scoped batch."""
     from .business_data import is_managed_manifest
     if is_managed_manifest(cap.data):
         raise HTTPException(409, '业务数据来源只允许通过已登记连接读取，不能用于普通观测或工具执行')

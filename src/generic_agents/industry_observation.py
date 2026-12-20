@@ -122,6 +122,10 @@ def _pins(db, p, entity_id, source_id, extractor_id, source_kind):
     package = published(db, p, entity.schema_capability_id, 'domain_package')
     source = published(db, p, source_id, 'source')
     extractor = published(db, p, extractor_id)
+    return _checked_pins(entity, package, source, extractor, source_kind)
+
+
+def _checked_pins(entity, package, source, extractor, source_kind):
     declared = source.data['specification'].get('source_type')
     if (not _entity_ok(entity) or not _eligible(source) or not _eligible(extractor)
             or (declared in _KINDS and source_kind != declared)):

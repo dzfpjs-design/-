@@ -10,12 +10,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
 from .industry_automation import settings_for
-from .industry_observation import IndustryObservationGrant, _excluded, _grants, _recipients, _valid
+from .industry_observation import IndustryObservationGrant, _checked_pins, _excluded, _grants, _recipients, _valid
 from .industry_preview import load_app
 from .industry_video_inference import runtime, _PINS
 from . import fire_stream_recheck as recheck, fire_watch_coverage, media_monitor
-from .models import (Base, Capability, MediaChannel, MediaGateway, Payload, Row, Scoped)
-from .services import audit, published, require, scoped
+from .models import (Base, Capability, Entity, MediaChannel, MediaGateway, Membership, Payload, Row, Scoped, User)
+from .observation_integrity import CHECK_ERRORS
+from .services import audit, published, require, scoped, validate_publication
 from .setup_api import DB, P
 from .video_read_boundary import authority, stop_read
 from .video_reader_lease import live_readers
@@ -61,18 +62,69 @@ def models():
         return []
 
 
-def eligible(db, p, app, grant):
+def _camera_business(app, grant):
     if (not grant or not grant.bound or grant.data['source'] != 'camera'
-            or grant.data['metric'] != 'smoke_probability' or not _valid(db, p, grant)):
+            or grant.data['metric'] != 'smoke_probability'):
         return False
     targets = _recipients(app, grant.data)
-    if not any(b['key'] in targets and (b.get('sheet') or {}).get('code') == 'smoke'
-               and b['key'] in app.get('coordination', {}) for b in app['businesses']):
-        return False
-    source = published(db, p, grant.source_id, 'source').data
-    extractor = published(db, p, grant.extractor_id).data['execution']
-    return (source['execution']['adapter'] == 'upload' and source['specification'].get('source_type') == 'camera'
-            and extractor['adapter'] == 'builtin' and extractor.get('handler') == 'numeric_rules')
+    return any(b['key'] in targets and (b.get('sheet') or {}).get('code') == 'smoke'
+               and b['key'] in app.get('coordination', {}) for b in app['businesses'])
+
+
+def _camera_pipeline(source, extractor):
+    execution = extractor.data['execution']
+    return (source.data['execution']['adapter'] == 'upload'
+            and source.data['specification'].get('source_type') == 'camera'
+            and execution['adapter'] == 'builtin' and execution.get('handler') == 'numeric_rules')
+
+
+def eligible(db, p, app, grant):
+    return (_camera_business(app, grant) and _valid(db, p, grant)
+            and _camera_pipeline(published(db, p, grant.source_id, 'source'), published(db, p, grant.extractor_id)))
+
+
+def _overview_grants(db, p, app, grants, watches):
+    """Request-local display only. Start, capture, and evidence access recheck via eligible."""
+    candidates = [g for g in grants if _camera_business(app, g)]
+    active = [g for g in grants if g.id in watches and watches[g.id].enabled]
+    if not candidates and not active:
+        return set(), {}
+    owners = set(db.scalars(select(User.id).join(Membership, User.id == Membership.user_id).where(
+        User.id.in_({g.actor_id for g in candidates}), User.active.is_(True),
+        Membership.workspace_id == p.workspace_id, Membership.role == 'admin')))
+    entities = {e.id:e for e in db.scalars(select(Entity).where(
+        Entity.workspace_id == p.workspace_id, Entity.id.in_({g.entity_id for g in candidates})))}
+    ids = ({g.source_id for g in candidates + active} | {g.extractor_id for g in candidates}
+           | {e.schema_capability_id for e in entities.values()})
+    caps = {c.id:c for c in db.scalars(select(Capability).where(
+        Capability.workspace_id == p.workspace_id, Capability.id.in_(ids)))}
+
+    # Validate shared packages once per kind. An invalid grant must not obscure
+    # another camera or reveal stale imagery of the affected camera.
+    verified = {}
+
+    def lookup(identity, kind=None):
+        key = identity, kind
+        if key not in verified:
+            verified[key] = validate_publication(caps[identity], kind)
+        return verified[key]
+
+    approved = set()
+    for grant in candidates:
+        if grant.actor_id not in owners:
+            continue
+        try:
+            entity = entities[grant.entity_id]
+            package = lookup(entity.schema_capability_id, 'domain_package')
+            source = lookup(grant.source_id, 'source')
+            extractor = lookup(grant.extractor_id)
+            subject, pin = _checked_pins(entity, package, source, extractor, grant.data['source'])
+            if (subject == grant.data['subject'] and pin == grant.data['pin']
+                    and _camera_pipeline(source, extractor)):
+                approved.add(grant.id)
+        except CHECK_ERRORS:
+            continue
+    return approved, caps
 
 
 def _channel_proof(db, p, channel, gateway):
@@ -168,12 +220,13 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
     watches = {w.grant_id:w for w in db.scalars(select(IndustryVideoWatch).where(
         IndustryVideoWatch.workspace_id==p.workspace_id,
         IndustryVideoWatch.grant_id.in_([g.id for g in grants])))}
+    eligible_ids, sources = _overview_grants(db, p, app, grants, watches)
     on_demand = compact and len(grants)>12 and len(devices)>12
     occupied = {w.data.get('endpoint') for w in watches.values() if compact and w.enabled}
     rows,scopes = [],{}
     for grant in grants:
         row = watches.get(grant.id)
-        ok = eligible(db, p, app, grant)
+        ok = grant.id in eligible_ids
         if not ok and not (row and row.enabled):
             continue
         choices, approved, in_use = [], False, False
@@ -219,8 +272,9 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             due = datetime.fromtimestamp(data.get('stream_until') or at.timestamp(),tz=at.tzinfo)
         review = recheck.status(data,at,lost)
         received, delayed = freshness(data,at) if current else (None,False)
+        source = sources.get(grant.source_id)
         rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
-            subject=grant.data['subject'], name=scoped(db, Capability, grant.source_id, p).data['description'][:120],
+            subject=grant.data['subject'], name=source.data['description'][:120] if source else '来源不可用',
             **({'choose_channel':True} if deferred else {}),
             **({'all_in_use':True} if in_use and not choices else {}),
             channels=choices, channel_id=row.channel_id if row else None, active=active, current=current,

@@ -83,7 +83,8 @@ def test_fleet_refresh(client,station):  # noqa: F811
     rows,n = measure(client,url+'/video-watch')
     assert len(rows)==len({r['channel_id'] for r in rows})==295
     assert all(r['active'] and r['current'] for r in rows)
-    assert n<295*20
+    # Two live channel checks per path, bounded grant lookups for the whole page.
+    assert n <= 2*len(rows)+35
     assert all(len(r['channels'])==1 and r['channels'][0]['id']==r['channel_id'] for r in rows)
 
 
@@ -172,6 +173,59 @@ def test_month_for_one_continuous_channel_among_295(client, station):  # noqa: F
     assert all(r['current'] and r['continuous'] and 'days' not in r['coverage'] for r in status)
     detail, expanded = measure(client, endpoint+'&coverage_for='+grant)
     assert expanded <= original + 1 and len(detail)==295
+    assert original <= 2*len(detail)+35
     selected, = [r for r in detail if 'days' in r['coverage']]
     assert selected['grant_id']==grant and len(selected['coverage']['days'])==31
     assert all(day['clear_ms'] >= 42000000 for day in selected['coverage']['days'][1:])
+
+
+def test_batch_validation_is_current_scoped_and_matches_individual_permissions(client, station):  # noqa: F811
+    from generic_agents.models import Capability, Membership, Workspace
+    wid, url, *_ = station
+    populate(wid, 7)
+    endpoint = url+'/video-watch?compact=true'
+
+    def status():
+        engine().dispose()
+        return {r['grant_id']:r for r in _ok(client.get(endpoint))['rows']}
+
+    original = status()
+    assert len(original) == 7 and all(r['current'] for r in original.values())
+    with Session(engine()) as db, db.begin():
+        grants = [db.get(Grant, key) for key in original]
+        g, expired, unpinned, lost, other, wrong, good = grants
+        actor = db.scalar(select(Membership).where(
+            Membership.workspace_id == wid, Membership.role == 'operator'))
+        p = Principal(g.actor_id, wid, 'admin', '')
+        g.actor_id = actor.user_id
+        db.get(Entity, expired.entity_id).valid_until = now() - timedelta(minutes=1)
+        unpinned.data = dict(unpinned.data, pin='bad')
+        lost.bound = False
+        neighbor = Workspace(name='隔离工作区')
+        db.add(neighbor)
+        db.flush()
+        db.get(Entity, other.entity_id).external_id = '变更后机位'
+        wrong.data = dict(wrong.data, business_keys=['unavailable'])
+        for grant in grants:
+            watch = db.scalar(select(video.IndustryVideoWatch).filter_by(grant_id=grant.id))
+            watch.data = dict(watch.data, latest={'score':.87})
+        db.flush()
+        app = video.load_app(db, p, url.rsplit('/', 1)[1])
+        foreign = Principal(g.actor_id, neighbor.id, 'admin', '')
+        assert video._overview_grants(db, foreign, app, grants, {}) == (set(), {})
+        expected = {grant.id for grant in grants if video.eligible(db, p, app, grant)}
+        assert expected == {good.id}
+        cap_id = good.source_id
+        good_id = good.id
+    refreshed = status()
+    assert refreshed.keys() == original.keys()
+    assert {k for k, r in refreshed.items() if r['current']} == expected
+    for k, row in refreshed.items():
+        if k == good_id:
+            assert row['latest']['score'] == .87
+        else:
+            assert row['active'] and not row['channels'] and not row['latest'] and not row['review_scope']
+    with Session(engine()) as db, db.begin():
+        source = db.get(Capability, cap_id)
+        source.data = dict(source.data, description='未复核的变更')
+    assert not any(r['current'] or r['latest'] for r in status().values())

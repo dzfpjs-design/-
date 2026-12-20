@@ -184,3 +184,90 @@ def test_killed_reader_recovers_all_cameras(client, account, monkeypatch, tmp_pa
             assert max(seconds) < 30
             print(f'8 cameras, 2 readers, {len(resumed)} recovered, first frame after kill '
                   f'{min(seconds):.2f}–{max(seconds):.2f}s, {len(photos)} photos read then revoked')
+
+
+@pytest.mark.skipif(os.getenv('GA_FIRE_RTSP_TRIAL') != 'partition', reason='Two loopback camera gateways')
+def test_two_gateways_do_not_shorten_each_others_reads(client, account, monkeypatch, tmp_path):
+    """An uninterrupted capture longer than the old 12s boundary on both readers."""
+    url_db = make_url(os.environ['GA_DATABASE_URL'])
+    assert url_db.host == '127.0.0.1' and url_db.database.startswith('ga_test_') and engine().url == url_db
+    clips = sources((Path(os.environ['GA_FIRE_TEMPORAL']) / 'FIRESENSE').resolve(), True)
+    assert len(clips) == 8
+    for wid, url, _, change, _ in _station(client, account):
+        _ok(change('stop'))
+        endpoint = url + '/video-watch'
+        items = list(dict(islice(devices(client, url), 8)))
+        assert len(items) == 8
+        with ExitStack() as media:
+            groups = []
+            for i in range(2):
+                path = tmp_path / f'gateway-{i}'
+                path.mkdir()
+                groups.append(gateway(media, clips[i*4:i*4+4], path))
+            origins = ','.join(origin for group in groups for origin in group[:2])
+            monkeypatch.setenv('GA_MEDIA_ALLOWED_ORIGINS', origins)
+            monkeypatch.setattr(settings(), 'media_allowed_origins', origins)
+            channels, lanes, senders = set(), [], []
+            for i, (api, rtsp, names, pubs) in enumerate(groups):
+                selected = connect(client, url, items[i*4:i*4+4], names, api, rtsp, already=channels)
+                channels.update(selected.values())
+                lanes.append(set(selected.values()))
+                senders.extend(pubs)
+            assert len(channels) == 8
+            env = dict(os.environ, GA_VIDEO_WATCH_READERS='4', GA_STORAGE_DIR=str(settings().storage_dir))
+            args = [sys.executable, '-u', '-m', 'generic_agents.industry_video_node', '--workspace', wid, '--local']
+            pin = subprocess.check_output([*args, '--prepare'], env=env, timeout=15, text=True).strip()
+            assert re.fullmatch('[0-9a-f]{64}',pin)
+            args += ['--volume', pin]
+            with ExitStack() as stack:
+                deadline = time.monotonic()+70
+                workers, expected = {}, {}
+                for i, (api, rtsp, _, _) in enumerate(groups):
+                    scoped = dict(env, GA_MEDIA_ALLOWED_ORIGINS=api+','+rtsp)
+                    reader = _launch(stack, args, scoped, [tmp_path/f'worker-{i}'], deadline)
+                    workers.update(reader)
+                    expected[next(iter(reader))] = lanes[i]
+                procs = [*workers.values(), *senders]
+                active = _wait(procs, deadline, lambda: _in_progress(wid, workers, channels))
+                for key, batch in active.items():
+                    assert {t.channel_id for _,t in batch} == expected[key]
+                    assert all(t.data['receipt']['request']['seconds'] == 60 for _,t in batch)
+                receipts = {w:t.id for group in active.values() for w,t in group}
+
+                def spans():
+                    with Session(engine()) as db:
+                        watches = list(db.scalars(select(Watch).where(
+                            Watch.workspace_id == wid, Watch.id.in_(receipts.keys()))))
+                        assert len(watches) == 8
+                        lengths = []
+                        for w in watches:
+                            capture = w.data['capture']
+                            assert capture['receipt'] == receipts[w.id] == w.data['receipt']
+                            lengths.append((datetime.fromisoformat(capture['last']) -
+                                            datetime.fromisoformat(capture['first'])).total_seconds())
+                        return lengths if min(lengths) >= 16 else None
+
+                measured = _wait(procs, deadline, spans)
+                stopped = min(lanes[0])
+                stop(client, endpoint, stopped)
+                with Session(engine()) as db:
+                    cutoff = clock(db)
+
+                def continued():
+                    rows = _ok(client.get(endpoint))['rows']
+                    off, = [r for r in rows if r['channel_id'] == stopped]
+                    assert not off['active'] and not off['current'] and not off['coverage']
+                    return len([r for r in rows if r['current'] and r['last_received'] and
+                                datetime.fromisoformat(r['last_received']) > cutoff]) == 7
+                _wait(procs, deadline, continued)
+            engine().dispose()
+            rows = _ok(client.get(endpoint))['rows']
+            enabled = [r for r in rows if r['current']]
+            assert len(enabled) == 7 and all(r['coverage']['today']['elapsed_ms'] >= 16000 for r in enabled)
+            with Session(engine()) as db:
+                assert not db.scalar(select(Ticket.id).where(
+                    Ticket.workspace_id == wid, Ticket.channel_id == stopped, Ticket.created_at > cutoff))
+            for row in enabled:
+                stop(client, endpoint, row['channel_id'])
+            print(f'Two gateways, 4+4 cameras, same receipts for {min(measured):.2f}–{max(measured):.2f}s, '
+                  'one stopped, seven still receiving')

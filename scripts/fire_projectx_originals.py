@@ -8,7 +8,6 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from scripts import fire_projectx_source as source, fire_projectx_frames as frames
-from scripts import fire_projectx_compare as replay
 from scripts.fire_blind_infer import check, freeze, digest
 
 
@@ -80,6 +79,7 @@ def decode(raw, number):
 
 def run(root, folder):
     import cv2
+    from scripts import fire_projectx_compare as replay
     import numpy as np
 
     rows = frames.catalog(folder)
