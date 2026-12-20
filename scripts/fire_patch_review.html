@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟羽与干扰复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f4;color:#17302a;font:14px/1.45 system-ui,"PingFang SC",sans-serif}
+main{max-width:1440px;margin:auto;padding:14px clamp(10px,2.2vw,32px)}
+header,nav,.row,.group,.tools{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+header,.row,.tools{justify-content:space-between}
+h1{margin:0;font-size:21px}small,footer{color:#60746b;font-size:12px}
+nav{margin:12px 0}button,select{font:inherit;color:inherit;border:1px solid #c1d2cb;padding:6px 10px;border-radius:7px;background:white;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}button[aria-pressed=true]{background:#076048;color:white;border-color:#076048}button:hover:not(:disabled){border-color:#008657}
+section{display:grid;grid-template-columns:minmax(0,1fr) 278px;gap:12px;margin:10px 0}
+#image{position:relative;overflow:hidden;border-radius:11px;background:#142420;min-height:260px;height:min(64vh,730px)}
+#photo,#photo img,svg,#msg{position:absolute;width:100%;height:100%;top:0;left:0}
+#msg{display:grid;place-items:center;color:white;pointer-events:none}#msg button{pointer-events:auto}
+rect{vector-effect:non-scaling-stroke;stroke:#00edff;fill:none;stroke-width:2.5;filter:drop-shadow(0 0 1px #04292e)}
+rect.label{stroke:#ffda42;stroke-dasharray:6 4}
+aside{background:white;border:1px solid #d6e1db;border-radius:11px;padding:15px}
+h2{margin:0;font-size:17px}aside p{margin:6px 0 12px;color:#5d7268;font-size:13px}
+aside button{display:flex;justify-content:space-between;align-items:center;width:100%;gap:6px;margin:6px 0;line-height:1.6}
+aside button span{font-size:12px;font-weight:550}aside button:not([aria-pressed=true]) .bad{color:#a84613}
+.tools{margin-top:10px}.legend{display:flex;align-items:center;gap:9px}
+.legend:before{content:"";width:19px;border-top:3px dashed #ca9000}.legend i{width:19px;border-top:3px solid #008a9d}
+footer{margin-top:13px}footer p{margin:2px 0}
+@media(max-width:950px){section{grid-template-columns:minmax(0,1fr) 236px;gap:8px}aside{padding:10px}body{font-size:13px}main{padding:9px 11px}nav{margin:8px 0}button,select{padding:5px 8px}#image{height:min(55vh,520px)}}
+@media(max-width:680px){section{grid-template-columns:1fr}#image{height:36vh;min-height:210px}aside p{margin:4px 0}h1{font-size:18px}aside button{margin:4px 0}footer{font-size:11px}}
+</style>
+<main>
+<header><h1>烟羽与干扰复核</h1><small>历史回放 · 同一画面切换判断方式</small></header>
+<nav id="filters" aria-label="筛选"></nav>
+<div class="row">
+<div class="group"><button id="prev">上一条</button><select id="list" aria-label="选择画面"></select><button id="next">下一条</button></div>
+<div class="group" id="times"></div></div>
+<section><div id="image"><div id="photo" hidden><img id="picture" alt="观测原图"><svg id="marks" viewBox="0 0 10000 10000" preserveAspectRatio="none"></svg></div><div id="msg"></div></div>
+<aside><h2 id="type"></h2><p id="hint"></p><div id="modes"></div></aside></section>
+<div class="tools"><div class="legend">人工标注<i></i>模型提示</div><div class="group"><button id="zoom">局部放大</button><button id="show">隐藏标框</button></div></div>
+<footer><p>含烟片段按首分钟内同帧交并比达到 50% 计为定位准确。无烟组仅列出烟前对照方案新增的误提示。多个模型共享检测器。</p>
+<p>Data courtesy of HPWREN, University of California San Diego (https://www.hpwren.ucsd.edu/). Copyright © The Regents of the University of California. Pyro-SDIS v2 · PyroNear.</p></footer>
+</main>
+<div hidden id="data">{{DATA}}</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id),data=JSON.parse($("data").textContent);
+const names={current:"原时序模型",original:"烟前对照 · 原框",corrected:"烟前对照 · 修正框",pair:"两组位置一致",triple:"三组位置一致"};
+const hit=(r,m)=>r.frames.some(f=>f.choices[m].ok);
+const views=[
+ ["含烟片段",data.marked],["修正后漏掉",data.marked.filter(r=>hit(r,"original")&&!hit(r,"corrected"))],
+ ["新站码",data.marked.filter(r=>r.outside)],["新增误提示",data.clear],
+ ["两组仍误提示",data.clear.filter(r=>r.frames[0].choices.pair.box)]];
+let rows=[],index=0,time=0,active="original",zoom=false,boxes=true,frame;
+function button(text,fn,on){const b=document.createElement("button");b.textContent=text;b.onclick=fn;b.setAttribute("aria-pressed",String(on));return b}
+function group(i){
+ rows=views[i][1];
+ $("filters").replaceChildren(...views.map(([text,r],j)=>button(text+" "+r.length,()=>group(j),i===j)));
+ $("list").replaceChildren(...rows.map((r,j)=>new Option((j+1)+" / "+rows.length+"　"+r.name,j)));
+ active=i===4?"pair":"original";choose(0)
+}
+function choose(i){
+ if(i<0||i>=rows.length)return;
+ index=i;$("list").value=i;$("prev").disabled=!i;$("next").disabled=i===rows.length-1;
+ const r=rows[i];const j=r.frames.findIndex(f=>f.choices.original.ok);
+ change(Math.max(0,j))
+}
+function change(j){
+ time=j;frame=rows[index].frames[j];
+ $("times").replaceChildren(...rows[index].frames.filter(f=>f.time!==null).map((f,i)=>button(f.time?"第 "+f.time+" 秒":"起始画面",()=>change(i),i===time)));
+ $("type").textContent=frame.boxes.length?"已标注烟羽":"已确认无烟";
+ $("hint").textContent=frame.boxes.length?"选择一行查看对应位置":"查看哪些判断方式仍会提示";
+ $("photo").hidden=true;$("msg").textContent="读取中";$("picture").src=frame.url;render()
+}
+function render(){
+ $("modes").replaceChildren(...Object.entries(names).map(([key,label])=>{
+ const b=button(label,()=>{active=key;render()},active===key);
+ const s=document.createElement("span"),v=frame.choices[key];
+ s.textContent=v.ok?"定位准确":!v.box?"未提示":frame.boxes.length?"位置偏差":"误提示";
+ if(v.box&&!v.ok)s.className="bad";
+ b.append(s);return b
+ }));
+ draw()
+}
+function draw(){
+ const img=$("picture"),scene=$("image");if(!frame||!img.naturalWidth||!img.complete)return;
+ const truth=frame.boxes,box=frame.choices[active].box;
+ const focus=truth[0]||frame.choices.original.box;
+ const w=scene.clientWidth,h=scene.clientHeight;
+ const scale=zoom?Math.min(w/Math.max(.12,3*(focus[2]-focus[0]))/img.naturalWidth,h/Math.max(.12,3*(focus[3]-focus[1]))/img.naturalHeight):Math.min(w/img.naturalWidth,h/img.naturalHeight);
+ const pw=scale*img.naturalWidth,ph=scale*img.naturalHeight;
+ function origin(windowSize,size,mid){return size<=windowSize?(windowSize-size)/2:Math.max(windowSize-size,Math.min(0,windowSize/2-size*mid))}
+ Object.assign($("photo").style,{width:pw+"px",height:ph+"px",left:origin(w,pw,(focus[0]+focus[2])/2)+"px",top:origin(h,ph,(focus[1]+focus[3])/2)+"px"});
+ $("marks").replaceChildren();
+ function mark(b,label){
+ const r=document.createElementNS("http://www.w3.org/2000/svg","rect");
+ [b[0],b[1],b[2]-b[0],b[3]-b[1]].forEach((n,i)=>r.setAttribute(["x","y","width","height"][i],10000*n));
+ if(label)r.classList.add("label");$("marks").append(r)
+ }
+ if(boxes){if(box)mark(box,false);truth.forEach(b=>mark(b,true))}
+}
+$("picture").onload=()=>{$("msg").textContent="";$("photo").hidden=false;draw()};
+$("picture").onerror=()=>{$("msg").replaceChildren(button("无法读取，重试",()=>change(time),false))};
+$("list").onchange=e=>choose(+e.target.value);
+$("prev").onclick=()=>choose(index-1);$("next").onclick=()=>choose(index+1);
+$("zoom").onclick=()=>{zoom=!zoom;$("zoom").textContent=zoom?"恢复全图":"局部放大";draw()};
+$("show").onclick=()=>{boxes=!boxes;$("show").textContent=boxes?"隐藏标框":"显示标框";draw()};
+window.addEventListener("resize",draw);
+document.addEventListener("keydown",e=>{if(e.target.tagName!=="SELECT"&&!e.metaKey&&!e.ctrlKey&&!e.altKey){
+ if(e.key==="ArrowLeft")choose(index-1);if(e.key==="ArrowRight")choose(index+1)}});
+group(1)
+</script>
+</html>
