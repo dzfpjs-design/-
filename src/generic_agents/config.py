@@ -2,6 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 from typing import Literal
+from uuid import UUID
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, SecretStr, field_validator
 
@@ -65,6 +66,8 @@ class Settings(BaseSettings):
     video_watch_readers: int = Field(default=4, ge=4, le=8)
     video_watch_adjacent: bool = False
     video_watch_interval_review: bool = False
+    # Explicit opt-in for a single controlled workspace. Never chosen by API clients.
+    video_watch_detail_workspace: UUID | None = None
     media_api_secret_ref: str = ''
     media_rtsp_secret_ref: str = ''
     mqtt_allowed_brokers: str = ''

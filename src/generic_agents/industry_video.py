@@ -196,7 +196,8 @@ def freshness(data,at):
 @router.get('')
 def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = False,
              select_for: UUID | None = None, coverage_for: UUID | None = None):
-    from . import fire_hints
+    from . import fire_hints, fire_detail_review
+    from .fire_notice import marker
     from .fire_review import _scope
     from .fire_sampling import pending_counts
     require(p, 'admin')
@@ -223,7 +224,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
     eligible_ids, sources = _overview_grants(db, p, app, grants, watches)
     on_demand = compact and len(grants)>12 and len(devices)>12
     occupied = {w.data.get('endpoint') for w in watches.values() if compact and w.enabled}
-    rows,scopes = [],{}
+    rows,scopes,activations = [],{},{}
     for grant in grants:
         row = watches.get(grant.id)
         ok = grant.id in eligible_ids
@@ -265,6 +266,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
         current = bool(active and approved and _bound(row, grant, opt, pins))
         if current:
             scopes[grant.id] = _scope(row)
+            activations[grant.id] = marker(row,grant)
         data = row.data if current else {}
         lost = bool(data.get('lease') and data.get('reader_lock') and data['reader_lock'] not in readers)
         due = row.due if current else None
@@ -295,7 +297,9 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             reading=bool(current and not lost and data.get('lease') and row.due>at)))
     pending=pending_counts(db,p.workspace_id,scopes.values())
     leads=fire_hints.pending_counts(db,p.workspace_id,scopes.values())
+    details=fire_detail_review.pending(db,p.workspace_id,activations.values())
     for item in rows:
+        item['pending_detail']=details.get(activations.get(item['grant_id']),0)
         item['pending_spot']=pending.get(scopes.get(item['grant_id']),0)
         item['pending_hints']=leads.get(scopes.get(item['grant_id']),0)
     return dict(rows=rows, ready=bool(pins), enabled=opt.enabled)

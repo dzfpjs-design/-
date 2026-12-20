@@ -230,7 +230,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
     return [row.subject,row.name,device?.name,device?.gateway].filter(Boolean)
       .some(v=>v.toLowerCase().includes(query.trim().toLowerCase()));
   }):items;
-  const issues=items.filter(r=>r.active&&(!r.current||r.issue||r.overdue||r.pending_hints||
+  const issues=items.filter(r=>r.active&&(!r.current||r.issue||r.overdue||r.pending_hints||r.pending_detail||
     r.window_error||r.latest?.alarm||r.latest?.view_changed||r.latest?.camera_fault||
     ['missing','returning'].includes(r.latest?.signal_status)||
     ['limited','unknown','partial'].includes(r.latest?.visibility)));

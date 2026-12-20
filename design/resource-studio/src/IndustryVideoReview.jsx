@@ -1,4 +1,4 @@
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useCallback,useEffect,useRef,useState} from 'react';
 import './industry-video-review.css';
 import {CompareHints} from './IndustrySmokeFocus';
 import FireOnset from './IndustryFireOnset';
@@ -120,7 +120,49 @@ function regionStyle([x1,y1,x2,y2],scale){
     transformOrigin:'top left',transform:'scale('+1/scale+')'};
 }
 
-function RegionPreview({src,label,close,region,votes,locked,choose,cue}){
+function useDetail(highUrl,requestFile,withdraw,image){
+  const [high,display]=useState(''),[pending,wait]=useState(false),[failed,fail]=useState(false);
+  const current=useRef(null);
+  function release(){
+    const task=current.current;
+    if(!task)return;
+    current.current=null;
+    clearTimeout(task.timer);task.ctrl.abort();
+    if(task.url)URL.revokeObjectURL(task.url);
+  }
+  useEffect(()=>release,[highUrl]);
+  function original(error=false){
+    release();display('');wait(false);fail(error);
+  }
+  async function showHigh(){
+    if(!highUrl||current.current)return;
+    const task={ctrl:new AbortController()};
+    current.current=task;
+    task.timer=setTimeout(()=>{if(current.current===task)original(true);},12000);
+    wait(true);fail(false);
+    try{
+      const res=await requestFile(highUrl,{signal:task.ctrl.signal,cache:'no-store'});
+      const blob=await res.blob();
+      if(current.current!==task)return;
+      // Swap only once decoded, keeping the original view and any hand-drawn box intact.
+      const next=new Image();
+      next.src=task.url=URL.createObjectURL(blob);
+      await next.decode();
+      if(current.current!==task)return;
+      if(next.naturalWidth!==image.current.naturalWidth||next.naturalHeight!==image.current.naturalHeight)
+        return original(true);
+      clearTimeout(task.timer);display(task.url);wait(false);
+    }catch(error){
+      if(current.current!==task)return;
+      original(true);
+      if([401,403,404,409].includes(error?.status))withdraw();
+    }
+  }
+  return {high,pending,failed,original,showHigh};
+}
+
+function RegionPreview({src,label,close,region,votes,locked,choose,cue,highUrl,requestFile,withdraw}){
+  const image=useRef(null),detail=useDetail(highUrl,requestFile,withdraw,image);
   const [loaded,load]=useState(false),[failed,fail]=useState(false);
   const [editing,edit]=useState(false),[draft,draw]=useState(null),[dragging,drag]=useState(false);
   const [view,show]=useState(()=>viewport(1,0,0)),[moving,pan]=useState(false);
@@ -193,6 +235,12 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue}){
     show(viewport(view.scale,view.x+delta[0],view.y+delta[1]));
   }
   return <>
+    {loaded&&highUrl&&<div className="ivr-quality" role="group" aria-label="画质" aria-busy={detail.pending}>
+      <button type="button" disabled={dragging} aria-pressed={!detail.high} onClick={()=>detail.original()}>原图</button>
+      <button type="button" disabled={dragging||detail.pending} aria-pressed={!!detail.high}
+        onClick={detail.showHigh}>{detail.pending?'读取中':'高清'}</button>
+      {detail.failed&&<span role="alert">点击高清重试</span>}
+    </div>}
     {loaded&&<div className="ivr-region-head" data-cue={!!cue&&!editing}>
       <div className="ivr-zoom" role="group" aria-label="画面倍率">
         {[1,2,4].map(scale=><button key={scale} type="button" disabled={dragging}
@@ -212,7 +260,10 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue}){
         onPointerDown={begin} onPointerMove={e=>{const box=move(e);if(box!==undefined)draw(box);}}
         onPointerUp={e=>finish(e,false)} onPointerCancel={e=>finish(e,true)}
         onLostPointerCapture={e=>finish(e,true)}>
-        <img src={src} alt={label+'大图'} draggable={false} onLoad={()=>load(true)} onError={()=>fail(true)}/>
+        <img ref={image} src={detail.high||src} alt={label+'大图'} draggable={false} onLoad={({currentTarget:img})=>{
+          img.style.setProperty('--ivr-ratio',String(img.naturalWidth/img.naturalHeight));load(true);
+        }}
+          onError={()=>detail.high?detail.original(true):fail(true)}/>
         {loaded&&cue&&inspecting&&!editing&&<span className="ivr-cue" role="img" aria-label="疑点位置" style={regionStyle(cue,view.scale)}/>}
         {loaded&&visible&&<span className="ivr-region" role="img" aria-label="烟羽位置" style={regionStyle(visible,view.scale)}/>}
       </div>
@@ -227,12 +278,14 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue}){
   </>;
 }
 
-function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy}){
+function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy,withdraw}){
   const [ready,allow]=useState(false);
   const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
-  const cue=frame.hint&&!frame.spot&&!frame.label&&frame.review_cue?.length===4?frame.review_cue:null;
-  const choose=(label,box=null)=>submit({action:frame.spot?'spot_label':frame.hint?'hint_label':'label',
-    frame_id:frame.id,label,...(box||region?{region:box}:{})});
+  const highUrl=!tile&&frame.detail_id&&(frame.hint||frame.detail)&&!frame.spot?
+    url+'/detail/'+encodeURIComponent(frame.detail_id)+'/high':null;
+  const cue=(frame.hint||frame.detail)&&!frame.spot&&!frame.label&&frame.review_cue?.length===4?frame.review_cue:null;
+  const choose=(label,box=null)=>submit({action:frame.detail?'detail_label':frame.spot?'spot_label':frame.hint?'hint_label':'label',
+    frame_id:frame.id,label,...(frame.detail?{detail_version:frame.detail_version}:{}),...(box||region?{region:box}:{})});
   const votes=modal=><div className="ivr-vote" role="group" aria-label="画面判断">
     {Object.entries(labels).map(([label,title])=><button key={label} type="button"
       aria-pressed={label===frame.label} disabled={locked||(!modal&&!ready)||label===frame.label}
@@ -241,17 +294,18 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
         choose(label);
       }}>{title}</button>)}
   </div>;
-  return <div className="ivr-frame" data-independent={!!(frame.hint||frame.spot)}>
+  return <div className="ivr-frame" data-independent={!!(frame.hint||frame.spot||frame.detail)}>
     <div onLoadCapture={e=>{
         if(e.target.matches('img')&&!e.target.closest('.ia-photo > dialog'))allow(true);
       }}
       onErrorCapture={e=>{
         if(e.target.matches('img')&&!e.target.closest('.ia-photo > dialog'))allow(false);
       }}>
-      <Photo url={url+(frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
-        label={frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
-        markThumbnail smoke={frame.hint&&!tile&&region?[{kind:'primary',box:region}]:undefined}
-        renderPreview={props=><RegionPreview key={props.src} {...props} {...{region,votes,locked,choose,cue}}/>}/>
+      <Photo onUnavailable={highUrl?withdraw:undefined} url={url+(frame.detail?'/detail/':frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
+        label={frame.detail?'高清复核画面':frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
+        markThumbnail smoke={(frame.hint||frame.detail)&&!tile&&region?[{kind:'primary',box:region}]:undefined}
+        renderPreview={props=><RegionPreview key={props.src+':'+highUrl} {...props}
+          {...{region,votes,locked,choose,cue,highUrl,requestFile,withdraw}}/>}/>
     </div>
     {tile?(saved||votes(null)):<div className="ivr-verdict">
       <b>{frame.subject}</b>
@@ -262,7 +316,7 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
       {frame.hint&&frame.comparison&&<CompareHints {...{frame,url,requestFile,stamp,locked}}/>}
       {frame.field&&<p>现场核查　{frame.field}</p>}
       {(frame.onset||frame.onset_history)&&frame.label==='smoke'&&<FireOnset {...{frame,url,requestFile,requestJSON,locked}}/>}
-      {!frame.spot&&!frame.hint&&<small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>}
+      {!frame.spot&&!frame.hint&&!frame.detail&&<small>烟雾分值 {Math.round(frame.score*1000)/10}%　{frame.reason}</small>}
       {frame.spot&&frame.label==='smoke'&&<small>{frame.next_alarm?
         '同机位下一条警报 '+stamp(frame.next_alarm):frame.window_closed?'此后 10 分钟内未收到同机位警报':'此后暂未收到同机位警报'}</small>}
       {votes(null)}
@@ -291,8 +345,8 @@ function Sampling({data,blocked,confirm,ask,submit}){
   </section>;
 }
 
-function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,hasHints,recheck,retryCheck,openTask}){
-  const [view,change]=useState('pending'), [index,position]=useState(0);
+function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,initialView,recheck,retryCheck,openTask}){
+  const [view,change]=useState(initialView), [index,position]=useState(0);
   const [data,replace]=useState(null), [confirm,ask]=useState(''), [error,warn]=useState('');
   const [notice,say]=useState(''), [retry,retryWith]=useState(null), [loading,wait]=useState(true);
   const serial=useRef(0), writing=useRef(false);
@@ -301,6 +355,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   const blocked=busy||loading||!!retry||!!error;
   const spot=['spot','checked','missed'].includes(view);
   const hints=['hints','examined','confirmed'].includes(view);
+  const detail=['detail','detail_done'].includes(view);
   const [flagged,flag]=useState(false);
   const [recentSmoke,rememberSmoke]=useState(null);
   const [recentHint,rememberHint]=useState(null);
@@ -328,7 +383,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
     }
   }
   useEffect(()=>{
-    read(hasHints?'hints':'pending',0);
+    read(initialView,0);
     return ()=>{serial.current++;};
   },[endpoint]);
   function navigate(tab,next){
@@ -337,6 +392,10 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
     if(tab===view&&next>=offset&&next<offset+data.frames.length)position(next);
     else read(tab,next);
   }
+  const withdraw=useCallback(()=>{
+    replace(null);rememberHint(null);rememberSmoke(null);retryWith(null);say('');
+    warn('记录或权限已变化，请重新读取。');
+  },[]);
   async function send(payload){
     if(writing.current)return;
     const generation=++serial.current;
@@ -356,7 +415,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
     }catch(e){
       if(serial.current!==generation)return;
       if([401,403,404,409,422].includes(e?.status)){
-        replace(null);retryWith(null);warn('记录或权限已变化，请重新读取。');
+        withdraw();
       }else{
         retryWith(payload);warn('保存结果待确认。');
       }
@@ -369,9 +428,11 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
     <div className="ia-bar">
       <button className="ivr-toggle" type="button" disabled={busy} aria-expanded="true" onClick={close}>收起画面复核</button>
       {data?.sampling&&<div className="ia-actions ivr-section">
-        <button disabled={blocked} aria-pressed={!spot&&!hints} onClick={()=>navigate('pending',0)}>归档事件</button>
+        <button disabled={blocked} aria-pressed={!spot&&!hints&&!detail} onClick={()=>navigate('pending',0)}>归档事件</button>
         {(hints||data.hints>0||data.examined>0)&&<button disabled={blocked} aria-pressed={hints}
           onClick={()=>navigate('hints',0)}>补查线索{data.hints?' · '+data.hints:''}</button>}
+        {(detail||data.detail>0||data.detail_done>0)&&<button disabled={blocked} aria-pressed={detail}
+          onClick={()=>navigate('detail',0)}>高清复核{data.detail?' · '+data.detail:''}</button>}
         <button disabled={blocked} aria-pressed={spot} onClick={()=>navigate('spot',0)}>未报警抽查{data.spot?' · '+data.spot:''}</button>
       </div>}
     </div>
@@ -379,6 +440,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
     {data&&<div className="ia-bar">
       <div className="ia-actions">
         {Object.entries(spot?{spot:'待抽查',checked:'已抽查',missed:'有烟'}:
+          detail?{detail:'待核对',detail_done:'已核对'}:
           hints?{hints:'待核对',examined:'已核对',confirmed:'有烟'}:views).map(([key,label])=><button key={key} type="button" disabled={blocked}
           aria-pressed={key===view} onClick={()=>navigate(key,0)}>{label} {data[key]}</button>)}
       </div>
@@ -416,7 +478,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       {retry&&<button type="button" disabled={busy} onClick={()=>send(retry)}>重试保存</button>}
       <button type="button" disabled={busy} onClick={()=>read(view,index)}>重新读取</button></div>}
     {data&&!loading&&frame&&<>
-      <Frame key={frame.id} locked={blocked||!!confirm} url={endpoint} {...{frame,requestFile,requestJSON,Photo,submit,openTask,setBusy}}/>
+      <Frame key={frame.id} locked={blocked||!!confirm} url={endpoint} {...{frame,requestFile,requestJSON,Photo,submit,openTask,setBusy,withdraw}}/>
       {count>1&&<div className="ia-bar">
         <button type="button" disabled={blocked||!index} onClick={()=>navigate(view,index-1)}>上一张</button>
         <small>{index+1} / {count}</small>
@@ -424,24 +486,26 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       </div>}
     </>}
     {data&&!loading&&!frame&&!error&&<p>{{pending:'暂无待复核画面',reviewed:'暂无复核记录',
+      detail:'暂无待核对的高清画面',detail_done:'暂无已核对的高清画面',
       hints:'没有待核对的补查线索',examined:'暂无已核对画面',confirmed:'暂无确认有烟的画面',
       spot:data.sampling?.until?'正在等待未报警画面':'暂无待抽查画面',checked:'暂无抽查记录',missed:'暂无确认有烟的画面'}[view]}</p>}
-    {data&&!loading&&!spot&&!hints&&<Candidate {...{data,blocked,confirm,ask}} save={submit}/>}
+    {data&&!loading&&!spot&&!hints&&!detail&&<Candidate {...{data,blocked,confirm,ask}} save={submit}/>}
   </>;
 }
 
 export default function IndustryVideoReview({row,url,checkError,cooldown,...rest}){
   const [opened,toggle]=useState(false);
   const base=url+'/'+row.grant_id,endpoint=base+'/review';
+  const pending=(row.pending_hints||0)+(row.pending_detail||0);
   const result=row.requested?{state:'pending'}:row.recheck;
   const recheck=<Recheck key={result?.signal||result?.at||result?.state}
     {...{base,result,checkError,cooldown}} showIssue={!!checkError||!row.overdue||!row.issue||row.issue!==result?.reason}
     check={rest.check} disabled={rest.busy||rest.reading}
     Photo={rest.Photo} requestFile={rest.requestFile}/>;
   return <section className="ivr-review" aria-label="画面复核">
-    {opened?<Queue key={endpoint} endpoint={endpoint} hasHints={row.pending_hints>0} close={()=>toggle(false)} recheck={recheck} {...rest}/>:<>
+    {opened?<Queue key={endpoint} endpoint={endpoint} initialView={row.pending_detail>0?'detail':row.pending_hints>0?'hints':'pending'} close={()=>toggle(false)} recheck={recheck} {...rest}/>:<>
       {recheck}
       <button className="ivr-toggle" type="button" disabled={rest.busy} aria-expanded="false"
-        onClick={()=>toggle(true)}>画面复核与抽查{row.pending_hints>0?' · 待核对 '+row.pending_hints+' 张':''}{row.pending_spot>0?' · 待抽查 '+row.pending_spot+' 张':''}</button></>}
+        onClick={()=>toggle(true)}>画面复核与抽查{pending>0?' · 待核对 '+pending+' 张':''}{row.pending_spot>0?' · 待抽查 '+row.pending_spot+' 张':''}</button></>}
   </section>;
 }

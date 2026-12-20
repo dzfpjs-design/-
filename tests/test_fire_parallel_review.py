@@ -69,7 +69,8 @@ def records():
         return len(receipts), len(list(db.scalars(select(Observation))))
 
 
-def test_stored_hint_after_commit_is_idempotent_and_not_a_label(client, station, monkeypatch):
+@pytest.mark.parametrize("untimed", [False, True])
+def test_stored_hint_after_commit_is_idempotent_and_not_a_label(client, station, monkeypatch, untimed):
     wid, current, change = start(client, station)
     path = _endpoint(station[1], current)
     photo = one()[0][1]
@@ -77,7 +78,11 @@ def test_stored_hint_after_commit_is_idempotent_and_not_a_label(client, station,
     lane = Lane(wid, localize)
 
     def read(g, c, d, permit, submit):
-        submit(one(photo))
+        batch = one(photo)
+        if untimed:
+            from generic_agents.fire_media_clock import UNKNOWN
+            batch.media = [(UNKNOWN, 1)]
+        submit(batch)
         assert len(lane.futures) == 1
         localize.assert_not_called()
         process(wid)
@@ -109,6 +114,9 @@ def test_stored_hint_after_commit_is_idempotent_and_not_a_label(client, station,
     with Session(engine()) as db:
         saved = db.get(FireFrame, pending["id"])
         assert saved.label == "uncertain" and "region" not in saved.data
+        if untimed:
+            assert "pair_source" not in saved.data and "temporal" not in saved.data
+            assert saved.data["opening_source"]["clock"] == dict(pts_us=None, ordinal=1)
 
 
 def test_cancelled_queue_restores_capacity_and_coalesces_jobs():

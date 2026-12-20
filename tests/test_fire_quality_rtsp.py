@@ -68,7 +68,9 @@ def verify(wid, sources, channels, clips, traces):
             # A camera joining between packets can lack the opening PTS.
             # Account for it separately and prove no valid exposure was invented.
             missing = [f["ordinal"] for f in frames if f["pts"] == UNKNOWN]
-            assert not capture["resets"] and not capture["gaps"]
+            assert not capture["resets"] and not capture["gaps"], (
+                clips[channel], capture['samples'], capture['max_media_ms'], capture['max_receive_ms'],
+                capture.get('jpeg', {}).get('reviewed_pairs',0))
             assert capture["missing"] == len(missing) and missing in ([], [1])
             opening = 0
             if missing:
@@ -84,7 +86,7 @@ def verify(wid, sources, channels, clips, traces):
             images = list(db.scalars(select(FireFrame).join(Observation, FireFrame.signal == Observation.id)
                                      .where(Observation.source_id == sid, FireFrame.workspace_id == wid)))
             assert all(photo.data["sha"] in hashes for photo in images)
-            signals = []
+            signals, decisions = [], []
             alerts = list(db.scalars(select(IndustryAlarm).join(Observation, Observation.id == IndustryAlarm.signal_id)
                                      .where(Observation.source_id == sid, IndustryAlarm.workspace_id == wid)))
             for alert in alerts:
@@ -92,8 +94,19 @@ def verify(wid, sources, channels, clips, traces):
                 proof = db.scalar(select(Audit).filter_by(workspace_id=wid,
                                   object_id=signal.id, action="industry.video.frame"))
                 assert proof and proof.data["receipt"] == permissions and signal.status == "processed"
+                receipt = db.scalar(select(Audit).where(Audit.workspace_id == wid, Audit.object_id == alert.task_id,
+                             Audit.action.in_(('industry.alert.created','industry.alert.linked')),
+                             Audit.data['signal_id'].as_string() == signal.id))
+                assert receipt is not None
+                frame = proof.data
+                decisions.append(dict(association=receipt.data.get('association'),
+                    created=receipt.action=='industry.alert.created', category=frame.get('category'),
+                    clock=frame.get('media_clock'), issue=frame.get('picture_issue'), box=frame.get('box'),
+                    changed=bool(frame.get('view_changed')), missing=bool(frame.get('signal_missing')),
+                    stored=any(f.signal == signal.id for f in images)))
                 signals.append(round((alert.created_at-signal.observed_at).total_seconds(), 3))
             report[clips[channel]] = dict(batches=entries, alarms=signals, photos=len(images),
+                                        tasks=len({a.task_id for a in alerts}), decisions=decisions,
                                         quality=capture.get("jpeg"), gaps=capture["gaps"],
                                         missing_pts=missing, unverified_opening_ms=opening)
     return report
@@ -102,6 +115,8 @@ def verify(wid, sources, channels, clips, traces):
 @pytest.mark.skipif(not os.getenv("GA_QUALITY_TRIAL"), reason="requires isolated local gateway and frozen frames")
 @pytest.mark.parametrize("mode", ["adaptive", "high", "standard", "same"])
 def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mode):
+    retain = mode == 'same' and os.getenv('GA_DETAIL_RTSP') == '1'
+    repeat = retain and os.getenv('GA_DETAIL_REPEAT') == '1'
     selection = ('pos03', 'pos04', 'neg04') if mode == 'same' else CLIPS
     expected, pairs = references(selection)
     inputs = (Path(os.environ["GA_FIRE_TEMPORAL"])/"FIRESENSE").resolve()
@@ -144,14 +159,19 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
         _ok(change("stop"))
         sources = dict(islice(devices(client, url), len(CLIPS)))
         with ExitStack() as stack:
-            api, rtsp, names, senders = gateway(stack, movies, tmp_path, encoded=True)
+            if retain:
+                from uuid import UUID
+                monkeypatch.setattr(settings(), 'video_watch_detail_workspace', UUID(wid))
+            if repeat:
+                movies = slow_repeat(movies, tmp_path, int(os.environ.get('GA_REPEAT_RATE',5)))
+            api, rtsp, names, senders = gateway(stack, movies, tmp_path, encoded=not repeat, passthrough=repeat)
             monkeypatch.setenv("GA_MEDIA_ALLOWED_ORIGINS", api+","+rtsp)
             monkeypatch.setattr(settings(), "media_allowed_origins", api+","+rtsp)
             channels = connect(client, url, sources, names, api, rtsp)
             clips = dict(zip(channels.values(), selection, strict=True))
             traces.update({k: [] for k in clips})
             pool = stack.enter_context(ThreadPoolExecutor(len(CLIPS)))
-            futures = [pool.submit(worker.watch_once, wid, picture_mode=None if mode == "standard" else mode)
+            futures = [pool.submit(worker.watch_once, wid, picture_mode=None if retain or mode == "standard" else mode)
                        for _ in CLIPS]
             deadline = time.monotonic()+90
             while not all(f.done() for f in futures):
@@ -166,11 +186,64 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
         while process_once(workspace_id=wid, kinds=["process_observation"], deliver=False):
             process_workspace(wid)
         engine().dispose()
+        if retain:
+            with Session(engine()) as db:
+                stats = {clips[w.channel_id]:{k:v for k,v in w.data['capture'].items() if k != 'receipt'}
+                         for w in db.scalars(select(Watch).filter_by(workspace_id=wid))}
+            (Path(os.environ['GA_QUALITY_TRIAL'])/'timing.json').write_text(json.dumps(stats, allow_nan=False))
         report = verify(wid, sources, channels, clips, traces)
         total = _ok(client.get(url+"/alerts"))["total"]
+        if retain:
+            from generic_agents.fire_detail_review import Detail
+            review_item = None
+            with Session(engine()) as db:
+                saved = db.scalars(select(Detail).filter_by(workspace_id=wid)).all()
+                for watch in db.scalars(select(Watch).filter_by(workspace_id=wid)):
+                    name = clips[watch.channel_id]
+                    endpoint = url+'/video-watch/'+watch.grant_id+'/review'
+                    queue = _ok(client.get(endpoint+'?view=detail'))
+                    hints = _ok(client.get(endpoint+'?view=hints'))
+                    shown = queue['frames'] + [f for f in hints['frames'] if 'detail_id' in f]
+                    assert len(shown) == report[name]['quality'].get('reviewed_pairs', 0)
+                    report[name]['paired'] = []
+                    for item in shown:
+                        pair = db.get(Detail, item['detail_id'])
+                        path = endpoint+'/detail/'+pair.id
+                        raw = client.get(path).content
+                        high = client.get(path+'/high').content
+                        assert sha256(raw).hexdigest() == pair.sha
+                        assert sha256(high).hexdigest() in pairs[name, pair.sha]
+                        assert pair.data['capture']['receipt'] == watch.data['capture']['receipt']
+                        shot = pair.data['capture']['clock']
+                        assert any(f['pts'] == shot['pts_us'] and f['ordinal'] == shot['ordinal']
+                                   and f['digest'] == pair.sha for b in traces[watch.channel_id] for f in b['frames'])
+                        if name == 'pos03':
+                            review_item = (watch.grant_id, item, [pair.sha, sha256(high).hexdigest()])
+                        report[name]['paired'].append(dict(standard=pair.sha, high=sha256(high).hexdigest(),
+                            linked=bool(pair.linked), bytes=len(high)+(0 if pair.linked else len(raw)), **shot))
+                assert len(saved) == sum(len(r['paired']) for r in report.values())
+                assert not report['neg04']['paired'] and len(report['pos03']['paired']) <= 1
         out = Path(os.environ["GA_QUALITY_TRIAL"])/(mode+".json")
-        out.write_text(json.dumps(dict(mode=mode, data=report, reviews=reviews, alerts=total, field_evidence=False,
+        out.write_text(json.dumps(dict(mode=mode, slowed=repeat,
+                                       repeat_rate=int(os.environ.get("GA_REPEAT_RATE",5)) if repeat else None,
+                                       data=report, reviews=reviews, alerts=total, field_evidence=False,
                                        acceptance=False, deploy=False), allow_nan=False))
+        if repeat:
+            assert len(report['pos03']['paired']) == 1 and not report['pos03']['alarms']
+            if os.getenv('GA_PAIR_DESK') == '1':
+                from tests.test_fire_detail_browser import visit
+                grant_id, frame, hashes = review_item
+                wire = dict(grant=grant_id, linked=bool(frame.get('hint')), folder=str(out.parent))
+                before = sorted(t['id'] for t in _ok(client.get(url+'/tasks'))['items'])
+                assert before
+                visit(monkeypatch, url, wid, account, frame['id'], frame['review_cue'], hashes, wire)
+                engine().dispose()
+                target = 'examined' if wire['linked'] else 'detail_done'
+                base = url+'/video-watch/'+grant_id+'/review'
+                record, = _ok(client.get(base+'?view='+target))['frames']
+                assert record['id'] == frame['id'] and record['label']=='uncertain' and 'region' not in record
+                assert _ok(client.get(url+'/alerts'))['total'] == total
+                assert sorted(t['id'] for t in _ok(client.get(url+'/tasks'))['items']) == before
         assert total > 0 and report["pos04"]["alarms"] and not report["neg04"]["alarms"]
         if mode == "same":
             assert reviews and any(item['clip'] == 'pos03' for item in reviews)
@@ -196,3 +269,32 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
                 assert seq[0]["quality"] == 72 and status["requests"] <= 5
                 if name == "pos07":
                     assert status["requests"] and 0 < high < len(seq)
+
+def slow_repeat(movies, directory, rate):
+    """Diagnostic cadence only. Replay the opened GOPs at a controlled rate, preserving encoded bytes."""
+    assert rate in (3,5)
+    from fractions import Fraction
+    import av
+    from scripts.fire_wire_probe import encode
+    encoded = []
+    for i, movie in enumerate(movies):
+        target = directory/f'feed-{i}.mkv'
+        encode(os.environ['GA_FIRE_ENCODER'], movie, target)
+        encoded.append(target)
+    repeat = directory/'repeat.mkv'
+    with av.open(str(encoded[0])) as src, av.open(str(repeat), 'w') as dst:
+        track = dst.add_stream_from_template(src.streams.video[0])
+        group = list(islice(src.demux(video=0), 160, 173))
+        assert len(group) == 13 and group[0].is_keyframe
+        # A short container loop inherits the original 15 fps final packet duration.
+        # Stamp every packet, including the last-to-first transition, at the chosen rate.
+        for n in range(rate*90):
+            source_packet = group[n % len(group)]
+            packet = av.Packet(bytes(source_packet))
+            packet.stream = track
+            packet.is_keyframe = source_packet.is_keyframe
+            packet.time_base = Fraction(1, rate)
+            packet.pts = packet.dts = n
+            packet.duration = 1
+            dst.mux(packet)
+    return [repeat, *encoded[1:]]

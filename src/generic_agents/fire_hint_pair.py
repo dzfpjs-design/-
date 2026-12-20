@@ -18,17 +18,22 @@ from .video_read_boundary import checked
 def bind(frame, watch, grant, result):
     """Called only for an unassigned autonomous hint, before sealing its digest."""
     clock = result.get('media_clock')
+    opening = (clock == {'pts_us':None, 'ordinal':1} and watch.data.get('segment_batch') == 0
+               and result.get('category') == 'weak' and not result.get('follow_up'))
     if (grant is None or not watch.data.get('activation') or not watch.data.get('continuous')
             or not watch.data.get('receipt') or type(watch.data.get('segment_batch')) is not int
-            or not isinstance(clock,dict) or type(clock.get('pts_us')) is not int
+            or not isinstance(clock,dict) or (not opening and type(clock.get('pts_us')) is not int)
             or type(clock.get('ordinal')) is not int or result.get('learned')
             or result.get('visibility') != 'detail' or result.get('category') not in ('weak','persistent')
             or result.get('observation_issue') in ('low_detail','stale','frozen','auxiliary_unavailable')
             or any(result.get(k) for k in ('view_changed','signal_missing','comparison_failed','adjacent'))
             or fire_sampling.hide_suggestions(watch,frame.observed)):
         return
-    frame.data['pair_source'] = dict(watch=marker(watch,grant),receipt=watch.data['receipt'],
-                                     batch=watch.data['segment_batch']+1,clock=dict(clock))
+    # A decoder can omit the PTS on its first image. Permit a human to
+    # locate this exact stored still, never use it as a temporal neighbor.
+    field = 'opening_source' if opening else 'pair_source'
+    frame.data[field] = dict(watch=marker(watch,grant),receipt=watch.data['receipt'],
+                             batch=watch.data['segment_batch']+1,clock=dict(clock))
 
 
 def _verified(db,p,watch,grant,frame):
@@ -36,14 +41,20 @@ def _verified(db,p,watch,grant,frame):
     return verified[0] if verified else None
 
 
-def _verified_original(db,p,watch,grant,frame):
+def _verified_original(db,p,watch,grant,frame,*,still=False):
     from .fire_hints import validate
     from .industry_incidents import _frame_audit
     from .industry_observation import _reading
     from .industry_video import consent_matches, CONTINUOUS_SECONDS
     validate(frame)
     data = frame.data
-    origin = data['pair_source']
+    if still and 'opening_source' in data:
+        origin = data['opening_source']
+        if ('pair_source' in data or origin['batch'] != 1
+                or origin['clock'] != {'pts_us':None, 'ordinal':1}):
+            return None
+    else:
+        origin = data['pair_source']
     features = data['features']
     if (frame.label is not None or frame.task_id or data.get('learned') or data.get('region')
             or not watch.enabled or not watch.data.get('activation') or not watch.data.get('continuous')

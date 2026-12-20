@@ -103,7 +103,7 @@ class Inspector:
         counts.update(requested=0, busy=0, expired=0, unavailable=0, examined=0,
                       supported=0, extra_bytes=0)
 
-    def offer(self, batch, results, validate, evaluate):
+    def offer(self, batch, results, validate, evaluate, *, save=None):
         from .fire_video_quality import second_index
         if any(r.get("alarm") is not False or r.get("view_changed") or r.get("signal_missing")
                or r.get("comparison_failed") or r.get("observation_issue") in
@@ -123,9 +123,16 @@ class Inspector:
                 return None
             self.inflight = True
             self.counts["requested"] += 1
-        return self.pool.submit(self._run, stamp, identity, rows[index], validate, evaluate)
+        result = results[index]
+        if save and (result.get('visibility') != 'detail' or result.get('category') != 'weak'
+                     or result.get('observation_issue') not in (None, 'single_frame')
+                     or result.get('learned') or result.get('adjacent')
+                     or result.get('media_clock') != dict(pts_us=batch.media[index][0], ordinal=batch.media[index][1])):
+            save = None
+        return self.pool.submit(self._run, stamp, identity, rows[index], validate, evaluate,
+                                save, tuple(batch.media[index]), jpeg)
 
-    def _run(self, stamp, identity, row, validate, evaluate):
+    def _run(self, stamp, identity, row, validate, evaluate, save, media, jpeg):
         from .fire_video_quality import supported
         outcome, hit, size = "expired", False, 0
         try:
@@ -147,6 +154,10 @@ class Inspector:
             if time.monotonic() < self.deadline:
                 hit = supported(row, candidate)
                 outcome = "examined"
+                if hit and save and not self.closed:
+                    if save(stamp, media, jpeg, row, raw, candidate):
+                        with self.lock:
+                            self.counts["reviewed_pairs"] = self.counts.get("reviewed_pairs", 0) + 1
         except Exception:
             outcome = "unavailable"
         finally:

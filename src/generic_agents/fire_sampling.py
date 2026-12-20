@@ -178,6 +178,9 @@ def collect(db, row, grant, batch, results):
     if not max(start, earliest) <= at <= now() or len(raw) > 1024*1024:
         return
     sha = sha256(raw).hexdigest()
+    from .fire_detail_review import Detail
+    if db.scalar(select(Detail.id).filter_by(workspace_id=row.workspace_id, sha=sha).limit(1)):
+        return
     if db.scalar(query.where(SpotFrame.sha == sha).with_only_columns(SpotFrame.id)):
         return
     if db.scalar(select(FireFrame.id).where(FireFrame.workspace_id == row.workspace_id,

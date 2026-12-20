@@ -165,7 +165,12 @@ def main():
     if request.get('watch') is True:
         # A short H.264 sampling lease cannot afford several seconds of
         # default packet probing before the first usable keyframe.
-        options.update(analyzeduration='500000', probesize='262144')
+        if mode == 'same':
+            # Buffered startup bursts on a slow feed can skip a whole weak plume
+            # before the 250 ms sampler opens again. Limit probing in this trial.
+            options.update(analyzeduration='120000', probesize='32768')
+        else:
+            options.update(analyzeduration='500000', probesize='262144')
     with av.open(request['url'], format='rtsp', timeout=(5., 5.), options=options) as incoming:
         if not incoming.streams.video or incoming.streams.video[0].codec_context.name != 'h264':
             raise ValueError('unsupported codec')

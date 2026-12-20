@@ -22,6 +22,8 @@ def _integrity(frame):
         fields.append({'focus':frame.data['focus']})
     if 'review_cue' in frame.data:
         fields.append({'review_cue':frame.data['review_cue']})
+    if 'opening_source' in frame.data:
+        fields.append({'opening_source':frame.data['opening_source']})
     if 'pair_source' in frame.data:
         fields.append({'pair_source':frame.data['pair_source']})
     if 'viewing' in frame.data:

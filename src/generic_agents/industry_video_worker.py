@@ -952,7 +952,12 @@ def _duration(db,row,node=None):
     return cap
 
 
-def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture_mode=None):
+def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture_mode=None, review_details=False):
+    trial = settings().video_watch_detail_workspace
+    if picture_mode is None and trial and workspace == str(trial):
+        picture_mode, review_details = "same", True
+    if review_details and picture_mode != "same":
+        raise ValueError("Same-exposure capture required")
     if picture_mode not in (None, 'adaptive', 'high', 'same'):
         raise ValueError('Unknown picture mode')
     claim = _claim(workspace, node) if node else _claim(workspace)
@@ -1058,6 +1063,11 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                         kwargs['neighbors'] = neighbors
                     else:
                         neighbors.clear()
+                    detail_activation = None
+                    if (review_details and not supplement and not row.data.get('requested')
+                            and not recheck.pending(row.data) and not (row.data.get('sent') or {}).get('alarm')):
+                        from .fire_notice import marker
+                        detail_activation = marker(row, grant)
                     _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1,**kwargs)
                     if isinstance(batch,Capture):
                         row.data = {**row.data,'capture':dict(timeline.data,receipt=receipt)}
@@ -1077,13 +1087,21 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                             from .industry_video_inference import inspect_detail
                             def evaluate(stamp, data):
                                 return inspect_detail(stamp, data, context, pins, validate)
-                            quality.inspector.offer(batch, results, validate, evaluate)
+                            options = {}
+                            if detail_activation:
+                                from .fire_detail_review import prepare
+                                options['save'] = prepare(p, identity, lease, receipt, node, detail_activation,
+                                                          serial+1, deadline, quality.inspector)
+                            quality.inspector.offer(batch, results, validate, evaluate, **options)
                         else:
                             quality.committed(results, received+(batch[-1][0]-at).total_seconds())
                     except Exception as exc:
                         logger.warning('Picture quality request unavailable (%s)', type(exc).__name__)
                 # Only a committed hint can be reviewed. The primary reader never waits for its result.
-                if review_lane is not None and isinstance(batch, Capture) and not timeline.broken and not supplement:
+                opening_still = (review_lane is not None and serial == 0 and len(results) == 1
+                                 and results[0].get('media_clock') == {'pts_us':None, 'ordinal':1})
+                if (review_lane is not None and isinstance(batch, Capture) and not supplement
+                        and (not timeline.broken or opening_still)):
                     try:
                         review_lane.offer(row, grant, batch, results)
                     except Exception as exc:

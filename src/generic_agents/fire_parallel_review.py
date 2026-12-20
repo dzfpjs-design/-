@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from .contracts import digest
 from .db import engine
-from .fire_hint_pair import _verified, _verified_original
+from .fire_hint_pair import _verified_original
 from .fire_notice import marker
 from .fire_watch_focus import compact
 from .media_monitor import clock
@@ -53,12 +53,16 @@ def _weak(features):
                  if score >= floor and (b := compact(features.get(key))))
 
 
+def _origin(frame):
+    return frame.data.get("pair_source", frame.data.get("opening_source"))
+
+
 def _eligible(frame, grant, watch):
     data = frame.data
     return (grant.data["threshold"] == .5 and frame.label is None and not frame.task_id
-            and type(data.get("pair_source")) is dict and data.get("hint")
+            and type(_origin(frame)) is dict and data.get("hint")
             and not any(k in data for k in ("temporal", "region", "focus", "review_cue"))
-            and data["pair_source"].get("watch") == marker(watch, grant)
+            and _origin(frame).get("watch") == marker(watch, grant)
             and not data.get("learned") and bool(_weak(data["features"])))
 
 
@@ -71,7 +75,7 @@ def _match(frame, box):
 
 def _binding(frame, revision, box):
     return digest(["camera-location-v1", frame.workspace_id, frame.id, frame.signal, frame.data["hint"],
-                   frame.data["pair_source"], frame.data["sha"], revision, box])
+                   _origin(frame), frame.data["sha"], revision, box])
 
 
 def magnifier(db, p, watch, grant, frame):
@@ -90,7 +94,7 @@ def magnifier(db, p, watch, grant, frame):
         if audit is None or audit.data != {"binding": _binding(frame, note["revision"], box),
                                            "revision": note["revision"]}:
             return None
-        if _verified(db, p, watch, grant, frame):
+        if _verified_original(db, p, watch, grant, frame, still=True):
             return box
     except (HTTPException, ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
         pass
@@ -111,10 +115,10 @@ def _current(db, job, pins, node, *, commit):
     frame = db.scalar(stmt.with_for_update() if commit else stmt)
     if not frame or not _eligible(frame, grant, watch) or "local_location" in frame.data:
         return None
-    origin = frame.data["pair_source"]
+    origin = _origin(frame)
     if origin["receipt"] != job.receipt or origin["batch"] != job.batch:
         return None
-    verified = _verified_original(db, actor, watch, grant, frame)
+    verified = _verified_original(db, actor, watch, grant, frame, still=True)
     if not verified or clock(db).timestamp() >= watch.data["stream_until"]:
         return None
     return actor, watch, frame, verified[1] if not commit else None

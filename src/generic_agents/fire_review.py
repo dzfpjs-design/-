@@ -15,7 +15,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
 from . import fire_sampling as samples, fire_hints as hints
-from . import fire_review_partition as partition
+from . import fire_review_partition as partition, fire_detail_review as details
 from .industry_automation import IndustryAlarm, settings_for
 from .industry_camera_reports import _photo
 from .industry_observation import _grants
@@ -47,10 +47,11 @@ class FireBook(Row, Scoped, Payload, Base):
 
 
 class Change(Contract):
-    action: Literal['label','publish','rollback','restore_default','authorize','revoke','start_sampling','stop_sampling','spot_label','hint_label','reassess']
+    action: Literal['label','publish','rollback','restore_default','authorize','revoke','start_sampling','stop_sampling','spot_label','hint_label','detail_label','reassess']
     consent: str | None = Field(None, max_length=64)
     request_id: UUID
     frame_id: UUID | None = None
+    detail_version: int | None = Field(None, ge=1, strict=True)
     label: Literal['smoke','clear','uncertain'] | None = None
     region: list[float] | None = None
     version: int = Field(ge=0, strict=True)
@@ -245,6 +246,16 @@ def hint_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
                     'X-Content-Type-Options':'nosniff'})
 
 
+@router.get('/detail/{frame_id}')
+@router.get('/detail/{frame_id}/high')
+def detail_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB,request: Request):
+    grant,row,_=_access(db,p,app_id,grant_id)
+    pair,raw=details.read(db,p,row,grant,frame_id)
+    return Response(pair.high if request.url.path.endswith('/high') else raw,
+                    media_type='image/jpeg',headers={'Cache-Control':'private, no-store',
+                    'X-Content-Type-Options':'nosniff'})
+
+
 @router.get('/spot/{frame_id}')
 def spot_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
     _,row,_=_access(db,p,app_id,grant_id)
@@ -263,7 +274,7 @@ def image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
 
 @router.get('')
 def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
-           view: Literal['pending','reviewed','spot','checked','missed','hints','examined','confirmed']='pending',
+           view: Literal['pending','reviewed','spot','checked','missed','hints','examined','confirmed','detail','detail_done']='pending',
            offset:int=Query(0,ge=0)):
     from sqlalchemy import func
     response.headers['Cache-Control']='no-store'
@@ -273,6 +284,7 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
                            .group_by(FireFrame.label.is_(None))).all())
     extra=samples.listing(db,row,grant,view,offset)
     extra.update(hints.listing(db,row,grant,view,offset,p=p))
+    details.listing(db,p,row,grant,view,offset,extra)
     if 'frames' not in extra:
         entries=db.execute(query.where(FireFrame.label.is_(None) if view=='pending' else FireFrame.label.is_not(None))
                        .order_by(FireFrame.observed.desc(),FireFrame.id).offset(offset).limit(20)).all()
@@ -382,11 +394,15 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     key=str(body.request_id)
     # Preserve the signatures of pending requests from older clients.
     fields=body.model_dump(mode='json')
+    if body.detail_version is None:
+        fields.pop('detail_version')
+    elif body.action != 'detail_label':
+        raise HTTPException(422,'请核对画面类型。')
     if body.consent is None:
         fields.pop('consent')
     if body.region is None:
         fields.pop('region')
-    elif body.action not in ('label','spot_label','hint_label') or body.label!='smoke':
+    elif body.action not in ('label','spot_label','hint_label','detail_label') or body.label!='smoke':
         raise HTTPException(422,'只有确认有烟的画面可以标记烟羽。')
     sig=digest([row.id,_scope(row),fields])
     event='industry.fire.review'
@@ -399,6 +415,12 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         raise HTTPException(409,'复核请求已变化，请刷新后重试。')
     if (book.version if book else 0)!=body.version:
         raise HTTPException(409,'复核进度已变化，请刷新后核对。')
+    if body.action=='detail_label':
+        revision = details.decide(db,p,row,grant,body)
+        audit(db,p,event,key,dict(signature=sig,watch=row.id,version=body.version,action=body.action,
+              frame=str(body.frame_id),label=body.label,region=body.region,detail_version=revision))
+        db.commit()
+        return {'ok':True}
     if not book:
         book=FireBook(workspace_id=p.workspace_id,scope=_scope(row),version=0,data={})
         db.add(book)

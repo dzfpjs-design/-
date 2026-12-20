@@ -45,8 +45,9 @@ def test_authorized_h264_photo_over_loopback(client, account, monkeypatch, tmp_p
 
     def observe(batch, *args, **kwargs):
         results = infer(batch, *args, **kwargs)
-        for (_, jpeg), result in zip(batch, results, strict=True):
+        for (_, jpeg), (pts, ordinal), result in zip(batch, batch.media, results, strict=True):
             received.append(dict(sha=sha256(jpeg).hexdigest(), category=result["category"],
+                                 pts_us=pts, ordinal=ordinal,
                                  score=result["smoke_probability"], other=result["secondary_score"],
                                  issue=result.get("observation_issue"), alarm=result["alarm"]))
         return results
