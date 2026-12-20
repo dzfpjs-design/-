@@ -16,6 +16,7 @@ from . import fire_batch_locations as locations
 from .fire_batch_locations import primary as _alarm_box
 from .fire_visibility import visibility_status, picture_issue
 from .fire_media_clock import ReadPermit, arrival_breaks
+from . import fire_temporal_locations as temporal_locations
 from .fire_watch_focus import location as watch_location, weak_detail
 from .fire_signal import interrupted as break_track, update as signal_update
 from .industry_automation import IndustryAlarm, IndustryAutomation
@@ -329,7 +330,7 @@ def _secondary_repeat(result):
 
 
 def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None, supplement=False,
-                  known=(), old=None, additions=None):
+                  known=(), old=None, additions=None, separate_hints=()):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
     def tier(r):
         # A second detector can flag smoke while the primary is nearly silent.
@@ -343,7 +344,7 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
     usable = [i for i, r in enumerate(results) if r['alarm'] or not r.get('signal_missing')]
     def priority(i):
         r = results[i]
-        alarm, live, fit, *kind = tier(r)
+        alarm, live, fit, follow, timed, *kind = tier(r)
         # Keep this tie-break outside tier(): a duplicate close-up must
         # still yield to an unseen photo of equal urgency.
         detail = weak_detail(r, threshold) if not requested else None
@@ -352,7 +353,8 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
         location = 2 if _new_location(last, r) else 1
         if location == 2 and locations.present(_alarm_box(r), known):
             location = 0
-        return (alarm, live, fit, location, (additions or {}).get(i, 0), *kind, not r.get('view_changed'),
+        return (alarm, live, fit, location, (additions or {}).get(i, 0), follow, timed,
+                timed and i in separate_hints, *kind, not r.get('view_changed'),
                 detail == 'localized', r['smoke_probability'], i)
     ranked = sorted(usable or range(len(batch)), key=priority, reverse=True)
     first = ranked[0]
@@ -488,8 +490,21 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             and not (cuts or row.data.get('issue') or row.data.get('alarm_interrupted'))):
         known = locations.visible(row.data,last,results,batch[-1][0],window,marker(row,grant),positions)
     additions = locations.additions(positions,known)
+    review_window = None
+    separate_hints = set()
+    if neighbors is not None:
+        # This memory is local to a continuous read and cleared by the caller
+        # on broken media clocks. No pairing across blind or manual reads.
+        if stable and rank_weak and not cuts and temporal_locations.uninterrupted(results):
+            binding = marker(row, grant), row.data['receipt']
+            review_window = temporal_locations.window_for(neighbors, binding, sequence)
+            pairs = review_window.candidates(row, batch, results, grant.data['threshold'])
+            separate_hints = review_window.additional(pairs, row.data.get('last_temporal'))
+        else:
+            neighbors.pop('temporal', None)
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), last,
-                          threshold=threshold, supplement=bool(extra), known=known, old=old, additions=additions)
+                          threshold=threshold, supplement=bool(extra), known=known, old=old, additions=additions,
+                          separate_hints=separate_hints)
     others = []
     if (groups and not groups[0] and not row.data.get('issue') and not row.data.get('alarm_interrupted')):
         prefix = groups.count(0)
@@ -605,8 +620,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         # One extra review opportunity after an isolated weak frame. A recent
         # alarm keeps its own clock. Repeated matches cannot flood the inbox.
         prior = data.get('last_temporal')
-        publish = ((not last or not last['alarm'] or publish) and
-                   (not prior or (stamp-datetime.fromisoformat(prior)).total_seconds() >= 120))
+        due = not prior or stamp - datetime.fromisoformat(prior) >= temporal_locations.REMINDER
+        publish = (not last or not last['alarm'] or publish) and (due or index in separate_hints)
     elif (not publish and last and not last['alarm'] and not alarm
           and (last.get('isolated_hint') or last.get('repeated_hint'))
           and (result['follow_up'] or result.get('learned')
@@ -682,7 +697,12 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             if result.get('learned') and not alarm:
                 item['reason'] = '与已核实的烟雾画面特征相似，已保存画面，请复核。'
             if matched:
-                data['last_temporal'] = stamp.isoformat()
+                # Spend the additional slot only on successful delivery. The
+                # original temporal reminder and ordinary alarm clocks stand.
+                if index not in separate_hints:
+                    data['last_temporal'] = stamp.isoformat()
+                if review_window is not None:
+                    review_window.anchor = None if index in separate_hints else pairs.get(index)
             if not alarm and (manual or row.data.get('requested')):
                 # Keep the requested photo accessible without starting, resetting
                 # or erasing the autonomous clock and its pending upgrades.

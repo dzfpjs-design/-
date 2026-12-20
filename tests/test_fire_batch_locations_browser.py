@@ -117,9 +117,16 @@ def journey():
             sign.click()
             expect(signed).to_be_visible()
             # Reopen the exact task from the saved URL and re-fetch its evidence.
-            with page.expect_response(lambda r: r.url.endswith('/alerts') and r.ok) as poll:
+            # A poll from the signing screen can finish as reload begins.
+            # Verify only the request issued by the reopened task.
+            navigated = []
+            page.once('framenavigated', lambda frame: navigated.append(frame))
+            with page.expect_request(lambda req: bool(navigated) and req.frame == page.main_frame
+                                     and req.url.endswith('/alerts') and req.method == 'GET') as after:
                 page.reload()
-            assert poll.value.json()['total'] == remaining - 1
+            assert navigated == [page.main_frame]
+            inbox = after.value.response()
+            assert inbox is not None and inbox.ok and inbox.json()['total'] == remaining - 1
             expect(page).to_have_url(task_url)
             expect(signed).to_be_visible()
             expect(sign).to_have_count(0)
