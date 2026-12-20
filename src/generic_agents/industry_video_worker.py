@@ -952,7 +952,7 @@ def _duration(db,row,node=None):
     return cap
 
 
-def watch_once(workspace, *, yield_at=None, node=None):
+def watch_once(workspace, *, yield_at=None, node=None, review_lane=None):
     claim = _claim(workspace, node) if node else _claim(workspace)
     if not claim:
         return False
@@ -1042,7 +1042,7 @@ def watch_once(workspace, *, yield_at=None, node=None):
                             for k,v in stats.items():
                                 counts[k] = counts.get(k, 0)+v
                 stage = 'save'
-                with Session(engine()) as db, db.begin():
+                with Session(engine(), expire_on_commit=review_lane is None) as db, db.begin():
                     row,grant,app,_,_ = _authorized_read(db,p,identity,lease,receipt,node)
                     if row.data.get('segment_batch') != serial:
                         raise HTTPException(409)
@@ -1064,6 +1064,12 @@ def watch_once(workspace, *, yield_at=None, node=None):
                             logger.warning('Video coverage unavailable for this batch')
                     else:
                         coverage.reset()
+                # Only a committed hint can be reviewed. The primary reader never waits for its result.
+                if review_lane is not None and isinstance(batch, Capture) and not timeline.broken and not supplement:
+                    try:
+                        review_lane.offer(row, grant, batch, results)
+                    except Exception as exc:
+                        logger.warning('Camera hint submission unavailable (%s)', type(exc).__name__)
                 serial += 1
                 stage = 'capture'
             def submit(batch):

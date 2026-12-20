@@ -32,6 +32,11 @@ def bind(frame, watch, grant, result):
 
 
 def _verified(db,p,watch,grant,frame):
+    verified = _verified_original(db,p,watch,grant,frame)
+    return verified[0] if verified else None
+
+
+def _verified_original(db,p,watch,grant,frame):
     from .fire_hints import validate
     from .industry_incidents import _frame_audit
     from .industry_observation import _reading
@@ -78,9 +83,9 @@ def _verified(db,p,watch,grant,frame):
     reading = _reading(db,p,grant,obs,checking=True)
     if not reading or not reading['metric_ok'] or reading['startup_mode'] != 'automatic':
         return None
-    _photo(db,p,data['photo'],data['sha'])
+    _, original = _photo(db,p,data['photo'],data['sha'])
     return SmokeFrame(frame.workspace_id,watch.channel_id,watch.data['proof'],data['sha'],frame.observed,
-                      features['smoke_probability'],features['box'],features['secondary_score'],features['secondary_box'])
+                      features['smoke_probability'],features['box'],features['secondary_score'],features['secondary_box']), original
 
 
 def _location(observation,kind,threshold):

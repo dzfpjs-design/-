@@ -13,7 +13,7 @@ import time
 PHOTO_SHA = '086f8abbf10ec6cad6d0890bb59389ba2f94e94490ed71538b9ab2365b2372b0'
 
 
-def _browser():
+def _browser(expected_sha=PHOTO_SHA):
     from playwright.sync_api import expect, sync_playwright
     desk, user, password, frame_id, box = json.load(sys.stdin)
     folder = os.getenv('GA_FIRE_CUE_SCREENSHOTS')
@@ -49,7 +49,7 @@ def _browser():
               const hash = await crypto.subtle.digest('SHA-256',data);
               return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
             }""")
-            assert digest == PHOTO_SHA
+            assert digest == expected_sha
             expect(dialog.locator('.ivr-region,.ivr-cue')).to_have_count(0)
 
         page.goto(desk)
@@ -137,6 +137,8 @@ def _reopen():
 if __name__ == '__main__':
     if sys.argv[1:] == ['--reopen']:
         _reopen()
+    elif sys.argv[1:] == ['--parallel']:
+        _browser('90b9d7e6018717e60f76a85e2c85907f6be47b4ae52d0a07b8d7db429554cad1')
     else:
         _browser()
 else:

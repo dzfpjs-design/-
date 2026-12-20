@@ -129,6 +129,10 @@ def listing(db, row, grant, view, offset, *, p=None):
                 item['region'] = frame.data['region']
             if view == 'hints' and (cue := _magnifier(frame, row)):
                 item['review_cue'] = cue
+            elif view == 'hints' and frame.data.get('local_location'):
+                from .fire_parallel_review import magnifier
+                if cue := magnifier(db, p, row, grant, frame):
+                    item['review_cue'] = cue
             if 'temporal' in frame.data:
                 validate(frame)
                 item['earlier'] = frame.data['temporal']['earlier']
