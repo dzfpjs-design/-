@@ -140,6 +140,52 @@ def test_position_never_uses_a_second_detector_or_missing_image():
         assert not worker._new_location(last, {**alarm, **changes})
 
 
+@pytest.mark.parametrize('start_wide', [False, True])
+def test_area_threshold_jitter_keeps_first_deadline_and_new_location(
+        client, station, watch, start_wide):  # noqa: F811
+    wid, url, current, _, _ = station
+    observe, _ = watch
+    compact, wide = [.10, .10, .48, .49], [.10, .10, .49, .49]
+    assert not _broad(compact) and _broad(wide)
+    a, b = (wide, compact) if start_wide else (compact, wide)
+    first = observe(0, (1, a, .96))
+    task = alarms(wid)[first]
+    path = url + '/tasks/' + task
+    duty = client if _ok(client.get(path))['can_handle'] else current.staff
+    assert _post(duty, path, _ok(duty.get(path)), 'accept')['status'] == 'in_progress'
+    for serial, (at, box) in enumerate([(15, a), (30, b), (45, a), (60, b), (75, b), (160, a)], 2):
+        assert observe(at, (serial, box, .96)) is None
+    assert alarms(wid) == {first: task}
+    with Session(engine()) as db:
+        row = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+        # No compact-plume proof may be carried through the wide photo.
+        assert not (row.data.get('plume') or {}).get('last')
+    reminder = observe(185, (8, b, .96))
+    assert reminder and reminder != first
+    assert observe(205, (9, a, .96)) is None
+    other = observe(225, (10, b, .96), (11, RIGHT, .81))
+    linked = alarms(wid)
+    assert set(linked) == {first, reminder, other}
+    assert linked[other] not in (task, linked[reminder])
+    assert client.get(url + '/tasks/' + linked[other] + '/frames/' + other).content == _media(11)
+
+
+def test_area_reminder_requires_an_active_nearly_identical_primary():
+    repeat = worker.locations.boundary_repeat
+    now = models.now()
+    last = dict(box=[.1, .1, .48, .49], at=now.isoformat(), signal='a', alarm=True)
+    data = dict(latest=dict(alarm=True))
+    wide = dict(alarm=True, category='broad', follow_up_box=[.1, .1, .49, .49], secondary_score=.9)
+    stamp = now + timedelta(seconds=10)
+    assert repeat(data, last, [wide], stamp, 180)
+    assert not repeat(data, last, [wide], now + timedelta(seconds=180), 180)
+    assert not repeat(dict(latest=dict(alarm=False)), last, [wide], stamp, 180)
+    for change in (dict(follow_up_box=LEFT), dict(follow_up_box=RIGHT), dict(secondary_score=None),
+                   dict(observation_issue='frozen'), dict(signal_missing=True), dict(view_changed=True),
+                   dict(alarm=False), dict(view_stable=False)):
+        assert not repeat(data, last, [wide, {**wide, **change}], stamp, 180)
+
+
 def test_two_still_visible_wide_positions_do_not_alternate_new_alarms(station, watch):  # noqa: F811
     wid, _, _, _, _ = station
     observe, _ = watch

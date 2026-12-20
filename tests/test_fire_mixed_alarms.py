@@ -13,6 +13,7 @@ from tests.test_fire_batch_locations import _original
 from tests.test_fire_continuity import alarms
 from tests.test_fire_review import _media
 from tests.test_fire_wide_position import SMALL_LEFT, SMALL_RIGHT
+from tests.test_industry_tasks import _post
 from tests.test_industry_video import station  # noqa: F401
 from tests.test_setup_trial import _ok
 
@@ -113,6 +114,49 @@ def test_prefix_repeat_and_replayed_bytes_do_not_issue_duplicate_tasks(
     (signal, task), = after.items()-current.items()
     assert task not in current.values()
     assert _original(client, url, task, signal) == _media(5)
+
+
+@pytest.mark.parametrize('kind', ['offline', 'pan'])
+def test_break_rearms_the_first_recovered_photo_only(client, station, monkeypatch, kind):  # noqa: F811
+    from tests.test_fire_sampling import _due
+    wid, url, current, _, _ = station
+    left = _alarm(SMALL_LEFT, .96)
+    initial = _read(wid, monkeypatch, [(1, left)])
+    (signal, task), = initial.items()
+    path = url + '/tasks/' + task
+    duty = client if _ok(client.get(path))['can_handle'] else current.staff
+    assert _post(duty, path, _ok(duty.get(path)), 'accept')['status'] == 'in_progress'
+    _due(wid)
+    # A break AFTER a repeat cannot retroactively make it a new emergency.
+    assert _read(wid, monkeypatch, [(2, left), (3, _break(kind))]) == initial
+    with Session(engine()) as db:
+        row = db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
+        assert row.data['alarm_interrupted'] and not row.data['plume']
+        assert row.data['sent']['signal'] == signal
+    _due(wid)
+    recovered = _read(wid, monkeypatch, [(4, _break(kind)), (5, left)])
+    (new_signal, new_task), = recovered.items() - initial.items()
+    assert new_task != task
+    assert _original(client, url, new_task, new_signal) == _media(5)
+    assert _ok(client.get(url + '/tasks/' + new_task))['alert']['waiting']
+    _due(wid)
+    assert _read(wid, monkeypatch, [(6, left)]) == recovered
+    _due(wid)
+    (_, other_task), = _read(wid, monkeypatch, [(7, _alarm(SMALL_RIGHT, .81))]).items() - recovered.items()
+    assert other_task not in recovered.values()
+
+
+def test_continuous_area_change_cannot_bridge_an_outage(client, station, monkeypatch):  # noqa: F811
+    from tests.test_fire_continuous_watch import start
+    wid, url, _, _, _ = station
+    start(client, station)
+    compact = _alarm([.1, .1, .48, .49], .96)
+    wide = dict(_alarm([.1, .1, .49, .49], .96), category='broad')
+    entries = _read(wid, monkeypatch, [(1, compact)], [(2, wide), (3, _break('offline'))],
+                    [(4, compact)], [(5, wide)], [(6, wide), (7, _alarm(SMALL_RIGHT, .81))])
+    assert len(entries) == len(set(entries.values())) == 3
+    assert {_original(client, url, task, signal) for signal, task in entries.items()} == {
+        _media(1), _media(4), _media(7)}
 
 
 @pytest.mark.parametrize('kind, suffix', [('pan', [1]), ('offline', [2, 1]), ('offline', [1, 4])])

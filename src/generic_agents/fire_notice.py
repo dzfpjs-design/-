@@ -121,7 +121,7 @@ def authenticated(db, p, app, grant, obs, item):
     return True
 
 
-def history(db, p, app, row, identity=None):
+def history(db, p, app, row, identity=None, *, poll=False):
     """Historical frames are display-only and must never enter fusion, decisions, or learning."""
     from .industry_automation import IndustryAlarm, settings_for
     from .industry_observation import _grants, _reading, _valid, _recipients, CHECK_ERRORS
@@ -134,6 +134,11 @@ def history(db, p, app, row, identity=None):
         IndustryAlarm.task_id == row.id, IndustryAlarm.workspace_id == p.workspace_id,
         IndustryAlarm.release_id == row.release_id, Observation.workspace_id == p.workspace_id,
         Observation.id.in_(delayed))
+    if poll:
+        from .fire_poll_area import authorized_history
+        query = authorized_history(db,p,row)
+        if query is None:
+            return []
     if identity:
         query = query.where(Observation.id == identity)
     frames=[]
@@ -146,6 +151,12 @@ def history(db, p, app, row, identity=None):
                 continue
             item=_reading(db,p,grant,obs)
             if item and authenticated(db,p,app,grant,obs,item):
+                if poll:
+                    from .models import now
+                    from .fire_poll_area import verified_area
+                    if now()-obs.observed_at <= timedelta(seconds=grant.data['max_age_seconds']):
+                        continue
+                    verified_area(db,row,obs.id)
                 frames.append(item)
         except CHECK_ERRORS + (HTTPException,AttributeError,OverflowError):
             continue

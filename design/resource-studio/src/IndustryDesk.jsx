@@ -309,7 +309,10 @@ function CameraFrames({incident,base,requestFile}){
     <small className="ia-camera-wait" role="status">{waiting} 个机位等待重新补拍</small>:null;
   // Only task-bound supplements are eligible for the automatic comparison.
   const seen=new Set();
-  const frames=[...(evidence?.items||[]),...(evidence?.late_frames||[])]
+  // Earlier poll photos may be viewed under their original authorization.
+  // Keep them out of the automatic comparison with a requested supplement.
+  const earlier=(evidence?.previous_alarms||[]).map(item=>({...item,historical:true}));
+  const frames=[...(evidence?.items||[]),...(evidence?.late_frames||[]),...earlier]
     .filter(item=>item.frame&&uuid.test(item.frame))
     .sort((a,b)=>Number(!!b.origin)-Number(!!a.origin)
       ||Number(!!b.supplement)-Number(!!a.supplement)
@@ -325,9 +328,12 @@ function CameraFrames({incident,base,requestFile}){
       return true;
     });
   if(!frames.length)return status;
-  const origin=frames[0].origin&&frames.some(item=>item.supplement&&!item.origin)?frames[0]:null;
+  const origin=!frames[0].historical&&frames[0].origin&&frames.some(item=>item.supplement&&!item.origin)?frames[0]:null;
   const choices=origin?frames.slice(1):frames;
-  const index=Math.max(0,choices.findIndex(r=>r.frame===target));
+  const selected=choices.findIndex(r=>r.frame===target);
+  const newest=earlier.length?choices.findIndex(r=>!r.historical&&r.same_camera_pair&&!r.origin):-1;
+  const fallback=earlier.length?choices.findIndex(r=>!r.historical):0;
+  const index=selected>=0?selected:newest>=0?newest:Math.max(0,fallback);
   const current=choices[index];
   const controls=choices.length>1&&<div className="ia-actions">
     <button type="button" aria-label="上一张观测画面" disabled={!index} onClick={()=>select(choices[index-1].frame)}>‹</button>
@@ -336,7 +342,7 @@ function CameraFrames({incident,base,requestFile}){
   </div>;
   if(!origin){
     // Only the server can establish that these two alarms share a camera view.
-    const marked=(evidence?.items||[]).filter(item=>item.same_camera_pair===true);
+    const marked=frames.filter(item=>item.same_camera_pair===true);
     const first=marked.find(item=>item.origin===true);
     const latest=marked.find(item=>!item.origin);
     const sequence=frames.filter(item=>Number.isInteger(item.same_camera_order))

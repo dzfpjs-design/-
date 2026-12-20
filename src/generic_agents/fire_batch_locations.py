@@ -44,6 +44,32 @@ def _usable(result):
             and ('adjacent' not in result or result.get('view_stable')))
 
 
+def boundary_repeat(data, last, results, stamp, window):
+    """An area-cutoff wobble can share a reminder, never a plume proof."""
+    from .smoke_detector import _broad
+    latest = data.get('latest') or {}
+    if (not last or not last.get('alarm') or not last.get('signal')
+            or last.get('view_changed') or last.get('signal_missing') or data.get('issue')
+            or not latest.get('alarm') or latest.get('camera_fault') or latest.get('degraded')
+            or not (head := _box(last.get('box')))):
+        return False
+    try:
+        age = (stamp - datetime.fromisoformat(last['at'])).total_seconds()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    if not 0 < age < window:
+        return False
+    crossing = data.get('boundary_signal') == last['signal']
+    for result in results:
+        # Compare every photo to the original, never to a drifting neighbour.
+        box = primary(result)
+        if (not box or not _usable(result) or result.get('secondary_score') is None
+                or result.get('view_stable') is False or not _aligned(box, head, .95)):
+            return False
+        crossing |= _broad(box) != _broad(head)
+    return crossing
+
+
 def returning_preview(data, last, result, marker, stamp, window):
     """A retained preview can outlive its position in the preceding read."""
     box = primary(result)

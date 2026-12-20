@@ -76,10 +76,11 @@ def _alarms(db, p, app):
         if new:
             if association in ('separate', 'different_region') and sign['source'] == 'camera' and has_later_alarm(
                     db, p, app, business['key'], sign):
-                association = 'earlier_frame'
+                # Delivery order must not hide a second position in the same view.
+                association = 'earlier_region' if association == 'different_region' else 'earlier_frame'
             prefix = {'outside_view': '单独核查 · ', 'blocked_view': '单独核查 · ',
                       'other_camera': '单独核查 · ', 'earlier_frame': '较早拍摄 · ',
-                      'different_region': '单独核查 · ',
+                      'different_region': '单独核查 · ', 'earlier_region': '单独核查 · ',
                       'changed_view': '单独核查 · ', 'separate': '再次报警 · '}.get(association, '')
             row = IndustryTask(workspace_id=p.workspace_id,app_id=app['id'],release_id=app['release_id'],
                 business_key=business['key'],created_by=p.user_id,

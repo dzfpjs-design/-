@@ -288,6 +288,8 @@ def frame(db, p, app, row, identity):
         if not value:
             from .fire_notice import history
             value = references(db,p,row,history(db,p,app,row,identity)).get(identity)
+            if not value:
+                value = references(db,p,row,history(db,p,app,row,identity,poll=True)).get(identity)
         if value:
             photo, content = _photo(db, p, value['image'], value['sha'])
             return Response(content, media_type=photo.media_type, headers={

@@ -395,6 +395,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
     from .fire_notice import marker
     from .fire_alarm_areas import capture as alarm_areas
     from .fire_sparse import sample as sparse_sample
+    from .fire_poll_area import attach as poll_stamp
     repeat = advance(data,sequence,stamp,result,signal) if sequence is not None and not multiple else None
     audit(db, p, 'industry.video.frame', signal, dict(endpoint=data['endpoint'], watch=row.id,
         review_features=digest(_features(result,row,grant)), referral_view=data.get('referral_view'),
@@ -408,6 +409,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
         **(dict(view_changed=True) if changed else {}),
         **(dict(repeat_of=repeat) if repeat else {}),
         **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
+        **(poll_stamp(data,signal,sha,marker(row,grant)) if alarm and not multiple and sequence is None else {}),
         **(sparse_sample(signal,data['receipt'],sequence,result,sha) if single else {}),
         **(dict(segment_batch=sequence) if sequence is not None else {}),
         **(dict(media_clock=result['media_clock']) if 'media_clock' in result else {}),
@@ -471,7 +473,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     stable = (not extra and not cuts.difference({0})
               and not any(r.get('view_changed') or r.get('signal_missing') for r in results))
     multi = not extra and sum(bool(_alarm_box(r)) for r in results) > 1
-    groups = locations.stretches(results, cuts) if multi and not stable else None
+    # A single primary alarm can also precede or follow an interruption.
+    groups = locations.stretches(results, cuts) if not (extra or stable) else None
     positions = locations.details(row,grant,batch,results) if stable and not manual else {}
     known, old = [], None
     if multi:
@@ -488,11 +491,11 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     index = _select_frame(db, p, batch, results, extra or row.data.get('requested'), last,
                           threshold=threshold, supplement=bool(extra), known=known, old=old, additions=additions)
     others = []
+    if (groups and not groups[0] and not row.data.get('issue') and not row.data.get('alarm_interrupted')):
+        prefix = groups.count(0)
+        known = locations.visible(row.data, last, results[:prefix], batch[prefix-1][0], window,
+                                  marker(row, grant), prefix=True)
     if multi:
-        if (groups and not groups[0] and not row.data.get('issue') and not row.data.get('alarm_interrupted')):
-            prefix = groups.count(0)
-            known = locations.visible(row.data, last, results[:prefix], batch[prefix-1][0], window,
-                                      marker(row, grant), prefix=True)
         index, others = locations.select(batch,results,index,known,old,grant.data['threshold'],positions,
                                           groups=groups)
         if groups and groups[index]:
@@ -561,12 +564,24 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     elif (not alarm and not missing and result['category']=='weak' and not result['follow_up']
           and not result.get('learned') and result.get('support_count',0)<2):
         result = {**result, 'reason':'发现疑似烟雾特征，请结合前后画面核对。'}
-    plume = _sequence(row, stamp, results, result, extra) if alarm and not (gap_before or gap_after) else None
+    # Only the uninterrupted prefix can repeat a previous alarm. A later
+    # break closes that track for the next read, not for this earlier photo.
+    comparable = results[:groups.count(0)] if groups else results
+    plume = (_sequence(row, stamp, comparable, result, extra)
+             if alarm and not gap_before and index < len(comparable) else None)
     # The last published photo can predate a quiet interval. Keep it viewable
     # without treating a later alarm as a repeat, even without a usable box.
     interrupted = gap_before or row.data.get('alarm_interrupted', bool(row.data.get('issue')) or
                                (row.data.get('latest') or {}).get('alarm') is False)
     new_plume = (plume or row.data.get('plume')) and not (plume or {}).get('last')
+    data.pop('boundary_signal', None)
+    if (alarm and (new_plume or row.data.get('boundary_signal'))
+            and not (interrupted or manual or checking or others or positions or data.get('alarm_peers'))
+            and index < len(comparable) and locations.boundary_repeat(row.data, last, comparable, stamp, window)):
+        new_plume = False
+        plume = None
+        if not gap_after:
+            data['boundary_signal'] = last['signal']
     returning = (stable and data.get('alarm_peers') and
                  locations.returning_preview(data, last, result, marker(row, grant), stamp, window))
     restarted = alarm and (interrupted or new_plume or returning or _new_location(last,result))
@@ -642,11 +657,16 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     from .fire_repeat import advance
     if sequence is not None and not publish:
         advance(data,sequence,stamp,result,None)
+    from .fire_poll_area import track as poll_area
+    scope = marker(row,grant) if (sequence is None and rank_weak and stable
+                                   and not (others or signals or requested_view or data.get('signal_outage'))) else None
+    poll_area(data,scope,batch,results)
     if publish:
         duplicate = sha in (old if old is not None else _reported(db, p, [sha]))
         if duplicate:
             item['duplicate'] = True
             data.pop('repeat_track',None)
+            data.pop('poll_area',None)
             plume = None
         else:
             if not signals:
@@ -705,7 +725,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             data['supplement_wait'] = waiting
             data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
                                       duplicate=bool(duplicate))
-    if multi or known or positions:
+    if multi or known or positions or groups:
         # Only locations from the last uninterrupted view can mute a repeat
         # on the next read. Recheck the preview after partial write failures.
         if groups:
@@ -832,7 +852,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         except Exception as exc:
             logger.warning('Camera recheck receipt failed (%s)',type(exc).__name__)
             data = recheck.fail(data,'复查结果未保存，请重新复查。')
-    data['plume'] = plume
+    data['plume'] = None if gap_after else plume
     # A replayed frame after a reconnect or a returning preview must not
     # silence the first new photo. Surviving peers keep their own clocks.
     if gap_after:

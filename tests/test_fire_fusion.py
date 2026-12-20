@@ -221,6 +221,11 @@ def test_followup_hotspot_outside_the_intake_window_is_a_new_lead(client):
 
 
 def test_followup_heat_blocks_old_exclusion_and_cannot_rewrite_a_closed_file(client, watch):
+    from sqlalchemy.orm import Session
+    from generic_agents.industry_incident_evidence import _check, _pin, _receipt
+    from generic_agents.industry_preview import load_app
+    from generic_agents.industry_task_models import IndustryTask
+    from generic_agents.security import Principal
     from tests.test_industry_tasks import _command
 
     path, sign, submit, tick = watch
@@ -240,22 +245,41 @@ def test_followup_heat_blocks_old_exclusion_and_cannot_rewrite_a_closed_file(cli
     assert 'exclude' in before['fire']['choices']
     stale = _command(ready, 'advance', note='未见异常，核对后排除', fire_action='exclude',
                      evidence_token=before['token'])
-    _ingest(client, sat, _hotspot(now()), age=0)
+    lead = _ingest(client, sat, dict(_hotspot(now()), persistent=False, consecutive=1), age=0)
     engine().dispose()
     assert actor.post(path, json=stale).status_code == 409
     actor, updated = sign()
     after = updated['incident_evidence']
+    assert any('核查期间热异常待复测' in it['summary'] for it in after['items'])
     assert after['token'] != before['token'] and after['fusion']['conflict']
     assert 'exclude' not in after['fire']['choices'] and 'recheck' in after['fire']['choices']
     invalid = _command(updated, 'advance', note='直接排除', fire_action='exclude', evidence_token=after['token'])
     assert actor.post(path, json=invalid).status_code == 409
+    pending = _command(updated, 'advance', note='再次核查', fire_action='recheck', evidence_token=after['token'])
+    _ingest(client, sat, dict(_hotspot(now()), persistent=False, consecutive=0, anomaly=False), age=0)
+    engine().dispose()
+    assert actor.post(path, json=pending).status_code == 409
+    latest = sign()[1]['incident_evidence']
+    assert latest['token'] != after['token'] and latest['fusion']['conflict']
+    assert 'exclude' not in latest['fire']['choices'] and 'recheck' in latest['fire']['choices']
     submit('核对卫星发现的新热源', fire_action='recheck')
     submit('已核对热点位置，现场排除火情', findings={'field': 'clear'})
     submit('已核对原报警与卫星热源，确认排除', fire_action='exclude')
     closed = _ok(client.get(path))
     assert closed['status'] == 'completed'
     evidence = closed['incident_evidence']
-    assert not evidence['changed'] and any('核查期间' in it['summary'] for it in evidence['items'])
+    assert not evidence['changed'] and any('核查期间曾发现热异常' in it['summary'] for it in evidence['items'])
+    assert any('复测未发现热异常' in it['summary'] for it in evidence['items'])
+    # The archive still signs the original, not the refreshed display wording.
+    owner = _ok(client.get('/api/me'))
+    p = Principal(owner['user_id'], owner['workspace_id'], 'admin', '')
+    with Session(engine()) as db:
+        row = db.get(IndustryTask, path.rsplit('/', 1)[1])
+        _, readings, changed = _check(db, p, load_app(db, p, row.app_id), row)
+        raw = next(r for r in readings if r['observation_id'] == lead)
+        assert not changed and '核查期间热异常待复测' in raw['summary']
+        assert _receipt(db, row)['pins'][lead] == _pin(raw)
+    _ingest(client, sat, dict(_hotspot(now()), quality='possibly_obscured'), age=0)
     _ingest(client, sat, _hotspot(now()), age=0)
     engine().dispose()
     archived = _ok(client.get(path))['incident_evidence']
@@ -268,7 +292,8 @@ def test_himawari_followup_rechecks_its_original_three_scans_after_correction(cl
     from generic_agents.models import Observation
     from tests import test_fire_himawari as h09
 
-    h09.freeze_scans(monkeypatch)
+    # Keep all three passes inside the 30-minute observation window.
+    h09.freeze_scans(monkeypatch, '2024-12-25T16:13:00+00:00')
     slot = h09.worker._latest(now())
     app, ws, sensor, _, _ = h09.setup_watch(client)
     path = h09.place_fire(client, app, ws, sensor)
@@ -286,8 +311,9 @@ def test_himawari_followup_rechecks_its_original_three_scans_after_correction(cl
         return _ok(client.get(path))['incident_evidence']
 
     before = evidence()
-    assert any('核查期间连续 3 次热异常' in it['summary'] and it.get('satellite_received_at')
-               for it in before['items'])
+    latest, second, first = [it for it in before['items'] if it['source'] == '卫星热红外']
+    assert '核查期间连续 3 次热异常' in latest['summary'] and latest.get('satellite_received_at')
+    assert all('核查期间曾发现热异常' in it['summary'] for it in (second, first))
     assert before['fusion']['sources'] == ['烟雾传感器']
     with Session(engine()) as db:
         receipts = db.scalars(select(h09.Receipt).filter_by(workspace_id=ws).order_by(h09.Receipt.slot)).all()
@@ -299,8 +325,107 @@ def test_himawari_followup_rechecks_its_original_three_scans_after_correction(cl
             changed = evidence()
             assert changed['token'] != before['token']
             assert not any('连续 3 次' in it['summary'] for it in changed['items'])
-            assert any('热异常待复测' in it['summary'] for it in changed['items'])
+            current, older = [it for it in changed['items'] if it['source'] == '卫星热红外']
+            assert '热异常待复测' in current['summary'] and '曾发现热异常' in older['summary']
     assert len(evidence()['items']) == 1
+
+
+@pytest.mark.parametrize(('cloud', 'text'), [
+    (False, '复测未发现热异常，仍需核查地面情况'),
+    (True, '复测可能有云层遮挡，需补充观测'),
+])
+def test_himawari_later_scan_updates_the_lead_without_clearing_it(client, monkeypatch, cloud, text):
+    from dataclasses import replace
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from generic_agents.models import Observation
+    from tests import test_fire_himawari as h09
+
+    h09.freeze_scans(monkeypatch)
+    slot = h09.worker._latest(now())
+    app, ws, sensor, _, _ = h09.setup_watch(client)
+    path = h09.place_fire(client, app, ws, sensor)
+    _age_case(path, 75)
+    h09.simulate(monkeypatch)
+    acquire = h09.worker.thermal_sample
+
+    def sample(b7, b13, stamp, *params):
+        scan = acquire(b7, b13, stamp, *params)
+        if stamp != slot:
+            return scan
+        return replace(scan, cloud_masked=True) if cloud else replace(
+            scan, grid={**scan.grid, scan.pixel: (289., 288.)})
+
+    monkeypatch.setattr(h09.worker, 'thermal_sample', sample)
+    monkeypatch.setattr(h09.worker, 'now', lambda: at)
+
+    def evidence():
+        engine().dispose()
+        return _ok(client.get(path))['incident_evidence']
+
+    for index in (3, 2, 1, 0):
+        if not index:
+            before = evidence()
+        at = slot + timedelta(minutes=13 - index*10)
+        h09.due(ws)
+        assert h09.worker.watch_once(ws)
+        assert h09.verify_job(ws)['consecutive'] == (4-index if index else 0)
+
+    after = evidence()
+    assert after['token'] != before['token']
+    latest, earlier = [it for it in after['items'] if it['source'] == '卫星热红外']
+    assert '连续 3 次热异常' in earlier['summary']
+    assert text in latest['summary'] and latest.get('satellite_received_at')
+    assert latest['verdict'] == 'unknown' and not latest['triggered']
+    assert after['fusion']['sources'] == ['烟雾传感器']
+    assert any('同一像元'+text in t for t in after['fusion']['reasons'])
+    assert '新的热源' not in after['fusion']['title']
+
+    # Rejecting the latest scan removes that scan, not the earlier valid lead.
+    with Session(engine()) as db:
+        receipt = db.scalar(select(h09.Receipt).filter_by(workspace_id=ws, slot=slot))
+        obs = db.get(Observation, receipt.observation_id)
+    _ok(client.post('/api/observations/'+obs.id+'/verify', json=dict(
+        decision='rejected', expected_version=obs.version, reason='复测图像不可用')))
+    assert evidence()['items'] == before['items']
+
+
+def test_latest_recheck_needs_a_live_lead_in_the_same_pixel(client, monkeypatch):
+    from tests import test_fire_himawari as h09
+
+    h09.freeze_scans(monkeypatch)
+    app = smoke_app(client)
+    p, grants, sensor, _ = _sources(client, app)
+    queue = URL + '/' + app['id'] + '/tasks'
+    sat = _context_grant(client, sensor, 'thermal', 'satellite', 'thermal_anomaly', 'consecutive')
+    sat['max_age_seconds'] = 600
+    for binding in (sensor, sat):
+        _ok(client.put(grants, json=binding))
+    _ingest(client, sensor, dict(smoke_concentration=88))
+    assert process_app(p.workspace_id, app['id'])
+    item, = _ok(client.get(queue))['items']
+    path = queue+'/'+item['id']
+    place(client, path)
+    _age_case(path)
+
+    def thermal():
+        evidence = _ok(client.get(path))['incident_evidence']
+        return [it['summary'] for it in evidence['items'] if it['source'] == '卫星热红外']
+
+    def read(age, **values):
+        _ingest(client, sat, dict(_hotspot(now()-timedelta(seconds=age)), **values), age=age)
+
+    read(590)
+    read(500, quality='possibly_obscured', latitude=NORTH['lat']+.001)
+    read(490, quality='missing', uncertainty_m=0)
+    assert len(thermal()) == 1
+    read(480, quality='possibly_obscured')
+    read(470, persistent=False, consecutive=0, anomaly=False)
+    latest, lead = thermal()
+    assert '复测未发现热异常' in latest and '连续 3 次' in lead
+    # The follow-up alone is not evidence once its only prior anomaly expires.
+    h09.freeze_scans(monkeypatch, (now()+timedelta(seconds=20)).isoformat())
+    assert not thermal()
 
 
 def test_followup_rejects_ambiguous_sites_and_unrelated_or_stale_readings(client):
@@ -329,11 +454,22 @@ def test_followup_rejects_ambiguous_sites_and_unrelated_or_stale_readings(client
     _ingest(client, weather, dict(wind_m_s=11, humidity_pct=20))
     _ingest(client, sensor, dict(smoke_concentration=4))
     assert len(_ok(client.get(path))['incident_evidence']['items']) == 1
+    _ingest(client, sat, _hotspot(now()-timedelta(seconds=210)), age=210)
+    prior = _ok(client.get(path))['incident_evidence']['items']
+    assert len(prior) == 3
     cases = alert(91)
     assert len(cases) == 2
     other, = [case for case in cases if case['id'] != first['id']]
     second = queue+'/'+other['id']
     place(client, second)
+    fresh = _ok(client.get(second))['incident_evidence']
+    assert '卫星热异常' not in fresh['fusion']['sources']
+    assert not any(it['source'] == '卫星热红外' for it in fresh['items'])
+    assert _ok(client.get(path))['incident_evidence']['items'] == prior
+    _ingest(client, sat, _hotspot(now()), age=0)
+    assert _ok(client.get(path))['incident_evidence']['items'] == prior
+    assert not any(it['source'] == '卫星热红外'
+                   for it in _ok(client.get(second))['incident_evidence']['items'])
     _age_case(second, 20)
     _ingest(client, sat, _hotspot(now()-timedelta(seconds=1)))
     for case in (path, second):

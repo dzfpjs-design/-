@@ -41,6 +41,7 @@ def interrupted(data):
     data.pop('repeat_track', None)
     data.pop('last_temporal', None)
     data.pop('referral_view', None)
+    data.pop('poll_area', None)
     if state := _state(data):
         data['signal_outage'] = dict(since=state['since'], last=state['last'], missing=True)
     return data

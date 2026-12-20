@@ -359,7 +359,7 @@ def _evaluate(data, attributes):
             f'{_METRICS[metric]} {value:g}，阈值 {threshold:g}')
 
 
-def _reading(db, p, grant, obs, *, checking=False, predecessor=False):
+def _reading(db, p, grant, obs, *, checking=False, predecessor=False, with_pixel=False):
     proof = ahi.proof(db, grant, obs)
     if proof is None:
         return None
@@ -381,6 +381,12 @@ def _reading(db, p, grant, obs, *, checking=False, predecessor=False):
     metric = grant.data['metric']
     if metric in CONTEXT:
         facts = project(metric,report['attributes'],obs.observed_at)
+        if with_pixel and facts and 'lat' in facts:
+            # A signed grid cell is more specific than its reported footprint.
+            # Uploaded observations have only their grant and declared geometry.
+            grid = (digest([proof['satellite'], proof['segment'], proof['pixel']])
+                    if proof else digest(report['attributes'].get('satellite')))
+            context['_pixel'] = (grid, facts['lat'], facts['lon'], facts['radius'])
         if proof:
             context['satellite_received_at'] = obs.created_at.astimezone(timezone.utc).isoformat()
             if facts and facts.get('persistent') and not predecessor:
@@ -407,6 +413,35 @@ def _reading(db, p, grant, obs, *, checking=False, predecessor=False):
                 binding=digest(grant.data),
                 source_id=obs.source_id, invocation_id=report['invocation_id'],
                 grant_id=grant.id, grant_version=grant.version)
+
+
+def _thermal_history(items):
+    """Keep all valid heat leads and only the last follow-up per affected cell.
+
+    Input is newest first, within one grant, one case and its freshness window.
+    Earlier leads still require review even when the next pass is clear.
+    """
+    latest = {}
+    rechecked = set()
+    for item in items:
+        pixel = item.pop('_pixel', None)
+        if pixel is None or not (item.get('thermal_update') or item.get('context_alert')):
+            if not item.get('thermal_update'):
+                yield item
+            continue
+        recent = latest.setdefault(pixel, item)
+        if item.get('thermal_update'):
+            continue
+        if recent['observed_at'] == item['observed_at']:
+            if recent.get('thermal_update'):
+                latest[pixel] = item  # Simultaneous reports cannot establish a later change.
+        else:
+            item['thermal_rechecked'] = True
+            if recent.get('thermal_update'):
+                rechecked.add(pixel)
+        yield item
+    for pixel in rechecked:
+        yield latest[pixel]
 
 
 def _incident_filter(db, row, point):
@@ -450,18 +485,21 @@ def _incident_filter(db, row, point):
             Audit.data['view_changed'].as_boolean().is_not(True),
             Audit.data['picture_issue'].as_string().is_(None),
             Audit.data['supplement_key'].as_string()==digest([row.id,point['revision']])).exists()
-    # A 10-minute satellite cadence can first establish persistence after
-    # intake has ended. This separate path can only add a review lead. Do
-    # not transfer a reading from another case when it is later closed.
+    # A previous case can still be under review after its intake window.
+    # Its thermal leads must not become opening votes in the next case.
+    # Even after that case closes, keep overlap readings unassigned.
+    earlier = select(IndustryTask.id).where(
+        *same, IndustryTask.id != row.id, IndustryTask.created_at <= row.created_at,
+        (IndustryTask.status != 'completed') | (IndustryTask.completed_at >= Observation.observed_at))
+    # A 10-minute cadence can first establish persistence after intake.
+    # Retain that lead in the original case only up to the next intake.
     later = None
-    if point and following is None and row.status != 'completed':
-        competing = select(IndustryTask.id).where(
-            *same, IndustryTask.id != row.id,
-            (IndustryTask.status != 'completed') | (IndustryTask.created_at >= row.created_at)
-            | (IndustryTask.completed_at >= Observation.observed_at))
-        later = (live_case(row) & ~competing.exists() & ~assigned.exists() & ~linked.exists()
+    if point and row.status != 'completed':
+        later = (live_case(row) & ~assigned.exists() & ~linked.exists()
                  & (Observation.observed_at >= row.created_at + MERGE_WINDOW))
-    return visible, later
+        if following:
+            later &= Observation.observed_at < following
+    return visible, later, ~earlier.exists()
 
 
 def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False,
@@ -496,8 +534,8 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     if subject is not None:
         grants = grants.where(IndustryObservationGrant.data['subject'].as_string() == subject)
     point = task_point(db, p, incident) if incident is not None else None
-    case_filter, later = (_incident_filter(db, incident, point)
-                          if incident is not None and recorded is None else (None, None))
+    case_filter, later, thermal_available = (_incident_filter(db, incident, point)
+        if incident is not None and recorded is None else (None, None, None))
     answers = []
     for grant in db.scalars(grants.execution_options(populate_existing=True)):
         if grant.data['metric'] in CONTEXT and (alarms_only or (incident is None and not checking)):
@@ -558,6 +596,8 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
         thermal = (incident is not None and smoke and grant.data['metric'] == 'thermal_anomaly'
                    and grant.data['source'] == 'satellite')
         if case_filter is not None:
+            if thermal:
+                records = records.where(thermal_available)
             if thermal and later is not None and app['release_id'] == current['release_id']:
                 records = records.where(case_filter | later)
             else:
@@ -580,11 +620,12 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 records = records.where(func.jsonb_typeof(reading) == 'number',
                                         reading >= func.to_jsonb(grant.data['threshold']))
         sight = None
+        thermal_items = []
         if incident is not None and grant.data['source'] == 'camera':
             sight = coverage(grant.data.get('camera_view'), point)
         for obs in db.scalars(records.execution_options(populate_existing=True)):
             try:
-                item = _reading(db, p, grant, obs, checking=checking or sight is not None)
+                item = _reading(db, p, grant, obs, checking=checking or sight is not None, with_pixel=thermal)
                 if alarms_only and obs.observed_at < start:
                     from .fire_notice import authenticated
                     if not item or not authenticated(db,p,app,grant,obs,item):
@@ -596,7 +637,10 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 if incident is not None and item.get('context'):
                     followup = thermal and obs.observed_at >= incident.created_at + MERGE_WINDOW
                     relate(item, point, incident, followup=followup)
-                    if followup and not item.get('context_alert'):
+                    if followup and not (item.get('context_alert') or item.get('thermal_update')):
+                        continue
+                    if thermal:
+                        thermal_items.append(item)
                         continue
                 if sight:
                     item['coverage'], item['basis'] = sight
@@ -608,6 +652,7 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 if not alarms_only and incident is None:
                     # Per source and object, use the latest valid receipt only.
                     break
+        answers.extend(_thermal_history(thermal_items))
     from .industry_camera_reports import mark_missing
     mark_missing(db, p, answers, alarms_only=alarms_only, incident=incident)
     if checking:

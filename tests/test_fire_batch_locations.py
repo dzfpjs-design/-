@@ -427,3 +427,40 @@ def test_small_dominant_plume_surviving_a_pair_keeps_its_deadline(station, watch
     for elapsed, serial in [(35, 3), (70, 4)]:
         assert _read(wid, observe, elapsed, (serial, SMALL_RIGHT, .88)) == first
     assert len(_read(wid, observe, 185, (5, SMALL_RIGHT, .88))) == 3
+
+
+def test_an_earlier_photo_at_another_position_keeps_both_facts(station, watch, monkeypatch):  # noqa: F811
+    """A worker may claim the newer photograph before the earlier one."""
+    from generic_agents.models import Job, Observation
+    from tests import test_fire_wide_position as camera
+
+    wid, url, current, _, _ = station
+    observe, _ = watch
+    process = camera.process
+
+    def newer_first(workspace):
+        with Session(engine()) as db, db.begin():
+            first, second = db.scalars(select(Observation).filter_by(
+                workspace_id=wid).order_by(Observation.observed_at)).all()
+            assert first.observed_at < second.observed_at
+            job = db.scalar(select(Job).filter_by(
+                workspace_id=wid, kind='process_observation', idempotency_key='extract:'+second.id))
+            job.available_at -= timedelta(seconds=10)
+            newer = second.id
+        process(workspace)
+        assert set(alarms(wid)) == {newer}
+
+    monkeypatch.setattr(camera, 'process', newer_first)
+    tasks = _read(wid, observe, 0, (1, LEFT, .91), (2, RIGHT, .81))
+    assert len(set(tasks.values())) == 2
+    duty = current.staff
+    rows = _ok(duty.get(url+'/alerts'))['items']
+    assert len(rows) == 2
+    separate = [r for r in rows if '单独核查' in r['title']]
+    assert len(separate) == 1, [r['title'] for r in rows]
+    earlier, = separate
+    root = url+'/tasks/'+earlier['id']
+    note = _ok(duty.get(root))['incident_evidence']['location_notice']
+    assert '较早' in note and '另一处' in note
+    original, = [s for s,task in tasks.items() if task == earlier['id']]
+    assert _original(duty, url, earlier['id'], original) == _media(1)

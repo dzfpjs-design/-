@@ -246,6 +246,11 @@ def attach_evidence(db, p, app, row, result):
         if value.get('review_only'):
             use = '仅供回顾'
         origin_time = value.get('satellite_received_at')
+        # Preserve the observation signed by _pin, including its original
+        # assessment. Only its current display reflects subsequent scans.
+        summary = value['summary'].split('：', 1)[-1]
+        if value.get('thermal_rechecked'):
+            summary = summary.replace('热异常待复测', '曾发现热异常')
         items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
                           **({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
                                **camera_time(frames[key]),
@@ -257,7 +262,7 @@ def attach_evidence(db, p, app, row, result):
                                **({'origin': True} if key == origin and key in alarm_ids else {}),
                                **({'assessment': frames[key]['assessment']} if frames[key].get('assessment') else {})}
                              if key in frames else {}), source={'weather':'火场气象','thermal':'卫星热红外','gap':'卫星热红外'}.get(
-                                 context,_KINDS[value['source']]), summary=value['summary'].split('：', 1)[-1],
+                                 context,_KINDS[value['source']]), summary=summary,
                           observed_at=value['observed_at'], verdict=value['verdict'],
                           mode='人工启动' if value['startup_mode'] == 'manual' else '自动采集',
                           received=key in receipt, daily=key in daily, triggered=key in alarm_ids))
@@ -295,11 +300,16 @@ def attach_evidence(db, p, app, row, result):
             'blocked_view': '该机位的监测方向有遮挡，请从其他机位或现场核查。',
             'other_camera': '另一机位也有报警，请核实是否为同一火情。',
             'different_region': '同一摄像头在画面另一处发现疑似烟雾，请单独核查。',
+            'earlier_region': '这张画面拍摄较早，疑似烟雾出现在另一处，请单独核查。',
             'changed_view': '报警时无法确认原监测区域，请调看其他机位或安排现场核查。',
         }.get(opening.get('association'))
         if notice:
             result['incident_evidence']['location_notice'] = notice
     from .fire_notice import history
+    if not closed and not changed and len(alarm_ids)>1:
+        # Never add expired reports to readings, counters, decisions or learning.
+        from .fire_poll_area import attach_history
+        attach_history(db,p,app,row,result['incident_evidence'],alarm_ids,origin,frames)
     delayed=history(db,p,app,row)
     if delayed:
         allowed=references(db,p,row,delayed)

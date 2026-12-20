@@ -52,13 +52,17 @@ def project(metric, attributes, observed_at):
     if metric == 'thermal_anomaly' and quality == 'fixed_source' and fixed_overlap_review(attributes, stamp):
         return dict(kind='gap', fixed_review=True, text='邻近固定热源，双波段相对周边明显升温，需补充观测',
                     lat=attributes['latitude'], lon=attributes['longitude'], radius=attributes['uncertainty_m'])
+    lat,lon,radius = (attributes.get(k) for k in ('latitude','longitude','uncertainty_m'))
+    located = _number(lat,-90,90) and _number(lon,-180,180) and _number(radius,1,10000)
     if quality in _QUALITY:
-        return dict(kind='gap',text=_QUALITY[quality]+'，需补充观测')
+        gap = dict(kind='gap',text=_QUALITY[quality]+'，需补充观测')
+        if located:
+            gap.update(lat=lat, lon=lon, radius=radius)
+        return gap
     if quality != 'usable':
         return None
-    lat,lon,radius = (attributes.get(k) for k in ('latitude','longitude','uncertainty_m'))
     anomaly, consecutive = attributes.get('anomaly'), attributes.get('consecutive')
-    if (not _number(lat,-90,90) or not _number(lon,-180,180) or not _number(radius,1,10000)
+    if (not located
             or type(anomaly) is not bool or type(consecutive) is not int or consecutive<0
             or anomaly != (consecutive>0) or attributes.get('persistent') is not (consecutive>=3)):
         return None
@@ -79,7 +83,7 @@ def relate(item, point, task, *, followup=False):
     within=abs((stamp-task.created_at).total_seconds())<=900
     if not within and not followup:
         label='与接警相隔超过 15 分钟，仅供回顾'
-    elif kind=='thermal' or facts.get('fixed_review'):
+    elif kind=='thermal' or facts.get('fixed_review') or (followup and 'lat' in facts):
         if not point:
             label+='，待确认现场位置'
         else:
@@ -90,11 +94,16 @@ def relate(item, point, task, *, followup=False):
                 label+=f"。距像元中心约 {distance:.0f} 米，足迹半径约 {facts['radius']:.0f} 米"
                 if facts.get('fixed_review'):
                     item['context_alert']=True
-                elif facts['anomaly']:
+                elif facts.get('anomaly'):
                     # Keep separate from the smoke threshold. This can request
                     # renewed verification, never confirm or clear a fire.
                     item['context_alert']=True
                     item['persistent']=facts['persistent']
+                elif followup:
+                    # Include only if a valid, earlier heat lead is found in
+                    # this same footprint. A gap never clears a prior alert.
+                    item['thermal_update'] = True
+                    label = '复测' + label.replace('像元质量存疑', '结果存疑')
     elif kind=='weather':
         item['exposure']=facts['elevated']
         if facts.get('low_visibility'):
@@ -152,6 +161,8 @@ def combine(readings, records, flight, *, has_location):
     satellite=False
     fixed_review=False
     followup=False
+    current_followup=False
+    updates=[]
     advisory=False
     for item in readings:
         if item.get('review_only'):
@@ -168,8 +179,13 @@ def combine(readings, records, flight, *, has_location):
             weak |= item.get('verdict') == 'alarm'
             continue
         if item.get('context'):
-            if item.get('thermal_followup') and item.get('context_alert'):
+            if item.get('thermal_update'):
+                update = '同一像元复测' + item['context']['text'].replace('像元质量存疑', '结果存疑')
+                if update not in updates:
+                    updates.append(update)
+            elif item.get('thermal_followup') and item.get('context_alert'):
                 followup=True
+                current_followup |= not item.get('thermal_rechecked')
                 fixed_review |= item['context'].get('fixed_review',False)
             elif item.get('context_alert') and item['context'].get('fixed_review'):
                 fixed_review=True
@@ -200,8 +216,9 @@ def combine(readings, records, flight, *, has_location):
         reasons.append('报警机位视野待核实')
     if satellite:
         reasons.append('现场位于热异常像元范围内，需核对热源')
-    if followup:
+    if current_followup:
         reasons.append('核查期间卫星发现热异常，请核对现场热源')
+    reasons.extend(updates)
     if fixed_review:
         reasons.append('固定热源附近出现额外升温，请核查周边是否有新火点')
     if weather:
@@ -237,8 +254,10 @@ def combine(readings, records, flight, *, has_location):
         title='请确认位置，再核对各路观测范围'
     elif len(sources)>=2:
         title='多类观测提示异常，请优先核查'
-    elif followup:
+    elif current_followup:
         title='核查期间出现新的热源线索，请复核'
+    elif updates:
+        title='先前的热源线索仍需核查'
     elif satellite or fixed_review or advisory or sources or weak:
         title='异常线索待核实，请补充独立观测'
     else:
