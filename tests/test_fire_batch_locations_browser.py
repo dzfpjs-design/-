@@ -112,13 +112,16 @@ else:
     from tests.test_setup_trial import _ok
 
     @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Needs the built duty UI and Chromium')
+    @pytest.mark.parametrize('requested', [False, True], ids=['automatic','requested'])
     def test_sign_both_new_locations_in_one_read(client, account, station, watch,  # noqa: F811
-                                                 monkeypatch, tmp_path):
-        wid, url, current, _, _ = station
+                                                 monkeypatch, tmp_path, requested):
+        wid, url, current, change, _ = station
         observe, _ = watch
         digests = [sha256(_media(i)).hexdigest() for i in (1, 2)]
         with _duty_browser(client, account, station, monkeypatch, tmp_path,
                            late=digests, viewer=__file__) as (actor, _):
+            if requested:
+                _ok(change('check'))
             _read(wid, observe, 0, (1, LEFT, .91), (2, RIGHT, .81))
         engine().dispose()
         opened = json.loads((tmp_path/'opened.json').read_bytes())

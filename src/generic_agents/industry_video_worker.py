@@ -456,10 +456,12 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
     window = min(180, grant.data['max_age_seconds']*.8)
     from .fire_notice import marker
-    stable = (not manual and not cuts.difference({0})
+    # An operator-triggered camera read may contain several independent
+    # primary alarms. A task-specific supplement still has one destination.
+    stable = (not extra and not cuts.difference({0})
               and not any(r.get('view_changed') or r.get('signal_missing') for r in results))
     multi = stable and sum(bool(_alarm_box(r)) for r in results) > 1
-    positions = locations.details(row,grant,batch,results) if stable else {}
+    positions = locations.details(row,grant,batch,results) if stable and not manual else {}
     known, old = [], None
     if multi:
         # Lock only when several originals could be delivered. The reads and

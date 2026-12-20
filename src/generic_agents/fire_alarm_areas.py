@@ -26,14 +26,14 @@ def _primary(category, value):
         return list(box)
 
 
-def _eligible(watch, result, stamp):
+def _eligible(watch, result, stamp, *, multiple=False):
     from .fire_sampling import hide_suggestions
     if (result.get('alarm') is not True
             or result.get('signal_missing') or result.get('view_changed')
             or ('visibility' in result and result['visibility'] != 'detail')
             or result.get('observation_issue') in ('stale', 'frozen', 'low_detail')
             or ('adjacent' in result and result.get('view_stable') is not True)
-            or watch.data.get('requested') or hide_suggestions(watch, stamp)):
+            or (watch.data.get('requested') and not multiple) or hide_suggestions(watch, stamp)):
         return None
     category = result.get('category')
     primary = _primary(category, result.get('box'))
@@ -52,12 +52,14 @@ def same_photo(watch, grant, result, stamp):
 def capture(watch, grant, signal, photo, result, stamp, *, multiple=False, single=False):
     """Bind only the same exposure that was published. Never change the verdict."""
     category = result.get('category')
-    primary = _eligible(watch, result, stamp)
+    # On an explicit camera check, identify each independently delivered
+    # primary alarm. Keep additional suggestions hidden on requested images.
+    primary = _eligible(watch, result, stamp, multiple=multiple)
     if not primary or (not (multiple or single) and category != 'alert'):
         return {}
     extras = same_photo(watch, grant, result, stamp)
     other = (auxiliary(result.get('secondary_score'), result.get('secondary_box'), grant.data['threshold'])
-             if category == 'alert' else None)
+             if category == 'alert' and not watch.data.get('requested') else None)
     regions = [primary]
     if distinct(primary, other) and all(distinct(item['box'], other) for item in extras):
         regions.append(other)

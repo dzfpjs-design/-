@@ -117,11 +117,23 @@ def select(batch, results, index, known, old, threshold, positions=None):
             continue
         boxes[i] = box
         photos[i] = sha256(batch[i][1]).hexdigest()
+    preferred = index
     if index not in boxes:
-        return index, []
+        # A frozen repeat can win the normal latest-frame tie break. Represent
+        # it only by the same primary result on a usable copy in this batch.
+        # A lone alarm still follows the original selection and fault path.
+        winner = results[index]
+        if winner.get('observation_issue') != 'frozen':
+            return index, []
+        preferred = next((i for i in reversed(boxes)
+                          if batch[i][1] == batch[index][1]
+                          and boxes[i] == primary(winner)
+                          and results[i]['smoke_probability'] == winner['smoke_probability']), None)
+        if preferred is None:
+            return index, []
     fresh = {i for i in boxes if photos[i] not in old and not present(boxes[i], known)}
     new_details = additions(positions or {}, known)
-    ranked = sorted(boxes, key=lambda i: (i in fresh, new_details.get(i,0), i == index,
+    ranked = sorted(boxes, key=lambda i: (i in fresh, new_details.get(i,0), i == preferred,
                                          results[i]['smoke_probability'], i), reverse=True)
     for size in range(len(ranked), 1, -1):
         for group in combinations(ranked, size):
