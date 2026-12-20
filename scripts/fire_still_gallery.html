@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>烟羽与干扰对照</title>
+<style>
+*{box-sizing:border-box}
+body{background:#eff5f3;color:#153537;font:15px/1.5 system-ui,sans-serif;margin:0}
+main{max-width:1520px;margin:auto;padding:16px}
+header,nav,.row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+h1{font-size:22px;margin:0 auto 0 0}h2{font-size:16px;margin:0}
+header{margin-bottom:12px}nav{gap:6px}section,aside{border:1px solid #d7e3df;background:white;min-width:0;border-radius:14px;overflow:hidden}
+#layout{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:12px}
+button,select{border:1px solid #c4d5d1;color:inherit;font:inherit;background:white;padding:7px 11px;border-radius:9px;cursor:pointer;min-height:38px;max-width:100%}
+button:hover,select:hover{border-color:#00675c}button:disabled{cursor:default;opacity:.42}
+button[aria-pressed=true]{background:#076655;color:#fff;border-color:#076655}
+.row{padding:10px}
+#clips{padding:6px 6px 0}#clips:not([hidden])~#stage{height:clamp(200px,calc(100dvh - 256px),770px)}#clips button{margin-right:5px;min-height:32px}#which{flex:1;min-width:120px;text-overflow:ellipsis}
+#stage{overflow:hidden;position:relative;background:#101e21;height:clamp(295px,calc(100dvh - 225px),850px);display:grid;place-items:center;color:white}
+#photo,#photo img,.box{position:absolute}#photo img{inset:0;width:100%;height:100%}
+.box{border:2px solid #ffe256;box-shadow:0 0 0 1px #0008}
+.pred{border-color:#20efff;border-style:dashed}
+input{accent-color:#086554}
+label{font-size:14px}#zoom{margin-left:auto}aside{padding:14px}
+#methods{display:grid;gap:6px;margin:10px 0 18px}
+.method{display:flex;justify-content:space-between;gap:3px;align-items:center;text-align:left;min-height:46px}
+.method span{font-size:13px;opacity:.89}
+table{width:100%;font-size:14px;font-variant-numeric:tabular-nums;border-collapse:collapse;margin-top:7px}
+td,th{padding:7px 1px;text-align:right;border-bottom:1px solid #e2eae8}
+td:first-child,th:first-child{text-align:left}
+th,p,footer{color:#4b6765;font-size:13px}p{margin:9px 0 0}footer{margin-top:9px}
+@media(max-width:1000px) and (min-width:761px){#layout{grid-template-columns:minmax(0,1fr) 228px;gap:8px}main{padding:8px}h1{font-size:18px}nav{gap:3px}header{margin-bottom:7px}button,select{font-size:13px;padding:4px 6px}#which{min-width:90px}label{font-size:12px}.row{gap:5px;padding:6px}aside{padding:9px}h2{font-size:14px}.method{min-height:34px}#methods{margin:6px 0 10px;gap:3px}td,th{padding:4px 1px;font-size:12px}#stage{height:clamp(230px,calc(100dvh - 206px),760px)}}
+@media(max-width:760px){#layout{grid-template-columns:1fr}main{padding:10px}#stage{height:48vh}
+#methods{grid-template-columns:repeat(5,1fr);gap:5px;margin:8px 0 12px}.method{flex-direction:column;font-size:14px;align-items:flex-start}
+aside{padding:10px}}
+@media(max-width:600px){main{padding:7px}h1{font-size:19px}header{gap:5px;margin-bottom:7px}
+nav{gap:4px}button,select{font-size:13px;padding:5px 6px}#methods{grid-template-columns:1fr 1fr}.method{flex-direction:row;align-items:center;min-height:38px}
+#stage{height:38vh}label{font-size:12px}.row{gap:4px;padding:6px}#which{width:100%;flex:auto;order:-1}#next{margin-left:auto}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>烟羽与干扰对照</h1><nav aria-label="样本范围">
+<button id="missing">无可比前帧</button><button id="all">全部首帧</button><button id="false">无烟误报</button><button id="added">新增误报</button><button id="periods">新增时段</button>
+</nav></header>
+<div id="layout">
+<section>
+<div id="clips" hidden></div>
+<div class="row"><button id="prev">上一张</button><select id="which" aria-label="选择画面"></select><button id="next">下一张</button></div>
+<div id="stage"><span id="message" role="status"></span><div id="photo"></div></div>
+<div class="row">
+<label id="manual"><input type="checkbox" id="truth" checked>人工标注 · 黄框</label>
+<label><input type="checkbox" id="prediction" checked>模型位置 · 青框</label>
+<button id="zoom">放大对照</button>
+</div>
+</section>
+<aside>
+<h2>当前画面</h2>
+<div id="methods"></div>
+<h2 id="stats"></h2>
+<table id="totals"><thead id="head"></thead><tbody id="body"></tbody></table>
+<p id="definition"></p>
+</aside>
+</div>
+<footer>公开历史资料 · HPWREN 与 Pyro-SDIS</footer>
+</main>
+<div id="data" hidden><!--PAYLOAD--></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const data=JSON.parse($('data').textContent);
+const sets=[data.positive.filter(r=>r.missing),data.positive,data.negative,data.negative.filter(r=>r.added),data.periods];
+const views=()=>mode===4?data.periods[clip].views:sets[mode];
+let clip=0;
+const names=['三模型互证','单帧定位','弱信号互证','双检测互证','检测器 8.1'];
+const tabs=[...document.querySelectorAll('nav button')];
+let mode=0,n=0,chosen=0,close=false,image=null,ready=false;
+const current=()=>views()[n];
+const clips=data.periods.map((period,i)=>{
+  const btn=document.createElement('button');
+  btn.textContent=period.views[period.start].title.slice(11,16)+' 起';
+  btn.onclick=()=>{clip=i;select(4)};
+  $('clips').append(btn);return btn;
+});
+const methods=names.map((name,i)=>{
+  const el=document.createElement('button');
+  el.className='method'; el.append(name,document.createElement('span'));
+  el.onclick=()=>{chosen=i;update()}; $('methods').append(el);return el;
+});
+tabs.forEach((el,i)=>{el.append(' · '+sets[i].length);el.onclick=()=>select(i)});
+function select(i){
+  mode=i;
+  tabs.forEach((el,k)=>el.setAttribute('aria-pressed',String(k===mode)));
+  const rows=views(),negative=mode>=2;
+  $('manual').hidden=negative;
+  $('clips').hidden=mode!==4;
+  $('totals').hidden=mode===4;
+  if(mode>=3)chosen=0;
+  if(mode===4){
+    clips.forEach((b,k)=>b.setAttribute('aria-pressed',String(k===clip)));
+    $('stats').textContent='本时段提示 '+data.periods[clip].count+' 张';
+    $('definition').textContent='三模型互证新增的复核时段，包含前后相邻画面。现场情况未知。';
+  }
+  $('which').replaceChildren(...rows.map((r,k)=>new Option((k+1)+' / '+rows.length+'　'+r.title,k)));
+  if(mode===4){load(data.periods[clip].start);return}
+  const total=mode===3?rows.length:data.total;
+  $('head').innerHTML=negative?'<tr><th>方案</th><th>误报</th><th>未误报</th></tr>':'<tr><th>方案</th><th>提示</th><th>覆盖</th><th>吻合</th></tr>';
+  $('stats').textContent=negative?'无烟对照 · '+total+' 张':'首帧统计 · '+rows.length+' 张';
+  $('body').replaceChildren(...names.map((label,j)=>{
+    const count=key=>rows.filter(v=>v.arms[j][key]).length;
+    const tr=document.createElement('tr');
+    const values=negative?[count('response'),total-count('response')]:['response','covered','iou50'].map(count);
+    [label,...values].forEach(value=>{const td=document.createElement('td');td.textContent=value;tr.append(td)});
+    return tr;
+  }));
+  $('definition').textContent=mode===3?'当前检测器未提示、三模型互证新增的无烟误报。':negative?'仅列出至少一个方案误报的画面。':'覆盖指提示框包含标注中心，吻合指两框交并比不低于 0.50。';
+  load(0);
+}
+function load(i){
+  if(!views()[i])return;
+  n=i;ready=false;close=false;
+  const row=current();
+  if(mode===2&&!row.arms[chosen].response)chosen=row.arms.findIndex(a=>a.response);
+  $('which').selectedIndex=i;$('prev').disabled=!i;$('next').disabled=i===views().length-1;
+  $('photo').replaceChildren();$('message').textContent='读取中…';
+  const pic=new Image();image=pic;pic.alt=row.title;
+  pic.onload=()=>{if(pic===image){ready=true;$('message').textContent='';update()}};
+  pic.onerror=()=>{if(pic===image)$('message').textContent='找不到原图，请检查本机资料目录'};
+  pic.src=row.url;update();
+}
+function update(){
+  const row=current();
+  methods.forEach((el,j)=>{
+    const a=row.arms[j];el.setAttribute('aria-pressed',String(chosen===j));
+    el.lastChild.textContent=mode===4?(a.response?'有提示':'未提示'):mode>=2?(a.response?'误报':'未误报'):a.iou50?'位置吻合':a.covered?'覆盖中心':a.response?'位置偏离':'未提示';
+  });
+  $('prediction').disabled=!row.arms[chosen].box;
+  draw();
+}
+function draw(){
+  $('zoom').disabled=!ready;
+  if(!ready)return;
+  const row=current(),guess=row.arms[chosen].box;
+  const focus=($('truth').checked&&row.marks[0])||guess||row.marks[0];
+  $('zoom').disabled=!focus;
+  if(!focus)close=false;
+  $('zoom').textContent=close?'查看全图':'放大对照';
+  const w=$('stage').clientWidth,h=$('stage').clientHeight;
+  let scale=Math.min(w/image.naturalWidth,h/image.naturalHeight),x=.5,y=.5;
+  if(close){
+    x=(focus[0]+focus[2])/2;y=(focus[1]+focus[3])/2;
+    scale*=Math.min(12,Math.max(1.6,.42/Math.max(focus[2]-focus[0],focus[3]-focus[1])));
+  }
+  const a=image.naturalWidth*scale,b=image.naturalHeight*scale;
+  const offset=(n,p,c)=>p<=n?(n-p)/2:Math.max(n-p,Math.min(0,n/2-p*c));
+  const area=$('photo');area.replaceChildren(image);
+  Object.assign(area.style,{width:a+'px',height:b+'px',left:offset(w,a,x)+'px',top:offset(h,b,y)+'px'});
+  function box([l,t,r,d],name){
+    const element=document.createElement('span');element.className='box '+name;
+    Object.assign(element.style,{left:l*100+'%',top:t*100+'%',width:(r-l)*100+'%',height:(d-t)*100+'%'});
+    area.append(element);
+  }
+  if($('truth').checked)row.marks.forEach(b=>box(b,'truth'));
+  if($('prediction').checked&&guess)box(guess,'pred');
+}
+$('truth').onchange=$('prediction').onchange=draw;
+$('zoom').onclick=()=>{close=!close;draw()};
+$('which').onchange=()=>load($('which').selectedIndex);
+$('prev').onclick=()=>load(n-1);$('next').onclick=()=>load(n+1);
+new ResizeObserver(draw).observe($('stage'));select(0);
+</script>
+</body></html>
