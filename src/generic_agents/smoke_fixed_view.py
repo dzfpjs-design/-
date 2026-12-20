@@ -36,6 +36,47 @@ def _crops(width, height):
             yield x, y, w, h
 
 
+def _scene_digest(image: np.ndarray, grey: np.ndarray) -> bytes:
+    """Count a fixed view once when only its black recorder strip is refreshed.
+
+    Compare the scene exactly. Require a full-width dark band, a distinct upper
+    edge, separated bright glyphs and empty margins within that band. Keep the
+    full image for ordinary captions, dark landscapes and uncertain boundaries.
+    This key is never used as the evidence hash or as the detector input.
+    """
+    height, width = grey.shape
+    if height >= 360 and width >= 480:
+        footer = grey[-(height // 25):]
+        dark = np.count_nonzero(footer < 40, axis=1) >= width * .70
+        transitions = np.flatnonzero(~dark)
+        if transitions.size:
+            top = int(transitions[-1]) + 1
+            band = footer[top:]
+            if (10 <= len(band) <= height // 30 and
+                    np.count_nonzero(footer[top - 1] >= 40) >= width * .65):
+                ink = band > 170
+                strokes = np.any(ink, axis=0)
+                runs = np.count_nonzero(strokes[1:] & ~strokes[:-1])
+                if (runs >= 8 and .01 <= ink.mean() <= .24
+                        and not np.any(ink[0]) and ink[-1].mean() < .01):
+                    # Include the JPEG block touching the strip in the margin.
+                    # At least 96% of all rows must match byte for byte.
+                    edge = height - len(band)
+                    cut = max(height - len(footer), ((edge - 1) // 16) * 16 - 1)
+                    stamp = sha256(f'footer/{width}/{height}/{edge}/{cut}/'.encode())
+                    stamp.update(np.ascontiguousarray(image[:cut]))
+                    # Preserve movement beside the caption right up to the band.
+                    # Only blocks under the glyphs can carry their encoding bleed.
+                    groups = np.flatnonzero(strokes) // 32
+                    occupied = np.zeros((width + 31) // 32, dtype=bool)
+                    occupied[groups] = True
+                    keep = ~np.repeat(occupied, 32)[:width]
+                    stamp.update(occupied.tobytes())
+                    stamp.update(np.ascontiguousarray(image[cut:edge, keep]))
+                    return stamp.digest()
+    return sha256(np.ascontiguousarray(image)).digest()
+
+
 def landmarks(image: np.ndarray):
     """Compute scene features without reading detector results or camera history."""
     if (not isinstance(image, np.ndarray) or image.dtype != np.uint8 or image.ndim != 3
@@ -50,7 +91,7 @@ def landmarks(image: np.ndarray):
     keypoints, desc = cv2.ORB_create(nfeatures=500, fastThreshold=8).detectAndCompute(
         small[25:335, 30:610], None)
     points = np.asarray([p.pt for p in keypoints], dtype=np.float32).reshape(-1, 2)
-    return dict(shape=(height, width), pixels_sha256=sha256(np.ascontiguousarray(image)).digest(),
+    return dict(shape=(height, width), pixels_sha256=_scene_digest(image, grey),
                 points=points, descriptors=desc)
 
 

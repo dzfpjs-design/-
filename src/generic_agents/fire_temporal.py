@@ -113,7 +113,7 @@ def handoff(detector,frames,context,rows,window):
             still=[still[0],still[1],still[2]+1]
             if still[2]>=3 and (at-datetime.fromisoformat(still[1])).total_seconds()>=2:
                 row.update(needs_observation=True,observation_issue='frozen',
-                           observation_reason='连续画面完全相同，请检查视频连接并调看其他机位。')
+                           observation_reason='监控画面持续未变化，请检查视频连接并调看其他机位。')
         else:
             still=[view.pixels_sha256.hex(),at.isoformat(),1]
         # Never carry a weak match through an unconfirmed change of scene,

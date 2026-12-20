@@ -78,7 +78,7 @@ def _observation(result: dict, image, *, frozen: bool = False, stale: bool = Fal
     if stale:
         issue, reason = 'stale', '请获取时间更新的画面。'
     elif frozen:
-        issue, reason = 'frozen', '连续画面完全相同，请检查视频连接并调看其他机位。'
+        issue, reason = 'frozen', '监控画面持续未变化，请检查视频连接并调看其他机位。'
     elif grey.std() < 4:
         issue, reason = 'low_detail', '画面细节不足，请调看其他机位。'
     elif result['secondary_score'] is None:

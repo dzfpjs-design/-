@@ -31,11 +31,13 @@ def _browser():
         button('智能体管理').click()
         button('视频值守').click()
         card = page.locator('.iv-camera').first
-        state = {'missing':'信号中断', 'returning':'恢复确认中', 'ok':'值守中'}[phase]
+        state = {'frozen':'疑似冻结','missing':'信号中断', 'returning':'恢复确认中', 'ok':'值守中'}[phase]
         card.get_by_text(state, exact=True).wait_for()
         if phase == 'missing':
             assert '未收到现场画面' in card.inner_text()
             assert '未达告警线' not in card.inner_text()
+        if phase == 'frozen':
+            assert '画面可能冻结' in card.inner_text()
         card.screenshot(path=screenshot)
         if phase != 'ok':
             button('立即复查').click()
@@ -95,4 +97,55 @@ else:
                     assert bool(current().get('requested')) == (phase!='ok')
         finally:
             server.should_exit = True
+            thread.join(5)
+
+    @pytest.mark.skipif(not os.getenv("GA_FIRE_STRIP_IMAGES"), reason="Requires pinned development frames")
+    def test_recheck_on_ticking_strip(tmp_path,client,account,monkeypatch):
+        from datetime import timedelta
+        import shutil
+        folder=Path(os.environ["GA_FIRE_STRIP_IMAGES"])
+        raw=(folder/"source.json").read_bytes()
+        assert sha256(raw).hexdigest()=="c7760b327a5fe85f04b3e6709851233e144dad7f3e97af8bd636882e4352b103"
+        packets={n:(t,pin) for n,t,pin in json.loads(raw)["packet"]}
+        photos={}
+        for n in (289,290,291,296):
+            photo=(folder/f"{n}.jpg").read_bytes()
+            assert sha256(photo).hexdigest()==packets[n][1]
+            photos[n]=photo
+        python=os.environ.get("GA_PLAYWRIGHT_PYTHON",sys.executable)
+        server=uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=0,log_level="warning",lifespan="off",access_log=False))
+        thread=threading.Thread(target=server.run,daemon=True)
+        thread.start()
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                time.sleep(.05)
+            assert server.started
+            site=f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}"
+            monkeypatch.setattr(settings(),"allowed_origins",site)
+            for wid,url,current,_,_ in _station(client,account):
+                for phase in ("frozen","ok"):
+                    def capture(*args):
+                        if phase=="ok":
+                            return [(now(),photos[296])]
+                        # Recreate the intervals actually printed in the source.
+                        start=now()
+                        time.sleep(4.10)
+                        return [(start+timedelta(seconds=dt),photos[n]) for n,dt in ((289,0),(290,2.83),(291,4.10))]
+                    monkeypatch.setattr(worker,"capture",capture)
+                    assert worker.watch_once(wid)
+                    engine().dispose()
+                    row=current()
+                    assert not row["issue"]
+                    assert row["latest"].get("camera_fault")==("frozen" if phase=="frozen" else None)
+                    screenshot=tmp_path/(phase+".png")
+                    payload=[site,wid,url.split("/")[-1],account[0],account[1],phase,str(screenshot)]
+                    subprocess.run([python,__file__],input=json.dumps(payload),text=True,check=True,timeout=65)
+                    engine().dispose()
+                    assert bool(current().get("requested")) == (phase=="frozen")
+                    if target:=os.getenv("GA_FIRE_STRIP_SCREENSHOTS"):
+                        shutil.copyfile(screenshot,Path(target)/screenshot.name)
+        finally:
+            server.should_exit=True
             thread.join(5)
