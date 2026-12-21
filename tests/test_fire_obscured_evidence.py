@@ -117,16 +117,24 @@ def test_rechecking_a_shifted_camera_cannot_label_a_different_scene(client, stat
     assert client.get(url+'/video-watch/'+current()['grant_id']+'/frame/'+identity).content == picture(60)
 
 
-def test_supplement_retries_until_a_usable_frame(client, station, monkeypatch):
+@pytest.mark.parametrize('flags,state', [
+    (dict(view_changed=True), 'view_changed'),
+    (dict(view_check='transition'), 'view_unverified'),
+    (dict(view_check='unconfirmed'), 'view_unverified'),
+    (dict(comparison_failed=True), 'view_unverified'),
+])
+def test_supplement_retries_until_a_usable_frame(client, station, monkeypatch, flags, state):
     wid, url, current, _, sensor = station
     _ingest(client,sensor,{'smoke_concentration':87})
     process_workspace(wid)
     task, = _ok(client.get(url+'/tasks'))['items']
     locate(client, url+'/tasks/'+task['id'])
-    monkeypatch.setattr(worker,'infer',lambda *a: [quiet(view_changed=True)])
+    monkeypatch.setattr(worker,'infer',lambda *a: [quiet(**flags)])
     assert worker.watch_once(wid)
-    assert current()['latest']['last_view_changed'] and not current()['supplement']
-    assert next(v for v in _ok(client.get(url+'/operations'))['feeds'] if v['source']=='camera')['state']=='view_changed'
+    engine().dispose()
+    assert not current()['supplement']
+    assert bool(current()['latest'].get('last_view_changed')) == (state=='view_changed')
+    assert next(v for v in _ok(client.get(url+'/operations'))['feeds'] if v['source']=='camera')['state']==state
     with Session(engine()) as db, db.begin():
         watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
         assert not watch.data.get('covered') and not watch.data.get('signal_outage')
@@ -143,21 +151,54 @@ def test_supplement_retries_until_a_usable_frame(client, station, monkeypatch):
         assert watch.data['covered']==[key] and not watch.data.get('supplement_wait')
 
 
-def test_alarm_restarts_on_view_loss_and_recovery_without_flooding(station, monkeypatch):
+def test_transition_alarm_reaches_duty_without_lending_location_or_training(client, station, monkeypatch):
+    wid, url, current, _, _ = station
+    alarm = dict(worker.infer()[0], visibility='detail', view_check='transition')
+    with Session(engine()) as db, db.begin():
+        watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+        watch.data = dict(watch.data, referral_view='earlier')
+    monkeypatch.setattr(worker,'infer',lambda *a:[alarm])
+    assert worker.watch_once(wid)
+    latest = current()['latest']
+    assert latest['alarm'] and latest['view_check']=='transition' and not latest.get('view_changed')
+    signal = latest['signal']
+    process(wid)
+    engine().dispose()
+    with Session(engine()) as db:
+        watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+        assert not watch.data.get('referral_view')
+        log = db.scalar(select(Audit).filter_by(workspace_id=wid,object_id=signal,action='industry.video.frame'))
+        assert log.data['picture_issue']=='unconfirmed' and not log.data['referral_view']
+        assert db.scalar(select(FireFrame.id).filter_by(workspace_id=wid,signal=signal)) is None
+        task = db.scalar(select(IndustryAlarm.task_id).filter_by(workspace_id=wid,signal_id=signal))
+    path = url+'/tasks/'+task
+    locate(client,path)
+    evidence = _ok(client.get(path))['incident_evidence']
+    frame, = [s for s in evidence['items'] if s.get('frame')==signal]
+    assert frame['triggered'] and frame['use']=='需补充观测'
+    assert '摄像头' not in evidence['fusion']['sources']
+
+
+@pytest.mark.parametrize('problem', [dict(view_changed=True),dict(view_check='transition'),dict(comparison_failed=True)])
+def test_alarm_restarts_on_view_loss_and_recovery_without_flooding(station, monkeypatch, problem):
     wid, _, current, _, _ = station
-    alarm = worker.infer()[0]
+    alarm = dict(worker.infer()[0], category='alert', follow_up_box=[.1,.1,.2,.2])
 
     def capture(shade, changed):
         with Session(engine()) as db, db.begin():
             watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
             watch.due = now()
         monkeypatch.setattr(worker, 'capture', lambda *a: [(now(), picture(shade))])
-        monkeypatch.setattr(worker, 'infer', lambda *a: [dict(alarm, view_changed=changed, visibility='detail')])
+        flags = problem if changed else {'view_stable': True}
+        monkeypatch.setattr(worker, 'infer', lambda *a: [dict(alarm, visibility='detail', **flags)])
         assert worker.watch_once(wid)
         return current()['latest']
 
     assert capture(10, False)['signal']
     assert capture(50, True)['signal']
+    with Session(engine()) as db:
+        watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+        assert not any(watch.data.get(k) for k in ('alarm_peers','referral_view','plume'))
     repeated = capture(100, True)
     assert repeated['alarm'] and 'signal' not in repeated and 'signal_status' not in repeated
     assert capture(150, False)['signal']

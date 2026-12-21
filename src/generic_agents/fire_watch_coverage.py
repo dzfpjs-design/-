@@ -70,7 +70,12 @@ def _state(result):
     if (issue == "low_detail" or result.get("signal_missing")
             or result.get("lower_detail_only") or result.get("visibility") == "limited"):
         return _LIMITED
-    return _CLEAR if result.get("visibility") == "detail" else _UNCERTAIN
+    # Readable detail alone is insufficient. This includes an older processor
+    # that returned no decision, or an interrupted reference warm-up.
+    if (result.get("visibility") == "detail" and result.get("view_stable") is True
+            and not result.get("view_check")):
+        return _CLEAR
+    return _UNCERTAIN
 
 
 def _interval(a, b, cut, drift):

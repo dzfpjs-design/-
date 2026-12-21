@@ -3,6 +3,7 @@ from sqlalchemy import select
 
 from .contracts import digest
 from .fire_watch_focus import auxiliary, compact
+from .fire_visibility import breaks_view
 from .models import Audit, Observation
 from .smoke_sequence import _box
 from .smoke_regions import confirmed, distinct
@@ -29,7 +30,7 @@ def _primary(category, value):
 def _eligible(watch, result, stamp, *, multiple=False):
     from .fire_sampling import hide_suggestions
     if (result.get('alarm') is not True
-            or result.get('signal_missing') or result.get('view_changed')
+            or result.get('signal_missing') or breaks_view(result)
             or ('visibility' in result and result['visibility'] != 'detail')
             or result.get('observation_issue') in ('stale', 'frozen', 'low_detail')
             or ('adjacent' in result and result.get('view_stable') is not True)

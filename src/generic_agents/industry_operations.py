@@ -46,12 +46,17 @@ def _monitoring(db, p, app, enabled, revision):
     from .industry_video import IndustryVideoWatch as Watch
     cameras = {g.id: g.version for g in grants if g.data['source'] == 'camera'}
     shifted = set()
+    unverified = set()
     if enabled and cameras:
         for watch in db.scalars(select(Watch).filter_by(workspace_id=p.workspace_id, enabled=True)
                                 .where(Watch.grant_id.in_(list(cameras)))):
-            if (watch.data.get('grant') == cameras[watch.grant_id] and watch.data.get('automation') == revision
-                    and (watch.data.get('latest') or {}).get('last_view_changed')):
+            if watch.data.get('grant') != cameras[watch.grant_id] or watch.data.get('automation') != revision:
+                continue
+            latest = watch.data.get('latest') or {}
+            if latest.get('last_view_changed'):
                 shifted.add(watch.grant_id)
+            elif latest.get('view_check') in ('unconfirmed', 'transition', 'failed'):
+                unverified.add(watch.grant_id)
     result = []
     for grant in grants:
         available = _valid(db, p, grant)
@@ -60,6 +65,7 @@ def _monitoring(db, p, app, enabled, revision):
         targets = [b['name'] for b in app['businesses'] if b['key'] in keys]
         state = ('invalid' if not available else 'unassigned' if not targets else 'paused' if not enabled else
                  'view_changed' if grant.id in shifted or (reading and reading.get('view_changed')) else
+                 'view_unverified' if grant.id in unverified else
                  'missing' if not reading else 'current' if reading['metric_ok'] else 'invalid_metric')
         result.append(dict(state=state, source=grant.data['source'], businesses=targets,
                            subject=grant.data['subject'] if available else None,

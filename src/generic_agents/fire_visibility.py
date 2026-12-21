@@ -105,7 +105,14 @@ def inspect_frames(rows, frames):
 
 
 ISSUE_TEXT = {'frozen':'画面冻结', 'stale':'画面时间异常', 'limited':'画面细节不足',
-              'unknown':'画面质量待核实', 'lower':'清晰细节集中在画面下部'}
+              'unknown':'画面质量待核实', 'lower':'清晰细节集中在画面下部',
+              'unconfirmed':'监测区域待核实'}
+
+
+def breaks_view(result):
+    """Stop location-based suppression before there is enough evidence to report a pan."""
+    return bool(result.get('view_changed') or result.get('view_check') == 'transition'
+                or result.get('comparison_failed'))
 
 
 def picture_issue(result):
@@ -119,6 +126,8 @@ def picture_issue(result):
         return 'limited'
     if result.get('visibility') == 'unknown':
         return 'unknown'
+    if result.get('view_check') == 'transition' or result.get('comparison_failed'):
+        return 'unconfirmed'
     return None
 
 

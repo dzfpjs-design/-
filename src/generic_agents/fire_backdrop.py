@@ -105,7 +105,10 @@ def _step(state, view, row, now, jpeg):
     if not state or list(view.shape) != state['shape']:
         return _start(view, now, jpeg) if detailed else None
     if view.pixels_sha256.hex() == state['last'] or row.get('observation_issue') == 'frozen':
-        state.pop('transition', None)
+        # A retransmission can neither confirm a pan nor prove a return.
+        # Retain the uncertainty and require a new run of distinct images.
+        if 'transition' in state:
+            state['transition'] = [now.isoformat(), 0]
         return state
     state['last'] = view.pixels_sha256.hex()
     points, desc = _unpack(state['features'])
@@ -132,6 +135,8 @@ def _step(state, view, row, now, jpeg):
                      and not (detailed and _structure_remains(state['edges'], jpeg)))
     if switching:
         run = state.setdefault('transition', [now.isoformat(), 0])
+        if not run[1]:
+            run[0] = now.isoformat()
         run[1] += 1
         if run[1] >= 3 and (now - datetime.fromisoformat(run[0])).total_seconds() >= .5:
             state['lost'] = not lost
@@ -146,16 +151,34 @@ def assess(frames, rows, incoming, prior, max_gap):
     state = dict(prior['backdrop']) if prior.get('backdrop') else None
     if state and 'transition' in state:
         state['transition'] = list(state['transition'])
-    last = datetime.fromisoformat(prior['at']) if state else None
+    last = datetime.fromisoformat(prior['at']) if prior else None
+    waiting = datetime.fromisoformat(prior['checking_since']) if prior.get('checking_since') else None
+    if waiting and (not last or waiting > last):
+        raise ValueError('Invalid reference clock')
     affected = []
     for row, (now, jpeg) in zip(rows, frames, strict=True):
         if last is not None and not 0 < (now-last).total_seconds() <= max_gap:
             state = None
+            waiting = None
         last = now
         state = _step(state, incoming.get((sha256(jpeg).hexdigest(), now)), row, now, jpeg)
         # An unconfirmed pan cannot supply evidence of when smoke first appeared.
-        if state and state.get('ready') and not state.get('lost') and not state.get('transition'):
-            row['view_stable'] = True
-        if state and state.get('lost'):
-            affected.append(row)
-    return state, affected
+        if state and state.get('ready'):
+            waiting = None
+            if state.get('lost'):
+                affected.append(row)
+            elif state.get('transition'):
+                # A possible departure is already unsafe for a location-specific
+                # request. Keep the sustained loss rule for raising a view change.
+                row['view_check'] = 'transition'
+            else:
+                row['view_stable'] = True
+        elif (row.get('visibility') == 'detail' and not row.get('signal_missing')
+              and row.get('observation_issue') not in ('stale', 'frozen')):
+            # A smooth hillside may never provide enough distributed landmarks.
+            # Count the wait even if _start keeps returning None or restarting.
+            waiting = waiting or now
+            row['view_check'] = 'checking' if (now-waiting).total_seconds() < 2 else 'unconfirmed'
+        else:
+            waiting = None
+    return state, affected, waiting

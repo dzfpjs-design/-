@@ -5,6 +5,8 @@ from io import BytesIO
 
 from PIL import Image
 
+from .fire_visibility import breaks_view
+
 
 def _picture(body):
     """Ignore changes in EXIF, peripheral clock overlays and JPEG packaging."""
@@ -60,7 +62,7 @@ def update(data, batch, results):
                 events.append(('lost', {'since': stamp}))
             state = {'since': state.get('since', stamp), 'last': stamp, 'missing': True}
         elif state:
-            valid = (not result.get('view_changed') and result.get('visibility') == 'detail'
+            valid = (not breaks_view(result) and result.get('visibility') == 'detail'
                      and result.get('observation_issue') not in ('frozen', 'stale', 'low_detail'))
             key = _picture(body) if valid else None
             state.update(last=stamp, missing=False)

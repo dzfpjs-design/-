@@ -47,12 +47,17 @@ class Background(TestCase):
         return ref['features']
 
     def test_loss_and_recovery_keep_the_original_landmarks_and_alarm(self):
+        from generic_agents.fire_watch_coverage import _state, _UNCERTAIN, _CLEAR
+        from generic_agents.fire_visibility import picture_issue
         ref = self.ready()
         rows = self.batch(1, 3, 4) + self.batch(1, 5, 6, 7, 8)
         rows += self.batch(0, 9, 10) + self.batch(0, 11)
         self.assertEqual([bool(row.get('view_changed')) for row in rows],
                          [False]*2 + [True]*6 + [False])
         self.assertEqual([bool(row.get('view_stable')) for row in rows], [False]*8+[True])
+        self.assertEqual([row.get('view_check') for row in rows], ['transition']*2+[None]*7)
+        self.assertEqual([picture_issue(r) for r in rows[:2]], ['unconfirmed']*2)
+        self.assertEqual([_state(r) for r in rows], [_UNCERTAIN]*8+[_CLEAR])
         for row in rows:
             self.assertEqual(row['visibility'], 'detail')
             self.assertTrue(row['alarm'])
@@ -67,7 +72,19 @@ class Background(TestCase):
         rows += self.batch(1, 5, frozen_at=4)
         rows += self.batch(1, 6, 7)
         self.assertFalse(any(row.get('view_changed') for row in rows))
+        self.assertTrue(all(r.get('view_check')=='transition' and not r.get('view_stable') for r in rows))
         self.assertTrue(self.batch(1, 8)[0]['view_changed'])
+
+    def test_repeat_after_departure_cannot_restore_the_original_view(self):
+        self.ready()
+        self.batch(1, 3, 4)
+        repeat, = self.batch(1, 5, frozen_at=4)
+        self.assertEqual(repeat['view_check'], 'transition')
+        self.assertNotIn('view_stable',repeat)
+        self.assertTrue(repeat['alarm'])
+        back, = self.batch(0, 6)
+        self.assertTrue(back['view_stable'])
+        self.assertNotIn('view_check',back)
 
     def test_new_texture_with_stationary_broad_contours_is_not_a_lost_view(self):
         import numpy as np
@@ -86,9 +103,10 @@ class Background(TestCase):
     def test_consistent_secondary_predictions_in_a_different_view_cannot_confirm_a_track(self):
         self.ready()
         self.detector.primary = lambda _: (.08, None)
+        saved = json.dumps(self.window)
         for tick in (3, 7):
             self.batch(1, tick)
-        saved = json.dumps(self.window)
+            self.assertEqual(self.window['history']['views'], [])
         self.batch(1, 11)
         self.detector.secondary = lambda _: (.61, (.22, .1, .32, .2))
         row, = self.batch(1, 15)
@@ -103,7 +121,8 @@ class Background(TestCase):
         self.window = json.loads(saved)
         del self.window['history']['backdrop']
         self.detector.secondary = lambda _: (.72, (.2, .1, .3, .2))
-        self.batch(1, 11)
+        for tick in (3, 7, 11):
+            self.batch(1, tick)
         self.detector.secondary = lambda _: (.61, (.22, .1, .32, .2))
         control, = self.batch(1, 15)
         self.assertEqual(control['temporal_review']['kind'], 'secondary')
@@ -141,9 +160,23 @@ class Background(TestCase):
         self.assertNotIn('backdrop', self.window['history'])
         self.assertFalse(any(row.get('view_changed') for row in self.batch(1, 7, 8, 9)))
 
+    def test_check_survives_unusable_landmarks_but_not_fresh_lease_or_clock_break(self):
+        from unittest.mock import patch
+        from generic_agents.fire_watch_coverage import _state, _UNCERTAIN
+        with patch('generic_agents.fire_backdrop._distributed', return_value=False):
+            first = self.batch(0, 0, 4)
+            later = self.batch(0, 8, 9)
+            self.assertEqual([r['view_check'] for r in first+later], ['checking']*2+['unconfirmed']*2)
+            self.assertTrue(all(_state(r)==_UNCERTAIN and r['alarm'] for r in first+later))
+            self.assertEqual(self.batch(0, 18)[0]['view_check'], 'checking')
+            self.window['segment'] = 'new'
+            self.assertEqual(self.batch(0, 26)[0]['view_check'], 'checking')
+        self.assertTrue(self.batch(0, 27, 28, 29)[-1]['view_stable'])
+        self.assertNotIn('checking_since', self.window['history'])
+
     def test_invalid_reference_does_not_drop_the_alarm(self):
         self.ready()
         self.window['history']['backdrop']['features'] = '!'
-        row, = self.batch(1, 3)
-        self.assertTrue(row['alarm'] and row['comparison_failed'])
+        rows = self.batch(1, 3, 4, 5)
+        self.assertTrue(all(r['alarm'] and r['comparison_failed'] and not r.get('view_stable') for r in rows))
         self.assertFalse(self.window['history'])

@@ -5,6 +5,7 @@ from itertools import combinations
 
 from .contracts import digest
 from .fire_alarm_areas import distinct, same_photo
+from .fire_visibility import breaks_view
 from .smoke_sequence import _aligned, _box
 
 
@@ -40,7 +41,7 @@ def _tracked(data, last, marker):
 
 
 def _usable(result):
-    return (not result.get('view_changed') and result.get('observation_issue') not in ('stale', 'frozen')
+    return (not breaks_view(result) and result.get('observation_issue') not in ('stale', 'frozen')
             and ('adjacent' not in result or result.get('view_stable')))
 
 
@@ -49,7 +50,7 @@ def boundary_repeat(data, last, results, stamp, window):
     from .smoke_detector import _broad
     latest = data.get('latest') or {}
     if (not last or not last.get('alarm') or not last.get('signal')
-            or last.get('view_changed') or last.get('signal_missing') or data.get('issue')
+            or last.get('view_changed') or last.get('view_unverified') or last.get('signal_missing') or data.get('issue')
             or not latest.get('alarm') or latest.get('camera_fault') or latest.get('degraded')
             or not (head := _box(last.get('box')))):
         return False
@@ -76,7 +77,7 @@ def returning_preview(data, last, result, marker, stamp, window):
     head = _box((last or {}).get('box'))
     if not (box and head and _usable(result) and _aligned(box, head, 0)
             and last.get('alarm') and last.get('signal') and not last.get('signal_missing')
-            and not last.get('view_changed')):
+            and not last.get('view_changed') and not last.get('view_unverified')):
         return False
     prior = _tracked(data, last, marker)
     if not prior or data['alarm_peers'].get('head') != last['signal']:
@@ -103,7 +104,8 @@ def returning_preview(data, last, result, marker, stamp, window):
 
 def visible(data, last, results, end, window, marker, positions=None, *, prefix=False):
     """Keep the original, non-sliding reminder deadline for each visible location."""
-    if not last or not last.get('alarm') or last.get('view_changed') or last.get('signal_missing'):
+    if (not last or not last.get('alarm') or last.get('view_changed')
+            or last.get('view_unverified') or last.get('signal_missing')):
         return []
     boxes = [box for result in results if (box := primary(result))]
     boxes.extend(box for group in (positions or {}).values() for box in group)
@@ -174,7 +176,7 @@ def stretches(results, cuts):
     groups = []
     previous = None
     for i, result in enumerate(results):
-        state = 'missing' if result.get('signal_missing') else 'pan' if result.get('view_changed') else None
+        state = 'missing' if result.get('signal_missing') else 'pan' if breaks_view(result) else None
         if i in cuts or state != previous:
             run += 1
         groups.append(run)
@@ -195,7 +197,7 @@ def select(batch, results, index, known, old, threshold, positions=None, *, grou
     boxes, photos, first = {}, {}, {}
     for i, result in enumerate(results):
         box = primary(result)
-        moving = result.get('view_changed') and groups[i]
+        moving = breaks_view(result) and groups[i]
         # A distinct change of view can itself contain a primary alarm. Keep
         # only a usable original, except for the original single-alert path.
         eligible = _usable(result) or (moving and (i == index or
@@ -235,7 +237,7 @@ def select(batch, results, index, known, old, threshold, positions=None, *, grou
     for size in range(len(ranked), 1, -1):
         for group in combinations(ranked, size):
             if (len({photos[i] for i in group}) != size
-                    or not all(groups[a] != groups[b] or (not results[a].get('view_changed')
+                    or not all(groups[a] != groups[b] or (not breaks_view(results[a])
                                and distinct(boxes[a], boxes[b])) for a, b in combinations(group, 2))):
                 continue
             new = [i for i in group if i in fresh]

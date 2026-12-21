@@ -15,7 +15,7 @@ from tests.test_industry_video import station  # noqa: F401
 from tests.test_setup_trial import _ok
 
 EPOCH = datetime(2025, 3, 3, 15, 59, 59, 500000, tzinfo=timezone.utc)
-DETAIL = dict(visibility="detail")
+DETAIL = dict(visibility="detail", view_stable=True)
 
 
 def opened(at=EPOCH):
@@ -63,11 +63,20 @@ def test_measure_committed_pairs_without_double_counting_and_split_at_beijing_mi
     (dict(observation_issue="frozen"), "frozen_ms"), (dict(visibility="unknown"), "unverified_ms"),
     (dict(view_changed=True), "unverified_ms"), (dict(observation_issue="stale"), "unverified_ms"),
     (dict(comparison_failed=True), "unverified_ms"), (dict(adjacent=True), "unverified_ms"),
+    (dict(view_stable=None), "unverified_ms"), (dict(view_stable=1), "unverified_ms"),
+    (dict(view_check="transition"), "unverified_ms"),
 ])
 def test_quality_at_either_end_disqualifies_both_intervals(change, category):
     data = add(opened(), chunk(EPOCH, [0, 200, 400]), [DETAIL, {**DETAIL, **change}, DETAIL])
     row = coverage.summary(data, EPOCH + timedelta(milliseconds=410))["today"]
     assert row["clear_ms"] == 0 and row[category] == 400 and row["gap_ms"] == 10
+
+
+def test_a_clear_but_unmatched_photo_cannot_supply_either_interval():
+    at = EPOCH + timedelta(hours=1)
+    data = add(opened(at), chunk(at, [0,200,400,600]), [DETAIL, dict(visibility='detail'), DETAIL, DETAIL])
+    today = coverage.summary(data, at+timedelta(milliseconds=600))['today']
+    assert (today['clear_ms'], today['unverified_ms']) == (200,400)
 
 
 def test_coverage_excludes_jumps_unknown_pts_accumulated_drift_and_frozen_images():
@@ -131,7 +140,7 @@ def sample_stream(client, station, monkeypatch, *, failure=False):  # noqa: F811
     def scores(batch, *args):
         return [dict(smoke_probability=.08, secondary_score=.05, follow_up=False,
                      category="insufficient", reason="画面正常", alarm=False,
-                     visibility="limited" if n == 101 else "detail") for _, n in batch.media]
+                     visibility="limited" if n == 101 else "detail", view_stable=True) for _, n in batch.media]
 
     monkeypatch.setattr(worker, "read_segment", read)
     monkeypatch.setattr(worker, "infer", scores)

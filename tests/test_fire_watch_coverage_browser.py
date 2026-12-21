@@ -110,6 +110,32 @@ def browser():
             expect(toggle).to_have_attribute("aria-expanded", "false")
             toggle.click()
 
+        if mode and mode[0] == "reference":
+            pending = mode[1] == "pending"
+            for width in (807,390):
+                if width == 390:
+                    page.set_viewport_size(dict(width=width, height=740))
+                    page.reload()
+                open_card()
+                expect(details).to_contain_text(day)
+                expect(details.locator("dd").nth(1)).to_have_text("0 秒" if pending else "4 秒")
+                expect(details.locator("dd").nth(4)).to_have_text("2 秒" if pending else "4 秒")
+                if pending:
+                    expect(card.get_by_text("视野待核", exact=True)).to_be_visible()
+                    expect(card).to_contain_text("请调看其他机位")
+                    expect(card).not_to_contain_text("请补拍同一位置")
+                    expect(card).not_to_contain_text("请结合前后画面")
+                    expect(card).not_to_contain_text("未达告警线")
+                else:
+                    expect(card).not_to_contain_text("视野待核")
+                    expect(card).not_to_contain_text("请调看其他机位")
+                assert card.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+                card.locator(".iv-result").screenshot(path=folder/f"{mode[1]}-{width}.png")
+                details.screenshot(path=folder/f"coverage-{mode[1]}-{width}.png")
+            assert requested and all(g == [grant] for g in requested)
+            assert not errors
+            chrome.close()
+            return
         if mode == ["restart"]:
             check_restart(page, card, details, open_card, folder)
             assert len(requested) >= 4 and all(g == [grant] for g in requested)
@@ -161,6 +187,62 @@ else:
     from tests.test_fire_watch_coverage import sample_stream
     from tests.test_industry_video import station  # noqa: F401
     from tests.test_setup_trial import _ok
+
+    @pytest.mark.skipif(not os.getenv("GA_FIRE_REFERENCE_PHOTOS"), reason="Needs pinned camera originals")
+    def test_original_frames_confirm_area_on_the_same_read(client, account, monkeypatch, tmp_path):
+        from generic_agents import industry_video_worker as worker
+        from generic_agents.fire_media_clock import Capture
+        from generic_agents.models import now
+        from scripts.fire_watch_timed import ARCHIVE, photo, verified_json
+        from tests.test_fire_continuous_watch import start
+        from tests.test_industry_video import _station
+
+        directory = Path(os.environ["GA_FIRE_REFERENCE_PHOTOS"])
+        record = verified_json(directory/"index.json", ARCHIVE)
+        frames = record["clips"]["project07-label"]["frames"][:5]
+        assert [f["i"] for f in frames] == list(range(857,862))
+        assert [f["t_ms"] for f in frames] == [0,2000,4000,6000,8000]
+        images = [photo(directory, f["file"], f["sha256"]) for f in frames]
+        for active in _station(client, account):
+            wid, current, change = start(client, active)
+
+            def verify(state, link):
+                engine().dispose()
+                row = current()
+                today = row["coverage"]["today"]
+                feed, = [v for v in _ok(client.get(active[1]+"/operations"))["feeds"] if v["source"]=="camera"]
+                if state=="pending":
+                    assert row["latest"]["view_check"]=="unconfirmed"
+                    assert feed["state"]=="view_unverified"
+                    assert today["clear_ms"]==0 and today["unverified_ms"]==2000
+                else:
+                    assert not row["latest"].get("view_check") and feed["state"]!="view_unverified"
+                    assert today["clear_ms"]==today["unverified_ms"]==4000
+                payload = [link,*account[:2],str(tmp_path),row["grant_id"],today["date"],"reference",state]
+                subprocess.run([os.environ["GA_PLAYWRIGHT_PYTHON"],__file__],input=json.dumps(payload),
+                               text=True,check=True,timeout=35)
+
+            def read(gateway, channel, deadline, permit, submit):
+                began = now()
+                for first, last in [(0,2),(2,5)]:
+                    batch = Capture()
+                    for i in range(first,last):
+                        ms = frames[i]["t_ms"]
+                        batch.append((began+timedelta(milliseconds=ms),images[i]))
+                        batch.media.append((ms*1000,frames[i]["i"]))
+                    sleep(max(0,(batch[-1][0]-now()).total_seconds()))
+                    permit()
+                    submit(batch)
+                    if first==0:
+                        verify("pending",link)
+
+            monkeypatch.setattr(worker,"read_segment",read)
+            with _workbench(active,monkeypatch) as link:
+                assert worker.watch_once(wid)
+                assert not current()["issue"]
+                verify("recovered",link)
+            _ok(change("stop"))
+            assert current()["coverage"] is None
 
     @pytest.mark.skipif(not os.getenv("GA_PLAYWRIGHT_PYTHON"), reason="Needs Chromium and built app")
     def test_coverage_by_day_survives_reopen(client, station, account, monkeypatch, tmp_path):  # noqa: F811

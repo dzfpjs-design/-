@@ -225,7 +225,10 @@ def _score(detector, frames, context):
                 rows[-1]['_next_window']=handoff(detector,frames,context,rows,window)
             except Exception:
                 # A broken optional comparison must not discard a primary alarm.
-                rows[-1]['comparison_failed']=True
+                for row in rows:
+                    row.pop('view_stable', None)
+                    row.pop('temporal_review', None)
+                    row['comparison_failed'] = True
         return rows
     finally:
         detector._history.clear()

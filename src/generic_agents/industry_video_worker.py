@@ -15,7 +15,7 @@ from .config import settings
 from .db import engine
 from . import fire_batch_locations as locations
 from .fire_batch_locations import primary as _alarm_box
-from .fire_visibility import visibility_status, picture_issue
+from .fire_visibility import visibility_status, picture_issue, breaks_view
 from .fire_media_clock import ReadPermit, arrival_breaks
 from . import fire_temporal_locations as temporal_locations
 from .fire_watch_focus import location as watch_location, weak_detail
@@ -318,9 +318,10 @@ def _new_location(last, result):
 def _restart_changed_view(data, last, result):
     """A new location or quiet interval can rearm a sustained change of view."""
     latest = data.get('latest') or {}
-    return bool(not last or not last['alarm'] or not last.get('view_changed')
+    return bool(not last or not last['alarm'] or not (last.get('view_changed') or last.get('view_unverified'))
                 or data.get('issue') or not latest.get('alarm')
-                or not latest.get('last_view_changed') or _new_location(last, result))
+                or not (latest.get('last_view_changed') or latest.get('view_check') in ('transition', 'failed'))
+                or _new_location(last, result))
 
 
 def _reported(db, p, hashes):
@@ -344,7 +345,7 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
         # A second detector can flag smoke while the primary is nearly silent.
         # Only compare probabilities and recent bytes within the same urgency.
         weak = not r['alarm'] and r.get('category') == 'weak'
-        fit = not supplement or not (r.get('view_changed') or picture_issue(r))
+        fit = not supplement or not (r.get('view_changed') or r.get('view_check') or picture_issue(r))
         return (r['alarm'], not r.get('signal_missing'), fit, r['follow_up'],
                 not requested and _temporal(r), bool(r.get('learned')), _secondary_repeat(r), weak,
                 weak and r.get('visibility') not in ('limited','unknown'))
@@ -429,7 +430,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
         secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
     # The photo and its signal are retained above. A scene outside the
     # confirmed view cannot teach this camera's local review model.
-    if not (missing or changed or issue in ('stale','frozen') or (requested_view and issue)) and (
+    if not (missing or changed or issue in ('stale','frozen','unconfirmed') or (requested_view and issue)) and (
             'adjacent' not in result or result.get('view_stable') is True):
         register(db,row,grant,signal,stamp,photo,result,extra,
                  temporal=result['temporal_review'] if matched else None)
@@ -470,7 +471,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if recheck.pending(row.data) or (sequence is None and row.data.get('requested')):
         row.data, checking = recheck.due(row.data, batch, media_monitor.clock(db), poll=sequence is None)
     manual = bool(extra or row.data.get('requested'))
-    boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not r.get('view_changed')])
+    boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not breaks_view(r)])
     from .fire_sampling import hide_suggestions
     rank_weak = not (manual or checking or any(hide_suggestions(row,t) for t,_ in batch))
     threshold = grant.data['threshold'] if rank_weak else None
@@ -481,7 +482,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     # An operator-triggered camera read may contain several independent
     # primary alarms. A task-specific supplement still has one destination.
     stable = (not extra and not cuts.difference({0})
-              and not any(r.get('view_changed') or r.get('signal_missing') for r in results))
+              and not any(breaks_view(r) or r.get('signal_missing') for r in results))
     multi = not extra and sum(bool(_alarm_box(r)) for r in results) > 1
     # A single primary alarm can also precede or follow an interruption.
     groups = locations.stretches(results, cuts) if not (extra or stable) else None
@@ -523,7 +524,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                                           groups=groups)
         if groups and groups[index]:
             known.clear()
-        if groups and others and results[0].get('view_changed') and 0 not in cuts:
+        if groups and others and breaks_view(results[0]) and 0 not in cuts:
             # A return to the fixed view does not rearm the preceding pan.
             # Secondary deliveries bypass the preview's reminder check below.
             others = [i for i in others if groups[i] != groups[0]
@@ -539,11 +540,11 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     data = {**row.data, 'lease': None, 'issue': None, 'attempts': 0, 'requested': False}
     # A view break invalidates location continuity, not reception. Stamp only
     # the selected photo; later clear frames must not rewrite that evidence.
-    changed = bool(result.get('view_changed'))
-    view_break = any(r.get('view_changed') for r in results)
-    gap_before = any(r.get('signal_missing') or r.get('view_changed') for r in results[:index])
+    changed = breaks_view(result)
+    view_break = any(breaks_view(r) for r in results)
+    gap_before = any(r.get('signal_missing') or breaks_view(r) for r in results[:index])
     gap_after = (any(i > index for i in cuts) or
-                 any(r.get('signal_missing') or r.get('view_changed') for r in results[index:]))
+                 any(r.get('signal_missing') or breaks_view(r) for r in results[index:]))
     if gap_before or gap_after:
         data.pop('repeat_track', None)
         data.pop('last_temporal', None)
@@ -551,6 +552,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     # Mixed batches may still publish photos, but their coordinates cannot match
     # a referral from another batch. No alert or duplicate policy is changed here.
     if gap_before or gap_after or any(r.get('observation_issue') in ('stale', 'frozen')
+                                     or r.get('view_check') or r.get('comparison_failed')
                                      or r.get('view_stable') is False for r in results):
         data.pop('referral_view', None)
     elif not data.get('referral_view'):
@@ -561,8 +563,11 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if missing:
         result = {**result, 'reason':'该帧未收到现场画面，请调看其他机位。'}
     issue = picture_issue(result)
-    requested_view = extra
-    if (missing or changed or issue) and extra:
+    # An unverified single image can raise an alarm in its own right. It
+    # cannot fulfill or acquire a location-specific request as provenance.
+    unverified = result.get('view_check') or result.get('comparison_failed')
+    requested_view = None if unverified else extra
+    if (missing or changed or issue or unverified) and extra:
         waiting = _waiting_supplements(data)
         waiting[extra['key']] = (now()+timedelta(seconds=30)).isoformat()
         data['supplement_wait'] = waiting
@@ -577,7 +582,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         data['sent'] = last
     # A pending recheck becomes manual only once a usable, non-alarm answer
     # exists. Do not charge this photo against the next autonomous match.
-    available = not (view_break or any(r.get('signal_missing') for r in results)
+    available = not (view_break or issue == 'unconfirmed' or any(r.get('signal_missing') for r in results)
                      or result.get('observation_issue') in ('stale','frozen','low_detail','auxiliary_unavailable'))
     answer = checking and available and not alarm and not extra
     matched = (sequence is not None and not missing and not extra and not answer
@@ -669,13 +674,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         stamp, image = batch[index]
         sha = hashlib.sha256(image).hexdigest()
         result = results[index]
-        changed, missing = result.get('view_changed'), result.get('signal_missing')
+        changed, missing = breaks_view(result), result.get('signal_missing')
         issue = picture_issue(result)
         publish = True
     item = dict(at=stamp.isoformat(), count=len(batch), alarm=alarm, reason=result['reason'],
         score=result['smoke_probability'], category=result['category'],
         degraded=any(entry['secondary_score'] is None for entry in results))
-    if view_break:
+    if any(r.get('view_changed') for r in results):
         item.update(view_changed=True, last_view_changed=bool(results[-1].get('view_changed')))
     from .fire_repeat import advance
     if sequence is not None and not publish:
@@ -729,7 +734,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                 if missing:
                     data['sent'].update(signal_missing=True, since=data.get('signal_outage', {}).get('since'))
                 if changed:
-                    data['sent']['view_changed'] = True
+                    data['sent']['view_changed' if result.get('view_changed') else 'view_unverified'] = True
                 if (location:=_alarm_box(result)):
                     data['sent']['box'] = list(location)
             else:
@@ -770,7 +775,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     quality = next((r.get('observation_reason') for r in reversed(results)
                     if r.get('needs_observation') and r.get('observation_issue')
                     not in ('secondary_repeat','single_frame')), None)
-    if not quality and result.get('needs_observation'):
+    if (not quality and result.get('needs_observation') and
+            not (result.get('observation_issue') == 'single_frame'
+                 and (view_break or result.get('view_check') or results[-1].get('view_check')))):
         quality = result.get('observation_reason')
     visibility = visibility_status(results)
     # A detailed picture can still be frozen. A fresh server receipt does
@@ -784,7 +791,18 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if matched:
         quality = result['reason']
     if any(r.get('comparison_failed') for r in results):
+        item['view_check'] = 'failed'
         quality = '连续画面对比暂不可用，请核对单帧画面。'
+    elif results[-1].get('view_check'):
+        item['view_check'] = results[-1]['view_check']
+    elif result.get('view_check') == 'transition':
+        item['view_check'] = 'transition'
+    if item.get('view_check') == 'checking' and (
+            cuts or getattr(batch, 'cuts', None) or
+            (data.get('latest') or {}).get('view_check') in ('unconfirmed', 'transition', 'failed')):
+        # Repeated clock breaks must not leave the operator seeing an endless
+        # warm-up. This carries no location or image evidence across a break.
+        item['view_check'] = 'unconfirmed'
     if view_break:
         needs = True
     if visibility:

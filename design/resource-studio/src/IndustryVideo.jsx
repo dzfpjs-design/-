@@ -148,6 +148,8 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     {timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
   const lower=latest?.lower_detail_only&&!missing&&!returning&&!changed;
   const fault=latest?.camera_fault;
+  const viewCheck=latest?.view_check;
+  const uncertain=['unconfirmed','transition','failed'].includes(viewCheck);
   const detail=missing?since+' 起画面中断，请检查视频源或调看其他机位。':
     returning?'等待下一帧确认恢复。':
     fault==='frozen'?'画面可能冻结，请检查连接或调看其他机位。':
@@ -156,11 +158,15 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     changed?'部分画面无法确认原监测区域，请核对现场。':
     lower?'清晰细节集中在画面下部，请调看其他机位。':
     limited?'画面细节不足，请调看其他机位。':unclear?'画面质量检查失败，请复查。':
-    latest?.visibility==='partial'?'部分画面细节不足。':'';
+    latest?.visibility==='partial'?'部分画面细节不足。':
+    viewCheck==='transition'?'请核对摄像头是否仍对准原监测区域。':
+    viewCheck==='failed'?'连续画面对比暂不可用，请核对单帧画面。':
+    uncertain?'暂时无法确认画面来自同一区域，请调看其他机位。':'';
   const status=stale?'状态待更新':!active?'未开启':!current?'待核对':row.overdue?'画面未更新':
     row.issue?'等候重试':missing?'信号中断':returning?'恢复确认中':stillChanged?'视野待核':
     fault==='frozen'?'疑似冻结':fault==='stale'?'画面时间异常':
-    changed?'视野曾变化':limited?'视野受限':unclear?'画面待核':detail?'视野部分受限':
+    changed?'视野曾变化':limited?'视野受限':unclear?'画面待核':lower||latest?.visibility==='partial'?'视野部分受限':
+    uncertain?'视野待核':viewCheck==='checking'?'正在确认视野':
       row.streaming?'正在取流':row.reading?'正在分析':continuous?'等待读取':!latest?'等待画面':'值守中';
   const act=async action=>{
     if((stale&&action==='check')||(action==='start'&&(!asking||!canStart)))return false;
@@ -220,10 +226,12 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
       <div><strong className={latest.alarm?'iv-alarm':''}>
         {(row.overdue||stale)&&'上次结果 · '}{latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':
           changed?'请核对监测区域':limited?'无法看清监测区域':
-          unclear?'请核对监控画面':latest.review_revision||['weak','persistent','broad'].includes(latest.category)?'画面有疑点':'未达告警线 · '+pct(latest.score)}</strong>
+          unclear?'请核对监控画面':latest.review_revision||['weak','persistent','broad'].includes(latest.category)?'画面有疑点':
+          uncertain?'请复核当前画面':viewCheck==='checking'?'已收到画面':'未达告警线 · '+pct(latest.score)}</strong>
         <small>{time(latest.at)} · {latest.count} 帧</small>
         {detail&&<p className="ia-warn">{detail}</p>}
-        {latest.reason!==detail&&!changed&&!lower&&(latest.alarm||(!missing&&!returning&&(!limited||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}
+        {latest.reason!==detail&&!changed&&!lower&&(latest.alarm||(!missing&&!returning&&!uncertain&&
+          ((!limited&&!viewCheck)||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}
         {latest.processor_issue&&<small>{latest.processor_issue}</small>}
         {latest.duplicate&&<small>画面重复，已保留原记录</small>}
         {!missing&&latest.quality&&(!fault||latest.quality!==latest.fault_reason)&&latest.quality!==latest.reason&&latest.quality!==detail&&<small>{latest.quality}</small>}
@@ -269,6 +277,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
   }):items;
   const issues=items.filter(r=>r.active&&(!r.current||r.issue||r.overdue||r.pending_hints||r.pending_detail||
     r.window_error||r.latest?.alarm||r.latest?.view_changed||r.latest?.camera_fault||
+    ['unconfirmed','transition','failed'].includes(r.latest?.view_check)||
     ['missing','returning'].includes(r.latest?.signal_status)||
     ['limited','unknown','partial'].includes(r.latest?.visibility)));
   const size=12,count=Math.ceil(matching.length/size),page=Math.min(offset,Math.max(count-1,0));

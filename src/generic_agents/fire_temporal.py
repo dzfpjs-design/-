@@ -95,7 +95,7 @@ def handoff(detector,frames,context,rows,window):
             raise ValueError('Prior clock mismatch')
     from .fire_backdrop import assess
     bound = before.get('binding') == binding and before.get('batch') == sequence-1
-    reference, affected = assess(frames, rows, incoming, before if bound else {}, MAX_GAP)
+    reference, affected, waiting = assess(frames, rows, incoming, before if bound else {}, MAX_GAP)
     for row in affected:
         row['view_changed'] = True
     current=[]
@@ -118,7 +118,7 @@ def handoff(detector,frames,context,rows,window):
             still=[view.pixels_sha256.hex(),at.isoformat(),1]
         # Never carry a weak match through an unconfirmed change of scene,
         # even if a later frame in the same batch returns to the original view.
-        if (not view or view.descriptors is None or row.get('view_changed')
+        if (not view or view.descriptors is None or row.get('view_changed') or row.get('view_check') == 'transition'
                 or row.get('visibility')!='detail'
                 or row.get('observation_issue') in ('low_detail','stale','frozen','auxiliary_unavailable')):
             prior.clear()
@@ -139,6 +139,8 @@ def handoff(detector,frames,context,rows,window):
                 views=[_pack(v) for v in (prior+current)[-MAX_VIEWS:]])
     if reference:
         result['backdrop'] = reference
+    if waiting:
+        result['checking_since'] = waiting.isoformat()
     if len(json.dumps(result))>MAX_BYTES:
         raise ValueError('Excessive feature packet')
     for row,match in matches:
