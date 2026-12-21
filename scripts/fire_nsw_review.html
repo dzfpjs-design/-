@@ -27,6 +27,9 @@ figure p{font-size:13px;font-variant-numeric:tabular-nums}#note{background:#f2f7
 #readout{min-height:22px}#methodBar{margin-top:10px;font-size:13px}#empty{padding:40px;text-align:center}
 #cloudNote:not([hidden]){display:flex;gap:2px 12px;flex-wrap:wrap;align-items:baseline;font-size:13px;color:#405e67}
 #cloudNote b{font-size:14px;color:#165951;background:#e5f3ee;padding:3px 8px;border-radius:5px}
+#legend:not([hidden]){display:flex;flex-wrap:wrap;gap:3px 13px;align-items:center;margin-top:7px}
+#legend b{color:#154650}#legend i{font-style:normal;font-size:15px;-webkit-text-stroke:1px #18364d;margin-right:4px}
+@media(min-width:761px) and (max-height:940px){canvas,.blank{max-width:clamp(192px,calc(100vh - 562px),328px)}article{padding:12px}#stats{margin:8px 0}#stats div{padding:6px 12px}#images{margin:6px 0}}
 #cloudNote[data-limited=true] b{background:#fff0d7;color:#7b410d}
 @media(max-width:760px){.layout{grid-template-columns:100%}aside{max-height:165px}#list{min-height:64px}body>header{gap:4px}#stats{grid-template-columns:1fr 1fr}#stats div{padding:5px 10px}#stats b{font-size:19px}article{padding:12px}#images{gap:8px}.head h2{flex:1 1 100%}main{margin:9px auto}select,input{padding:6px 7px}figcaption{font-size:13px}.blank{font-size:12px}.bar{gap:6px}}
 </style>
@@ -38,6 +41,7 @@ figure p{font-size:13px;font-variant-numeric:tabular-nums}#note{background:#f2f7
 <select id="model" aria-label="候选判据"><option value="repeat">连续两次偏热</option><option value="contrast">本次局部偏热</option><option value="rising">持续或升温</option><option value="primary">现行规则</option></select>
 <select id="light" aria-label="观测条件"><option value="">全天</option><option value="day">白天</option><option value="night">夜间</option></select>
 <select id="cloud" aria-label="本次云况" hidden><option value="">全部云况</option></select>
+<select id="surface" aria-label="历史地表" hidden><option value="">全部地表</option><option value="changed">背景有变化</option><option value="center">中心多为水体</option><option value="static">邻近固定热源</option><option value="missing">地表资料不足</option></select>
 <select id="state" aria-label="提示结果"><option value="">全部结果</option><option value="added">新增提示</option><option value="hit">有提示</option><option value="miss">未提示</option><option value="unknown">无法评分</option></select>
 <input type="search" id="search" placeholder="名称或编号" aria-label="搜索名称或编号">
 <button id="reset">重置筛选</button>
@@ -51,7 +55,8 @@ figure p{font-size:13px;font-variant-numeric:tabular-nums}#note{background:#f2f7
 <div class="bar head"><h2 id="title"></h2><button id="peer">查看周边对照</button></div>
 <div id="place" class="sub"></div><p id="result"></p>
 <div id="cloudNote" hidden></div>
-<div id="methodBar" class="bar"><button data-band="0">中波红外 B07</button><button data-band="1">长波红外 B13</button><button data-band="2">双波段温差</button></div>
+<div id="methodBar" class="bar"><button data-band="0">中波红外 B07</button><button data-band="1">长波红外 B13</button><button data-band="2">双波段温差</button><button id="layer" hidden aria-pressed="false">叠加地表参照</button></div>
+<div id="legend" class="sub" hidden></div>
 <div id="images"></div>
 <div class="bar sub"><span id="low"></span><div class="gradient"></div><span id="high"></span></div>
 <div id="readout" class="sub"></div>
@@ -72,6 +77,17 @@ if(hasCloud)for(const [code,name] of Object.entries(cloudNames))$('cloud').add(n
 const byKey=new Map(all.map(r=>[r.key,r]))
 const backup=new Set(all.filter(r=>r.part==='backup').map(r=>r.key.slice(4)))
 const available=(r,part)=>part==='combined'?r.part==='backup'||(r.part==='later'&&!backup.has(r.key)):r.part===part
+const hasSurface=all.some(r=>r.surface)
+if(hasSurface)document.querySelector('footer').append('　地表参照采用 1984–2021 年水体出现频率（Source: EC JRC/Google）和 2023 年 NASA VIIRS 固定热源记录。')
+let showSurface=false
+function reference(r){
+ const choice=$('surface').value,s=r.surface
+ if(!choice)return true
+ if(!s)return false
+ if(choice==='center')return s.water.includes(220)
+ if(choice==='changed')return s.changed
+ return s[choice].length>0
+}
 let focusKey='',band=0,matches=[]
 function el(name,text){const e=document.createElement(name);e.textContent=text;return e}
 const time=(v,n=8)=>v?v.slice(11,11+n):'无观测'
@@ -87,7 +103,9 @@ function draw(saved){
  const selected=$('part').value, method=$('state').value,term=$('search').value.trim().toLowerCase()
  $('cloud').hidden=!hasCloud||selected==='development'
  if($('cloud').hidden)$('cloud').value=''
- const subset=all.filter(r=>available(r,selected)&&r.tag===$('tag').value&&(!$('light').value||r.light===$('light').value)&&
+ $('surface').hidden=!hasSurface||selected==='development'
+ if($('surface').hidden)$('surface').value=''
+ const subset=all.filter(r=>available(r,selected)&&reference(r)&&r.tag===$('tag').value&&(!$('light').value||r.light===$('light').value)&&
  (!$('cloud').value||r.cloud?.mask===$('cloud').value)&&
  (r.name+' '+r.event).toLowerCase().includes(term))
  const count=subset.filter(known).length
@@ -125,6 +143,19 @@ function chart(frame,caption){
  const c=el('canvas','');c.width=c.height=420;c.setAttribute('aria-label',caption+'热红外影像')
  const ctx=c.getContext('2d')
  frame.grid.forEach((v,i)=>{ctx.fillStyle=color(v);ctx.fillRect(i%21*20,Math.floor(i/21)*20,20,20)})
+ const ref=byKey.get(focusKey)?.surface
+ if(showSurface&&ref){
+  for(const [label,shade] of [['water','#00e6ff'],['missing','#c6ccd0'],['static','#ff66bd']]){
+   for(const i of ref[label]){
+    const x=i%21*20+10,y=Math.floor(i/21)*20+10
+    ctx.beginPath()
+    if(label==='static'){ctx.moveTo(x,y-8);ctx.lineTo(x+7,y+5);ctx.lineTo(x-7,y+5);ctx.closePath()}
+    else if(label==='water'){ctx.arc(x,y,5,0,Math.PI*2)}
+    else{ctx.rect(x-4,y-4,8,8)}
+    ctx.lineWidth=2;ctx.strokeStyle='#172d45';ctx.fillStyle=shade;ctx.fill();ctx.stroke()
+   }
+  }
+ }
  ctx.strokeStyle='#173345';ctx.lineWidth=5;ctx.strokeRect(200,200,20,20)
  ctx.strokeStyle='white';ctx.lineWidth=3;ctx.strokeRect(200,200,20,20)
  const center=frame.grid[220]
@@ -159,11 +190,26 @@ function cloudNote(c){
 }
 function detail(){
  const state=new URLSearchParams({b:band,k:focusKey,q:$('search').value})
+ if(showSurface)state.set('ground','1')
  for(const s of document.querySelectorAll('select'))if(!s.hidden)state.set(s.id,s.value)
  history.replaceState(null,'','#'+state)
  const r=byKey.get(focusKey)
  $('panel').hidden=!r;$('empty').hidden=!!r
  cloudNote(r?.cloud)
+ $('layer').hidden=!r?.surface
+ $('layer').textContent=showSurface?'隐藏地表参照':'叠加地表参照'
+ $('layer').setAttribute('aria-pressed',String(showSurface))
+ $('legend').hidden=!(r?.surface&&showSurface)
+ $('legend').replaceChildren()
+ if(!$('legend').hidden){
+  const after=r.surface.after[$('model').value]
+  const answer=after===null?'背景不足':after?'有提示':'未提示'
+  for(const [mark,name,shade] of [['●','历史水体','#00e6ff'],['▲','固定热源记录','#ff66bd'],['■','资料不足','#c6ccd0']]){
+   const label=el('span',name),badge=el('i',mark)
+   badge.style.color=shade;label.prepend(badge);$('legend').append(label)
+  }
+  $('legend').append(el('b','排除相应背景后'+answer))
+ }
  if(!r)return
  $('title').textContent=r.name+' · '+tagNames[r.tag]
  $('place').textContent=(r.part==='backup'?'葵花八号':'葵花九号')+'　'+r.event+'　'+r.polar.slice(0,10)+'　'+Math.abs(r.lat).toFixed(4)+'°S '+r.lon.toFixed(4)+'°E'
@@ -172,7 +218,7 @@ function detail(){
  if(peer){
   $('peer').textContent='查看'+tagNames[peer.tag]
   $('peer').onclick=()=>{
-   $('tag').value=peer.tag;$('state').value=$('light').value=$('cloud').value='';$('search').value=peer.event;draw(peer.key)
+   $('tag').value=peer.tag;$('state').value=$('light').value=$('cloud').value=$('surface').value='';$('search').value=peer.event;draw(peer.key)
   }
  }
  const light=({night:'夜间',day:'白天',twilight:'晨昏'})[r.light]||'时段未判定'
@@ -190,11 +236,14 @@ function detail(){
 for(const s of document.querySelectorAll('select'))s.onchange=draw
 $('search').oninput=draw
 for(const b of document.querySelectorAll('[data-band]'))b.onclick=()=>{band=+b.dataset.band;detail()}
-$('reset').onclick=()=>{for(const s of document.querySelectorAll('select'))s.selectedIndex=0;$('search').value='';band=0;draw()}
+$('layer').onclick=()=>{showSurface=!showSurface;detail()}
+$('surface').onchange=()=>{showSurface=!!$('surface').value;draw()}
+$('reset').onclick=()=>{showSurface=false;for(const s of document.querySelectorAll('select'))s.selectedIndex=0;$('search').value='';band=0;draw()}
 const initial=new URLSearchParams(location.hash.slice(1))
 for(const s of document.querySelectorAll('select'))if([...s.options].some(o=>o.value===initial.get(s.id)))s.value=initial.get(s.id)
 $('search').value=(initial.get('q')||'').slice(0,120)
 if(['0','1','2'].includes(initial.get('b')))band=+initial.get('b')
+showSurface=hasSurface&&initial.get('ground')==='1'
 draw(initial.get('k'))
 </script>
 </html>

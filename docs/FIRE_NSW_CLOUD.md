@@ -37,3 +37,20 @@ GA_FIRE_NSW="$HSD" GA_NSW_PREVIOUS="$PRIOR" GA_NSW_HSD="$HSD" GA_NSW_MASK="$MASK
 ~~~
 
 复核页支持原两参数形式。未附带云图时不显示云况筛选。未评分的位置在“无法评分”中保留，首个火季无云图附加信息。已知极轨火点和事后周界用于选取复核点，故这些结果不代表连续全域搜索能力或正式验收。
+
+## 水体与固定热源的补查
+
+可在有云况资料的历史观测上开启「叠加地表参照」，筛选中心水体、邻近固定热源、资料不足和背景有变化的记录。颜色与形状同时区分来源。底图中的红外观测和原有提示保留。打开图层后另示过滤背景的复测结果。排除相应背景后无法计算的点保持未知。
+
+历史水体来自 [JRC Global Surface Water v1.4](https://developers.google.com/earth-engine/datasets/catalog/JRC_GSW1_4_GlobalSurfaceWater)，使用 [1984–2021 年出现频率图](https://global-surface-water.appspot.com/download)。Source: EC JRC/Google。参见 [Pekel 等，Nature，2016](https://doi.org/10.1038/nature20584)。按葵花原生像元四角在经纬度网格上投影，用落入多边形的栅格中心计数，未作面积校正。0–100 是可用频率，255 不作为陆地。历史水体频率至少 90% 的栅格占有效格至少一半时标为水体为主，有效格不足九成时标为资料不足。固定热源仅筛选 [NASA VIIRS 的其他静态陆地来源](https://firms.modaps.eosdis.nasa.gov/content/descriptions/FIRMS_VIIRS_Firehotspots.html)，取 2023 年在同一葵花像元中至少两个不同 UTC 日期出现的记录。以上是离线对照条件。不能据此推断 2024–2025 年某一时刻的真实水线或设施运行状态，也不能排除新出现的热源。
+
+319 个点位时次对应 317 个不同中心，每个中心复算 21 × 21 格。只从候选背景中排除水体为主、资料不足和固定热源格，中心及紧邻 8 格始终保留。核对原 HSD 双波段、坐标、时钟、未过滤背景和原规则，使用同一调整复算前一时次，不借用未来扫描。野火 91 点的主提示仍为 5 点，连续偏热提示仍为 19 点。5 点本次的背景统计改变，其中 4 点属于 61 个晴或可能晴的未提示点。计划烧除的 29 个连续偏热提示均不变。周边对照原有的一次提示仍然存在，另有一个原未提示点变为背景不足。上述变动不支持将此规则投入自动告警。
+
+需安装 rasterio 和 NumPy。SURFACE 为权限 0700 的本机地表资料目录。已有源文件时省略联网参数。使用新输出路径可保留早期版本。
+
+~~~sh
+python -B -m scripts.fire_nsw_surface "$HSD" "$MASK" "$SURFACE" --download
+python -B -m scripts.fire_nsw_surface_replay "$HSD" "$MASK" "$SURFACE"
+python -B -m scripts.fire_nsw_review "$HSD" "$NEW_PAGE" "$MASK/masks.json" "$PIN" "$SURFACE"
+GA_NSW_SURFACE="$SURFACE" python -B -m unittest -q tests.test_fire_nsw_surface
+~~~

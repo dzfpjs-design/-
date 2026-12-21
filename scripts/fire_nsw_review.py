@@ -136,7 +136,7 @@ def render(records):
     return template.replace('@@OBSERVATIONS@@',data)
 
 
-def build(root, target, mask_file=None, mask_sha256=None):
+def build(root, target, mask_file=None, mask_sha256=None, surface=None):
     verified_json(root/'rules.json', RECIPE)
     require(target.suffix == '.html' and not target.exists() and not target.is_symlink(), "Use a new HTML file")
     require((mask_file is None) == (mask_sha256 is None), 'Supply both cloud file and SHA256')
@@ -147,7 +147,12 @@ def build(root, target, mask_file=None, mask_sha256=None):
         records.extend(panels(root,part))
         print(part,len(records),flush=True)
     combined = supplement(root, records)
-    page = render(annotate(combined, masks) if masks is not None else combined).encode()
+    if masks is not None:
+        combined = annotate(combined,masks)
+    if surface is not None:
+        from scripts.fire_nsw_surface_review import layers
+        combined = list(layers(surface,combined,mask_sha256))
+    page = render(combined).encode()
     with target.open('xb') as stream:
         stream.write(page)
     print(digest(page))
@@ -155,7 +160,9 @@ def build(root, target, mask_file=None, mask_sha256=None):
 
 if __name__ == '__main__':
     os.umask(0o077)
-    if len(sys.argv) not in (3, 5):
-        raise SystemExit('Usage: fire_nsw_review ROOT OUTPUT.html [MASKS.json SHA256]')
-    options = (Path(sys.argv[3]),sys.argv[4]) if len(sys.argv)==5 else ()
+    if len(sys.argv) not in (3, 5, 6):
+        raise SystemExit('Usage: fire_nsw_review ROOT OUTPUT.html [MASKS.json SHA256 [SURFACE]]')
+    options = (Path(sys.argv[3]),sys.argv[4]) if len(sys.argv)>=5 else ()
+    if len(sys.argv)==6:
+        options += (Path(sys.argv[5]),)
     build(directory(sys.argv[1]),Path(sys.argv[2]),*options)
