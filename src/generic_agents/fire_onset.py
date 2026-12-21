@@ -167,6 +167,8 @@ def retain(db,p,row,grant,signal,selection):
         raise ValueError('Camera format changed')
     info = dict(marker=marker(row,grant),receipt=row.data['receipt'],signal=signal,
                 alarm=_meta(anchor),frames=[_meta(r) for r in items])
+    if row.data.get('duty_before') is True:
+        info['duty_before'] = True
     scope = _scope(row)
     # The caller holds the watch lock. Never evict another review to make space.
     size = db.scalar(select(func.sum(func.octet_length(FireWindow.images))).filter_by(
@@ -242,11 +244,30 @@ def _check_review(db,entry,frame):
                and proof.data['version']==entry.version and proof.object_id==entry.data['review_receipt'])
 
 
-def _load(db,p,app_id,grant_id,frame_id,write=False,*,history=False):
-    from .industry_observation import _reading
+def _window_binding(db,watch,grant,entry,frame,obs):
+    """Match the saved sequence to the audited capture and original photo."""
     from .industry_incidents import _frame_audit
     from .industry_camera_reports import _ACTION
     from types import SimpleNamespace
+
+    actor = SimpleNamespace(workspace_id=entry.workspace_id,user_id=watch.actor_id)
+    proof = _frame_audit(db,actor,frame.signal,PROOF)
+    info = entry.data['info']
+    _check(proof['proof']==digest([entry.scope,info]) and info['signal']==frame.signal
+           and info['marker']==marker(watch,grant))
+    log = _frame_audit(db,actor,frame.signal,'industry.video.frame')
+    photo = _frame_audit(db,actor,frame.signal,_ACTION)
+    stamp = info['alarm']
+    _check(not log.get('signal_missing') and not log.get('view_changed')
+           and log['alarm_watch']==info['marker'] and log['receipt']==info['receipt']
+           and log['media_clock']==dict(pts_us=stamp['pts'],ordinal=stamp['ordinal'])
+           and frame.observed==obs.observed_at==datetime.fromisoformat(stamp['at'])
+           and frame.data['photo']==photo['image'] and frame.data['sha']==photo['sha']==stamp['sha'])
+    return info, log, photo
+
+
+def _load(db,p,app_id,grant_id,frame_id,write=False,*,history=False):
+    from .industry_observation import _reading
 
     grant,watch,_ = _access(db,p,app_id,grant_id,write=write)
     pair = db.execute(_closed(p,grant,watch).where(FireFrame.id==str(frame_id))).first()
@@ -268,20 +289,8 @@ def _load(db,p,app_id,grant_id,frame_id,write=False,*,history=False):
                         release_id=grant.release_id,task_id=task.id))
     _check(alarm is not None)
     obs = scoped(db,Observation,frame.signal,p)
-    actor = SimpleNamespace(workspace_id=p.workspace_id,user_id=watch.actor_id)
     try:
-        proof = _frame_audit(db,actor,frame.signal,PROOF)
-        info = entry.data['info']
-        _check(proof['proof']==digest([entry.scope,info]) and info['signal']==frame.signal
-               and info['marker']==marker(watch,grant))
-        log = _frame_audit(db,actor,frame.signal,'industry.video.frame')
-        photo = _frame_audit(db,actor,frame.signal,_ACTION)
-        stamp = info['alarm']
-        _check(not log.get('signal_missing') and not log.get('view_changed')
-               and log['alarm_watch']==info['marker'] and log['receipt']==info['receipt']
-               and log['media_clock']==dict(pts_us=stamp['pts'],ordinal=stamp['ordinal'])
-               and frame.observed==obs.observed_at==datetime.fromisoformat(stamp['at'])
-               and frame.data['photo']==photo['image'] and frame.data['sha']==photo['sha']==stamp['sha'])
+        _window_binding(db,watch,grant,entry,frame,obs)
         reading = _reading(db,p,grant,obs)
         _check(reading and authenticated(db,p,dict(id=app_id,release_id=grant.release_id),grant,obs,reading))
         _check_review(db,entry,frame)

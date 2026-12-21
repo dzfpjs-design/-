@@ -1,0 +1,15 @@
+.ifo-dialog.ibf-dialog[open]:has(.ifo-pair) {
+  height:min(94dvh,calc(32vw + 226px),1000px);
+  grid-template-rows:auto auto minmax(min-content,1fr) auto;
+}
+.ibf-dialog .ifo-tools,.ibf-dialog .ifo-tools>div {flex-wrap:wrap}
+.ibf-dialog .ifo-tools>b {white-space:nowrap}
+.ibf-dialog .ifo-pair figure:first-child .ifo-box {border-style:dashed}
+@media (max-width:700px), (max-height:480px) {
+  .ifo-dialog.ibf-dialog[open]:has(.ifo-pair) {height:100dvh;max-height:100dvh}
+}
+@media (max-width:700px) {
+  .ibf-dialog .ibf-places {order:1;flex-basis:100%}
+  .ibf-dialog .ibf-places button span {display:none}
+  .ibf-dialog .ibf-places button {flex:auto}
+}

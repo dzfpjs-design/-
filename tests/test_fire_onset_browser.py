@@ -27,7 +27,7 @@ def _browser():
         page.on('pageerror',lambda error:errors.append(str(error)[:90]))
         def press(label):
             page.get_by_role('button',name=re.compile('^'+label)).first.click()
-        def check_photos():
+        def check_photos(expected=pair):
             imgs=page.locator('.ifo-pair img')
             expect(imgs).to_have_count(2)
             page.wait_for_function("()=>[...document.querySelectorAll('.ifo-pair img')].every(i=>i.naturalWidth>0)")
@@ -36,7 +36,7 @@ def _browser():
               const hash=await crypto.subtle.digest('SHA-256',array)
               return Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('')
             }))""")
-            assert hashes==pair
+            assert hashes==expected
         page.goto(f'{site}/setup/?view=industry&instance={app}&workspace={wid}')
         page.locator('input[autocomplete=username]').fill(user)
         page.locator('input[type=password]').fill(password)
@@ -44,6 +44,41 @@ def _browser():
             with page.expect_response(lambda r:r.url.endswith('/alerts/shown') and r.ok):
                 page.locator('form button').first.click()
             expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 1')
+            fetched=[]
+            page.on('request',lambda req:fetched.append(req.url) if '/before/' in req.url else None)
+            page.locator('section.ia-inbox button.ia-alert-item').filter(has_text='疑似烟雾').first.click()
+            compare=page.get_by_role('button',name='对比报警前画面',exact=True).first
+            expect(compare).to_be_visible()
+            assert not fetched
+            page.route('**/before/*',lambda r:r.abort(),times=1)
+            compare.click()
+            dialog=page.get_by_role('dialog',name='对比报警前画面')
+            dialog.get_by_role('button',name='重试加载报警前画面').click()
+            check_photos(pair[-2:])
+            buttons=dialog.locator('.ifo-rail button[data-index]')
+            expect(buttons).to_have_count(len(pair)-1)
+            assert len(pair)>2
+            assert all(url.endswith('/before/'+str(len(pair)-2)) for url in fetched) and len(fetched)==2
+            dialog.get_by_role('button',name='4×',exact=True).click()
+            buttons.first.click()
+            check_photos([pair[0],pair[-1]])
+            expect(dialog.get_by_role('button',name='4×',exact=True)).to_have_attribute('aria-pressed','true')
+            buttons.last.click()
+            check_photos(pair[-2:])
+            dialog.get_by_role('button',name='全图',exact=True).click()
+            for w,h in [(1280,800),(807,636),(390,730),(360,640)]:
+                page.set_viewport_size(dict(width=w,height=h))
+                assert dialog.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+                if folder:=os.getenv('GA_FIRE_ONSET_SCREENSHOTS'):
+                    page.screenshot(path=str(Path(folder)/f'before-{w}.png'))
+            dialog.get_by_role('button',name='关闭',exact=True).click()
+            expect(dialog).to_have_count(0)
+            expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 1')
+            page.reload()
+            compare.click()
+            check_photos(pair[-2:])
+            page.keyboard.press('Escape')
+            expect(dialog).to_have_count(0)
             assert not errors
             browser.close()
             return
@@ -58,17 +93,24 @@ def _browser():
             press('停止值守')
             press('确认停止')
             camera.locator('select').select_option(index=1)
-            box=camera.locator('.iv-prior input')
+            box=camera.locator('.iv-prior:not(.iv-duty-before) input')
+            share=camera.locator('.iv-duty-before input')
+            expect(share).to_have_count(0)
             expect(box).to_have_count(0)
             for attempt in range(2):
                 camera.locator('input[value=continuous]').check()
                 expect(box).not_to_be_checked()
+                expect(share).to_have_count(0)
                 box.check()
+                expect(share).not_to_be_checked()
+                share.check()
                 if not attempt:
                     camera.locator('input[value=poll]').check()
                     expect(box).to_have_count(0)
+                    expect(share).to_have_count(0)
             press('开启值守')
             expect(camera).to_contain_text('保留 7 天')
+            expect(camera).to_contain_text('处置期间，当前负责人和管理员')
             press('确认开启')
             expect(camera.locator('.iv-meta')).to_contain_text('报警前留图')
             assert not errors
@@ -301,7 +343,7 @@ else:
                     thread.join(5)
             visit('configure')
             engine().dispose()
-            assert current()['retain_before'] and current()['continuous']
+            assert current()['retain_before'] and current()['continuous'] and current()['duty_before']
             def replay(gateway,channel,deadline,validate,submit):
                 began=now()
                 for start in (0,5):
@@ -324,7 +366,8 @@ else:
                 info=rec.data['info']
                 pair=[info['frames'][-1]['sha'],info['alarm']['sha']]
                 assert set(pair)<={sha256(raw).hexdigest() for _,_,raw in frames}
-            visit('receive')
+                burst=[f['sha'] for f in info['frames']]+[pair[-1]]
+            visit('receive',burst)
             # The operator created in this disposable test workspace has no reusable login.
             from uuid import uuid4
             from generic_agents.models import User
@@ -335,7 +378,7 @@ else:
                 user = db.get(User,officer)
                 duty = (user.username, str(uuid4()))
                 user.password_hash = password_hash(duty[1])
-            visit('receive',login=duty)
+            visit('receive',burst,login=duty)
             _close(client,url,current,task['id'])
             path=_endpoint(url,current)
             frame,=_ok(client.get(path))['frames']

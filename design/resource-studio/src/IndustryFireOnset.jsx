@@ -63,15 +63,15 @@ function usePhoto(path,requestFile){
       try{
         const blob=await bounded(ctrl,async signal=>{
           const response=await requestFile(path,{signal,cache:'no-store'});
-          if(!response.ok)throw Error();
+          if(!response.ok)throw Object.assign(Error(),{status:response.status});
           return response.blob();
         });
         if(ctrl.signal.aborted)return;
         if(!blob.size||!['image/jpeg','image/png'].includes(blob.type.split(';')[0]))throw Error();
         src=URL.createObjectURL(blob);
         set({path,attempt,src});
-      }catch{
-        if(!ctrl.signal.aborted)set({path,attempt,failed:true});
+      }catch(error){
+        if(!ctrl.signal.aborted)set({path,attempt,failed:true,denied:[401,403,404,409,410].includes(error?.status)});
       }
     })();
     return ()=>{ctrl.abort();if(src)URL.revokeObjectURL(src);};
@@ -90,7 +90,7 @@ function viewport(k,x=.5,y=.5){
   return {k,x:clamp(x),y:clamp(y)};
 }
 
-function Photo({title,photo,at,alarm,view,move,ready,region,draw,other}){
+function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide}){
   const drag=useRef(null);
   const [outline,preview]=useState(null);
   const {k,x,y}=view;
@@ -154,7 +154,7 @@ function Photo({title,photo,at,alarm,view,move,ready,region,draw,other}){
             <img alt={title} src={photo.src} draggable={false}
               onLoad={e=>photo.loaded(e.currentTarget)} onError={e=>photo.loaded(e.currentTarget,true)}
               style={{transform:'translate('+((.5-k*x)*100)+'%,'+((.5-k*y)*100)+'%) scale('+k+')'}}/>
-            {box&&<span className="ifo-box" role="img" aria-label={title+'烟羽位置'} data-other={!!other}
+            {box&&<span className="ifo-box" role="img" aria-label={guide||title+'烟羽位置'} data-other={!!other}
               style={{left:(.5+k*(box[0]-x))*100+'%',top:(.5+k*(box[1]-y))*100+'%',
                 width:k*(box[2]-box[0])*100+'%',height:k*(box[3]-box[1])*100+'%'}}/>}
           </div>}
@@ -163,7 +163,7 @@ function Photo({title,photo,at,alarm,view,move,ready,region,draw,other}){
   </figure>;
 }
 
-function Timeline({frames,selected,select,alarm,disabled}){
+function Timeline({frames,selected,select,alarm,disabled,describe}){
   const rail=useRef(null);
   const pos=frames.indexOf(selected);
   useEffect(()=>{
@@ -181,13 +181,15 @@ function Timeline({frames,selected,select,alarm,disabled}){
     <div className="ifo-rail" role="group" aria-label="报警前画面" ref={rail}>
       {frames.map(f=><button type="button" key={f.index} data-index={f.index} data-label={f.label||'none'}
         disabled={disabled} aria-pressed={f===selected} onClick={()=>select(f.index)}>
-        <Time at={f.at} alarm={alarm}/><span>{f.needs_review?'位置待核':labels[f.label]||'待判断'}{f.region&&' ▣'}</span>
+        <Time at={f.at} alarm={alarm}/><span>{describe?describe(f):f.needs_review?'位置待核':labels[f.label]||'待判断'}{f.region&&' ▣'}</span>
       </button>)}
     </div>
     <button type="button" aria-label="下一张报警前画面" disabled={disabled||pos===frames.length-1}
       onClick={()=>select(frames[pos+1].index)}>›</button>
   </div>;
 }
+
+export {Photo,Timeline,usePhoto,viewport};
 
 function Summary({data}){
   const time=at=><Time at={at} alarm={data.alarm_at}/>;

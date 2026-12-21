@@ -1,6 +1,6 @@
 // Server timestamps have explicit offsets and up to six fractional digits.
 // Date.parse alone would silently turn a 60.000001 s interval into 60 s.
-function micros(value){
+export function micros(value){
   if(typeof value!=='string')return null;
   const match=/^(\d{4}-\d\d-\d\d)(T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
   if(!match)return null;

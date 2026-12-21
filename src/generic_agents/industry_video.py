@@ -52,6 +52,7 @@ class Command(Contract):
     monitoring_consent: str | None = Field(None, max_length=64)
     continuous: StrictBool = False
     retain_before: StrictBool = False
+    duty_before: StrictBool = False
     action: Literal['start', 'stop', 'check']
 
 def models():
@@ -155,22 +156,27 @@ def _row(db, p, grant, lock=False):
     return db.scalar(statement.with_for_update() if lock else statement)
 
 
-def _consent(grant, proof, continuous=False, retain_before=False):
+def _consent(grant, proof, continuous=False, retain_before=False, duty_before=False):
     # A standalone probe authorizes source validation only. Require the
     # administrator to approve this exact device for this released business.
     mode = ['continuous-v1',CONTINUOUS_SECONDS] if continuous else 'monitor-v1'
     if retain_before:
         from .fire_onset import KEEP_DAYS, LIMIT, WATCH_LIMIT
         mode = ['before-alarm-v1',mode,LIMIT,KEEP_DAYS,WATCH_LIMIT]
+    if duty_before:
+        # Do not extend an existing storage-only authorization to the on-duty viewer.
+        mode = ['active-alarm-readonly-v1',mode]
     return digest([mode,grant.workspace_id,grant.release_id,grant.id,grant.version,proof])
 
 
 def consent_matches(row, grant, proof):
     continuous = row.data.get('continuous', False)
     retain = row.data.get('retain_before', False)
+    duty = row.data.get('duty_before', False)
     return (type(continuous) is bool and row.data.get('proof') == digest(proof)
             and type(retain) is bool and (not retain or continuous)
-            and row.data.get('monitoring_consent') == _consent(grant, proof, continuous, retain))
+            and type(duty) is bool and (not duty or retain)
+            and row.data.get('monitoring_consent') == _consent(grant, proof, continuous, retain, duty))
 
 
 def _bound(row, grant, opt, pins):
@@ -260,6 +266,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
                                 monitoring_consent=_consent(grant,proof),
                                 continuous_consent=_consent(grant,proof,True),
                                 history_consent=_consent(grant,proof,True,True),
+                                duty_consent=_consent(grant,proof,True,True,True),
                                 continuous_seconds=min(CONTINUOUS_SECONDS,proof['max_read_seconds'] or CONTINUOUS_SECONDS)))
             if row and row.channel_id == channel.id and consent_matches(row,grant,proof):
                 approved = True
@@ -282,6 +289,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             channels=choices, channel_id=row.channel_id if row else None, active=active, current=current,
             continuous=bool(active and row.data.get('continuous')),
             retain_before=bool(current and data.get('retain_before')),
+            duty_before=bool(current and data.get('duty_before')),
             window_error=bool(current and data.get('window_error')),
             window_full=bool(current and data.get('window_full')),
             continuous_seconds=row.data.get('continuous_seconds') if active else None,
@@ -320,7 +328,8 @@ def change(app_id: str, body: Command, p: P, db: DB):
     row = _row(db, p, grant, lock=True)
     if (row.version if row else 0) != body.version:
         raise HTTPException(409, '值守安排已变化，请刷新。')
-    if (body.continuous and body.action != 'start') or (body.retain_before and not body.continuous):
+    if ((body.continuous and body.action != 'start') or (body.retain_before and not body.continuous)
+            or (body.duty_before and not body.retain_before)):
         raise HTTPException(409, '请重新选择值守方式。')
     live_check = False
     if body.action == 'start':
@@ -332,7 +341,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
         device = scoped(db, MediaChannel, str(body.channel_id), p, True)
         gateway = scoped(db, MediaGateway, device.gateway_id, p, True)
         proof = permission(db, p, app, grant, device, gateway)
-        if body.monitoring_consent != _consent(grant, proof, body.continuous, body.retain_before):
+        if body.monitoring_consent != _consent(grant, proof, body.continuous, body.retain_before, body.duty_before):
             raise HTTPException(409, '请核对视频通道，确认授权本次业务值守。')
         used = db.scalar(select(IndustryVideoWatch.id).join(IndustryObservationGrant)
             .where(IndustryVideoWatch.workspace_id == p.workspace_id, IndustryVideoWatch.enabled.is_(True),
@@ -347,7 +356,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
         row.actor_id, row.channel_id, row.enabled = p.user_id, device.id, True
         row.data = dict(grant=grant.version, activation=row.version+1, automation=opt.revision, proof=digest(proof),
                         endpoint=proof['source_key'], models=pins, monitoring_consent=body.monitoring_consent,
-                        continuous=body.continuous, retain_before=body.retain_before,
+                        continuous=body.continuous, retain_before=body.retain_before, duty_before=body.duty_before,
                         continuous_seconds=min(CONTINUOUS_SECONDS,proof['max_read_seconds'] or CONTINUOUS_SECONDS)
                         if body.continuous else None)
         fire_watch_history.carry(row, previous)
@@ -398,7 +407,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
     db.flush()
     details = dict(channel=row.channel_id, grant=grant.id, revision=row.version,
                    consent=body.monitoring_consent, continuous=row.data.get('continuous', False),
-                   retain_before=row.data.get('retain_before', False))
+                   retain_before=row.data.get('retain_before', False), duty_before=row.data.get('duty_before',False))
     if closed:
         fire_watch_history.close(db, p, row, {**details, 'coverage': closed})
     else:

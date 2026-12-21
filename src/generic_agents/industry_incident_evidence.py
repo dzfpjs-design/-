@@ -268,6 +268,8 @@ def attach_evidence(db, p, app, row, result):
                           received=key in receipt, daily=key in daily, triggered=key in alarm_ids))
     if not changed:
         _mark_camera_pair(items, readings, frames, alarm_ids, origin)
+        from .fire_before_alarm import attach
+        attach(db, p, app, row, items, readings, frames, alarm_ids)
     conflict = _conflict(db, row, readings, basis)
     messages = []
     if basis['renewed']:

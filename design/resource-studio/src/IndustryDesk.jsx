@@ -3,6 +3,7 @@ import {safePerson, roleName} from './industry-display.mjs';
 import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
 import {IncidentBell, AckStatus, CameraTimes, cameraSummary, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
+import BeforeAlarm from './IndustryBeforeAlarm';
 import IndustryCameraPair, {DispatchGroup} from './IndustryCameraPair';
 import IndustryNeighborViews from './IndustryNeighborViews';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
@@ -247,6 +248,7 @@ function CameraObservation({current,base,requestFile,peer=false,endpoint,childre
       <span>{cameraSummary(current.summary)}</span>
       {current.assessment&&<small>{current.assessment}</small>}
       {current.basis&&<small>{current.basis}</small>}
+      {!peer&&<BeforeAlarm key={url} {...{current,url,regions,requestFile}}/>}
       {children}
     </div>
   </div>;

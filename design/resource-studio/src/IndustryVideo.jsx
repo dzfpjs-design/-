@@ -113,7 +113,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   coverageOpen,toggleCoverage,retryCoverage}){
   const [chosen,select]=useState(null),[pending,ask]=useState(null);
   const [streamChannel,stream]=useState(null);
-  const [keepFor,keep]=useState(null);
+  const [keepFor,keep]=useState(null),[dutyFor,share]=useState(null);
   const {active,current,latest,frame,supplement}=row;
   const selected=row.channels.find(c=>c.id===(active?row.channel_id:chosen??row.channel_id));
   const continuous=active?row.continuous:!!selected&&selected.id===streamChannel;
@@ -124,7 +124,9 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   const seconds=Math.min(60,(active?row:selected)?.continuous_seconds??60);
   const canStream=!!selected?.continuous_consent&&seconds>0;
   const retainBefore=!!(continuous&&selected?.history_consent&&keepFor===selected.history_consent);
-  const consent=retainBefore?selected.history_consent:continuous?selected?.continuous_consent:selected?.monitoring_consent;
+  const dutyBefore=!!(retainBefore&&selected.duty_consent&&selected.duty_consent===dutyFor);
+  const consent=dutyBefore?selected.duty_consent:retainBefore?selected.history_consent:
+    continuous?selected?.continuous_consent:selected?.monitoring_consent;
   const canStart=!stale&&ready&&selected&&consent&&(!continuous||canStream);
   // Never confirm a changed channel, duration or authorization after a refresh.
   const confirmation=JSON.stringify([active,row.channel_id,row.version,row.grant_version,
@@ -133,6 +135,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   useEffect(()=>{if(!asking)ask(null);},[asking]);
   useEffect(()=>{if(active||!canStream)stream(null);},[active,canStream]);
   useEffect(()=>{if(active||!continuous||!retainBefore)keep(null);},[active,continuous,retainBefore]);
+  useEffect(()=>{if(active||!dutyBefore)share(null);},[active,dutyBefore]);
   const currentImage=!stale&&!row.overdue&&frame&&latest?.signal&&frame.signal===latest.signal;
   const frameLabel=frame&&(currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图');
   const limited=latest?.visibility==='limited';
@@ -163,7 +166,8 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     if((stale&&action==='check')||(action==='start'&&(!asking||!canStart)))return false;
     const ok=await save({grant_id:row.grant_id,grant_version:row.grant_version,version:row.version,
       action,...(action==='start'?{channel_id:selected.id,monitoring_consent:consent,
-        ...(continuous?{continuous:true}:{}),...(retainBefore?{retain_before:true}:{})}:{})});
+        ...(continuous?{continuous:true}:{}),...(retainBefore?{retain_before:true}:{}),
+        ...(dutyBefore?{duty_before:true}:{})}:{})});
     if(ok)ask(null);
     return ok;
   };
@@ -172,7 +176,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
       <b className={!stale&&current&&!row.issue&&!row.overdue&&!detail?'iv-ok':''}>{status}</b></div>
     <div className="iv-meta">{active&&selected&&<span>{selected.name}</span>}
       {active&&<span>{continuous?'连续值守 · 每段最长 '+seconds+' 秒':'按需轮询'}</span>}
-      {row.retain_before&&<span>报警前留图</span>}
+      {row.retain_before&&<span>报警前留图{row.duty_before?' · 可在处置时查看':''}</span>}
       <span>烟雾告警线 {pct(row.threshold)}</span><span>{row.has_view?'已登记视野':'未登记视野，无法按位置补查'}</span></div>
     {row.choose_channel&&<div className="ia-actions"><button disabled={busy||stale} onClick={()=>choose(row.grant_id)}>选择视频通道</button></div>}
     {!active&&!row.choose_channel&&(row.channels.length?<div className="iv-setup"><label>视频通道
@@ -193,6 +197,10 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
         <input type="checkbox" checked={retainBefore} disabled={busy||asking}
           onChange={e=>keep(e.target.checked?selected.history_consent:null)}/>
         保留报警前画面（每次最多 8 张）</label>}
+      {retainBefore&&selected.duty_consent&&<label className="iv-prior iv-duty-before">
+        <input type="checkbox" checked={dutyBefore} disabled={busy||asking}
+          onChange={e=>share(e.target.checked?selected.duty_consent:null)}/>
+        允许当前负责人和管理员在处置时查看报警前画面</label>}
       {selected&&!canStream&&<small>该机位仅支持按需轮询。</small>}
     </div>:<p>{row.all_in_use?'已授权的通道均在值守，请先停止原机位值守或授权新通道。':'请先在视频网关授权可用通道。'}</p>)}
     {active&&!current&&<p className="ia-warn">授权或办理设置已变化，请停止后重新核对。</p>}
@@ -225,6 +233,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     {asking&&<p>{active?<>停止值守、抽查和本机学习，保留复核记录。{row.retain_before&&'同时清除暂存的报警前画面。'}</>:
       <>授权“{selected.name}”为{row.subject}{continuous?'连续值守':'按需轮询'}，保存核查画面并上报告警。
         {retainBefore&&'每次报警另存最多 8 张报警前画面，保留 7 天，每个机位最多 64 MB。停止值守时清除。'}
+        {dutyBefore&&'处置期间，当前负责人和管理员可查看该次报警前画面。'}
         {continuous&&<small className="iv-limit">按有效授权分段取流，每段最长 {seconds} 秒。达到频次上限、处于冷却期或通道繁忙时可能暂停。</small>}</>}</p>}
     <div className="ia-actions">
       {asking?<><button disabled={busy} onClick={()=>ask(null)}>取消</button>
