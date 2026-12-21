@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>首烟位置对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#143039;background:#f1f5f5;font:14px/1.45 system-ui,sans-serif}
+button,select{font:inherit;cursor:pointer;background:white;color:inherit;border:1px solid #ccd9dc;border-radius:8px;min-height:36px;padding:6px 11px}
+button:disabled{opacity:.5;cursor:default}button:hover:not(:disabled),select:hover{border-color:#0c7665}
+button[aria-pressed=true]{color:white;background:#08675a;border-color:#08675a}
+header,section,footer,.row,.stats,.tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,footer,.row,.stats{justify-content:space-between}
+header{padding:12px 20px;background:#093c38;color:white}h1{font-size:19px;margin:0;font-weight:650}
+header span{font-size:13px;color:#caf2e3}main{padding:14px 20px;max-width:1560px;margin:auto}
+#goto{max-width:210px}section{margin-bottom:12px;justify-content:space-between}select{max-width:100%}
+.stats{background:white;border:1px solid #d9e4e4;border-radius:10px;padding:10px 16px;gap:8px}
+.stats div{display:flex;align-items:center;gap:8px}.stats b{font-weight:680;font-size:18px}
+.row{margin:12px 0 8px}.row strong{font-size:16px}#result{color:#056356;font-weight:650}
+#frame{height:clamp(240px,calc(100dvh - 285px),920px);background:#102422;position:relative;display:grid;place-items:center;overflow:hidden;border-radius:10px}
+#scene{position:absolute;transform-origin:0 0}
+#scene img{display:block;width:100%;height:100%}
+#marks{position:absolute;inset:0;pointer-events:none}
+.mark{position:absolute;outline:2px solid #ffb647;box-shadow:0 0 0 3px #19242380}
+.mark.reference{outline:2px dashed #47fbff}
+#fail{color:white;margin:20px;z-index:1}
+.legend{display:flex;align-items:center;gap:13px;flex-wrap:wrap;color:#395656}
+.legend i{display:inline-block;width:18px;height:12px;vertical-align:-1px;margin-right:4px;background:#173331;outline-offset:-2px}
+.legend .a{outline:2px solid #ffb647}.legend .b{outline:2px dashed #47fbff}
+footer{margin-top:10px}#position{font-variant-numeric:tabular-nums;text-align:center;min-width:66px}
+#meta{font-size:13px;color:#476160}label{display:inline-flex;gap:4px;align-items:center;cursor:pointer}
+input{accent-color:#08675a;width:16px;height:16px;margin:0 2px}#empty{padding:64px 16px;text-align:center}
+[hidden]{display:none!important}
+@media(max-width:890px){main{padding:10px}header{padding:10px 14px}.stats{padding:6px 10px}.stats b{font-size:16px}
+.stats div{gap:4px}.tools,.legend{gap:7px}button,select{padding:6px 8px}#method,#filter{max-width:150px}#goto{max-width:160px}#frame{height:clamp(245px,calc(100dvh - 285px),690px)}}
+@media(max-width:620px){section>*,section .tools,footer .tools{width:100%}select{flex:1;min-width:0}header span{font-size:12px}
+.row{gap:4px}.row strong{font-size:14px}#meta{font-size:12px}.stats{display:grid;grid-template-columns:1fr 1fr}.stats div{justify-content:space-between}#frame{height:auto;aspect-ratio:1.25}#goto{max-width:154px;font-size:13px}footer .tools button{padding:5px;font-size:13px}footer .tools{justify-content:space-between}footer{justify-content:center}h1{font-size:17px}#result{font-size:13px}}
+</style></head>
+<body>
+<header><h1>首烟位置对照</h1><span>公开历史影像 · 北京时间</span></header>
+<main>
+<section>
+<div class="tools"><select id="method" aria-label="识别方案"></select>
+<select id="filter" aria-label="筛选片段"><option value="all">全部片段</option><option value="yes">位置吻合</option><option value="off">位置偏差</option><option value="no">未提示</option><option value="unknown">缺位置标注</option><option value="missing">缺推理结果</option><option value="added">仅新增提示</option><option value="early">首烟前新增</option><option value="better">比原时序多定位</option><option value="worse">比原时序少定位</option></select></div>
+<div class="tools"><select id="goto" aria-label="按时间和机位跳转"></select><button id="prev">上一段</button><span id="position"></span><button id="next">下一段</button></div>
+</section>
+<div class="stats" id="stats" aria-live="polite"></div>
+<div id="empty" hidden>没有符合条件的片段。 <button id="reset">查看全部</button></div>
+<article id="review">
+<div class="row"><div><strong id="title"></strong><div id="meta"></div></div><span id="result" aria-live="polite"></span></div>
+<div id="frame"><div id="scene" hidden><img id="photo" alt="固定机位观测原片" draggable="false"><div id="marks"></div></div><span id="fail" hidden></span></div>
+<footer>
+<div class="tools"><button id="early" hidden>提前提示</button><button id="left">上次未见烟</button><button id="right">首次见烟</button><button id="zoom">放大疑点</button></div>
+<div class="legend"><label><input id="boxes" type="checkbox" checked>显示框</label><span><i class="a"></i>模型提示</span><span><i class="b"></i>公开标注</span></div>
+</footer>
+</article>
+</main>
+<script id="data" type="application/json">__ROWS__</script>
+<script>
+const $=id=>document.getElementById(id),rows=JSON.parse($('data').textContent)
+const methods={temporal:'原时序复核',terrain:'地面参照复核',yolo11n:'YOLO11n 主警',yolov8s:'YOLOv8s',smokeynet:'SmokeyNet',raccoon:'Rapid Raccoon 8.1',full:'时序＋整图补查',assisted:'时序＋弱线索补查'}
+for(const [k,v] of Object.entries(methods))$('method').add(new Option(v,k))
+const status={yes:'位置吻合',off:'位置偏差',no:'未提示',unknown:'缺位置标注',missing:'缺推理结果'}
+let ix=0,m='temporal',f='all',list=[],side=1,zoom=false,load=0
+const category=(item,method=m)=>{
+ const a=item.methods[method]
+ return a.hit===null?'missing':!item.refs.length?'unknown':!a.hit?'no':a.iou>=.5?'yes':'off'
+}
+function select(keep, restore=null){
+ const current=keep?list[ix]:null
+ m=$('method').value;f=$('filter').value
+ const prior=['assisted','full'].includes(m)
+ $('filter').querySelector('[value=early]').hidden=!prior
+ if(f==='early'&&!prior){f='all';$('filter').value=f}
+ list=rows.filter(r=>{
+  const c=category(r),before=category(r,'temporal')
+  if(f==='early')return !!r.earlier[m]
+  if(f==='added')return r.methods.temporal.hit===false&&r.methods[m].hit===true
+  if(f==='better')return c==='yes'&&['no','off'].includes(before)
+  if(f==='worse')return before==='yes'&&['no','off'].includes(c)
+  return f==='all'||f===c
+ })
+ ix=Math.max(0,list.indexOf(current))
+ $('goto').replaceChildren()
+ list.forEach((r,i)=>$('goto').add(new Option(r.frames[1].time.slice(5,16)+' '+r.camera.split('-')[0].toUpperCase(),String(i))))
+ $('goto').disabled=!list.length
+ const count=t=>rows.filter(r=>category(r)===t).length
+ $('stats').replaceChildren()
+ for(const [title,value] of [['位置吻合',count('yes')+' / '+(count('yes')+count('no')+count('off'))],['位置偏差',count('off')],['未提示',count('no')],['缺标注或结果',count('unknown')+count('missing')]]){
+  const div=document.createElement('div'),num=document.createElement('b')
+  num.textContent=value;div.append(title,num);$('stats').append(div)
+ }
+ if(!keep||list[ix]!==current){zoom=false;side=f==='early'?2:1}
+ if(side===2&&!list[ix]?.earlier[m])side=1
+ if(restore){
+  ix=Math.max(0,list.indexOf(rows[Number(restore.get('n'))-1]))
+  side=restore.get('t')==='previous'?0:(restore.get('t')==='early'||(!restore.has('n')&&f==='early'))&&list[ix]?.earlier[m]?2:1
+  zoom=!!list.length&&!!bounds()&&restore.has('zoom')
+  $('boxes').checked=!restore.has('hide')
+ }
+ display()
+}
+function bounds(){
+ const r=list[ix], a=r.methods[m]
+ const cue=side===2?r.earlier[m]:null
+ const rects=cue?cue.refs.concat([cue.box]):r.refs.concat(a.box?[a.box]:[])
+ if(!rects.length)return null
+ return [0,1,2,3].map(i=>(i<2?Math.min:Math.max)(...rects.map(b=>b[i])))
+}
+function fit(){
+ if(!list.length||$('scene').hidden)return
+ const img=$('photo'),frame=$('frame'),w=frame.clientWidth,h=frame.clientHeight
+ const scale=Math.min(w/img.naturalWidth,h/img.naturalHeight)
+ let width=img.naturalWidth*scale,height=img.naturalHeight*scale,dx=(w-width)/2,dy=(h-height)/2
+ const b=bounds()
+ if(zoom&&b){
+  const factor=Math.min(10,Math.max(1,.62*Math.min(w/width/(b[2]-b[0]),h/height/(b[3]-b[1]))))
+  width*=factor;height*=factor
+  const center=(area,edge,mid)=>edge<=area?(area-edge)/2:Math.max(area-edge,Math.min(0,area/2-edge*mid))
+  dx=center(w,width,(b[0]+b[2])/2);dy=center(h,height,(b[1]+b[3])/2)
+ }
+ Object.assign($('scene').style,{width:width+'px',height:height+'px',left:dx+'px',top:dy+'px'})
+}
+function station(r){
+ const [site,direction]=r.camera.split('-')
+ return site.toUpperCase()+' 站 · '+({n:'北向',s:'南向',e:'东向',w:'西向'}[direction]||direction.toUpperCase())
+}
+function remember(){
+ const params=new URLSearchParams({method:m,filter:f,n:String(rows.indexOf(list[ix])+1)})
+ if(!side)params.set('t','previous')
+ if(side===2)params.set('t','early')
+ if(zoom)params.set('zoom','1')
+ if(!$('boxes').checked)params.set('hide','1')
+ history.replaceState(null,'','#'+params.toString())
+}
+function display(){
+ remember()
+ $('goto').value=String(ix)
+ $('position').textContent=(list.length?ix+1:0)+' / '+list.length
+ $('prev').disabled=ix<=0;$('next').disabled=ix>=list.length-1
+ $('review').hidden=!list.length;$('empty').hidden=!!list.length
+ const request=++load
+ if(!list.length)return
+ const r=list[ix],cue=side===2?r.earlier[m]:null,a=cue||r.methods[m],shot=cue?cue.photo:r.frames[side],missing=category(r)==='unknown'
+ $('early').hidden=!r.earlier[m];$('early').setAttribute('aria-pressed',String(side===2))
+ $('left').setAttribute('aria-pressed',String(side===0));$('right').setAttribute('aria-pressed',String(side===1))
+ $('title').textContent=shot.time+' · '+(cue?'提前提示':side?'首次见烟':'上次未见烟')
+ $('meta').title=r.camera
+ $('meta').textContent=station(r)+'　两次判读相隔 '+r.gap+' 秒'
+ if(!cue)$('result').textContent=side?status[category(r)]+(missing?(a.hit?' · 已提示':' · 未提示'):a.iou!==null?' · 交并比 '+a.iou.toFixed(3):''):'人工判读 · 未见烟'
+ if(cue){
+  $('meta').textContent=station(r)+'　比首次见烟早 '+cue.seconds+' 秒'
+  $('result').textContent=cue.at_last_clear?(cue.refs.length?'判读未见烟 · 原图有标注':'人工判读 · 未见烟'):cue.before_clear?'早于上次未见烟':'两次判读之间'
+ }
+ $('zoom').disabled=!bounds();$('zoom').textContent=zoom?'恢复全图':'放大疑点'
+ $('boxes').disabled=!side||!bounds()
+ $('marks').replaceChildren()
+ function mark(rect,cls){
+  const node=document.createElement('div')
+  node.className='mark '+cls
+  const [l,t,u,v]=rect
+  Object.assign(node.style,{left:l*100+'%',top:t*100+'%',width:(u-l)*100+'%',height:(v-t)*100+'%'})
+  $('marks').append(node)
+ }
+ if(side&&$('boxes').checked){if(a.box)mark(a.box,'detection');(cue?cue.refs:r.refs).forEach(b=>mark(b,'reference'))}
+ $('scene').hidden=true;$('fail').hidden=true
+ const img=new Image()
+ img.id='photo';img.alt=$('title').textContent;img.draggable=false
+ img.onload=()=>{if(load===request){$('photo').replaceWith(img);$('scene').hidden=false;fit()}}
+ img.onerror=()=>{if(load===request){$('fail').textContent='原片无法读取。请检查本地影像文件。';$('fail').hidden=false}}
+ img.src=shot.file
+}
+function step(d){if(ix+d>=0&&ix+d<list.length){ix+=d;side=f==='early'?2:1;zoom=false;display()}}
+$('goto').onchange=()=>step(Number($('goto').value)-ix)
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1)
+$('method').onchange=()=>select(true);$('filter').onchange=()=>select(false)
+$('reset').onclick=()=>{$('filter').value='all';select(false)}
+$('zoom').onclick=()=>{zoom=!zoom;remember();$('zoom').textContent=zoom?'恢复全图':'放大疑点';fit()}
+$('early').onclick=()=>{side=2;display()}
+$('left').onclick=()=>{side=0;display()};$('right').onclick=()=>{side=1;display()}
+$('boxes').onchange=display
+window.addEventListener('resize',fit)
+window.addEventListener('keydown',e=>{if(e.target.tagName!=='SELECT'&&['ArrowLeft','ArrowRight'].includes(e.key)){step(e.key==='ArrowLeft'?-1:1);e.preventDefault()}})
+const options=new URLSearchParams(location.hash.slice(1))
+for(const id of ['method','filter'])if([...$(id).options].some(o=>o.value===options.get(id)))$(id).value=options.get(id)
+select(false,options)
+</script>
+</body></html>

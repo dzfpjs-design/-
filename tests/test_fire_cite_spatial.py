@@ -7,7 +7,7 @@ from unittest.mock import patch
 from scripts import fire_cite_review as viewer
 from scripts import fire_cite_localize as compare
 from scripts import fire_cite_spatial as source
-from scripts.fire_occurrence_source import verified_json
+from scripts.fire_occurrence_source import digest, verified_json
 
 PIN='e5eec1f399a24c816c5ff9584e499ca6a533ba4242426586f89b0a3ed6613ac7'
 
@@ -50,4 +50,14 @@ class Geometry(TestCase):
         self.assertEqual(sum(c['reference'] and not c['conflict'] for c in candidates),14)
         self.assertEqual([data['totals']['at_reference'][m]['aligned_clean'] for m in source.ARMS],[8,14,10,0])
         self.assertTrue(all('reference' not in v for v in result if not v['matched']))
-        self.assertEqual(viewer.render(result),(folder/'首烟位置复核.html').read_bytes())
+        archived=(folder/'首烟位置复核.html').read_bytes()
+        current=viewer.render(result)
+        if archived != current:
+            # b7728bc precedes the dual-review UI. Its sealed HTML cannot be replaced.
+            # Require that exact historical template AND the current byte-for-byte data.
+            self.assertEqual(digest(archived),
+                             '5a38d2b9534cdffbb53812b2e8bb7474b5345c11b4d3661777238e9539552af0')
+            data=current.split(b'type="application/json">',1)[1].split(b'</script>',1)[0]
+            self.assertEqual(archived.count(data),1)
+            self.assertEqual(digest(archived.replace(data,b'@@RECORDS@@')),
+                             '7e7c7f1c6121b01204bf91185fb8c52f43e3c525571f7ecca7468add3844fc73')
