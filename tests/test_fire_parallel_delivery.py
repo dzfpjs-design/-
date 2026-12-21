@@ -1,0 +1,240 @@
+"""Two real RTSP readers and an idle duty screen, confined to an ephemeral workspace."""
+from contextlib import ExitStack
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
+
+from generic_agents.config import settings
+from generic_agents.db import engine
+from generic_agents.industry_video import IndustryVideoWatch as Watch
+from generic_agents.media_monitor import clock
+from generic_agents.models import Audit, Observation, VideoReadReservation as Ticket
+from generic_agents.video_read_boundary import checked
+from tests import test_fire_rtsp_duty as wire
+from tests.test_fire_alert_arrival_browser import _duty_browser
+from tests.test_fire_gateway_burst import devices, runner
+from tests.test_fire_node_recovery import _launch, _wait
+from tests.test_industry_video import _station
+from tests.test_setup_trial import _ok
+
+
+def _sampling(wid, expected):
+    with Session(engine()) as db:
+        rows = db.execute(select(Watch, Ticket).join(Ticket, Ticket.id == Watch.data['receipt'].as_string())
+                          .where(Watch.workspace_id == wid, Ticket.workspace_id == wid, Watch.enabled)).all()
+        now = clock(db)
+        active = {}
+        for row, ticket in rows:
+            info = row.data.get('capture') or {}
+            if not row.data.get('lease') or (row.data.get('stream_until') or 0) <= now.timestamp():
+                return None
+            if info.get('receipt') != ticket.id or not info.get('samples'):
+                return None
+            assert ticket.channel_id == row.channel_id and ticket.source_key == row.data['endpoint']
+            assert ticket.data['reader'] == expected[row.channel_id]
+            assert ticket.data['receipt']['request']['seconds'] == 30
+            assert checked(ticket).created_at <= datetime.fromisoformat(info['first'])
+            active[row.channel_id] = info
+        return active if active.keys() == expected.keys() else None
+
+
+def _delivery(wid, channels, subjects, began):
+    traces = wire.records(wid, channels, subjects, began)
+    opened = [a for t in traces for a in t['alarms'] if a['new']]
+    return traces, opened
+
+
+@pytest.mark.skipif(os.getenv('GA_FIRE_RTSP_TRIAL') != 'parallel', reason='Opt in to sixteen loopback streams')
+def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_path):
+    db_url = make_url(os.environ['GA_DATABASE_URL'])
+    assert db_url.host == '127.0.0.1' and db_url.database.startswith('ga_test_') and engine().url == db_url
+    clips = wire.sources((Path(os.environ['GA_FIRE_TEMPORAL']) / 'FIRESENSE').resolve(), True)
+    assert len(clips) == 8
+    folder = Path(os.environ['GA_FIRE_RTSP_OUTPUT'])
+    folder.mkdir(mode=0o700, exist_ok=False)
+    for station in _station(client, account):
+        wid, url, _, change, _ = station
+        _ok(change('stop'))
+        endpoint = url + '/video-watch'
+        subjects = dict(devices(client, url, count=16))
+        assert len(subjects) == 16
+        with ExitStack() as media:
+            pairs = []
+            for i in range(2):
+                path = tmp_path / f'gateway-{i}'
+                path.mkdir()
+                pairs.append(wire.gateway(media, clips, path))
+            origins = ','.join(origin for pair in pairs for origin in pair[:2])
+            monkeypatch.setenv('GA_MEDIA_ALLOWED_ORIGINS', origins)
+            monkeypatch.setattr(settings(), 'media_allowed_origins', origins)
+            channels, lanes, senders = {}, [], []
+            for i, (api, rtsp, names, pubs) in enumerate(pairs):
+                selected = wire.connect(client, url, list(subjects)[8*i:8*i+8], names, api, rtsp,
+                                        already=channels.values())
+                channels.update(selected)
+                lanes.append(set(selected.values()))
+                senders.extend(pubs)
+            assert len(set(channels.values())) == 16
+            env = dict(os.environ, GA_VIDEO_WATCH_READERS='8', GA_STORAGE_DIR=str(settings().storage_dir))
+            args = [sys.executable, '-u', '-m', 'generic_agents.industry_video_node', '--workspace', wid, '--local']
+            pin = subprocess.check_output([*args, '--prepare'], env=env, timeout=15, text=True).strip()
+            assert re.fullmatch('[0-9a-f]{64}', pin)
+            with _duty_browser(client, account, station, monkeypatch, tmp_path, viewer=wire.__file__) as (_, browser):
+                with ExitStack() as readers:
+                    worker = readers.enter_context(runner(wid, tmp_path, dedicated_video=True))
+                    deadline = time.monotonic() + 110
+                    with Session(engine()) as db:
+                        began = clock(db)
+                    expected, workers = {}, [browser, worker, *senders]
+                    for i, (api, rtsp, _, _) in enumerate(pairs):
+                        children = _launch(readers, [*args, '--volume', pin],
+                                           dict(env, GA_MEDIA_ALLOWED_ORIGINS=api+','+rtsp),
+                                           [tmp_path/f'worker-{i}'], deadline)
+                        expected.update(dict.fromkeys(lanes[i], next(iter(children))))
+                        workers.extend(children.values())
+                    snapshot = _wait(workers, deadline, lambda: _sampling(wid, expected))
+                    (folder/'running').write_text(str(len(snapshot)))
+
+                    def two_turns():
+                        traces, _ = _delivery(wid, channels, subjects, began)
+                        with Session(engine()) as db:
+                            problems = db.scalars(select(Audit).filter_by(workspace_id=wid,
+                                                  action='industry.video.interrupted')).all()
+                            failures = [dict(stage=a.data['stage'], error=a.data['error'],
+                                             reason=a.data.get('reason'),
+                                             samples=(a.data.get('capture') or {}).get('samples'))
+                                        for a in problems]
+                        (folder/'progress.json').write_text(json.dumps(dict(traces=traces, failures=failures),
+                                                                      allow_nan=False))
+                        return traces if min(len(t['segments']) for t in traces) >= 2 else None
+
+                    traces = _wait(workers, deadline, two_turns)
+                    with Session(engine()) as db:
+                        reservations = db.scalars(select(Ticket).filter_by(workspace_id=wid)).all()
+                        assert len(reservations) >= 32
+                        for ticket in reservations:
+                            assert ticket.data['reader'] == expected[ticket.channel_id]
+                            assert checked(ticket).data['receipt']['request']['seconds'] == 30
+                    for ch in channels.values():
+                        wire.stop(client, endpoint, ch)
+                    with Session(engine()) as db:
+                        cutoff = clock(db)
+                    assert not any(r['active'] for r in _ok(client.get(endpoint))['rows'])
+                    time.sleep(4)
+                    assert all(p.poll() is None for p in workers)
+                engine().dispose()
+                with Session(engine()) as db:
+                    assert not db.scalar(select(Watch.id).filter_by(workspace_id=wid, enabled=True))
+                    assert not db.scalar(select(Audit.id).filter_by(workspace_id=wid,
+                                                                  action='industry.video.interrupted'))
+                    for model in (Observation, Ticket):
+                        assert not db.scalar(select(model.id).filter_by(workspace_id=wid).where(model.created_at > cutoff))
+                end = time.monotonic()+30
+                while True:
+                    traces, opened = _delivery(wid, channels, subjects, began)
+                    if (opened and all(a['shown'] is not None for a in opened)) or time.monotonic() >= end:
+                        break
+                    time.sleep(.5)
+                (folder/'delivery.json').write_text(json.dumps(dict(traces=traces, readers=2, streams=len(snapshot),
+                    provider=os.environ['GA_SMOKE_PROVIDER'],
+                    clips=[p.name for p in clips], manifest=wire.MANIFEST, opened=len(opened),
+                    displayed=sum(a['shown'] is not None for a in opened)), allow_nan=False))
+                (tmp_path/'total').write_text(str(len(opened)))
+                (tmp_path/'total').rename(tmp_path/'stop')
+            (folder/'delivery.png').write_bytes((tmp_path/'delivery.png').read_bytes())
+            assert opened and min(len(opened), 20) <= int((tmp_path/'visible').read_text()) <= len(opened)
+            assert all(a['shown'] is not None and a['shown'] >= a['alarm'] for a in opened)
+            assert all(not t['issue'] and len(t['segments']) >= 2 for t in traces)
+            assert all(t['segments'][1]['first'] > t['segments'][0]['last'] for t in traces)
+            assert all(s['last']-s['first'] > 24 for t in traces for s in t['segments'][:2])
+
+
+@pytest.mark.skipif(os.getenv('GA_FIRE_RTSP_TRIAL') != 'loss', reason='Terminate a loopback publisher')
+def test_camera_loss_and_reconnect_survive_worker_restart(client, account, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Thread
+    import uvicorn
+    from generic_agents.api import app
+    from generic_agents.industry_video_worker import watch_once
+    from tests import test_fire_signal_browser as screen
+
+    db_url = make_url(os.environ['GA_DATABASE_URL'])
+    assert db_url.host == '127.0.0.1' and db_url.database.startswith('ga_test_') and engine().url == db_url
+    clip = wire.sources((Path(os.environ['GA_FIRE_TEMPORAL']) / 'FIRESENSE').resolve(), True)[1]
+    folder = Path(os.environ['GA_FIRE_RTSP_OUTPUT'])
+    folder.mkdir(mode=0o700, exist_ok=False)
+    for wid, url, current, change, _ in _station(client, account):
+        _ok(change('stop'))
+        subject = next(devices(client, url))[0]
+        with ExitStack() as stack:
+            api, rtsp, names, pubs = wire.gateway(stack, [clip], tmp_path)
+            monkeypatch.setenv('GA_MEDIA_ALLOWED_ORIGINS', api+','+rtsp)
+            monkeypatch.setattr(settings(), 'media_allowed_origins', api+','+rtsp)
+            channel = wire.connect(client, url, [subject], names, api, rtsp)[subject]
+            server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
+                                                   lifespan='off', access_log=False))
+            thread = Thread(target=server.run, daemon=True)
+            thread.start()
+            stack.callback(thread.join, 5)
+            stack.callback(setattr, server, 'should_exit', True)
+            _wait([], time.monotonic()+6, lambda: server.started)
+            site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
+            monkeypatch.setattr(settings(), 'allowed_origins', site)
+
+            def inspect(phase):
+                args = [site, wid, url.split('/')[-1], *account[:2], phase, str(folder/(phase+'.png'))]
+                subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], screen.__file__], input=json.dumps(args),
+                               text=True, check=True, timeout=40)
+
+            def events():
+                with Session(engine()) as db:
+                    return db.scalars(select(Audit).filter_by(workspace_id=wid)
+                        .where(Audit.action.like('industry.video.signal.%')).order_by(Audit.created_at)).all()
+
+            def steady():
+                row = current()
+                return row['streaming'] and row['last_received'] and not row['issue'] and row['latest']
+
+            sender, = pubs
+            with ThreadPoolExecutor(1) as pool:
+                future = pool.submit(watch_once, wid)
+                _wait([sender], time.monotonic()+22, steady)
+                sender.terminate()
+                sender.wait(timeout=5)
+                assert future.result(timeout=18)
+            engine().dispose()
+            off = current()
+            assert off['issue'] and not off['streaming'] and off['signal_lost_since']
+            assert datetime.fromisoformat(off['last_received']) < datetime.fromisoformat(off['signal_lost_since'])
+            assert [e.action for e in events()] == ['industry.video.signal.lost']
+            inspect('offline')
+            assert current()['last_received'] == off['last_received']
+            source = wire.spawn(stack, sender.args, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            time.sleep(2)
+            with runner(wid, tmp_path) as restarted:
+                _wait([source, restarted], time.monotonic()+46, lambda: len(events()) >= 2)
+                engine().dispose()
+                restored = current()
+                assert restored['streaming'] and not restored['issue'] and not restored['signal_lost_since']
+                assert not restored['latest'].get('signal_status')
+                inspect('live')
+                wire.stop(client, url+'/video-watch', channel)
+                time.sleep(2)
+            engine().dispose()
+            lost, back = events()
+            assert back.action == 'industry.video.signal.restored'
+            assert lost.data['since'] == back.data['since'] == off['signal_lost_since']
+            delay = (datetime.fromisoformat(back.data['confirmed']) - datetime.fromisoformat(lost.data['since']))
+            assert delay.total_seconds() >= 2 and not current()['active']
+            (folder/'recovery.json').write_text(json.dumps(dict(clip=clip.name, lost=1, restored=1,
+                elapsed=delay.total_seconds(), last_picture_unchanged=True, stopped=True), allow_nan=False))

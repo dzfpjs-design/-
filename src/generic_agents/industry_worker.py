@@ -2,9 +2,11 @@
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+from time import monotonic
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from .db import engine
@@ -30,7 +32,7 @@ class _Authority:
     role: str = 'admin'
 
 
-def _authorized(db, p, instance, opt, *, release_id=None):
+def _authorized(db, p, instance, opt, *, release_id=None, shared_lock=False):
     release = db.scalar(select(InstanceRelease).where(InstanceRelease.id == (release_id or opt.release_id),
                         InstanceRelease.instance_id == instance.id,
                         InstanceRelease.workspace_id==p.workspace_id).with_for_update(read=True))
@@ -39,7 +41,7 @@ def _authorized(db, p, instance, opt, *, release_id=None):
     app = _app(instance, release, p)
     if app.get('execution')!='agents':
         raise HTTPException(409)
-    _validate_source(db,p,app['source'])
+    _validate_source(db,p,app['source'],shared_lock=shared_lock)
     members = _member_names(db,p,{r['user_id'] for r in app['roles'].values()},lock=False,worker=True)
     if any(members[r['user_id']]!=r['username'] for r in app['roles'].values()):
         raise HTTPException(403)
@@ -147,15 +149,53 @@ def _handle(db, p, app, work):
           attempt=work.attempts,reason=work.waiting.get('message')))
 
 
-def process_app(workspace_id, app_id):
+@dataclass
+class _CameraWait:
+    """One extra wait window per workspace pass, starting on first contention."""
+    deadline: float | None = None
+
+    def acquire(self, db, query):
+        if self.deadline is None:
+            self.deadline = monotonic() + .12
+        if monotonic() >= self.deadline:
+            return None
+        # Both PostgreSQL settings use milliseconds. lock_timeout applies per
+        # blocker, so a statement limit also bounds overlapping camera readers.
+        previous = dict(db.execute(text("""
+            SELECT name, setting::integer FROM pg_settings
+            WHERE name IN ('lock_timeout', 'statement_timeout')
+        """)).all())
+        remaining = int((self.deadline - monotonic()) * 1000)
+        if remaining <= 0:
+            return None
+        configure = text("""
+            SELECT set_config('lock_timeout', :lock_timeout, true),
+                   set_config('statement_timeout', :statement_timeout, true)
+        """)
+        with_limits = {name: str(min(limit or remaining, remaining)) for name, limit in previous.items()}
+        try:
+            with db.begin_nested():
+                db.execute(configure, with_limits)
+                instance = db.scalar(query.with_for_update().execution_options(populate_existing=True))
+                db.execute(configure, {name: str(limit) for name, limit in previous.items()})
+                return instance
+        except DBAPIError as exc:
+            # The savepoint rollback also restores the caller's timeouts.
+            if getattr(exc.orig, 'sqlstate', None) not in ('55P03', '57014'):
+                raise
+            return None
+
+
+def process_app(workspace_id, app_id, *, camera_wait=None):
     """One scheduler tick. None requests another poll after camera contention."""
     with Session(engine()) as db, db.begin():
-        instance = db.scalar(select(DomainInstance).where(DomainInstance.workspace_id==workspace_id,
-            DomainInstance.id==app_id,DomainInstance.status==_ACTIVE).with_for_update(skip_locked=True))
+        active = select(DomainInstance).where(DomainInstance.workspace_id==workspace_id,
+            DomainInstance.id==app_id,DomainInstance.status==_ACTIVE)
+        instance = db.scalar(active.with_for_update(skip_locked=True))
         if not instance:
-            # SKIP LOCKED must not turn a busy, monitored release into a
-            # three-second idle sleep. This read is only a scheduling hint.
-            # The next tick still has to lock the application and reauthorize.
+            # Only a current camera grant warrants joining the lock queue.
+            # This hint never authorizes work. Recheck the release and all
+            # grants after acquiring the same exclusive lock as the fast path.
             grant = IndustryObservationGrant
             monitored = db.scalar(select(grant.id).join(DomainInstance,DomainInstance.id==grant.app_id)
                 .where(grant.workspace_id==workspace_id,grant.app_id==app_id,grant.bound.is_(True),
@@ -163,9 +203,11 @@ def process_app(workspace_id, app_id):
                     grant.release_id==DomainInstance.active_release_id,
                     grant.data['source'].as_string()=='camera',
                     grant.data['metric'].as_string()=='smoke_probability').limit(1))
-            if monitored:
+            if not monitored:
+                return False
+            instance = (camera_wait or _CameraWait()).acquire(db, active)
+            if instance is None:
                 return None
-            return False
         opt = db.scalar(select(IndustryAutomation).where(IndustryAutomation.workspace_id==workspace_id,
             IndustryAutomation.app_id==app_id, IndustryAutomation.release_id==instance.active_release_id,
             IndustryAutomation.enabled.is_(True)).with_for_update())
@@ -248,9 +290,10 @@ def process_workspace(workspace_id):
             IndustryAutomation.workspace_id==workspace_id, IndustryAutomation.enabled.is_(True))))
     count = 0
     contended = False
+    camera_wait = _CameraWait()
     for key in keys:
         try:
-            result = process_app(workspace_id,key)
+            result = process_app(workspace_id,key,camera_wait=camera_wait)
             if result is None:
                 contended = True
             elif result:
@@ -260,23 +303,56 @@ def process_workspace(workspace_id):
     return None if contended and not count else count
 
 
-def cycle(workspace_id, *, daily=False, once=False):
+_ALARM_BURST_LIMIT = 8
+_ALARM_BURST_SECONDS = .2
+
+
+def _alarm_burst(workspace_id):
+    """Publish the first result immediately, then admit a bounded tail of urgent jobs."""
+    from time import monotonic
+    from .fire_notice import pending_job
+    from .worker import process_once
+    attempted = set()
+    processed = 0
+    deadline = monotonic() + _ALARM_BURST_SECONDS
+    while len(attempted) < _ALARM_BURST_LIMIT:
+        if attempted and monotonic() >= deadline:
+            break
+        urgent = pending_job(workspace_id)
+        if not urgent or urgent in attempted or (attempted and monotonic() >= deadline):
+            break
+        attempted.add(urgent)
+        try:
+            # Claim each job separately. No leases are held while another
+            # observation is being processed or its alarm is being published.
+            claimed = process_once(job_id=urgent, workspace_id=workspace_id,
+                                   kinds=['process_observation'], deliver=False)
+        except Exception as exc:
+            # The durable queue owns retries. Never spin on an unavailable
+            # head or lose the publication turn for earlier committed jobs.
+            logging.getLogger(__name__).error('alarm intake: %s', type(exc).__name__)
+            continue
+        if claimed:
+            processed += 1
+            if processed == 1:
+                process_workspace(workspace_id)
+                deadline = monotonic() + _ALARM_BURST_SECONDS
+    if processed > 1:
+        process_workspace(workspace_id)
+    return processed, bool(attempted)
+
+
+def cycle(workspace_id, *, daily=False, once=False, dedicated_video=False):
     """Run only existing, authorized observation jobs; never dispatch a device command."""
     from .worker import process_once
     from .workspace_observation_intake import workspace, reconcile_daily, deliver_pending
     workspace_id = workspace(workspace_id)
-    from .fire_notice import pending_job
-    urgent=pending_job(workspace_id)
-    processed=bool(urgent and process_once(job_id=urgent,workspace_id=workspace_id,
-                                            kinds=['process_observation'],deliver=False))
-    if not processed:
-        processed = process_once(workspace_id=workspace_id, kinds=['process_observation',
-            'process_local_observation', 'process_reported_observation'], deliver=False)
-    count = process_workspace(workspace_id)
-    if urgent and processed:
-        # Ensure that a busy camera cannot starve regular data intake.
-        process_once(workspace_id=workspace_id,kinds=['process_observation',
-            'process_local_observation','process_reported_observation'],deliver=False)
+    alarms, attempted = _alarm_burst(workspace_id)
+    # Always offer one FIFO turn, including under a continuous alarm backlog.
+    ordinary = process_once(workspace_id=workspace_id, kinds=['process_observation',
+        'process_local_observation', 'process_reported_observation'], deliver=False)
+    processed = bool(alarms or ordinary)
+    count = 0 if alarms else process_workspace(workspace_id)
     if daily:
         reconcile_daily(workspace_id)
     if processed or daily:
@@ -284,8 +360,10 @@ def cycle(workspace_id, *, daily=False, once=False):
     from .industry_video_worker import handoff_due, kick
     # Check before kick so that a slot released during this cycle will
     # either be filled now or be picked up on the next short poll.
-    handing_over = not once and handoff_due(workspace_id)
-    threads = kick(workspace_id, once=once)
+    # Explicit external readers own camera reservations across segment boundaries.
+    # A general worker would otherwise steal a channel and shorten its next read.
+    handing_over = not dedicated_video and not once and handoff_due(workspace_id)
+    threads = () if dedicated_video else kick(workspace_id, once=once)
     from .industry_himawari_worker import kick as receive_satellite
     satellite = receive_satellite(workspace_id)
     if once:
@@ -300,10 +378,10 @@ def cycle(workspace_id, *, daily=False, once=False):
             satellite.join(135)
             if satellite.is_alive():
                 raise TimeoutError('Satellite reception timed out')
-    return count is None or bool(count or processed or handing_over)
+    return count is None or bool(count or processed or attempted or handing_over)
 
 
-def run(workspace_id, *, once=False):
+def run(workspace_id, *, once=False, dedicated_video=False):
     from time import monotonic, sleep
     from .workspace_observation_intake import workspace
     workspace(workspace_id)
@@ -311,7 +389,7 @@ def run(workspace_id, *, once=False):
     while True:
         try:
             due = monotonic() >= next_daily
-            busy = cycle(workspace_id, daily=due, once=once)
+            busy = cycle(workspace_id, daily=due, once=once, dedicated_video=dedicated_video)
             if due:
                 next_daily = monotonic()+900
             if once:
@@ -329,5 +407,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='运行工作区的观测归集与业务办理')
     parser.add_argument('--workspace', required=True)
     parser.add_argument('--once', action='store_true')
+    parser.add_argument('--dedicated-video', action='store_true',
+                        help='由独立视频节点负责全部摄像头，本进程继续处理告警、观测和业务')
     args = parser.parse_args()
-    run(args.workspace, once=args.once)
+    run(args.workspace, once=args.once, dedicated_video=args.dedicated_video)

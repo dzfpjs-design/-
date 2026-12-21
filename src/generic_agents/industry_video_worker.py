@@ -105,23 +105,28 @@ def _supplement(db, p, grant, data):
     return None
 
 
-def _authorized_read(db, p, identity, lease, receipt=None, node=None):
+def _authorized_read(db, p, identity, lease, receipt=None, node=None, *, checking=False):
+    # Only the short, read-only permit transaction can share row locks.
+    # Reservation, evidence writes and lease closure keep exclusive locks.
+    if checking and not receipt:
+        raise HTTPException(409)
     row = scoped(db, Watch, identity, p)
     grant = scoped(db, IndustryObservationGrant, row.grant_id, p)
-    instance = scoped(db, DomainInstance, grant.app_id, p, True)
+    instance = scoped(db, DomainInstance, grant.app_id, p, not checking, shared_lock=checking)
     opt = db.scalar(select(IndustryAutomation).filter_by(workspace_id=p.workspace_id,
-        app_id=grant.app_id, release_id=grant.release_id).with_for_update())
-    db.refresh(grant, with_for_update=True)
-    db.refresh(row, with_for_update=True)
+        app_id=grant.app_id, release_id=grant.release_id).with_for_update(read=checking)
+        .execution_options(populate_existing=True))
+    db.refresh(grant, with_for_update={'read':checking})
+    db.refresh(row, with_for_update={'read':checking})
     if (not opt or instance.status != _ACTIVE or instance.active_release_id != grant.release_id
             or not row.enabled or row.data.get('lease') != lease or row.actor_id != p.user_id
             or row.due <= media_monitor.clock(db) or not _bound(row, grant, opt, models())):
         raise HTTPException(409)
-    app = _authorized(db, p, instance, opt)
+    app = _authorized(db, p, instance, opt, shared_lock=checking)
     if not eligible(db, p, app, grant):
         raise HTTPException(409)
-    channel = scoped(db, MediaChannel, row.channel_id, p, True)
-    gateway = scoped(db, MediaGateway, channel.gateway_id, p, True)
+    channel = scoped(db, MediaChannel, row.channel_id, p, not checking, shared_lock=checking)
+    gateway = scoped(db, MediaGateway, channel.gateway_id, p, not checking, shared_lock=checking)
     if node:
         node.guard(db, row, gateway)
     proof = permission(db, p, app, grant, channel, gateway)
@@ -992,22 +997,36 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     row.due = media_monitor.clock(db)+timedelta(seconds=5 if result.get('learned') else 10 if needs else 30)
 
 def _blocked(p, identity, lease, stage, exc):
+    from .fire_signal import failed_read
+    reason = None
+    if type(exc) is TimeoutError:
+        reason = {'Processing queue full': 'capture_backlog', 'Smoke inference queue full': 'inference_backlog',
+                  'Smoke worker deadline': 'model_timeout', 'Silent camera': 'no_frames'}.get(str(exc))
     with Session(engine()) as db, db.begin():
         row = scoped(db, Watch, identity, p, True)
         if not row.enabled or row.data.get('lease') != lease:
             read_closed(db, p, lease)
             return
         attempts = min(row.data.get('attempts', 0)+1, 6)
-        row.due = media_monitor.clock(db)+timedelta(seconds=min(300, 5*2**attempts))
+        at = media_monitor.clock(db)
+        data, changes = failed_read(row.data, stage, exc, at)
+        row.due = at+timedelta(seconds=min(300, 5*2**attempts))
         if isinstance(exc, ReadBudgetWait):
             issue = '等待读取间隔或可用次数'
             row.due = exc.retry_at
+        elif reason in ('capture_backlog', 'inference_backlog', 'model_timeout'):
+            issue = '画面识别超时，请调看其他机位'
+        elif data.get('signal_outage', {}).get('missing') and stage == 'capture':
+            issue = '未收到现场画面'
         else:
             issue = {'permissions':'请核对值守权限、监测来源及设备限制', 'capture':'未取到稳定画面，请检查通道',
                      'detect':'识别服务暂不可用', 'save':'未能保存本次结果，请检查监测设置'}[stage]
-        row.data = {**recheck.fail(break_track(row.data), issue), 'lease': None, 'stream_until':None,
+        row.data = {**recheck.fail(data, issue), 'lease': None, 'stream_until':None,
                     'requested': False, 'issue': issue, 'attempts': attempts}
+        for change, details in changes:
+            audit(db,p,'industry.video.signal.'+change,row.id,dict(grant=row.grant_id,**details))
         audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__,
+              **(dict(reason=reason) if reason else {}),
               **(dict(capture=row.data['capture']) if row.data.get('capture') and stage!='permissions' else {})))
     logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
 
@@ -1076,7 +1095,7 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
 
         def validate():
             with Session(engine()) as db, db.begin():
-                _authorized_read(db, p, identity, lease, receipt, node)
+                _authorized_read(db, p, identity, lease, receipt, node, checking=True)
 
         # Bound the decoder using the start of the clock query. Anchor frame
         # receipts to its completion so network latency never adds read time.

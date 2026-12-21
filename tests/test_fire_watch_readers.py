@@ -92,29 +92,26 @@ def test_queued_read_honors_revocation_and_never_uses_new_grant(monkeypatch):
 
 
 def test_authorization_checked_after_contention_and_slot_always_released(monkeypatch):
-    class Lane:
-        held = False
-        def acquire(self, *, blocking=True, timeout=None):
-            if not blocking:
-                return False
-            assert not self.held and 0<timeout<=.5
-            self.held = True
-            return True
-        def release(self):
-            assert self.held
-            self.held = False
-    lanes = Lane()
+    lanes = BoundedSemaphore(1)
+    lanes.acquire()
     monkeypatch.setattr(inference,'_lanes',lanes)
     def fail(*args):
         raise ValueError('stale lease')
     monkeypatch.setattr(inference,'_infer',lambda *args:pytest.fail('revoked read reached model'))
-    with pytest.raises(ValueError,match='stale lease'):
-        inference.infer(None,{},[],fail)
-    assert not lanes.held
+    with ThreadPoolExecutor(1) as pool:
+        blocked = pool.submit(inference.infer, None, {}, [], fail)
+        wait_for_queue(1)
+        with inference._order:
+            inference._handoff()
+        with pytest.raises(ValueError,match='stale lease'):
+            blocked.result(timeout=2)
+    assert lanes.acquire(blocking=False)
+    lanes.release()
     monkeypatch.setattr(inference,'_infer',fail)
     with pytest.raises(ValueError,match='stale lease'):
         inference.infer(None,{},[])
-    assert not lanes.held
+    assert lanes.acquire(blocking=False)
+    lanes.release()
 
 
 def test_backlog_has_a_deadline(monkeypatch):
@@ -224,3 +221,59 @@ def test_missing_camera_clock_uses_same_known_samples_for_gap_and_maximum():
     assert state.data['missing'] == state.data['gaps'] == 1
     assert state.data['max_media_ms'] == 3000
     assert state.data['max_receive_ms'] == 300
+
+
+def wait_for_queue(length):
+    from time import monotonic, sleep
+    end = monotonic() + 1
+    while monotonic() < end:
+        with inference._order:
+            if len(inference._waiting) == length:
+                return
+        sleep(.005)
+    pytest.fail('Camera did not queue')
+
+
+@pytest.mark.parametrize('capacity, revoke', [(1, False), (1, True), (2, False)])
+def test_waiting_camera_keeps_one_slot_during_recheck(monkeypatch, capacity, revoke):
+    lanes = BoundedSemaphore(capacity)
+    for _ in range(capacity):
+        lanes.acquire()
+    validating, resume, scored = Event(), Event(), []
+    monkeypatch.setattr(inference, '_lanes', lanes)
+    monkeypatch.setattr(inference, '_infer', lambda batch, *args: scored.append(batch))
+
+    def check():
+        validating.set()
+        assert resume.wait(3)
+        if revoke:
+            raise ValueError('permission withdrawn')
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(inference.infer, 'old', {}, None, check)
+        try:
+            assert validating.wait(2)
+            with inference._order:
+                inference._handoff()
+            with pytest.raises(TimeoutError, match='optional'):
+                inference.inspect_detail(None, None, {}, None, None)
+            second = pool.submit(inference.infer, 'new', {}, None)
+            wait_for_queue(1)
+            if capacity == 2:
+                with inference._order:
+                    inference._handoff()
+                second.result(timeout=1)
+                assert scored == ['new']
+        finally:
+            resume.set()
+        if revoke:
+            with pytest.raises(ValueError, match='withdrawn'):
+                first.result(timeout=2)
+        else:
+            first.result(timeout=2)
+        second.result(timeout=2)
+    assert scored == (['new'] if revoke else ['old', 'new'] if capacity == 1 else ['new', 'old'])
+    assert not inference._waiting
+    for _ in range(capacity):
+        assert lanes.acquire(blocking=False)
+    assert not lanes.acquire(blocking=False)

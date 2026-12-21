@@ -14,6 +14,8 @@ from .fire_inference_worker import _MAX_CHILDREN
 # inference workers only for the batch being processed, never for a whole read.
 _lanes = threading.BoundedSemaphore(_MAX_CHILDREN)
 _QUEUE_TIMEOUT = 5.
+_order = threading.Lock()
+_waiting = []
 
 _PINS = ('GA_SMOKE_PRIMARY_SHA256', 'GA_SMOKE_SECONDARY_SHA256')
 _MODELS = ('GA_SMOKE_PRIMARY_ONNX', 'GA_SMOKE_SECONDARY_ONNX')
@@ -53,16 +55,38 @@ def runtime():
     return python, decoder, config
 
 
+def _handoff():
+    # Called with _order held. Reserve at most one slot per waiter. A slow
+    # permission check must not tie up the other inference processes.
+    if _waiting:
+        _waiting.pop(0).set()
+    else:
+        _lanes.release()
+
+
 def _acquire_lane(validate):
-    if _lanes.acquire(blocking=False):
-        return False
-    end = time.monotonic() + _QUEUE_TIMEOUT
-    while (remaining := end-time.monotonic()) > 0:
-        if _lanes.acquire(timeout=min(.5,remaining)):
-            return True
-        if validate:
-            validate()
-    raise TimeoutError('Smoke inference queue full')
+    # Semaphore wake-ups are not FIFO. A busy camera must not take another
+    # turn while a peer is rechecking its permit. Never hold _order over SQL.
+    with _order:
+        if not _waiting and _lanes.acquire(blocking=False):
+            return False
+        turn = threading.Event()
+        _waiting.append(turn)
+    try:
+        end = time.monotonic() + _QUEUE_TIMEOUT
+        while (remaining := end-time.monotonic()) > 0:
+            if turn.wait(min(.5, remaining)):
+                return True
+            if validate:
+                validate()
+        raise TimeoutError('Smoke inference queue full')
+    except BaseException:
+        with _order:
+            if turn.is_set():
+                _handoff()
+            else:
+                _waiting.remove(turn)
+        raise
 
 
 def infer(batch, context, pins, validate=None):
@@ -72,19 +96,22 @@ def infer(batch, context, pins, validate=None):
             validate()
         return _infer(batch,context,pins,validate)
     finally:
-        _lanes.release()
+        with _order:
+            _handoff()
 
 
 def inspect_detail(stamp, data, context, pins, validate):
     """Use only an available inference slot. No waiting or main sequence history."""
-    if not _lanes.acquire(blocking=False):
-        raise TimeoutError("No optional inference slot")
+    with _order:
+        if _waiting or not _lanes.acquire(blocking=False):
+            raise TimeoutError("No optional inference slot")
     try:
         independent = {k: context[k] for k in ('scope_id', 'source_id', 'view_id', 'threshold')}
         result, = _infer([(stamp, data)], independent, pins, validate)
         return dict(primary=result['smoke_probability'], box=result.get('box'))
     finally:
-        _lanes.release()
+        with _order:
+            _handoff()
 
 
 def _infer(batch, context, pins, validate):

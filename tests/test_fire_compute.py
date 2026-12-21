@@ -224,3 +224,61 @@ def test_reference_recheck_on_extra_position_in_either_direction(monkeypatch):
         _, rows = resident._infer(detector, packet(), provider)
         assert all(r['smoke_probability'] == probability and '_check_regions' not in r for r in rows)
         assert not fast._history and not cpu._history
+
+
+@pytest.mark.skipif(os.getenv('GA_VERIFY_RESIDENT') != '1', reason='Needs installed smoke detector')
+def test_startup_prepares_every_slot_without_creating_camera_history():
+    from generic_agents.industry_video_inference import runtime, infer
+    python, _, config = runtime()
+    pins = [config['GA_SMOKE_'+k+'_SHA256'] for k in ('PRIMARY', 'SECONDARY')]
+    sample = capture()
+    info = dict(scope_id='startup', source_id='cam', view_id='watch', threshold=.5)
+    resident.close_workers()
+    try:
+        resident.prepare_readers(info['scope_id'], python, config)
+        ready = {w.process.pid for w in resident._pool if not w.busy and w.process.poll() is None}
+        assert len(ready) == resident._MAX_CHILDREN
+        first = infer(sample, info, pins)
+        assert {w.process.pid for w in resident._pool} == ready
+        resident.close_workers()
+        assert infer(sample, info, pins) == first
+    finally:
+        resident.close_workers()
+
+
+def test_prepare_failure_releases_every_model_and_never_retries_changed_files(monkeypatch):
+    checked, closed = [], []
+    def checkout(*args):
+        def request(packet):
+            assert packet['frames'] == [] and packet['prepare'] is True and 'context' not in packet
+            return []
+        item = SimpleNamespace(request=request)
+        checked.append(item)
+        return item
+
+    stamps = iter([('site', 1), ('site', 2)])
+    monkeypatch.setattr(resident, '_identity', lambda *args: next(stamps))
+    monkeypatch.setattr(resident, '_checkout', checkout)
+    monkeypatch.setattr(resident, '_release', lambda c, ready: closed.append((c, ready)))
+    with pytest.raises(ValueError, match='changed'):
+        resident.prepare_readers('site', None, {'GA_SMOKE_PROVIDER':'coreml'})
+    assert len(checked) == resident._MAX_CHILDREN
+    assert closed == [(c, False) for c in checked]
+
+
+def test_prepare_accelerator_failure_keeps_cpu_recovery_scoped(monkeypatch):
+    attempts, cooling = [], []
+    def identify(scope, python, config):
+        return (scope, config['GA_SMOKE_PROVIDER'], python, 'files')
+
+    def prepare(key, python, config):
+        attempts.append(key[:2])
+        if key[1] == 'coreml':
+            raise EOFError()
+
+    monkeypatch.setattr(resident, '_identity', identify)
+    monkeypatch.setattr(resident, '_prepare', prepare)
+    monkeypatch.setattr(resident, '_cool_down', lambda k: cooling.append(k[:2]))
+    resident.prepare_readers('forest', None, {'GA_SMOKE_PROVIDER':'coreml'})
+    assert attempts == [('forest', 'coreml'), ('forest', 'cpu')]
+    assert cooling == [('forest', 'coreml')]

@@ -136,15 +136,16 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   useEffect(()=>{if(active||!canStream)stream(null);},[active,canStream]);
   useEffect(()=>{if(active||!continuous||!retainBefore)keep(null);},[active,continuous,retainBefore]);
   useEffect(()=>{if(active||!dutyBefore)share(null);},[active,dutyBefore]);
-  const currentImage=!stale&&!row.overdue&&frame&&latest?.signal&&frame.signal===latest.signal;
+  const missing=!!row.signal_lost_since||latest?.signal_status==='missing';
+  const currentImage=!missing&&!row.issue&&!stale&&!row.overdue&&frame&&latest?.signal&&frame.signal===latest.signal;
   const frameLabel=frame&&(currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图');
   const limited=latest?.visibility==='limited';
   const unclear=latest?.visibility==='unknown';
-  const missing=latest?.signal_status==='missing';
-  const returning=latest?.signal_status==='returning';
+  const returning=!missing&&latest?.signal_status==='returning';
   const changed=latest?.view_changed;
   const stillChanged=changed&&latest.last_view_changed;
-  const since=latest?.signal_since&&new Date(latest.signal_since).toLocaleString('zh-CN',
+  const lostAt=row.signal_lost_since||latest?.signal_since;
+  const since=lostAt&&new Date(lostAt).toLocaleString('zh-CN',
     {timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
   const lower=latest?.lower_detail_only&&!missing&&!returning&&!changed;
   const fault=latest?.camera_fault;
@@ -162,8 +163,8 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     viewCheck==='transition'?'请核对摄像头是否仍对准原监测区域。':
     viewCheck==='failed'?'连续画面对比暂不可用，请核对单帧画面。':
     uncertain?'暂时无法确认画面来自同一区域，请调看其他机位。':'';
-  const status=stale?'状态待更新':!active?'未开启':!current?'待核对':row.overdue?'画面未更新':
-    row.issue?'等候重试':missing?'信号中断':returning?'恢复确认中':stillChanged?'视野待核':
+  const status=stale?'状态待更新':!active?'未开启':!current?'待核对':missing?'信号中断':row.overdue?'画面未更新':
+    row.issue?'等候重试':returning?'恢复确认中':stillChanged?'视野待核':
     fault==='frozen'?'疑似冻结':fault==='stale'?'画面时间异常':
     changed?'视野曾变化':limited?'视野受限':unclear?'画面待核':lower||latest?.visibility==='partial'?'视野部分受限':
     uncertain?'视野待核':viewCheck==='checking'?'正在确认视野':
@@ -210,11 +211,14 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
       {selected&&!canStream&&<small>该机位仅支持按需轮询。</small>}
     </div>:<p>{row.all_in_use?'已授权的通道均在值守，请先停止原机位值守或授权新通道。':'请先在视频网关授权可用通道。'}</p>)}
     {active&&!current&&<p className="ia-warn">授权或办理设置已变化，请停止后重新核对。</p>}
+    {current&&!stale&&missing&&!latest&&<p role="alert">{detail}</p>}
     {current&&!stale&&row.overdue?<p role="alert">
       {row.issue&&<>{row.issue}。<br/></>}
       {row.last_received?'最近画面 '+receivedTime(row.last_received):'尚无新画面'}，
       {reading?'请调看其他机位。':'请立即复查或调看其他机位。'}</p>:
-      row.issue&&!(retryCheck&&!checkError&&row.issue===row.recheck?.reason)&&<p className="ia-warn">{row.issue}{!stale&&!row.reading&&' · '+time(row.due)+' 后重试'}</p>}
+      row.issue&&!(retryCheck&&!checkError&&row.issue===row.recheck?.reason)&&<p className="ia-warn">
+        {(!missing||!latest||latest.alarm||row.issue!=='未收到现场画面')&&row.issue}
+        {!stale&&!row.reading&&' '+time(row.due)+' 后重试'}</p>}
     {row.window_error&&<p className="ia-warn">报警前画面保存失败，请检查存储。</p>}
     {row.window_full&&<p className="ia-warn">报警前画面暂存已满，旧图到期后自动恢复。报警照常发送。</p>}
     {latest&&<div className="iv-result" data-routine={!latest.alarm&&!detail&&!latest.quality&&!latest.processor_issue&&!latest.degraded}>
@@ -224,11 +228,11 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
         requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/>{(!changed||!currentImage)&&
           <small>{frameLabel} {time(frame.at)}</small>}</div>}
       <div><strong className={latest.alarm?'iv-alarm':''}>
-        {(row.overdue||stale)&&'上次结果 · '}{latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':
+        {((row.overdue||stale||row.issue||missing)&&(!missing||latest.alarm))&&'上次结果 · '}{latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':
           changed?'请核对监测区域':limited?'无法看清监测区域':
           unclear?'请核对监控画面':latest.review_revision||['weak','persistent','broad'].includes(latest.category)?'画面有疑点':
           uncertain?'请复核当前画面':viewCheck==='checking'?'已收到画面':'未达告警线 · '+pct(latest.score)}</strong>
-        <small>{time(latest.at)} · {latest.count} 帧</small>
+        {(!missing||latest.alarm)&&<small>{time(latest.at)} · {latest.count} 帧</small>}
         {detail&&<p className="ia-warn">{detail}</p>}
         {latest.reason!==detail&&!changed&&!lower&&(latest.alarm||(!missing&&!returning&&!uncertain&&
           ((!limited&&!viewCheck)||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}

@@ -176,6 +176,57 @@ def _cool_down(key):
         _cooldowns[key] = time.monotonic() + _RETRY_AFTER
 
 
+def prepare_readers(workspace, python, config):
+    """Only on dedicated node startup, before any camera is reserved."""
+    key = _identity(workspace, python, config)
+    try:
+        _prepare(key, python, config)
+    except (EOFError, OSError):
+        # Same fallback and recovery marker as a failure on a real batch.
+        if config['GA_SMOKE_PROVIDER'] != 'coreml':
+            raise
+        cpu = {**config, 'GA_SMOKE_PROVIDER': 'cpu'}
+        fallback = _identity(workspace, python, cpu)
+        if key[3] != fallback[3]:
+            raise ValueError('Smoke runtime changed')
+        _prepare(fallback, python, cpu)
+        _cool_down(key)
+
+
+def _prepare(key, python, config):
+    from concurrent.futures import ThreadPoolExecutor
+    children = []
+    ready = False
+    try:
+        # Check out every slot before issuing requests. A fast process must
+        # not answer on behalf of another process that has yet to load.
+        for _ in range(_MAX_CHILDREN):
+            children.append(_checkout(key, python, config))
+        with ThreadPoolExecutor(max_workers=_MAX_CHILDREN) as pool:
+            pending = [pool.submit(child.request, dict(id=uuid4().hex, prepare=True, frames=[]))
+                       for child in children]
+            for result in pending:
+                if result.result() != []:
+                    raise ValueError('Unexpected model preparation response')
+        if key != _identity(key[0], python, config):
+            raise ValueError('Smoke runtime changed')
+        ready = True
+    finally:
+        for child in children:
+            _release(child, ready)
+
+
+def _release(child, keep):
+    with _lock:
+        if child in _pool:
+            if keep:
+                child.busy=False
+                child.used=time.monotonic()
+            else:
+                _pool.remove(child)
+                child.close()
+
+
 def _execute(key, python, config, packet):
     child = _checkout(key,python,config)
     keep = False
@@ -186,14 +237,7 @@ def _execute(key, python, config, packet):
         keep = not any(r.get('compute_recovered') for r in result)
         return result
     finally:
-        with _lock:
-            if child in _pool:
-                if keep:
-                    child.busy=False
-                    child.used=time.monotonic()
-                else:
-                    _pool.remove(child)
-                    child.close()
+        _release(child, keep)
 
 
 def _score(detector, frames, context):
@@ -276,7 +320,18 @@ def _serve():
         if len(header)!=4 or not 0<length<=_MAX_REQUEST:
             raise ValueError('Invalid request length')
         packet=json.loads(sys.stdin.buffer.read(length))
-        detector,rows=_infer(detector,packet,provider)
+        if packet.get('prepare') is True and packet.get('frames') == []:
+            # Exercise both sessions without a camera identity, time, score
+            # history, observation, or a call into the alarm pipeline.
+            from generic_agents.fire_compute import load_detector
+            import numpy as np
+            if detector is None:
+                detector = load_detector(provider)
+            for model in (detector.primary, detector.secondary):
+                model(np.zeros((model.size, model.size, 3), dtype=np.uint8))
+            rows = []
+        else:
+            detector,rows=_infer(detector,packet,provider)
         raw=json.dumps(dict(id=packet['id'],rows=rows),allow_nan=False).encode()
         del packet, rows
         sys.stdout.buffer.write(len(raw).to_bytes(4,'big')+raw)

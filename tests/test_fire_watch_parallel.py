@@ -265,3 +265,55 @@ def test_rearm_after_gap_without_repeating_unlocalized_alarms(station, monkeypat
     with Session(engine()) as db:
         signals = list(db.scalars(select(Observation.id).filter_by(workspace_id=workspace)))
         assert sorted(signals) == sorted([original['signal'], fresh['signal']])
+
+
+def test_parallel_permits_exclude_writes_and_recheck_lease(client, pair, monkeypatch):
+    """Hold one live permit while validating a peer on the same gateway and release."""
+    from fastapi import HTTPException
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+    from generic_agents.models import DomainInstance, MediaGateway, SetupMaterial
+
+    entered = {channel: Event() for channel in pair.images}
+    release = Event()
+
+    def capture(gateway, channel, validate, seconds):
+        entered[channel.id].set()
+        assert release.wait(WAIT)
+        return pair.capture(gateway, channel, validate, seconds)
+
+    monkeypatch.setattr(worker, 'capture', capture)
+    threads = worker.kick(pair.workspace)
+    try:
+        assert all(event.wait(WAIT) for event in entered.values())
+        with Session(engine()) as first, first.begin():
+            watches = {w.channel_id: w for w in first.scalars(
+                select(IndustryVideoWatch).filter_by(workspace_id=pair.workspace, enabled=True))}
+            args = {k: (worker._Authority(pair.workspace, w.actor_id), w.id, w.data['lease'], w.data['receipt'])
+                    for k, w in watches.items()}
+            row, grant, app, channel, gateway = worker._authorized_read(first, *args[pair.north], checking=True)
+            with Session(engine()) as second, second.begin():
+                second.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                other = worker._authorized_read(second, *args[pair.south], checking=True)
+                assert other[4].id == gateway.id and other[3].id == pair.south
+            # Publication, stop and revocation cannot race an in-flight permit.
+            for model, identity in ((DomainInstance, grant.app_id), (SetupMaterial, app['source']['id']),
+                                    (MediaGateway, gateway.id), (MediaChannel, channel.id),
+                                    (IndustryObservationGrant, grant.id), (IndustryVideoWatch, row.id)):
+                with pytest.raises(OperationalError) as locked, Session(engine()) as writer, writer.begin():
+                    writer.scalar(select(model).filter_by(id=identity).with_for_update(nowait=True))
+                assert locked.value.orig.sqlstate == '55P03'
+            with Session(engine()) as stale, pytest.raises(HTTPException) as denied:
+                worker._authorized_read(stale, *args[pair.north][:2], 'expired', args[pair.north][3], checking=True)
+            assert denied.value.status_code == 409
+        north = next(r for r in pair.rows() if r['channel_id'] == pair.north)
+        _ok(pair.command(north, 'stop'))
+        with Session(engine()) as revoked, pytest.raises(HTTPException) as denied:
+            worker._authorized_read(revoked, *args[pair.north], checking=True)
+        assert denied.value.status_code == 409
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=20)
+    assert not any(t.is_alive() for t in threads)
+    assert_evidence(client, pair, {pair.south})

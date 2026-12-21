@@ -192,8 +192,8 @@ def _snapshot(db, p, body):
             'businesses': businesses, 'source': _source(material)}
 
 
-def _validate_source(db, p, pin):
-    material = scoped(db, SetupMaterial, pin['id'], p, True)
+def _validate_source(db, p, pin, *, shared_lock=False):
+    material = scoped(db, SetupMaterial, pin['id'], p, not shared_lock, shared_lock=shared_lock)
     # A note or category edit advances SetupMaterial.version without changing
     # the signed source. New publications still require the exact approved
     # draft/material revision in _scope. Never rewrite an existing release.

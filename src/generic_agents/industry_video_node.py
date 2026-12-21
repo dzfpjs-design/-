@@ -166,10 +166,19 @@ class Reader:
 
 
 def run(reader, once):
+    from .fire_inference_worker import prepare_readers
     stopping = reader.stopping
     for sig in (signal.SIGINT,signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())
     active = set()
+    python, _, config = runtime()
+    if [config[k] for k in _PINS] != reader.pins:
+        raise Unavailable('识别模型已变更，请重新启动值守节点。')
+    prepare_readers(reader.scope, python, config)
+    if stopping.is_set():
+        return
+    with Session(engine()) as db:
+        reader.check(db, reader.scope)
     print('ready',reader.identity,flush=True)
     try:
         while not stopping.is_set():

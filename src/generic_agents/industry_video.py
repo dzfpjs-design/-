@@ -280,6 +280,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
         if lost:
             due = datetime.fromtimestamp(data.get('stream_until') or at.timestamp(),tz=at.tzinfo)
         review = recheck.status(data,at,lost)
+        outage = data.get('signal_outage') or {}
         received, delayed = freshness(data,at) if current else (None,False)
         source = sources.get(grant.source_id)
         rows.append(dict(grant_id=grant.id, grant_version=grant.version, version=row.version if row else 0,
@@ -301,6 +302,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             review_scope=scopes.get(grant.id),requested=review['state']=='pending' if review else bool(data.get('requested')),
             recheck=review, recheck_wait_ms=_recheck_delay(data,at),
             latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'),
+            signal_lost_since=outage.get('since') if outage.get('missing') else None,
             issue='视频中断，等待重新连接' if lost else data.get('issue'),
             due=due, last_received=received, overdue=delayed or bool(current and at-due>timedelta(seconds=60)),
             reading=bool(current and not lost and data.get('lease') and row.due>at)))

@@ -1,7 +1,8 @@
 """An accepted camera alarm must not sleep through a burst of authorization checks."""
+from concurrent.futures import ThreadPoolExecutor
 import time
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from generic_agents import industry_worker as alerts, industry_video_worker as video
@@ -12,6 +13,58 @@ from generic_agents.models import DomainInstance
 from generic_agents.worker import process_once
 from tests.test_industry_video import station
 from tests.test_setup_trial import _ok
+
+
+def test_alarm_joins_two_overlapping_permits_and_publishes_in_same_pass(client, station):
+    wid, url, current, _, _ = station
+    app = url.rsplit('/', 1)[1]
+    assert video.watch_once(wid)
+    signal = current()['frame']['signal']
+    assert process_once(workspace_id=wid, kinds=['process_observation'], deliver=False)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with Session(engine()) as a, a.begin(), Session(engine()) as b, b.begin():
+            for reader in (a, b):
+                assert reader.get(DomainInstance, app, with_for_update={'read': True})
+            owners = dict(a=a.scalar(select(func.pg_backend_pid())),
+                          b=b.scalar(select(func.pg_backend_pid())))
+            work = pool.submit(alerts.process_workspace, wid)
+            # Release only once PostgreSQL sees the scheduler queued behind
+            # these readers. A skip-only implementation would finish early.
+            waiting = text("""
+                SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                    AND pg_blocking_pids(pid) && ARRAY[CAST(:a AS integer), CAST(:b AS integer)])
+            """)
+            deadline = time.monotonic() + 2
+            while not a.scalar(waiting, owners):
+                assert not work.done() and time.monotonic() < deadline
+                time.sleep(.002)
+        assert work.result(timeout=5) == 1
+    engine().dispose()
+    assert _ok(client.get(url + '/alerts'))['total'] == 1
+    with Session(engine()) as db:
+        assert db.scalars(select(IndustryAlarm.signal_id).filter_by(workspace_id=wid)).all() == [signal]
+
+
+def test_camera_wait_preserves_tighter_limits_and_restores_transaction(station):
+    _, url, _, _, _ = station
+    app = url.rsplit('/', 1)[1]
+    query = select(DomainInstance).where(DomainInstance.id == app)
+    with Session(engine()) as db, db.begin():
+        db.execute(text("SET LOCAL lock_timeout = '8ms'"))
+        db.execute(text("SET LOCAL statement_timeout = '3s'"))
+        with Session(engine()) as reader, reader.begin():
+            reader.get(DomainInstance, app, with_for_update={'read': True})
+            assert alerts._CameraWait().acquire(db, query) is None
+            assert db.scalar(text('SHOW lock_timeout')) == '8ms'
+            assert db.scalar(text('SHOW statement_timeout')) == '3s'
+        effective = select(func.current_setting('lock_timeout')).select_from(DomainInstance).where(
+            DomainInstance.id == app)
+        wait = alerts._CameraWait()
+        assert wait.acquire(db, effective) == '8ms'
+        assert db.scalar(text('SHOW statement_timeout')) == '3s'
+        # Later apps share the same deadline, even after a successful wait.
+        wait.deadline = time.monotonic() - 1
+        assert wait.acquire(db, query) is None
 
 
 def test_busy_smoke_application_retries_after_commit(client,station,monkeypatch):

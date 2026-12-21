@@ -49,6 +49,28 @@ def interrupted(data):
     return data
 
 
+def failed_read(data, stage, exc, at):
+    """A decoder losing its feed is observable even if it delivered no JPEG."""
+    data = interrupted(data)
+    # A timer also kills the decoder at the end of its permit. Do not infer
+    # a signal outage from an expired lease, a slow scorer or a denied read.
+    until = data.get('stream_until')
+    if (stage != 'capture' or not data.get('receipt')
+            or type(until) not in (float, int) or not at.timestamp() < until
+            or (type(exc), exc.args) not in (
+                (EOFError, ('stream ended',)),
+                (TimeoutError, ('Silent camera',)))):
+        return data, []
+    # The transaction clock records when loss was observed, never a guessed
+    # timestamp for a frame. Preserve both the last image and its actual time.
+    stamp = at.isoformat()
+    state = _state(data)
+    if state and at <= datetime.fromisoformat(state['last']):
+        return data, []
+    data['signal_outage'] = dict(since=state.get('since', stamp), last=stamp, missing=True)
+    return data, [] if state else [('lost', {'since': stamp})]
+
+
 def update(data, batch, results):
     """Require two different usable views within one recovery window."""
     state = _state(data)

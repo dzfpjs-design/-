@@ -219,6 +219,10 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
           {cache:'no-store',signal:request.signal})]);
         if(disposed)return;
         if(!Array.isArray(data?.items)||!Number.isInteger(data.total))throw Error();
+        // A visible inbox offers the next unseen incident only after the
+        // prior title was actually in view. Do not accelerate hidden pages.
+        if(data.also_pending?.display_token && document.visibilityState==='visible'
+          && (root.current?.querySelector('.ia-inbox')||scene||quiet))delay=1200;
         const latest=data.recent||data.items[0],last=tracker.current.ready;
         const titles=noticeItems(data),incoming=arrivals(tracker.current,titles,latest);
         // One short cue per delivery, even if the same incident is also

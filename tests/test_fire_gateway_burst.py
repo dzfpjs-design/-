@@ -29,7 +29,7 @@ from tests.test_vertical_slice import manifest, publish
 
 
 @contextmanager
-def runner(workspace, directory, *, trace=False):
+def runner(workspace, directory, *, trace=False, dedicated_video=False):
     # Use the normal polling loop and job commits, never an operator's database.
     url = make_url(os.environ['GA_DATABASE_URL'])
     assert url.host == '127.0.0.1' and url.database.startswith('ga_test_')
@@ -38,6 +38,9 @@ def runner(workspace, directory, *, trace=False):
     with (directory/'worker.log').open('w') as output:
         args = (['tests.fire_wire_capture',workspace,str(directory)] if trace else
                 ['generic_agents.industry_worker','--workspace',workspace])
+        if dedicated_video:
+            assert not trace
+            args.append('--dedicated-video')
         proc = subprocess.Popen([sys.executable, '-m', *args], env=env, stdout=output, stderr=output)
         try:
             yield proc
@@ -50,13 +53,13 @@ def runner(workspace, directory, *, trace=False):
                 proc.wait(5)
 
 
-def devices(client, url):
+def devices(client, url, *, count=9):
     endpoint = url+'/observation-grants'
     options = _ok(client.get(endpoint))
     first, = [g for g in options['grants'] if g['source']=='camera' and g['bound']]
     with Session(engine()) as db:
         package = db.get(Entity,first['entity_id']).schema_capability_id
-    for i in range(9):
+    for i in range(count):
         if i == 0:
             entity, source, name = first['entity_id'], first['source_id'], first['subject']
         else:

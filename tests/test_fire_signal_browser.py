@@ -31,15 +31,19 @@ def _browser():
         button('智能体管理').click()
         button('视频值守').click()
         card = page.locator('.iv-camera').first
-        state = {'frozen':'疑似冻结','missing':'信号中断', 'returning':'恢复确认中', 'ok':'值守中'}[phase]
+        state = {'frozen':'疑似冻结','missing':'信号中断', 'returning':'恢复确认中', 'ok':'值守中',
+                 'offline':'信号中断', 'live':'正在取流'}[phase]
         card.get_by_text(state, exact=True).wait_for()
-        if phase == 'missing':
+        if phase in ('missing', 'offline'):
             assert '未收到现场画面' in card.inner_text()
             assert '未达告警线' not in card.inner_text()
+            assert '值守画面' not in card.inner_text()
+        if phase == 'live':
+            assert '信号中断' not in card.inner_text() and '恢复确认中' not in card.inner_text()
         if phase == 'frozen':
             assert '画面可能冻结' in card.inner_text()
         card.screenshot(path=screenshot)
-        if phase != 'ok':
+        if phase not in ('ok', 'offline', 'live'):
             button('立即复查').click()
             button('复查已安排').wait_for()
         assert not errors

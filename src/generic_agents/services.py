@@ -8,10 +8,10 @@ from .contracts import Manifest, digest
 from .security import require
 
 
-def scoped(db, model, object_id, principal, lock=False):
+def scoped(db, model, object_id, principal, lock=False, *, shared_lock=False):
     query = select(model).where(model.id == object_id, model.workspace_id == principal.workspace_id)
-    if lock:
-        query = query.with_for_update().execution_options(populate_existing=True)
+    if lock or shared_lock:
+        query = query.with_for_update(read=not lock).execution_options(populate_existing=True)
     row = db.scalar(query)
     if not row:
         raise HTTPException(404, "记录不存在或不在当前工作区")
