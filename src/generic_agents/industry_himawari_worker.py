@@ -121,9 +121,12 @@ def _post(db, workspace, ticket, sample, segment, hashes):
         previous, obs = support[0]
         proof['episode'] = previous.data.get('episode') or (
             obs.id if obs.data['attributes'].get('persistent') else record['id'])
+    from .fire_infrared import retain
+    images = retain(row.data, sample, point, result, slot, record['id'], proof)
     db.add(Receipt(workspace_id=workspace, observation_id=record['id'], slot=slot,
                    grant_id=grant.id, grant_version=grant.version, data=proof))
-    row.data = dict(row.data, last=record['id'], state='pending', lease=None, slot=slot.isoformat(), attempts=0)
+    row.data = dict(row.data, last=record['id'], state='pending', lease=None, slot=slot.isoformat(),
+                    attempts=0, images=images)
     row.due = slot + _PERIOD + _AVAILABILITY
     audit(db, p, 'industry.himawari.received', record['id'],
           dict(slot=slot.isoformat(), grant=grant.id, revision=grant.version, proof=digest(proof)))

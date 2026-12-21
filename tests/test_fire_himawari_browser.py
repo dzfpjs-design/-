@@ -82,6 +82,8 @@ def verify():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         context, page = enter(807, 636)
+        if entity == 'infrared':
+            page.clock.install()
         dialog = sources()
         if entity == 'solar':
             for width in (807,390):
@@ -99,11 +101,77 @@ def verify():
             assert not errors
             browser.close()
             return
-        if entity == 'current':
+        if entity == 'infrared':
+            for width, height in ((807,636), (390,844)):
+                if width == 390:
+                    context.close()
+                    context, page = enter(width, height)
+                    dialog = sources()
+                viewer = page.get_by_role('dialog', name='葵花九号红外影像')
+                if width == 807:
+                    page.route('**/himawari/*/images', lambda r: r.abort(), times=1)
+                    button(dialog, '查看红外影像').click()
+                    button(viewer, '重新加载').click()
+                else:
+                    button(dialog, '查看红外影像').click()
+                canvas = viewer.locator('canvas[aria-label="本次观测"]')
+                canvas.wait_for()
+                assert viewer.locator('canvas').count() == 2
+                assert viewer.evaluate('n=>n.scrollWidth<=n.clientWidth+1')
+                before, after = viewer.locator('output').all_inner_texts()
+                assert '285.98 K' in before and '285.06 K' in before
+                assert '286.81 K' in after and '286.98 K' in after
+                page.screenshot(path=str(Path(directory)/f'infrared-{width}.png'))
+                for name in ('中红外 B07','热红外 B13','双波段温差'):
+                    button(viewer, name).click()
+                    assert button(viewer, name).get_attribute('aria-pressed') == 'true'
+                canvas.press('ArrowUp')
+                assert viewer.locator('output').all_inner_texts() != [before, after]
+                button(viewer, '回到监测点').click()
+                assert viewer.locator('output').all_inner_texts() == [before, after]
+                if width == 807:
+                    # Hold the next scope refresh open. Previously a hung request
+                    # could leave a revoked frame on screen indefinitely.
+                    held = []
+                    page.route('**/observation-grants', lambda r: held.append(r), times=1)
+                    with page.expect_request('**/observation-grants'):
+                        page.clock.fast_forward(31000)
+                    page.clock.fast_forward(16000)
+                    viewer.wait_for(state='detached')
+                    dialog.get_by_text('接收状态未能更新，请重试。').wait_for()
+                    assert button(dialog, '查看红外影像').count() == 0
+                    assert len(held) == 1
+                    held.pop().abort()
+                    button(dialog, '刷新状态').click()
+                    button(dialog, '查看红外影像').wait_for()
+                else:
+                    button(viewer, '关闭').click()
+                    viewer.wait_for(state='detached')
+            assert not errors
+            browser.close()
+            return
+        if entity in ('current','current-source'):
             panel = dialog.locator('.ia-satellite-status[data-state="processed"]')
             panel.wait_for()
             assert all(t in panel.inner_text() for t in ('JMA / NOAA', '观测', '接收'))
             inspect('current-station')
+            if button(panel, '查看红外影像').count():
+                button(panel, '查看红外影像').click()
+                viewer = page.get_by_role('dialog', name='葵花九号红外影像')
+                viewer.locator('canvas[aria-label="本次观测"]').wait_for()
+                assert viewer.locator('canvas').count() == 1
+                for w, h in ((807,636), (320,568), (1280,780)):
+                    page.set_viewport_size(dict(width=w, height=h))
+                    viewer.locator('canvas[aria-label="本次观测"]').wait_for()
+                    page.screenshot(path=str(Path(directory)/f'current-infrared-{w}.png'))
+                    assert viewer.evaluate('n=>n.scrollWidth<=n.clientWidth+1 && n.scrollHeight<=n.clientHeight+1')
+                page.set_viewport_size(dict(width=807, height=636))
+                button(viewer, '关闭').click()
+                viewer.wait_for(state='detached')
+            if entity == 'current-source':
+                assert not errors
+                browser.close()
+                return
             button(dialog, '关闭').click()
             page.reload()
             page.locator('button.ia-row').filter(has_text='紧急').first.click()
@@ -244,13 +312,13 @@ else:
         from tests import test_fire_himawari as origin
         root=Path(os.environ['GA_FIRE_H09_BUDGET'])
         manifest=source.verified_json(root/'segments.json',source.SOURCES)
-        first,second,_=source.slots('2024-03-10T1540')
+        first,second,third=source.slots('2024-03-10T1540')
         monkeypatch.setattr(origin,'POINT',dict(latitude=-36.,longitude=148.))
         instance,ws,_,url,_=origin.setup_watch(client)
         clock=[first+timedelta(minutes=15)]
         calls=[]
         def capture(slot,segment,band):
-            assert segment==9 and slot in (first,second)
+            assert segment==9 and slot in (first,second,third)
             name,_=source.segment(slot,band)
             data=(root/'hsd'/name).read_bytes()
             assert source.digest(data)==manifest[name]
@@ -286,6 +354,35 @@ else:
         status=origin.status(client,url)
         assert status['state']=='processed' and 'unavailable_slot' not in status
         assert _ok(client.get(url+'/himawari/reviews?include_recent=true'))['pending']==0
+        def link(key):
+            return url+'/himawari/'+key+'/images'
+        older = link(status['infrared'])
+        initial = _ok(client.get(older))
+        assert initial['previous'] is None
+        assert initial['current']['grid'][220] == [285.98, 285.06]
+        clock[0] = third + timedelta(minutes=15)
+        assert origin.worker.watch_once(ws)
+        assert client.get(older).status_code == 404
+        with Session(engine()) as db:
+            receipt=db.scalar(select(origin.Receipt).filter_by(workspace_id=ws, slot=third))
+            job=db.scalar(select(origin.Job.id).filter_by(workspace_id=ws,
+                          idempotency_key='extract:'+receipt.observation_id))
+        assert origin.process_once(job, workspace_id=ws, deliver=False)
+        engine().dispose()
+        state = origin.status(client,url)
+        assert 'frames' not in state
+        current = link(state['infrared'])
+        response = client.get(current)
+        assert 'no-store' in response.headers['cache-control']
+        frames = _ok(response)
+        assert frames['previous'] == initial['current']
+        assert frames['current']['grid'][220] == [286.81, 286.98]
+        assert len(frames['current']['grid']) == 441
+        inspect_workspace(instance, account, monkeypatch, tmp_path, 'infrared')
+        engine().dispose()
+        assert _ok(client.get(current)) == frames
+        clock[0] += timedelta(minutes=40)
+        assert client.get(current).status_code == 404
 
     def inspect_workspace(instance, account, monkeypatch, tmp_path, entity):
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0,

@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 
 import IndustryVideo from './IndustryVideo';
+import IndustryInfrared from './IndustryInfrared';
 import Operations from './IndustryOperations';
 import IndustryHandover from './IndustryHandover';
 import IndustryAircraftGateway from './IndustryAircraftGateway';
@@ -89,7 +90,7 @@ const reception={waiting:'等待接收',receiving:'正在接收',pending:'等待
   processed:'已分析',delayed:'接收延迟',blocked:'接收受阻',stopped:'已停止接收',invalid:'请核对接收设置'};
 const localTime=value=>new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',
   month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
-function Reception({point,bound,status}){
+function Reception({point,bound,status,name,url,requestJSON,verified}){
   const state=bound?status?.state:'stopped';
   return <div className="ia-satellite-status" data-state={state}>
     <span>葵花九号 · JMA / NOAA　<b>{reception[state]||'接收状态待更新'}</b></span>
@@ -103,6 +104,10 @@ function Reception({point,bound,status}){
     {bound&&status?.summary&&<small>{status.summary}</small>}
     {bound&&status?.next_attempt&&!['stopped','receiving'].includes(state)&&<small>
       {['retry','delayed','blocked','invalid'].includes(state)?'下次重试':'下次接收'} {localTime(status.next_attempt)}</small>}
+    {verified&&state==='processed'&&status.infrared&&<IndustryInfrared
+      key={JSON.stringify([url,status.infrared,status.observed_at,status.received_at,point])}
+      path={url+'/himawari/'+encodeURIComponent(status.infrared)+'/images'}
+      observedAt={status.observed_at} {...{point,name,requestJSON}}/>}
   </div>;
 }
 function Coordinates({point,change,prefix=''}){
@@ -282,30 +287,36 @@ function GrantEditor({row,data,busy,save,cancel,automatic=false}){
 function grantFields({subject,available,himawari_status,himawari,...fields}){
   return himawari?{...fields,himawari}:fields;
 }
-function ReceptionRefresh({url,requestJSON,setData,release,busy}){
+function ReceptionRefresh({url,requestJSON,setData,release,busy,setVerified}){
   const [attempt,refresh]=useState(0),[loading,wait]=useState(false),[failed,fail]=useState(false);
   useEffect(()=>{
     if(busy)return;
-    const controller=new AbortController();
-    let timer;
+    let pending,timer,deadline;
+    function schedule(){
+      wait(false);
+      timer=setTimeout(poll,30000);
+    }
     async function poll(){
+      const controller=new AbortController();
+      pending=controller;
+      deadline=setTimeout(()=>{
+        controller.abort();
+        setVerified(false);fail(true);schedule();
+      },15000);
       try{
         const latest=await requestJSON(url,{cache:'no-store',signal:controller.signal});
         if(controller.signal.aborted)return;
         if(latest.release_id!==release||!Array.isArray(latest.grants))throw Error();
-        setData(latest);fail(false);
+        setData(latest);setVerified(true);fail(false);
       }catch{
-        if(!controller.signal.aborted)fail(true);
+        if(!controller.signal.aborted){setVerified(false);fail(true);}
       }finally{
-        if(!controller.signal.aborted){
-          wait(false);
-          timer=setTimeout(poll,30000);
-        }
+        if(!controller.signal.aborted){clearTimeout(deadline);schedule();}
       }
     }
     if(attempt)poll();else timer=setTimeout(poll,30000);
-    return ()=>{controller.abort();clearTimeout(timer);};
-  },[attempt,busy,url,requestJSON,release,setData]);
+    return ()=>{pending?.abort();clearTimeout(deadline);clearTimeout(timer);};
+  },[attempt,busy,url,requestJSON,release,setData,setVerified]);
   return <>
     <button type="button" disabled={busy||loading} onClick={()=>{wait(true);refresh(n=>n+1);}}>
       {loading?'正在刷新…':'刷新状态'}</button>
@@ -341,6 +352,7 @@ function MonitoringObject({busy,createObject,done,cancel}){
 
 function Monitoring({data,busy,save,resources,register,createObject,url,requestJSON,setData}){
   const [editing,edit]=useState(null);
+  const [verified,setVerified]=useState(true);
   const [adding,add]=useState(false),[selectedId,select]=useState('');
   const missing=dimensions.filter(([rows])=>!data[rows].length).map(entry=>entry[2]);
   const canRegister=data.supports_himawari&&data.businesses?.some(b=>b.smoke);
@@ -372,7 +384,7 @@ function Monitoring({data,busy,save,resources,register,createObject,url,requestJ
       {canRegister&&<button disabled={busy} onClick={()=>data.himawari_pair?empty?add(true):connect(data):register(connect)}>
         {data.himawari_pair?'接入葵花九号':'登记并发布葵花九号'}</button>}
       {data.grants.some(g=>g.bound&&g.himawari)&&
-        <ReceptionRefresh {...{url,requestJSON,setData,busy}} release={data.release_id}/>}
+        <ReceptionRefresh {...{url,requestJSON,setData,busy,setVerified}} release={data.release_id}/>}
     </div>
     {!data.grants.length&&!missing.length&&<p className="ia-empty">暂未设置监测来源</p>}</>}
     {data.grants.map((item,i)=>{
@@ -389,7 +401,10 @@ function Monitoring({data,busy,save,resources,register,createObject,url,requestJ
             有效距离 {row.camera_view.range_m} 米 · {obstacles[row.camera_view.obstruction]}</small>}
           {data.businesses&&<small>{!options.length?'请修改监测指标':unassigned?'请修改并选择适用业务':'用于'+selected.map(b=>b.name).join('、')}</small>}
           <small>{!row.bound?'已停用':unassigned?'待配置':available===false?'来源不可用':'已启用'} · 数据有效期 {row.max_age_seconds} 秒</small>
-          {row.himawari&&<Reception point={row.himawari} bound={row.bound} status={item.himawari_status}/>}
+          {row.himawari&&<Reception key={JSON.stringify([data.release_id,row.source_id,row.entity_id,row.version])}
+            point={row.himawari} bound={row.bound} status={item.himawari_status}
+            name={subject||sourceName(data.entities,row.entity_id)}
+            verified={verified&&!busy&&!addingObject} {...{url,requestJSON}}/>}
         </div>
         <div className="ia-actions">
           <button disabled={busy||addingObject||unavailable} onClick={()=>edit({row})}>修改</button>

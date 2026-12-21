@@ -202,6 +202,12 @@ def test_current_noaa_to_workbench(client, account, monkeypatch, tmp_path):
     attrs = verify_job(ws)
     assert status(client,url)['state'] == 'processed'
     assert attrs['satellite']=='Himawari-9'
+    if attrs['quality'] != 'missing':
+        key = status(client,url)['infrared']
+        images = _ok(client.get(f'{url}/himawari/{key}/images'))
+        assert images['previous'] is None and images['current']['observed_at'] == attrs['observed_at']
+        for a, b in zip(images['current']['grid'][220], (attrs['bt07_k'],attrs['bt13_k']), strict=True):
+            assert abs(a-b) < .006
     assert attrs['quality'] and abs(attrs['latitude']-POINT['latitude']) < .03
     assert 'observed_at' in attrs and state['observed_at']==attrs['observed_at']
     assert not process_app(ws, app['id'])
@@ -213,11 +219,11 @@ def test_current_noaa_to_workbench(client, account, monkeypatch, tmp_path):
     found = [i for i in evidence['items'] if '卫星热红外' in i['source']]
     if found:
         assert found[0]['satellite_received_at'] == state['received_at']
-        if os.getenv('GA_PLAYWRIGHT_PYTHON'):
-            from tests.test_fire_himawari_browser import inspect_workspace
-            inspect_workspace(app, account, monkeypatch, tmp_path, 'current')
     else:
         assert abs(now()-datetime.fromisoformat(state['observed_at'])) >= timedelta(minutes=15)
+    if os.getenv('GA_PLAYWRIGHT_PYTHON'):
+        from tests.test_fire_himawari_browser import inspect_workspace
+        inspect_workspace(app, account, monkeypatch, tmp_path, 'current' if found else 'current-source')
     _ok(client.put(url, json=dict(body, version=1, bound=False)))
     assert not any('卫星热红外' in i['source'] for i in _ok(client.get(path))['incident_evidence']['items'])
     assert count(ws) == 1

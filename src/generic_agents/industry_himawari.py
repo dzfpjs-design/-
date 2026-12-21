@@ -213,7 +213,7 @@ def record_id(grant, slot):
                              digest(grant.data)])
 
 
-def status(db, p, grant, available):
+def status(db, p, grant, available, *, image_id=None):
     from .industry_observation import _reading
     from .observation_integrity import CHECK_ERRORS
     if not grant.bound:
@@ -240,7 +240,10 @@ def status(db, p, grant, available):
         try:
             reading = _reading(db, p, grant, obs)
             if reading:
-                return dict(value, state='processed', summary=reading['summary'])
+                from .fire_infrared import attach
+                value.update(state='processed', summary=reading['summary'])
+                attach(db, p, grant, obs, row.data.get('images'), value, image_id)
+                return value
         except CHECK_ERRORS:
             pass
         return dict(value, state='invalid')

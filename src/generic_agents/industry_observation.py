@@ -234,6 +234,21 @@ def _fire_admin(app_id, p, db, *, write=True):
     return app
 
 
+@router.get('/himawari/{observation_id}/images')
+def infrared_images(app_id: UUID, observation_id: UUID, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    app = _fire_admin(app_id, p, db, write=False)
+    receipt = ahi.HimawariReceipt
+    source = select(receipt.grant_id).filter_by(workspace_id=p.workspace_id,
+                                                observation_id=str(observation_id))
+    grant = db.scalar(_grants(p, app).where(IndustryObservationGrant.id.in_(source)))
+    if grant and grant.data.get('himawari') and _valid(db, p, grant) and _recipients(app, grant.data):
+        state = ahi.status(db, p, grant, True, image_id=str(observation_id))
+        if state.get('frames'):
+            return state['frames']
+    raise HTTPException(404, '此时次影像已不可用，请刷新监测来源。', headers={'Cache-Control': 'no-store'})
+
+
 @router.get('/himawari/reviews')
 def heat_reviews(app_id: UUID, p: P, db: DB, response: Response, include_recent: bool = False,
                  include_interrupted: bool = False):
