@@ -26,7 +26,7 @@
 .iv-result .iv-area-check {flex:1 1 180px;min-width:0}
 .ia-desk .iv-area-check .ia-photo button.ia-thumb {width:100%;height:auto;aspect-ratio:16/9;background:#142639;border:0}
 .iv-area-check .ia-photo .ia-thumb img {object-fit:contain}
-.iv-view {color:#19694e;font-size:.9rem}
+.iv-view {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;color:#19694e;font-size:.9rem}
 
 .iv-fleet {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .iv-fleet input,.iv-fleet select {min-width:0;max-width:100%;min-height:38px;border:1px solid #c9dae5;border-radius:8px;padding:6px 10px;color:#17415a;background:white;font:inherit}

@@ -184,6 +184,40 @@ def stretches(results, cuts):
     return groups
 
 
+def separate_views(batch, results, index, others, groups, old, known):
+    """Keep an alarm even when a different stretch has no trustworthy box."""
+    picks = [index, *others]
+    origins = {}
+    for i, (_, raw) in enumerate(batch):
+        if results[i]['alarm'] and not results[i].get('signal_missing'):
+            origins.setdefault(raw, i)
+    fresh = set()
+    visible = set()
+    keep = []
+    for i in picks:
+        original = origins.get(batch[i][1], i)
+        if groups[original] != groups[i]:
+            i = original
+        sha = sha256(batch[i][1]).hexdigest()
+        if sha not in old and sha not in fresh:
+            fresh.add(sha)
+            visible.add(groups[i])
+            keep.append(i)
+    for i in sorted(range(len(results)),key=lambda j:results[j]['smoke_probability'],reverse=True):
+        r = results[i]
+        if (not r['alarm'] or groups[i] in visible or r.get('signal_missing')
+                or groups[origins[batch[i][1]]] != groups[i]
+                or r.get('observation_issue') in ('frozen','stale')
+                or (not groups[i] and present(primary(r),known))):
+            continue
+        sha = sha256(batch[i][1]).hexdigest()
+        if sha not in old and sha not in fresh:
+            fresh.add(sha)
+            visible.add(groups[i])
+            keep.append(i)
+    return (keep[0],keep[1:]) if keep else (index,[])
+
+
 def select(batch, results, index, known, old, threshold, positions=None, *, groups=None):
     """Best mutually separated set in a burst of at most five originals.
 

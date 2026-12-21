@@ -338,6 +338,11 @@ def _secondary_repeat(result):
             and result.get('visibility') not in ('limited', 'unknown'))
 
 
+def _fits_request(result):
+    return not (result.get('signal_missing') or breaks_view(result)
+                or result.get('view_check') or picture_issue(result))
+
+
 def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None, supplement=False,
                   known=(), old=None, additions=None, separate_hints=()):
     """A replayed peak must never crowd out a fresh alarm in the same burst."""
@@ -345,7 +350,7 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
         # A second detector can flag smoke while the primary is nearly silent.
         # Only compare probabilities and recent bytes within the same urgency.
         weak = not r['alarm'] and r.get('category') == 'weak'
-        fit = not supplement or not (r.get('view_changed') or r.get('view_check') or picture_issue(r))
+        fit = not supplement or _fits_request(r)
         return (r['alarm'], not r.get('signal_missing'), fit, r['follow_up'],
                 not requested and _temporal(r), bool(r.get('learned')), _secondary_repeat(r), weak,
                 weak and r.get('visibility') not in ('limited','unknown'))
@@ -372,7 +377,9 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
         return first
     # Never trade a replayed alarm for a non-alarm or a review for a clear.
     candidates = {i: hashlib.sha256(batch[i][1]).hexdigest() for i in ranked
-                  if tier(results[i]) == tier(results[first])}
+                  if tier(results[i]) == tier(results[first]) or
+                  (supplement and results[first]['alarm'] and results[i]['alarm']
+                   and not results[i].get('signal_missing'))}
     if len(set(candidates.values())) < 2:
         return first
     if old is None:
@@ -392,7 +399,14 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
     changed = bool(result.get('view_changed'))
     issue = picture_issue(result)
     sha = hashlib.sha256(image).hexdigest()
-    photo = save_evidence(db, p, image, 'image/jpeg')
+    try:
+        photo = save_evidence(db, p, image, 'image/jpeg')
+    except HTTPException as exc:
+        # Only a local image format/size rejection belongs to this photo.
+        # Never isolate or downgrade an authorization or receipt failure.
+        if multiple and exc.status_code in (413, 415):
+            raise ValueError('Invalid camera image') from exc
+        raise
     body = CameraReport(source_id=grant.source_id, entity_id=grant.entity_id,
         extractor_id=grant.extractor_id, release_id=grant.release_id, observed_at=stamp,
         startup_mode='automatic', request_id=uid(), smoke_probability=result['smoke_probability'],
@@ -418,6 +432,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
                        multiple=multiple or separate_area, single=single) if alarm and not extra else {}),
         **(dict(signal_missing=True) if missing else {}),
         **(dict(view_changed=True) if changed else {}),
+        **(dict(view_unverified=True) if not changed and breaks_view(result) else {}),
         **(dict(repeat_of=repeat) if repeat else {}),
         **(dict(alarm_watch=marker(row,grant),alarm_grant=grant.id) if alarm else {}),
         **(poll_stamp(data,signal,sha,marker(row,grant)) if alarm and not multiple and sequence is None else {}),
@@ -437,7 +452,8 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
     return signal
 
 
-def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, picks):
+def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, picks,
+                       *, request=None, target=None):
     """A damaged image cannot undo other primary alarms, regardless of score order."""
     saved = {}
     for i in picks:
@@ -445,7 +461,9 @@ def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, p
             for attempt in range(2):
                 try:
                     with db.begin_nested():
-                        signal = _publish_photo(db,p,row,grant,app,data,*batch[i],results[i],sequence,multiple=True)
+                        extra = request if i==target else None
+                        signal = _publish_photo(db,p,row,grant,app,data,*batch[i],results[i],sequence,
+                                                multiple=True,extra=extra,requested_view=extra)
                     saved[i] = signal
                     break
                 except (InterruptedError, BlockingIOError, TimeoutError):
@@ -453,6 +471,8 @@ def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, p
                     # locked grant. Never retry a permission or receipt error.
                     if attempt:
                         raise
+        except HTTPException:
+            raise
         except Exception as exc:
             if i == picks[-1] and not saved:
                 raise  # The normal camera retry path handles a completely failed read.
@@ -461,6 +481,36 @@ def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, p
                        error=type(exc).__name__))
             logger.warning('Separate camera photo unavailable (%s)',type(exc).__name__)
     return saved
+
+
+def _request_index(batch, results, picks, groups, reported):
+    # Prefer a primary alarm that will be delivered. A quiet photo may only
+    # answer from a separate, positively verified stretch without an alarm.
+    fit = [i for i in picks if _fits_request(results[i])]
+    if fit or not groups or not results[picks[0]]['alarm']:
+        return next(iter(fit), None)
+    occupied = {groups[i] for i,r in enumerate(results) if r['alarm']}
+    for i in reversed(range(len(results))):
+        r = results[i]
+        if (groups[i] not in occupied and r.get('view_stable') is True
+                and r.get('visibility')=='detail' and _fits_request(r)
+                and hashlib.sha256(batch[i][1]).hexdigest() not in reported
+                and all(batch[i][1]!=batch[j][1] for j in picks)):
+            return i
+
+
+def _settle_request(data, request, stamp, *, duplicate=False):
+    waiting = _waiting_supplements(data)
+    data.pop('retry_supplement',None)
+    if stamp is None or duplicate:
+        waiting[request['key']] = (now()+timedelta(seconds=30)).isoformat()
+    else:
+        waiting.pop(request['key'],None)
+        data['covered'] = (data.get('covered',[])+[request['key']])[-64:]
+    data['supplement_wait'] = waiting
+    if stamp is not None:
+        data['supplement'] = dict(at=stamp.isoformat(),basis=request['reason'],task_id=request['task_id'],
+                                  duplicate=duplicate)
 
 
 def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None, neighbors=None):
@@ -479,20 +529,21 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
     window = min(180, grant.data['max_age_seconds']*.8)
     from .fire_notice import marker
-    # An operator-triggered camera read may contain several independent
-    # primary alarms. A task-specific supplement still has one destination.
-    stable = (not extra and not cuts.difference({0})
+    # Select the independent alarm photos before assigning the one task receipt.
+    stable = (not cuts.difference({0})
               and not any(breaks_view(r) or r.get('signal_missing') for r in results))
-    multi = not extra and sum(bool(_alarm_box(r)) for r in results) > 1
+    multi = sum(bool(_alarm_box(r)) for r in results) > 1
     # A single primary alarm can also precede or follow an interruption.
-    groups = locations.stretches(results, cuts) if not (extra or stable) else None
+    groups = locations.stretches(results, cuts) if not stable else None
+    if groups and len({groups[i] for i,r in enumerate(results) if r['alarm']})>1:
+        multi = True
     positions = locations.details(row,grant,batch,results) if stable and not manual else {}
     known, old = [], None
-    if multi:
+    if multi or (extra and groups):
         # Lock only when several originals could be delivered. The reads and
         # the authority check already hold the grant and watch for this transaction.
         hashes = [hashlib.sha256(raw).hexdigest() for (_, raw), r in zip(batch,results,strict=True)
-                  if r['alarm']]
+                  if r['alarm'] or extra]
         lock_photos(db,p,hashes)
         old = _reported(db,p,hashes)
     if (stable and (multi or positions or row.data.get('alarm_peers'))
@@ -522,6 +573,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if multi:
         index, others = locations.select(batch,results,index,known,old,grant.data['threshold'],positions,
                                           groups=groups)
+        if groups:
+            index,others = locations.separate_views(batch,results,index,others,groups,old,known)
         if groups and groups[index]:
             known.clear()
         if groups and others and breaks_view(results[0]) and 0 not in cuts:
@@ -530,6 +583,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
             others = [i for i in others if groups[i] != groups[0]
                       or _restart_changed_view(row.data, last, results[i])
                       or (batch[i][0]-datetime.fromisoformat(last['at'])).total_seconds() >= window]
+    request = extra
+    picks = [index,*others]
+    target = _request_index(batch,results,picks,groups,old or set()) if request else None
     # A scheduled rotation or a clock jump can break continuity without
     # reporting a camera failure. Keep the last photo and its byte deduplication.
     if any(i <= index for i in cuts):
@@ -565,13 +621,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     issue = picture_issue(result)
     # An unverified single image can raise an alarm in its own right. It
     # cannot fulfill or acquire a location-specific request as provenance.
-    unverified = result.get('view_check') or result.get('comparison_failed')
-    requested_view = None if unverified else extra
-    if (missing or changed or issue or unverified) and extra:
-        waiting = _waiting_supplements(data)
-        waiting[extra['key']] = (now()+timedelta(seconds=30)).isoformat()
-        data['supplement_wait'] = waiting
-        extra = None
+    extra = request if target==index else None
+    requested_view = None if (changed or result.get('view_check') or
+                              (target is not None and target!=index)) else request
     alarm = result['smoke_probability'] >= grant.data['threshold']
     if alarm != result['alarm']:
         raise ValueError('threshold mismatch')
@@ -620,7 +672,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     # A new annotation can improve photo selection but cannot re-arm
     # a dispatch. Only the usual independent primary conditions apply.
     if changed and alarm:
-        restarted = _restart_changed_view(row.data, last, result)
+        restarted = (bool(groups and groups[index]!=groups[0]) or 0 in cuts
+                     or _restart_changed_view(row.data,last,result))
     # A clock overlay changes every JPEG on some offline cameras. A further
     # outage notice uses the normal reminder interval. A real alarm bypasses it.
     if missing and alarm:
@@ -667,8 +720,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         # successful photo for camera status, even if the strongest one failed.
         data.pop('repeat_track', None)
         plume = None
-        picks = [index, *others]
-        signals = _publish_locations(db,p,row,grant,app,data,batch,results,sequence,picks)
+        signals = _publish_locations(db,p,row,grant,app,data,batch,results,sequence,picks,
+                                     request=request,target=target)
         failed = len(signals) < len(picks)
         index = next(iter(signals))
         stamp, image = batch[index]
@@ -747,17 +800,24 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                                        result.get('temporal_review') if matched else None)
                 if focus:
                     data.get('review_photo',data['sent'])['focus'] = focus
-        if extra:
-            waiting = _waiting_supplements(data)
-            data.pop('retry_supplement', None)
-            if duplicate:
-                waiting[extra['key']] = (now()+timedelta(seconds=30)).isoformat()
-            else:
-                waiting.pop(extra['key'], None)
-                data['covered'] = (data.get('covered', []) + [extra['key']])[-64:]
-            data['supplement_wait'] = waiting
-            data['supplement'] = dict(at=item['at'], basis=extra['reason'], task_id=extra['task_id'],
-                                      duplicate=bool(duplicate))
+    if request:
+        saved = target in signals
+        if target is not None and target not in picks:
+            # This optional quiet image must not replace the alarm preview,
+            # enter alarm tracking, or roll back a successfully saved alert.
+            try:
+                with db.begin_nested():
+                    _publish_photo(db,p,row,grant,app,data,*batch[target],results[target],sequence,
+                                   multiple=True,extra=request,requested_view=request)
+                saved = True
+            except HTTPException:
+                raise
+            except Exception as exc:
+                audit(db,p,'industry.video.photo_failed',row.id,dict(grant=grant.id,
+                      receipt=data['receipt'],at=batch[target][0].isoformat(),error=type(exc).__name__))
+                item['quality'] = '补查画面未能保存，将重新补查。'
+        replayed = target==index and bool(item.get('duplicate'))
+        _settle_request(data,request,batch[target][0] if saved or replayed else None,duplicate=replayed)
     if multi or known or positions or groups:
         # Only locations from the last uninterrupted view can mute a repeat
         # on the next read. Recheck the preview after partial write failures.

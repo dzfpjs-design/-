@@ -218,7 +218,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     {row.window_error&&<p className="ia-warn">报警前画面保存失败，请检查存储。</p>}
     {row.window_full&&<p className="ia-warn">报警前画面暂存已满，旧图到期后自动恢复。报警照常发送。</p>}
     {latest&&<div className="iv-result" data-routine={!latest.alarm&&!detail&&!latest.quality&&!latest.processor_issue&&!latest.degraded}>
-      {frame&&Photo&&(currentImage||(!detail&&(!latest.alarm||frame.alarm)))&&<div className={changed?'iv-area-check':undefined}><Photo key={frame.signal}
+      {frame&&Photo&&(currentImage||(!detail&&(!latest.alarm||frame.alarm)))&&<div className={changed||uncertain?'iv-area-check':undefined}><Photo key={frame.signal}
         url={url+'/'+row.grant_id+'/frame/'+frame.signal}
         renderPreview={props=><WatchFocus key={props.src} {...props} box={frame.focus} caption={frameLabel+' '+receivedTime(frame.at)}/>}
         requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/>{(!changed||!currentImage)&&
@@ -237,7 +237,11 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
         {!missing&&latest.quality&&(!fault||latest.quality!==latest.fault_reason)&&latest.quality!==latest.reason&&latest.quality!==detail&&<small>{latest.quality}</small>}
         {latest.degraded&&<small>辅助识别暂不可用</small>}
       </div></div>}
-    {supplement&&<p className="iv-view">{time(supplement.at)} · {supplement.duplicate?'补查画面重复':'已补查'}　{supplement.basis}</p>}
+    {supplement&&<div className="iv-view">
+      <span>{time(supplement.at)} · {supplement.duplicate?'画面重复，待重新补查':'已补查原区域'}</span>
+      {current&&openTask&&supplement.task_id&&<button type="button" disabled={busy||stale}
+        onClick={()=>openTask(supplement.task_id)}>查看原事件</button>}
+    </div>}
     {asking&&<p>{active?<>停止值守、抽查和本机学习，保留复核记录。{row.retain_before&&'同时清除暂存的报警前画面。'}</>:
       <>授权“{selected.name}”为{row.subject}{continuous?'连续值守':'按需轮询'}，保存核查画面并上报告警。
         {retainBefore&&'每次报警另存最多 8 张报警前画面，保留 7 天，每个机位最多 64 MB。停止值守时清除。'}

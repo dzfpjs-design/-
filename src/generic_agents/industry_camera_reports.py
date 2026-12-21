@@ -188,16 +188,19 @@ def mark_missing(db, p, readings, *, alarms_only, incident=None):
     ids = {r['observation_id'] for r in readings if r['source'] == 'camera'}
     if not ids:
         return
-    missing, changed, limited, requests = set(), set(), {}, {}
+    missing, changed, unverified, limited, requests = set(), set(), set(), {}, {}
     lost = Audit.data['signal_missing'].as_boolean().is_(True)
     shifted = Audit.data['view_changed'].as_boolean().is_(True)
     issue = Audit.data['picture_issue'].as_string()
+    pending = Audit.data['view_unverified'].as_boolean().is_(True) | (issue=='unconfirmed')
     target = Audit.data['supplement_task'].as_string()
-    for identity, is_lost, moved, problem, task, revision in db.execute(select(
-        Audit.object_id, lost, shifted, issue, target, Audit.data['supplement_key'].as_string()).where(
+    for identity, is_lost, moved, uncertain, problem, task, revision in db.execute(select(
+        Audit.object_id, lost, shifted, pending, issue, target, Audit.data['supplement_key'].as_string()).where(
         Audit.workspace_id == p.workspace_id, Audit.action == 'industry.video.frame',
-        Audit.object_id.in_(ids), lost | shifted | issue.is_not(None) | target.is_not(None))):
-        if task and (alarms_only or not (is_lost or moved or problem)):
+        Audit.object_id.in_(ids), lost | shifted | pending | issue.is_not(None) | target.is_not(None))):
+        if uncertain:
+            unverified.add(identity)
+        if task and not uncertain and (alarms_only or not (is_lost or moved or problem)):
             requests[identity] = (task,revision)
         if is_lost:
             missing.add(identity)
@@ -213,6 +216,8 @@ def mark_missing(db, p, readings, *, alarms_only, incident=None):
             task_id=incident.id, release_id=incident.release_id).where(IndustryAlarm.signal_id.in_(requests.keys()))))
     for item in readings:
         key = item['observation_id']
+        if key in unverified:
+            item.update(view_unverified=True,coverage='unknown',metric_ok=False)
         if key in requests:
             if alarms_only:
                 item['supplement_request'] = requests[key]

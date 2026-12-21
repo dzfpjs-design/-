@@ -75,9 +75,10 @@ def test_evidence_tracks_the_published_photo_not_the_batch(client, station, monk
 
 
 @pytest.mark.parametrize('sensor_first', [False, True])
-def test_shifted_camera_and_sensor_cannot_absorb_one_another(client, station, monkeypatch, sensor_first):
+@pytest.mark.parametrize('flags',[dict(view_changed=True),dict(view_check='transition'),dict(comparison_failed=True)])
+def test_shifted_camera_and_sensor_cannot_absorb_one_another(client, station, monkeypatch, sensor_first,flags):
     wid, url, current, _, sensor = station
-    alarm = dict(worker.infer()[0], view_changed=True, visibility='detail')
+    alarm = dict(worker.infer()[0], **flags, visibility='detail')
     monkeypatch.setattr(worker, 'infer', lambda *a: [alarm])
 
     def notify_sensor():
@@ -201,6 +202,13 @@ def test_alarm_restarts_on_view_loss_and_recovery_without_flooding(station, monk
         assert not any(watch.data.get(k) for k in ('alarm_peers','referral_view','plume'))
     repeated = capture(100, True)
     assert repeated['alarm'] and 'signal' not in repeated and 'signal_status' not in repeated
+    # A quiet return and another departure in one read break the old reminder.
+    with Session(engine()) as db, db.begin():
+        watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+        watch.due = now()
+    monkeypatch.setattr(worker,'capture',lambda *a:[(now(),picture(v)) for v in (110,120)])
+    monkeypatch.setattr(worker,'infer',lambda *a:[quiet(view_stable=True),dict(alarm,**problem)])
+    assert worker.watch_once(wid) and current()['latest']['signal']
     assert capture(150, False)['signal']
 
 

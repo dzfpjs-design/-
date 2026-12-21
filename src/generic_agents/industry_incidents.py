@@ -109,6 +109,11 @@ def _frame_audit(db, p, signal, action):
     return rows[0].data
 
 
+def _uncertain_view(frame):
+    return (frame.get('view_changed') or frame.get('view_unverified')
+            or frame.get('picture_issue') == 'unconfirmed')
+
+
 def _live_frame(db, p, watch, grant, signal, proof, first, *, successor=None, historical_anchor=False):
     """Recheck two actual camera reports. A historic receipt never permits another read."""
     from .industry_camera_reports import _ACTION
@@ -120,7 +125,7 @@ def _live_frame(db, p, watch, grant, signal, proof, first, *, successor=None, hi
     from .video_read_boundary import checked
     obs = scoped(db, Observation, signal, p)
     frame = _frame_audit(db, p, signal, 'industry.video.frame')
-    if frame.get('signal_missing') or frame.get('view_changed'):
+    if frame.get('signal_missing') or _uncertain_view(frame):
         return None
     photo = _frame_audit(db, p, signal, _ACTION)
     receipt = checked(scoped(db, VideoReadReservation, frame['receipt'], p))
@@ -244,7 +249,7 @@ def _match_alarm(db, p, app, key, sign):
     """The place name alone cannot resume a broken camera track, even in minute one."""
     if sign.get('signal_missing'):
         return None, 'delayed' if sign.get('delayed') else None
-    if sign.get('view_changed'):
+    if _uncertain_view(sign):
         return None, 'delayed' if sign.get('delayed') else 'changed_view'
     if sign.get('delayed'):
         return continuing_video(db, p, app, key, sign), 'delayed'
@@ -258,7 +263,9 @@ def _match_alarm(db, p, app, key, sign):
             IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.task_id == match[0].id,
             Audit.workspace_id == p.workspace_id, Audit.action == 'industry.video.frame',
             Audit.data['signal_missing'].as_boolean().is_(True) |
-            Audit.data['view_changed'].as_boolean().is_(True))
+            Audit.data['view_changed'].as_boolean().is_(True) |
+            Audit.data['view_unverified'].as_boolean().is_(True) |
+            (Audit.data['picture_issue'].as_string()=='unconfirmed'))
         if db.scalar(uncertain.limit(1)):
             return None, 'separate'
     if sign['source'] != 'camera' or not is_smoke(app, key):
@@ -329,7 +336,7 @@ def _different_picture_region(db, p, previous, current):
     except ValueError:
         return False
     return (all(a.get(k) and a[k] == b.get(k) for k in ('watch', 'alarm_watch', 'alarm_grant'))
-            and all(frame.get('category') in ('alert', 'broad') and not frame.get('view_changed')
+            and all(frame.get('category') in ('alert', 'broad') and not _uncertain_view(frame)
                     and not frame.get('signal_missing') for frame in (a, b))
             and distinct(_box(a.get('box')), _box(b.get('box'))))
 
@@ -347,7 +354,7 @@ def _on_active_track(db, p, watch, signal, first):
             return True
         spec = _frame_audit(db, p, cursor, 'industry.video.frame')
         proof = spec['continuity']
-        if (spec.get('signal_missing') or spec.get('view_changed')
+        if (spec.get('signal_missing') or _uncertain_view(spec)
                 or spec['watch'] != watch.id or proof['version'] != watch.version
                 or proof['first'] != first):
             return False
