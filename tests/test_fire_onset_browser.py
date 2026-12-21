@@ -87,11 +87,27 @@ def _browser():
         page.locator('.ifo-open').click()
         dlg=page.locator('dialog.ifo-dialog[open]')
         dlg.wait_for()
+        delay=dlg.locator('.ifo-delay')
+
+        def check_delay():
+            from datetime import datetime
+            expect(delay).to_be_visible()
+            raw=dlg.locator('.ifo-summary time').evaluate_all('els=>els.map(el=>el.dateTime)')
+            smoke,_,posted,duty,_=(datetime.fromisoformat(t.replace('Z','+00:00')) for t in raw[-5:])
+            seconds=(duty-smoke).total_seconds()
+            total=delay.locator('dd').first
+            expect(total).to_have_text(re.compile(r'^[<>]?\d+(?:\.\d)? 秒$'))
+            assert float(total.get_attribute('title').split()[0])==seconds
+            for label,delta in [('收图至登记',posted-smoke),('登记至显示',duty-posted)]:
+                elapsed=delay.locator('span',has_text=label).get_attribute('title')
+                assert float(elapsed.split()[0])==delta.total_seconds()
+
         if phase=='expired':
             expect(dlg.locator('.ifo-history')).to_contain_text('原图已到期')
             expect(dlg.locator('.ifo-history')).to_contain_text('仅别处有烟')
             expect(dlg.locator('.ifo-history')).to_contain_text('已标位置')
             assert len(onset_requests)==1 and onset_requests[0].endswith('/history')
+            expect(delay).to_have_count(0)
             assert dlg.locator('img').count()==0 and dlg.locator('button').count()==1
             assert not errors
             browser.close()
@@ -114,6 +130,7 @@ def _browser():
             expect(rail.first).to_be_disabled()
             expect(dlg.get_by_role('button',name='关闭')).to_be_disabled()
         if phase=='mark':
+            expect(delay).to_have_count(0)
             zoom=dlg.get_by_role('button',name='2×',exact=True)
             zoom.click()
             expect(zoom).to_have_attribute('aria-pressed','true')
@@ -135,14 +152,19 @@ def _browser():
             dlg.get_by_role('button',name='重试保存').click()
             expect(last).to_have_attribute('data-label','other')
             expect(dlg.locator('.ifo-box')).to_have_count(1)
+            expect(delay).to_have_count(0)
             vote('smoke')
             expect(last).to_have_attribute('data-label','smoke')
+            check_delay()
             rail.first.click()
             vote('clear')
             expect(rail.first).to_have_attribute('data-label','clear')
+            check_delay()
         else:
             expect(last).to_have_attribute('data-label','smoke')
             expect(rail.first).to_have_attribute('data-label','clear')
+            check_delay()
+            assert dlg.evaluate('el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1')
             box=dlg.locator('.ifo-box')
             expect(box).to_have_count(1)
             coords=box.evaluate('el=>[el.style.left,el.style.top,el.style.width,el.style.height].map(parseFloat)')
@@ -156,6 +178,7 @@ def _browser():
             expect(last).to_have_attribute('data-label','smoke')
             votes.get_by_role('button',name='撤销标记').click()
             expect(last).to_have_attribute('data-label','none')
+            expect(delay).to_have_count(0)
             vote('uncertain')
             expect(last).to_have_attribute('data-label','uncertain')
         expect(dlg.locator('.ifo-summary')).to_contain_text('未见烟至可见烟')

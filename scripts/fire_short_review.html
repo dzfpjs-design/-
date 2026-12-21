@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>首烟时效核对</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f6f6;color:#153638;font:15px/1.5 system-ui,sans-serif;margin:0}
+main{max-width:1340px;margin:auto;padding:20px 3%}
+header,nav,section,footer,figcaption,aside{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+h1,h2,p,figure{margin:0}h1{font-size:22px}h2{font-size:17px}
+header,nav{margin-bottom:14px}
+nav,section,footer,figcaption{justify-content:space-between}section,footer{margin:13px 0}
+header span,small,#info{color:#4b6770;font-size:14px}
+button,select{font:inherit;cursor:pointer;padding:7px 11px;color:inherit;border:1px solid #bdcccf;border-radius:8px;background:white}
+select{max-width:100%}button:hover,button:focus-visible,select:focus-visible{border-color:#147265}
+input{accent-color:#076958}
+#pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+figure{min-width:0;background:white;border-radius:12px;overflow:hidden}
+figcaption{padding:10px 14px}
+.photo{width:100%;display:block;position:relative;padding:0;border:0;border-radius:0;background:#142b31;color:white;cursor:zoom-in}
+img{display:block;width:100%;height:auto}i{position:absolute;outline:2px solid #42ffe2;box-shadow:0 0 0 3px #1237;pointer-events:none}
+i.guess{outline:2px dashed #ffad36;outline-offset:3px}
+#strip{display:flex;gap:5px;flex-wrap:wrap}
+#strip button{flex:1;min-width:83px;white-space:nowrap;font-variant-numeric:tabular-nums;padding:7px}
+#strip small{display:block;font-size:12px}#strip [aria-pressed=true]{background:#055d57;color:white}
+[aria-pressed=true] small{color:inherit}#strip .hot{border-bottom:3px solid #de8622}
+#desc{margin:12px 0;font-size:14px}#status{color:#904719;font-weight:600}
+#tags{background:#dfeee9;padding:3px 9px;border-radius:5px;font-size:13px}
+dialog{border:none;background:#112125;color:#fff;padding:12px;max-width:98vw;max-height:98dvh;border-radius:9px;overflow:auto}
+dialog::backdrop{background:#071416ee}dialog button{color:#183c3c}dialog nav{position:sticky;top:0;z-index:3;background:#112125;padding:6px;margin:0}
+dialog .photo{width:min(93vw,160vh)}dialog .photo.zoom{width:max(160vw,1800px);cursor:zoom-out}
+#zoomBody{overflow:auto;max-height:78dvh}label{cursor:pointer}
+@media(max-width:720px){#pair{grid-template-columns:1fr;gap:9px}main{padding:12px}header,nav{gap:6px;margin-bottom:9px}
+body,button,select{font-size:14px}h1{font-size:19px}figcaption{padding:6px 10px}aside{gap:6px}#strip button{min-width:81px}}
+</style>
+<main>
+<header><h1>首烟时效核对</h1><span>公开历史画面 · 时序与 YOLOv8s 对比</span></header>
+<nav><select id="group" aria-label="筛选片段"></select>
+<aside><button id="back">上一段</button><span id="counter"></span><button id="next">下一段</button></aside></nav>
+<section><h2 id="name"></h2><span id="tags"></span></section>
+<div id="pair"></div>
+<section><aside><select id="method" aria-label="选择模型"></select><strong id="status"></strong></aside>
+<label><input type="checkbox" id="marks" checked> 显示框线　实线为资料标注，虚线为模型提示</label></section>
+<div id="strip"></div>
+<p id="desc"></p><footer><span id="info"></span><aside><button id="early">查看提前提示</button><button id="jump">窗口内首次提示</button><button id="reset">返回首次见烟</button></aside></footer>
+</main>
+<dialog id="viewer" aria-label="查看原图"><nav><span id="caption"></span><button id="close">关闭</button></nav><div id="zoomBody"></div></dialog>
+<script>
+const rows=/*PANELS*/;
+const get=id=>document.getElementById(id), primary=p=>p.meta.kind==='primary';
+const labels={temporal:'时序方案',yolov8s:'YOLOv8s',yolo11n:'YOLO11n',smokeynet:'SmokeyNet',supplement:'时序加同向补查'};
+const clean=p=>!(p.prior||p.prior_pixels||p.duplicate||p.prior_day||p.shared_day);
+const agree=(p,m)=>p.results.methods[m].first_aligned;
+const filters=[
+  ['仅 YOLOv8s 通过时效与位置核对',p=>primary(p)&&agree(p,'yolov8s')&&!agree(p,'temporal')],
+  ['仅时序通过时效与位置核对',p=>primary(p)&&agree(p,'temporal')&&!agree(p,'yolov8s')],
+  ['时序提前提示',p=>primary(p)&&p.results.methods.temporal.early],
+  ['时序在窗口内未提示',p=>primary(p)&&!p.results.methods.temporal.in_window],
+  ['全部见烟片段',primary],
+  ['未发现同机位同日或画面重复',p=>primary(p)&&clean(p)],
+  ['两端画面相同',p=>primary(p)&&p.results.identical_pair],
+  ['判读未见烟但来源有框',p=>!primary(p)],
+  ['提前提示与同帧标注吻合',p=>p.early?.temporal?.kind==='same'],
+  ['提前提示仅与后续标注吻合',p=>p.early?.temporal?.kind==='later']
+];
+const group=get('group'),method=get('method'),marks=get('marks'),viewer=get('viewer');
+for(const [i,[title,ok]] of filters.entries()){
+  const n=rows.filter(ok).length;
+  if(n)group.add(new Option(title+' · '+n,i));
+}
+for(const [k,v] of Object.entries(labels))method.add(new Option(v,k));
+const clock=t=>new Date(t*1000).toISOString().slice(11,19);
+const verdict=v=>v==null?'缺少前帧':v?'已提示':'未提示';
+let list,index,selected;
+function photo(f,title,large=false){
+  const box=document.createElement('button'),im=new Image(),v=f.methods[method.value];
+  box.className='photo';box.setAttribute('aria-label',large?'切换缩放':'放大'+title);
+  im.alt=title;im.onerror=()=>box.replaceChildren('画面读取失败，请检查本地原图');
+  im.src='frames/'+f.file;box.append(im);
+  if(marks.checked){
+    for(const b of [...f.refs,v.box].filter(Boolean)){
+      const tag=document.createElement('i'),[x,y,r,d]=b;
+      if(b===v.box)tag.className='guess';
+      Object.assign(tag.style,{left:x*100+'%',top:y*100+'%',width:(r-x)*100+'%',height:(d-y)*100+'%'});
+      box.append(tag);
+    }
+  }
+  box.onclick=e=>{
+    if(large){
+      const pos=box.getBoundingClientRect(),x=e.detail?(e.clientX-pos.x)/pos.width:.5,y=e.detail?(e.clientY-pos.y)/pos.height:.5;
+      box.classList.toggle('zoom');
+      const wrap=get('zoomBody');wrap.scrollTo(x*box.clientWidth-wrap.clientWidth/2,y*box.clientHeight-wrap.clientHeight/2);
+      return;
+    }
+    get('caption').textContent=title+' · '+clock(f.t);
+    get('zoomBody').replaceChildren(photo(f,title,true));viewer.showModal();
+    get('zoomBody').scrollTo(0,0);
+  };
+  return box;
+}
+function card(f,title){
+  const tile=document.createElement('figure'),cap=document.createElement('figcaption'),label=document.createElement('strong'),detail=document.createElement('span');
+  label.textContent=title;detail.textContent=clock(f.t)+' · '+verdict(f.methods[method.value].hit);
+  cap.append(label,detail);tile.append(cap,photo(f,title));return tile;
+}
+function draw(){
+  const p=list[index],m=p.meta,a=method.value,fs=p.frames,seen=primary(p),out=p.results.methods[a];
+  const left=seen?fs.find(f=>f.t===m.left):fs[0],f=fs[selected];
+  get('counter').textContent=(index+1)+' / '+list.length;
+  get('name').textContent=m.camera+'　'+new Date(fs[0].t*1000).toISOString().slice(0,10);
+  const tags=[m.split==='train'?'训练分组':'验证分组'];
+  if(p.prior_day)tags.push('旧资料同机位同日');
+  if(p.shared_day)tags.push('本批同机位同日');
+  if(p.prior||p.prior_pixels||p.duplicate)tags.push('有重复画面');
+  if(p.results.identical_pair)tags.push('两端画面相同');
+  get('tags').textContent=tags.join(' · ');
+  const title=!seen?'选中画面':f.t===m.right?'首次见烟':f.t===m.left?'上次未见烟':(f.t<m.left?'更早画面':'后续画面');
+  get('pair').replaceChildren(card(left,seen?'上次未见烟':'片段起点'),card(f,title));
+  get('status').textContent=!seen?'标注有分歧':out.early?'见烟前已有提示':!out.available?'窗口内无法判断':!out.in_window?'窗口内未提示':out.prior_missing?'前段缺测':out.first_aligned?'首次提示位置吻合':out.first_missing_reference?'首次提示缺少位置标注':'首次提示位置未吻合';
+  const controls=fs.map((item,i)=>{
+    const button=document.createElement('button'),sub=document.createElement('small'),hit=item.methods[a].hit;
+    button.textContent=clock(item.t);button.setAttribute('aria-pressed',String(selected===i));if(hit)button.className='hot';
+    sub.textContent=(seen&&item.t===m.right?'初见 · ':'')+verdict(hit);
+    button.append(sub);button.onclick=()=>{selected=i;draw();get('strip').children[i].focus({preventScroll:true})};return button;
+  });
+  get('strip').replaceChildren(...controls);
+  get('desc').textContent=seen?'两次判读间隔 '+(m.right-m.left)+' 秒。核对范围从 '+clock(m.right)+' 到 '+clock(m.left+60)+'。位置核对取窗口内首次提示，与同帧资料框的交并比至少为 0.5。':'判读为未见烟，原始资料却有位置标注。这类片段单独保留，不计入误报率。';
+  get('info').textContent='资料原时钟 · 点击画面可放大';
+  const first=p.early?.[a];
+  get('early').hidden=!first;
+  if(first){
+    const details={same:'与同帧资料标注吻合',later:'仅与后续 '+clock(first.reference)+' 的位置标注吻合',different:'未与同帧或后续首个标注位置吻合',unknown:'缺少后续位置标注'};
+    get('desc').textContent+=' '+clock(first.time)+' 的提前提示'+details[first.kind]+'。';
+    get('early').onclick=()=>{selected=fs.findIndex(item=>item.t===first.time);draw()};
+  }
+  const target=fs.findIndex(item=>item.methods[a].hit&&(!seen||(item.t>=m.right&&item.t<=m.left+60)));
+  get('jump').hidden=target===-1;
+  get('jump').textContent=seen?'窗口内首次提示':'首次提示';
+  get('jump').onclick=()=>{if(target>=0){selected=target;draw()}};
+  get('reset').textContent=seen?'返回首次见烟':'返回首个标注';
+}
+function move(step){
+  index=(index+step+list.length)%list.length;
+  const p=list[index];selected=p.frames.findIndex(f=>primary(p)?f.t===p.meta.right:f.refs.length>0);
+  draw();
+}
+function change(){
+  list=rows.filter(filters[+group.value][1]);
+  if(+group.value<=3||+group.value>=8)method.value=+group.value===0?'yolov8s':'temporal';
+  index=0;move(0);
+}
+get('close').onclick=()=>viewer.close();get('back').onclick=()=>move(-1);get('next').onclick=()=>move(1);
+get('reset').onclick=()=>move(0);group.onchange=change;method.onchange=draw;marks.onchange=draw;
+change();
+</script>
+</html>

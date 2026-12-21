@@ -55,6 +55,17 @@
 .ifo-summary dt {font-size:12px; color:var(--muted)}
 .ifo-summary dd {margin:1px 0 0; font-weight:600}
 .ifo-summary>div:first-child {background:#e6f6f1}
+.ifo-summary .ifo-delay {
+  display:flex; align-items:baseline; flex-wrap:wrap; gap:2px 8px;
+  grid-column:1/4; padding-block:4px; font-size:13px;
+}
+.ifo-delay dd {margin:0; color:var(--accent)}
+.ifo-delay dd:last-child {
+  display:flex; flex-wrap:wrap; gap:2px 12px; margin-left:auto;
+  font-weight:400; color:var(--muted); font-size:12px;
+}
+.ifo-delay span {white-space:nowrap}
+.ifo-delay+div {grid-area:1/4/3/5}
 .ifo-summary>div:first-child :is(dt,dd) {color:#066553}
 .ifo-tools>div,.ifo-votes {display:flex; gap:6px}
 .ifo-tools button {padding:4px 10px; font-size:13px}
@@ -113,6 +124,10 @@
   .ifo-summary>div {padding:5px 6px}
   .ifo-summary>div:first-child {grid-column:1/-1; display:flex; align-items:center; flex-wrap:wrap; gap:0 8px}
   .ifo-summary :is(dt,dd) {font-size:12px}
+  .ifo-summary .ifo-delay {grid-area:3/1/4/-1}
+  .ifo-delay dd:last-child {margin-left:0}
+  .ifo-delay+div {grid-area:2/3/3/4}
+  .ifo-summary time {white-space:normal}
   .ifo-dialog header>button {flex:none; padding:7px 10px}
   .ifo-tools button {padding:6px 8px}
   .ifo-votes {width:100%}

@@ -1,5 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
+import {delayLabel,dutyDisplay,onsetDelay} from './fire-onset-delay.mjs';
 import './industry-fire-onset.css';
 
 const labels={clear:'未见烟',smoke:'可见烟',uncertain:'看不清',other:'仅别处有烟'};
@@ -190,12 +191,20 @@ function Timeline({frames,selected,select,alarm,disabled}){
 
 function Summary({data}){
   const time=at=><Time at={at} alarm={data.alarm_at}/>;
-  const duty=data.assigned_shown_at??(data.display_role==='assigned'?data.shown_at:null);
+  const duty=dutyDisplay(data),delay=onsetDelay(data);
   const admin=data.admin_shown_at??(data.display_role==='admin'?data.shown_at:null);
   return <dl className="ifo-summary">
     <div><dt>{data.clear_at?'未见烟至可见烟':'最早可见烟画面'}</dt><dd>{data.clear_at&&<>{time(data.clear_at)} 至 </>}{time(data.smoke_at)}</dd></div>
     <div><dt>报警画面时间</dt><dd>{time(data.alarm_at)}</dd></div>
     <div><dt>{data.opening?'报警登记时间':'并入事件时间'}</dt><dd>{time(data.posted_at)}</dd></div>
+    {delay&&<div className="ifo-delay">
+      <dt>见烟画面收图至值班页显示</dt>
+      <dd title={delay.total+' 秒'}>{delayLabel(delay.total)}</dd>
+      <dd>
+        <span title={delay.untilPosted+' 秒'}>收图至登记 {delayLabel(delay.untilPosted)}</span>
+        <span title={delay.afterPosted+' 秒'}>登记至显示 {delayLabel(delay.afterPosted)}</span>
+      </dd>
+    </div>}
     {data.opening&&<div>
       <dt>值班页面首次显示</dt><dd>{time(duty)}</dd>
       {admin&&<><dt>管理页面首次显示</dt><dd>{time(admin)}</dd></>}
