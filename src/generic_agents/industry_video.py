@@ -13,7 +13,7 @@ from .industry_automation import settings_for
 from .industry_observation import IndustryObservationGrant, _checked_pins, _excluded, _grants, _recipients, _valid
 from .industry_preview import load_app
 from .industry_video_inference import runtime, _PINS
-from . import fire_stream_recheck as recheck, fire_watch_coverage, media_monitor
+from . import fire_stream_recheck as recheck, fire_watch_coverage, fire_watch_history, media_monitor
 from .models import (Base, Capability, Entity, MediaChannel, MediaGateway, Membership, Payload, Row, Scoped, User)
 from .observation_integrity import CHECK_ERRORS
 from .services import audit, published, require, scoped, validate_publication
@@ -288,7 +288,8 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             streaming=bool(current and not lost and data.get('continuous') and data.get('lease')
                            and data.get('stream_until') and data['stream_until'] > at.timestamp()),
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
-            coverage=fire_watch_coverage.summary(data, at, history=grant.id == str(coverage_for)),
+            coverage=fire_watch_history.summary(db, row, fire_watch_coverage.summary(
+                data, at, history=grant.id == str(coverage_for))),
             review_scope=scopes.get(grant.id),requested=review['state']=='pending' if review else bool(data.get('requested')),
             recheck=review, recheck_wait_ms=_recheck_delay(data,at),
             latest=data.get('latest'), frame=_display_frame(data), supplement=data.get('supplement'),
@@ -339,6 +340,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
                    IndustryVideoWatch.data['endpoint'].as_string() == proof['source_key']))
         if used:
             raise HTTPException(409, '此视频通道已在值守，请勿重复绑定。')
+        previous = row.data if row else None
         if not row:
             row = IndustryVideoWatch(workspace_id=p.workspace_id, grant_id=grant.id, version=0)
             db.add(row)
@@ -348,6 +350,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
                         continuous=body.continuous, retain_before=body.retain_before,
                         continuous_seconds=min(CONTINUOUS_SECONDS,proof['max_read_seconds'] or CONTINUOUS_SECONDS)
                         if body.continuous else None)
+        fire_watch_history.carry(row, previous)
     elif not row or not row.enabled:
         raise HTTPException(409, '当前没有值守任务。')
     elif body.action == 'stop':
@@ -393,10 +396,13 @@ def change(app_id: str, body: Command, p: P, db: DB):
     # Preserve de-identified daily totals for the completed authorization.
     closed = fire_watch_coverage.summary(row.data, row.due, history=True) if body.action == 'stop' else None
     db.flush()
-    audit(db, p, 'industry.video.'+body.action, row.id, dict(channel=row.channel_id, grant=grant.id,
-                                                            revision=row.version,consent=body.monitoring_consent,
-                                                            continuous=body.continuous, retain_before=body.retain_before,
-                                                            **({'coverage':closed} if closed else {})))
+    details = dict(channel=row.channel_id, grant=grant.id, revision=row.version,
+                   consent=body.monitoring_consent, continuous=row.data.get('continuous', False),
+                   retain_before=row.data.get('retain_before', False))
+    if closed:
+        fire_watch_history.close(db, p, row, {**details, 'coverage': closed})
+    else:
+        audit(db, p, 'industry.video.'+body.action, row.id, details)
     db.commit()
     return {'ok': True}
 

@@ -46,12 +46,13 @@ function duration(ms){
 const spans=[['elapsed_ms','值守时长'],['clear_ms','可分析'],['limited_ms','视野受限'],
   ['frozen_ms','画面停滞'],['unverified_ms','未核实'],['gap_ms','未覆盖']];
 
-function CoverageDays({days,asOf}){
+function CoverageDays({days,asOf,closed,combined}){
   const [date,pick]=useState('');
   const selected=days.find(day=>day.date===date)||days[0];
   return <>
-    <div className="iv-coverage-head"><strong>{selected.date} · {coverageRate(selected)}</strong>
-      <span>北京时间 · 更新于 {time(asOf)}</span></div>
+    <div className="iv-coverage-head"><strong>{selected.date} · {combined&&!selected.elapsed_ms?'未值守':coverageRate(selected)}</strong>
+      <span>{combined?'共 '+selected.periods+' 段 · 北京时间':closed?'过往值守 · 北京时间':'北京时间 · 更新于 '+time(asOf)}</span></div>
+    {combined&&<div className="iv-period-pause"><span>两次值守之间停用</span><strong>{duration(selected.pause_ms)}</strong></div>}
     <dl>{spans.map(([key,name])=><div key={key}><dt>{name}</dt><dd>{duration(selected[key])}</dd></div>)}</dl>
     {days.length>1&&<div className="iv-coverage-list" role="group" aria-label="按日查看画面覆盖">
       {days.map(day=><button type="button" key={day.date} aria-pressed={day===selected} onClick={()=>pick(day.date)}>
@@ -59,9 +60,36 @@ function CoverageDays({days,asOf}){
         <span className="iv-coverage-track" aria-hidden="true">
           <span style={{width:(day.elapsed_ms?day.clear_ms/day.elapsed_ms*100:0)+'%'}}/>
         </span>
-        <span>{coverageRate(day)}</span>
+        <span>{combined&&!day.elapsed_ms?'未值守':coverageRate(day)}</span>
       </button>)}
     </div>}
+  </>;
+}
+
+function CoveragePeriods({coverage}){
+  const [start,select]=useState('');
+  const previous=coverage.previous||[];
+  const closed=previous.find(entry=>entry.since===start);
+  const combined=start==='daily'&&!!coverage.daily?.length;
+  const period=closed||coverage;
+  useEffect(()=>{if(start&&!closed&&!combined)select('');},[start,closed,combined]);
+  return <>
+    {!!previous.length&&<label className="iv-period">值守时段
+      <select value={combined?'daily':closed?.since||''} onChange={e=>select(e.target.value)}>
+        <option value="">本次值守 · {receivedTime(coverage.since)} 开始</option>
+        {previous.map((entry,i)=><option key={entry.since} value={entry.since}>
+          {i?'前 '+(i+1)+' 次':'上次值守'} · {receivedTime(entry.as_of)} 停止
+        </option>)}
+        {!!coverage.daily?.length&&<option value="daily">已列时段 · 按日合计</option>}
+      </select>
+    </label>}
+    {closed&&<div className="iv-period-pause">
+      <span>{receivedTime(closed.since)} 至 {receivedTime(closed.as_of)}</span>
+      <strong>停用至下次开启 · {duration(closed.pause_after_ms)}</strong>
+    </div>}
+    {coverage.previous_incomplete&&<small className="iv-period-note">部分过往时段无法查看</small>}
+    <CoverageDays key={combined?'daily':period.since} days={combined?coverage.daily:period.days}
+      asOf={period.as_of} closed={!!closed} combined={combined}/>
   </>;
 }
 
@@ -70,13 +98,13 @@ function Coverage({coverage,open,toggle,busy,stale,retry}){
   return <div className="iv-coverage">
     <button type="button" className="iv-coverage-toggle" onClick={toggle}
       aria-expanded={open} disabled={busy||(!open&&stale)}>
-      <span>今日画面覆盖 <strong>{stale?'待更新':coverageRate(coverage.today)}</strong></span>
+      <span>今日画面覆盖（本次值守） <strong>{stale?'待更新':coverageRate(coverage.today)}</strong></span>
       <span>{open?'收起':'按日查看'}</span>
     </button>
     {open&&<section aria-label="画面覆盖明细">
       {stale||coverage.days?.length===0?<p>暂时无法读取明细<button type="button" disabled={busy} onClick={retry}>重试</button></p>:
         !coverage.days?<p role="status">正在读取明细…</p>:
-        <CoverageDays days={coverage.days} asOf={coverage.as_of}/>}
+        <CoveragePeriods coverage={coverage}/>}
     </section>}
   </div>;
 }
@@ -236,15 +264,18 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
     ['limited','unknown','partial'].includes(r.latest?.visibility)));
   const size=12,count=Math.ceil(matching.length/size),page=Math.min(offset,Math.max(count-1,0));
   const visible=matching.slice(page*size,(page+1)*size);
-  const coverageKey=row=>JSON.stringify([base,row.grant_id,row.channel_id,row.review_scope,row.coverage?.since]);
+  const coverageKey=row=>JSON.stringify([base,row.grant_id,row.grant_version,row.channel_id,row.review_scope,row.coverage?.since]);
   const coverageFor=expanded&&visible.find(row=>row.active&&row.current&&row.continuous&&row.coverage?.today&&
     coverageKey(row)===expanded)?.grant_id;
   function showCoverage(key){
     expand(key);
     set(prev=>prev&&({...prev,rows:prev.rows.map(row=>{
-      if(!row.coverage?.days)return row;
+      if(!row.coverage)return row;
       const coverage={...row.coverage};
       delete coverage.days;
+      delete coverage.previous;
+      delete coverage.daily;
+      delete coverage.previous_incomplete;
       return {...row,coverage};
     })}));
   }

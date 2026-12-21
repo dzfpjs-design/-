@@ -42,6 +42,10 @@
 .iv-coverage-toggle>span:first-child {color:#344f68}
 .iv-coverage-toggle strong {color:#123b5b;white-space:nowrap}
 .iv-coverage>section {min-width:0;padding:12px 2px 0;color:#425f76}
+.iv-period {display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;margin-bottom:10px}
+.ia-desk .iv-period select {box-sizing:border-box;flex:1 1 232px;min-width:0;max-width:100%;min-height:38px;padding:5px 7px;border:1px solid #bfcfdd;border-radius:7px;background:#fff;color:#163f60;font:inherit}
+.iv-period-pause {display:flex;flex-wrap:wrap;gap:4px 12px;justify-content:space-between;color:#41576a;background:#f2f6f9;padding:8px 10px;border-radius:7px;margin-bottom:10px}
+.iv-period-note {display:block;margin-bottom:8px;color:#805011}
 .iv-coverage-head {display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 10px}
 .iv-coverage-head strong,.iv-coverage dd {color:#193e5c}
 .iv-coverage dl {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 8px;margin:14px 0 8px}

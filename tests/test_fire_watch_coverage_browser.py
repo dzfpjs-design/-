@@ -1,17 +1,78 @@
 """Persisted coverage detail, failed refresh, midnight and a second login."""
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
+
+
+def check_restart(page, card, details, open_card, folder):
+    from playwright.sync_api import expect
+
+    picker = details.get_by_role("combobox", name="值守时段")
+    counters = details.locator("dd")
+    refresh = page.get_by_role("button", name="刷新状态", exact=True)
+    open_card()
+    expect(counters.nth(2)).to_have_text("不足 1 秒")
+    expect(picker).to_have_count(0)
+    card.get_by_role("button", name="停止值守", exact=True).click()
+    card.get_by_role("button", name="确认停止", exact=True).click()
+    expect(card.locator(".iv-setup")).to_be_visible()
+    expect(details).to_have_count(0)
+    card.locator(".iv-setup select").select_option(index=1)
+    card.get_by_role("radio", name="连续值守").check()
+    card.get_by_role("button", name="开启值守", exact=True).click()
+    card.get_by_role("button", name="确认开启", exact=True).click()
+    toggle = card.locator(".iv-coverage-toggle")
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    toggle.click()
+    expect(picker.locator("option")).to_have_count(3)
+    expect(counters.nth(2)).to_have_text("0 秒")
+    picker.select_option(index=1)
+    since = picker.input_value()
+    assert since
+    expect(counters.nth(2)).to_have_text("不足 1 秒")
+    expect(details.locator(".iv-period-pause")).to_contain_text("停用至下次开启")
+    expect(toggle).to_contain_text("0%")
+    with page.expect_response(lambda r: "coverage_for=" in r.url and r.ok):
+        refresh.click()
+    expect(picker).to_have_value(since)
+    expect(counters.nth(2)).to_have_text("不足 1 秒")
+    card.locator(".iv-coverage").screenshot(path=folder/"reopened.png")
+    page.set_viewport_size(dict(width=390, height=740))
+    page.reload()
+    open_card()
+    expect(picker).to_have_value("")
+    expect(counters.nth(2)).to_have_text("0 秒")
+    picker.select_option(value=since)
+    expect(counters.nth(2)).to_have_text("不足 1 秒")
+    assert card.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+    card.locator(".iv-coverage").screenshot(path=folder/"reopened-narrow.png")
+    picker.select_option(value="daily")
+    expect(details.locator(".iv-coverage-head")).to_contain_text("共 2 段")
+    expect(counters.nth(2)).to_have_text("不足 1 秒")
+    expect(details.locator(".iv-period-pause")).to_contain_text("两次值守之间停用")
+    assert card.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+    card.locator(".iv-coverage").screenshot(path=folder/"daily.png")
+    (folder/"revoke").touch()
+    deadline = monotonic() + 15
+    while not (folder/"revoked").exists():
+        assert monotonic() < deadline, "Channel revocation timed out"
+        sleep(.05)
+    refresh.click()
+    expect(card.get_by_text("待核对", exact=True)).to_be_visible()
+    expect(toggle).to_have_count(0)
+    expect(details).to_have_count(0)
+    expect(page.locator(".iv-period-pause")).to_have_count(0)
 
 
 def browser():
     from playwright.sync_api import expect, sync_playwright
 
-    url, username, password, dest, grant, day = json.load(sys.stdin)
+    url, username, password, dest, grant, day, *mode = json.load(sys.stdin)
     folder = Path(dest)
     with sync_playwright() as pw:
         chrome = pw.chromium.launch()
@@ -29,7 +90,7 @@ def browser():
             params = parse_qs(address.query)
             if address.path.endswith("/video-watch") and params.get("coverage_for"):
                 requested.append(params["coverage_for"])
-                if len(requested) == 1:
+                if not mode and len(requested) == 1:
                     request.abort()
                     return
             request.continue_()
@@ -49,6 +110,12 @@ def browser():
             expect(toggle).to_have_attribute("aria-expanded", "false")
             toggle.click()
 
+        if mode == ["restart"]:
+            check_restart(page, card, details, open_card, folder)
+            assert len(requested) >= 4 and all(g == [grant] for g in requested)
+            assert not errors
+            chrome.close()
+            return
         open_card()
         expect(details).to_contain_text("暂时无法读取明细")
         details.get_by_role("button", name="重试").click()
@@ -113,3 +180,36 @@ else:
         assert current()["coverage"]["today"]["clear_ms"] == 0
         _ok(change("stop"))
         assert current()["coverage"] is None
+
+    @pytest.mark.skipif(not os.getenv("GA_PLAYWRIGHT_PYTHON"), reason="Needs Chromium and built app")
+    def test_history_after_restart_refresh_and_revocation(client, station, account, monkeypatch, tmp_path):  # noqa: F811
+        from concurrent.futures import ThreadPoolExecutor
+        from sqlalchemy.orm import Session
+        from generic_agents.models import MediaChannel
+
+        query, current, _ = sample_stream(client, station, monkeypatch)
+        row = current()
+        with _workbench(station, monkeypatch) as link, ThreadPoolExecutor(max_workers=1) as executor:
+            payload = [link, *account[:2], str(tmp_path), row["grant_id"], None, "restart"]
+            job = executor.submit(subprocess.run, [os.environ["GA_PLAYWRIGHT_PYTHON"], __file__],
+                                  input=json.dumps(payload), text=True, check=True, timeout=75)
+            while not (tmp_path/"revoke").exists():
+                if job.done():
+                    job.result()
+                    pytest.fail("Browser exited before revocation")
+                sleep(.05)
+            engine().dispose()
+            coverage = _ok(client.get(query))["rows"][0]["coverage"]
+            previous, = coverage["previous"]
+            start = datetime.fromisoformat(previous["since"])
+            assert timedelta() <= start - datetime.fromisoformat(row["coverage"]["since"]) < timedelta(milliseconds=1)
+            assert previous["pause_after_ms"] >= 0
+            assert sum(d["limited_ms"] for d in previous["days"]) == 200
+            assert all(d["limited_ms"] == 0 for d in coverage["days"])
+            with Session(engine()) as db, db.begin():
+                channel = db.get(MediaChannel, row["channel_id"])
+                channel.data = dict(channel.data, read_authorized=False)
+            (tmp_path/"revoked").touch()
+            job.result()
+        after = _ok(client.get(query))["rows"][0]
+        assert not after["current"] and after["coverage"] is None
