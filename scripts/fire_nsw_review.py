@@ -1,4 +1,4 @@
-"""Standalone retrospective viewer for the frozen paired H09 study. Read-only, offline."""
+"""Read-only satellite comparisons with an optional, same-scan cloud layer."""
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta
 import json
@@ -88,6 +88,47 @@ def supplement(root, records):
     return combined
 
 
+def _unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'Duplicate key in cloud observations')
+    return result
+
+
+def load_masks(path, expected):
+    """Verify before extracting expensive image panels; never pass arbitrary metadata to the page."""
+    raw = path.read_bytes()
+    require(digest(raw) == expected, 'Source changed: ' + path.name)
+    data = json.loads(raw, object_pairs_hook=_unique)
+    require(isinstance(data, dict) and data.get('acceptance') is False and data.get('field_evidence') is False
+            and data.get('comparison') == RESULTS['later'] and data.get('handover') == HANDOVER,
+            'Unexpected cloud study')
+    masks = data.get('records')
+    require(isinstance(masks, dict) and len(masks) == 319, 'Incomplete cloud observations')
+    return masks
+
+
+def annotate(records, masks):
+    """Attach only the current pixel's cloud conditions. All detector outputs stay intact."""
+    expected = {r['key']: r for r in records if r['part'] in ('later','backup') and r['eligible'] is True}
+    require(len({r['key'] for r in records}) == len(records) and masks.keys() == expected.keys(),
+            'Unmatched cloud observations')
+    layer = {}
+    for key, item in masks.items():
+        row = expected[key]
+        require(isinstance(item, dict) and item.get('slot') == row['slot']
+                and type(item.get('satellite')) is int and item['satellite'] == (8 if row['part']=='backup' else 9),
+                'Cloud scan or satellite mismatch')
+        require({'mask','flag','probability','lag_s'} <= item.keys(), 'Missing cloud fields')
+        mask, flag, prob, lag = (item[k] for k in ('mask','flag','probability','lag_s'))
+        require(mask in ('clear','probably_clear','probably_cloudy','cloudy','unknown')
+                and (lag is None or (type(lag) is int and lag >= 0))
+                and ((flag is None and mask == 'unknown') or (type(flag) is int and 0 <= flag <= 6))
+                and (prob is None if mask == 'unknown' else type(prob) in (int,float) and 0 <= prob <= 1),
+                'Invalid cloud observation')
+        layer[key] = dict(mask=mask, flag=flag, probability=prob, lag_s=lag)
+    return [r | dict(cloud=layer[r['key']]) if r['key'] in layer else r for r in records]
+
+
 def render(records):
     data = json.dumps(records,ensure_ascii=False,allow_nan=False,separators=(',',':')).replace('<',r'\u003c')
     template = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
@@ -95,15 +136,18 @@ def render(records):
     return template.replace('@@OBSERVATIONS@@',data)
 
 
-def build(root, target):
+def build(root, target, mask_file=None, mask_sha256=None):
     verified_json(root/'rules.json', RECIPE)
     require(target.suffix == '.html' and not target.exists() and not target.is_symlink(), "Use a new HTML file")
+    require((mask_file is None) == (mask_sha256 is None), 'Supply both cloud file and SHA256')
+    masks = load_masks(mask_file, mask_sha256) if mask_file is not None else None
     directory(target.parent)
     records = []
     for part in RESULTS:
         records.extend(panels(root,part))
         print(part,len(records),flush=True)
-    page = render(supplement(root, records)).encode()
+    combined = supplement(root, records)
+    page = render(annotate(combined, masks) if masks is not None else combined).encode()
     with target.open('xb') as stream:
         stream.write(page)
     print(digest(page))
@@ -111,4 +155,7 @@ def build(root, target):
 
 if __name__ == '__main__':
     os.umask(0o077)
-    build(directory(sys.argv[1]),Path(sys.argv[2]))
+    if len(sys.argv) not in (3, 5):
+        raise SystemExit('Usage: fire_nsw_review ROOT OUTPUT.html [MASKS.json SHA256]')
+    options = (Path(sys.argv[3]),sys.argv[4]) if len(sys.argv)==5 else ()
+    build(directory(sys.argv[1]),Path(sys.argv[2]),*options)

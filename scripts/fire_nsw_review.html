@@ -25,6 +25,9 @@ canvas,.blank{width:100%;max-width:340px;margin:5px auto;display:block;aspect-ra
 .gradient{background:linear-gradient(90deg,#162f55,#3b78ac,#c4ded2,#f7b84e,#af2929);height:9px;flex:1;border-radius:5px}
 figure p{font-size:13px;font-variant-numeric:tabular-nums}#note{background:#f2f7f8;padding:10px 12px;margin-top:9px;border-radius:7px;font-size:14px}
 #readout{min-height:22px}#methodBar{margin-top:10px;font-size:13px}#empty{padding:40px;text-align:center}
+#cloudNote:not([hidden]){display:flex;gap:2px 12px;flex-wrap:wrap;align-items:baseline;font-size:13px;color:#405e67}
+#cloudNote b{font-size:14px;color:#165951;background:#e5f3ee;padding:3px 8px;border-radius:5px}
+#cloudNote[data-limited=true] b{background:#fff0d7;color:#7b410d}
 @media(max-width:760px){.layout{grid-template-columns:100%}aside{max-height:165px}#list{min-height:64px}body>header{gap:4px}#stats{grid-template-columns:1fr 1fr}#stats div{padding:5px 10px}#stats b{font-size:19px}article{padding:12px}#images{gap:8px}.head h2{flex:1 1 100%}main{margin:9px auto}select,input{padding:6px 7px}figcaption{font-size:13px}.blank{font-size:12px}.bar{gap:6px}}
 </style>
 <header><h1>卫星火点复核</h1><span>澳大利亚 · 新南威尔士州　历史观测</span></header>
@@ -34,6 +37,7 @@ figure p{font-size:13px;font-variant-numeric:tabular-nums}#note{background:#f2f7
 <select id="tag" aria-label="对象"><option value="wildfire">野火</option><option value="control">周边对照</option><option value="prescribed">计划烧除</option></select>
 <select id="model" aria-label="候选判据"><option value="repeat">连续两次偏热</option><option value="contrast">本次局部偏热</option><option value="rising">持续或升温</option><option value="primary">现行规则</option></select>
 <select id="light" aria-label="观测条件"><option value="">全天</option><option value="day">白天</option><option value="night">夜间</option></select>
+<select id="cloud" aria-label="本次云况" hidden><option value="">全部云况</option></select>
 <select id="state" aria-label="提示结果"><option value="">全部结果</option><option value="added">新增提示</option><option value="hit">有提示</option><option value="miss">未提示</option><option value="unknown">无法评分</option></select>
 <input type="search" id="search" placeholder="名称或编号" aria-label="搜索名称或编号">
 <button id="reset">重置筛选</button>
@@ -46,6 +50,7 @@ figure p{font-size:13px;font-variant-numeric:tabular-nums}#note{background:#f2f7
 <div id="panel">
 <div class="bar head"><h2 id="title"></h2><button id="peer">查看周边对照</button></div>
 <div id="place" class="sub"></div><p id="result"></p>
+<div id="cloudNote" hidden></div>
 <div id="methodBar" class="bar"><button data-band="0">中波红外 B07</button><button data-band="1">长波红外 B13</button><button data-band="2">双波段温差</button></div>
 <div id="images"></div>
 <div class="bar sub"><span id="low"></span><div class="gradient"></div><span id="high"></span></div>
@@ -61,6 +66,9 @@ figure p{font-size:13px;font-variant-numeric:tabular-nums}#note{background:#f2f7
 'use strict'
 const $=id=>document.getElementById(id), all=JSON.parse($('input').textContent)
 const tagNames={wildfire:'野火',prescribed:'计划烧除',control:'周边对照'}
+const cloudNames={clear:'晴',probably_clear:'可能晴',probably_cloudy:'可能有云',cloudy:'有云',unknown:'资料不足'}
+const hasCloud=all.some(r=>r.cloud)
+if(hasCloud)for(const [code,name] of Object.entries(cloudNames))$('cloud').add(new Option(name,code))
 const byKey=new Map(all.map(r=>[r.key,r]))
 const backup=new Set(all.filter(r=>r.part==='backup').map(r=>r.key.slice(4)))
 const available=(r,part)=>part==='combined'?r.part==='backup'||(r.part==='later'&&!backup.has(r.key)):r.part===part
@@ -77,7 +85,10 @@ function choose(key){
 }
 function draw(saved){
  const selected=$('part').value, method=$('state').value,term=$('search').value.trim().toLowerCase()
+ $('cloud').hidden=!hasCloud||selected==='development'
+ if($('cloud').hidden)$('cloud').value=''
  const subset=all.filter(r=>available(r,selected)&&r.tag===$('tag').value&&(!$('light').value||r.light===$('light').value)&&
+ (!$('cloud').value||r.cloud?.mask===$('cloud').value)&&
  (r.name+' '+r.event).toLowerCase().includes(term))
  const count=subset.filter(known).length
  $('stats').replaceChildren()
@@ -90,7 +101,8 @@ function draw(saved){
  $('totals').textContent='复核列表　'+matches.length+' 条'
  $('list').replaceChildren()
  for(const r of matches){
-  const b=el('button',r.name);b.dataset.key=r.key;b.append(el('small',r.polar.slice(0,10)+' · '+verdict(r)))
+  const sky=r.cloud?' · '+cloudNames[r.cloud.mask]:''
+  const b=el('button',r.name);b.dataset.key=r.key;b.append(el('small',r.polar.slice(0,10)+' · '+verdict(r)+sky))
   b.onclick=()=>choose(r.key);$('list').append(b)
  }
  $('list').scrollTop=0
@@ -126,12 +138,32 @@ function chart(frame,caption){
  return box
 }
 function hint(){$('readout').textContent=$('images').querySelector('canvas')?'前后两幅采用相同色标。移动指针查看亮温或温差。':''}
+function cloudNote(c){
+ const note=$('cloudNote')
+ note.replaceChildren()
+ note.hidden=!c
+ if(!c)return
+ note.dataset.limited=String(c.mask==='unknown'||c.mask.includes('cloudy')||!!c.flag)
+ note.append(el('b','本次云况　'+cloudNames[c.mask]))
+ if(c.probability!=null){
+  const p=c.probability*100
+  const value=p>0&&p<0.1?'<0.1':p<100&&p>99.9?'>99.9':String(+p.toFixed(1))
+  note.append(el('span','有云概率 '+value+'%'))
+  if(c.flag)note.append(el('span','云况判读待核实'))
+ }
+ if(c.lag_s!=null){
+  const hours=Math.floor(c.lag_s/3600),minutes=Math.floor(c.lag_s/60)%60,seconds=c.lag_s%60
+  const interval=[hours&&hours+' 小时',minutes&&minutes+' 分',(seconds||!c.lag_s)&&seconds+' 秒'].filter(Boolean).join(' ')
+  note.append(el('span','观测后 '+interval+' 生成云图'))
+ }
+}
 function detail(){
  const state=new URLSearchParams({b:band,k:focusKey,q:$('search').value})
- for(const s of document.querySelectorAll('select'))state.set(s.id,s.value)
+ for(const s of document.querySelectorAll('select'))if(!s.hidden)state.set(s.id,s.value)
  history.replaceState(null,'','#'+state)
  const r=byKey.get(focusKey)
  $('panel').hidden=!r;$('empty').hidden=!!r
+ cloudNote(r?.cloud)
  if(!r)return
  $('title').textContent=r.name+' · '+tagNames[r.tag]
  $('place').textContent=(r.part==='backup'?'葵花八号':'葵花九号')+'　'+r.event+'　'+r.polar.slice(0,10)+'　'+Math.abs(r.lat).toFixed(4)+'°S '+r.lon.toFixed(4)+'°E'
@@ -140,7 +172,7 @@ function detail(){
  if(peer){
   $('peer').textContent='查看'+tagNames[peer.tag]
   $('peer').onclick=()=>{
-   $('tag').value=peer.tag;$('state').value=$('light').value='';$('search').value=peer.event;draw()
+   $('tag').value=peer.tag;$('state').value=$('light').value=$('cloud').value='';$('search').value=peer.event;draw(peer.key)
   }
  }
  const light=({night:'夜间',day:'白天',twilight:'晨昏'})[r.light]||'时段未判定'
