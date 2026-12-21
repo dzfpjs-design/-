@@ -85,16 +85,17 @@ def open_tiles(stack,folder):
     return data
 
 
-def rectangle(tiles,left,top,right,bottom):
-    """Integer window, referred to the upper left corner of the four-tile mosaic."""
+def rectangle(tiles,left,top,right,bottom,*,origin=(140,-20)):
+    """Integer window relative to the geographic upper left corner of the mosaic."""
+    west,north=origin
     import numpy as np
     from rasterio.windows import Window
     require(0<=left<right<=80000 and 0<=top<bottom<=80000 and max(right-left,bottom-top)<5000,
             'Footprint outside water archive')
     values=np.full((bottom-top,right-left),254,dtype='uint8')
     for (lon,lat),tile in tiles.items():
-        x0=(lon-140)*SCALE
-        y0=(-20-lat)*SCALE
+        x0=(lon-west)*SCALE
+        y0=(north-lat)*SCALE
         x,y=max(left,x0),max(top,y0)
         end,stop=min(right,x0+40000),min(bottom,y0+40000)
         if x<end and y<stop:
@@ -118,7 +119,7 @@ def status(total,valid,wet,days):
                 exclude=static or water in ('majority','incomplete'))
 
 
-def footprint(tiles,center,prior):
+def footprint(tiles,center,prior,*,origin=(140,-20)):
     import numpy as np
     from rasterio.features import rasterize
     from rasterio.transform import from_origin
@@ -126,10 +127,11 @@ def footprint(tiles,center,prior):
     cells=[(i,j) for j in range(y-10,y+11) for i in range(x-10,x+11)]
     nodes={(i,j):_coordinates(i-.5,j-.5)[::-1] for j in range(y-10,y+12) for i in range(x-10,x+12)}
     lon,lat=zip(*nodes.values(),strict=True)
-    left,right=floor((min(lon)-140)*SCALE),ceil((max(lon)-140)*SCALE)
-    top,bottom=floor((-20-max(lat))*SCALE),ceil((-20-min(lat))*SCALE)
-    values=rectangle(tiles,left,top,right,bottom)
-    transform=from_origin(140+left/SCALE,-20-top/SCALE,1/SCALE,1/SCALE)
+    west,north=origin
+    left,right=floor((min(lon)-west)*SCALE),ceil((max(lon)-west)*SCALE)
+    top,bottom=floor((north-max(lat))*SCALE),ceil((north-min(lat))*SCALE)
+    values=rectangle(tiles,left,top,right,bottom,origin=origin)
+    transform=from_origin(west+left/SCALE,north-top/SCALE,1/SCALE,1/SCALE)
     def polygon(i,j):
         ring=[nodes[t] for t in [(i,j),(i+1,j),(i+1,j+1),(i,j+1),(i,j)]]
         return dict(type='Polygon',coordinates=[ring])

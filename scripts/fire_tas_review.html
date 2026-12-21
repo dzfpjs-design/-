@@ -1,0 +1,119 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>火场与观测核对</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f5;color:#17373c;font:15px/1.6 system-ui,sans-serif}
+main{max-width:1110px;margin:auto;padding:24px}header,nav,.row,.facts,.group{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.row{justify-content:space-between}h1,h2,h3,p,figure{margin:0}h1{font-size:23px;letter-spacing:.03em}h2{font-size:21px;line-height:1.35}h3{font-size:16px}
+nav{background:#e0e9e8;padding:4px;border-radius:10px;gap:4px}button,select{border:1px solid #c7d6d6;border-radius:7px;color:inherit;background:white;padding:7px 12px;font:inherit;cursor:pointer;max-width:100%}
+nav button{background:transparent;border:none;font-size:14px;font-weight:600}
+button[aria-pressed=true]{background:#0c655d;color:white}button:disabled{opacity:.45;cursor:default}
+button:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #cb740d;outline-offset:2px}
+small,footer,.muted{font-size:13px;color:#526c71}#bar{margin:18px 0 12px}#bar select{min-width:0;max-width:min(410px,100%)}
+section{padding:19px;background:#fff;border:1px solid #d9e2e2;border-radius:14px;margin-bottom:12px}em{font-style:normal;font-size:13px;background:#e4f4ee;color:#046153;border-radius:6px;padding:4px 9px}.warn{background:#fff1da;color:#894709}
+.pair,.photos{display:grid;grid-template-columns:1fr 1fr;gap:17px;margin:15px 0 12px}.photos{grid-template-columns:repeat(3,minmax(0,1fr))}
+.photos img,.empty{width:100%;aspect-ratio:3/2;object-fit:contain;background:#142c34;border-radius:8px;display:block}
+figure{min-width:0}.empty{display:grid;place-items:center;color:white}.photos a{display:block}
+figcaption{font-size:14px;font-weight:600;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;margin-bottom:6px}
+.heat{background:#163641;border-radius:10px;min-height:100%;padding:10px 12px;color:white;text-align:center}
+.heat small{color:#d2e3e6}canvas{display:block;width:min(100%,31vh,290px);aspect-ratio:1;margin:auto;image-rendering:pixelated;cursor:crosshair}
+.facts{align-items:stretch;display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0}
+.facts div{background:#f2f6f6;border-radius:8px;padding:10px 13px}.facts strong{display:block;font-size:16px}.heat .muted{color:#b9dce1}
+.scale{width:128px;height:7px;display:inline-block;border-radius:6px;background:linear-gradient(90deg,#102840,#24668b,#6ca9a1,#efd080,#ed7239,#ac2728)}
+footer{padding:7px 0 15px;overflow-wrap:anywhere}a{color:#005f60}#note{margin-top:9px}.photo{margin:14px 0 0;border-top:1px solid #e0e9ea;padding-top:13px}
+@media(max-width:760px){main{padding:14px}section{padding:14px}.pair{gap:9px}.heat{padding:8px}.facts{grid-template-columns:1fr 1fr}.photos{gap:8px}.photos figcaption{display:block}.photos small{display:block}}
+@media(max-width:550px){.photos{grid-template-columns:1fr}.photos figcaption{display:flex}.facts strong{font-size:14px}.facts div{padding:8px}h1,h2{font-size:19px}.heat figcaption{font-size:13px}.heat small{font-size:12px}#jump{width:100%}button,select{padding:7px 10px}main{padding:12px}nav{width:100%}nav button{flex:1}.pair{gap:5px}canvas{width:100%}}
+</style>
+<main>
+<header><h1>火场与观测核对</h1><nav><button id="sat">葵花卫星</button><button id="cam">摄像头</button></nav></header>
+<div class="row" id="bar"><select id="jump" aria-label="选择火情"></select>
+<div class="group"><small id="count"></small><button id="prev">上一条</button><button id="next">下一条</button></div></div>
+<section id="detail"></section>
+<footer id="credits"></footer>
+</main>
+<script>
+const data=__SOURCE__;
+const el=id=>document.getElementById(id);
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+let mode='satellites',pos=0,band=0,arm='yolo11n';
+const names={yolo11n:'主警 · YOLO11n',yolov8s:'复核 · YOLOv8s',temporal:'主警与时序补查',smokeynet:'SmokeyNet'};
+const time=t=>new Date(t).toISOString().slice(11,19);
+const date=t=>new Date(t).toISOString().slice(0,10);
+const seconds=t=>t>=60?Math.floor(t/60)+' 分钟'+(t%60?' '+t%60+' 秒':''):t+' 秒';
+const badge=(s,w=false)=>'<em class="'+(w?'warn':'')+'">'+esc(s)+'</em>';
+const facts=rows=>'<div class="facts">'+rows.map(([s,v])=>'<div><small>'+esc(s)+'</small><strong>'+esc(v)+'</strong></div>').join('')+'</div>';
+const answer=v=>v==null?'无法判定':v?'提示复核':'未提示';
+function camera(r){
+ const opts=Object.entries(names).map(([k,s])=>'<option value="'+k+'">'+s+'</option>').join('');
+ el('detail').innerHTML='<div class="row"><h2>'+esc(r.name)+'</h2><select id="arm" aria-label="选择模型">'+opts+'</select></div>'+
+ '<div class="facts"><div><small>当地日期</small><strong>'+r.day.slice(0,4)+'-'+r.day.slice(4,6)+'-'+r.day.slice(6)+'</strong></div>'+
+ '<div><small>关联机位</small><strong>'+r.lines.length+' 个</strong></div><div><small>州与联邦编号</small><strong>'+(r.shared?'一致':'待核对')+'</strong></div>'+
+ '<div><small>影像归属</small><strong>待核实</strong></div></div>'+
+ r.lines.map(v=>{
+   const f=v.first[arm],delta=f?(Date.parse(f.time)-Date.parse(v.visible.time))/1000:null;
+   const status=f?(delta>=0?'首次见烟后 '+seconds(delta):'早于首次见烟 '+seconds(-delta)):'没有提示记录';
+   const caption=(p,title)=>'<figure><figcaption>'+title+'<small>'+(p?time(p.time):'')+'</small></figcaption>'+
+      (p?'<a href="'+esc(p.url)+'" target="_blank" rel="noreferrer"><img alt="'+title+'" src="'+esc(p.url)+'"></a>':'<div class="empty">无对应画面</div>')+'</figure>';
+   const heading=esc(v.name.replace(/-mobo-[cm]$/,'').toUpperCase().replace(/-([NSEW])$/,(_,s)=>' · '+({N:'北',W:'西',S:'南',E:'东'})[s]+'向'));
+   return '<div class="photo"><div class="row"><h3>'+heading+'</h3>'+badge(status,delta===null||delta<0||delta>60)+'</div><div class="photos">'+
+       caption(v.previous,'最后未见烟')+caption(v.visible,'首次见烟')+caption(f,'模型首次提示')+'</div>'+
+       '<div class="muted">见烟区间 '+((Date.parse(v.visible.time)-Date.parse(v.previous.time))/1000)+' 秒'+(v.km?'　距登记点 '+v.km+' 公里':'')+
+       (v.issues.includes('other_incident_in_view')?'　视野内还有其他登记火情':'')+
+       (v.issues.includes('uncertain_direction_or_range')?'　距离或朝向待核':'')+'</div></div>';
+ }).join('');
+ el('arm').value=arm;el('arm').onchange=e=>{arm=e.target.value;camera(r)};
+ el('credits').textContent='美国加州 · 时刻均为 UTC，按画面判读时间对照。点击图片查看原图。提示时间相近不能证明同一火源。资料来自 CITE-R、PyroNear、WFIGS 和 CAL FIRE。Data courtesy of HPWREN, University of California San Diego (https://www.hpwren.ucsd.edu/). Copyright © The Regents of the University of California. CC BY-NC 4.0. 仅限历史研究核对。';
+}
+function satellite(r){
+ const labels={clear:'晴空',probably_clear:'可能晴空',cloudy:'有云',probably_cloudy:'可能有云'};
+ const tabs=['短波红外','长波红外','双波段温差'].map((s,i)=>'<button data-band="'+i+'" aria-pressed="'+(i===band)+'">'+s+'</button>').join('');
+ const caption=(p,i)=>'<figure class="heat"><figcaption>'+(i?'本次扫描':'上次扫描')+'<small>'+(p?time(p.time):'')+'</small></figcaption>'+
+    (p?'<canvas aria-label="'+(i?'本次':'上次')+'亮温网格" width="420" height="420"></canvas><small class="pick"></small>':'<div class="empty">缺少双波段资料</div>')+'</figure>';
+ const low=[260,245,-5][band],hi=[325,310,20][band];
+ el('detail').innerHTML='<div class="row"><h2>'+esc(r.name)+'</h2>'+badge(!r.eligible?'时刻不匹配':r.repeat?'连续偏热':r.adjusted?'调整背景后偏热':'未发现连续偏热',!r.eligible||r.repeat||r.adjusted)+'</div>'+
+ '<div class="muted">'+date(r.date)+' · '+(r.panel?'同次过境排查':'相邻三日排查')+' · 葵花'+r.satellite.slice(-1)+'号 · '+(r.light==='day'?'白天':'夜间')+' · 极轨过境 '+time(r.date).slice(0,5)+' UTC</div>'+
+ facts([['主规则',answer(r.primary)],['连续偏热',answer(r.repeat)],['调整背景后连续偏热',answer(r.adjusted)],['陆地对照连续偏热',r.control==='absent'?'无合适位置':answer(r.control)]])+
+ '<div class="row"><div class="group">'+tabs+'</div><div class="group"><small>'+low+' K</small><span class="scale"></span><small>'+hi+' K</small></div></div>'+
+ '<div class="pair">'+r.frames.map(caption).join('')+'</div><div class="group">'+
+ badge(labels[r.mask.mask]+' · 云概率 '+(r.mask.probability*100).toFixed(1)+'%')+
+ badge(r.center?'像元中心在火场内':'像元中心在火场边界外',!r.center)+badge(r.wet==='partial'?'含常年水体':'未见常年水体',r.wet==='partial')+'</div>'+
+ '<p class="muted" id="note">云图在观测后 '+r.mask.lag_s+' 秒生成。'+(!r.eligible?'双波段拍摄时间超出允许范围，未参与检出统计。':'')+'按所选位置同步查看两次扫描，白框标记登记火场对应的极轨火点所在像元。</p>';
+ const colors=[[16,40,64],[36,102,139],[108,169,161],[239,208,128],[237,114,57],[172,39,40]];
+ const value=q=>q?(band===2?q[0]-q[1]:q[band]):null;
+ function draw(n){
+  document.querySelectorAll('figure.heat').forEach((figure,i)=>{
+   const c=figure.querySelector('canvas');if(!c)return;
+   const ctx=c.getContext('2d'),grid=r.frames[i].values;
+   grid.forEach((d,k)=>{
+    const v=value(d), f=Math.max(0,Math.min(5,(v-low)/(hi-low)*5)),a=Math.min(Math.floor(f),4);
+    const color=colors[a].map((t,j)=>Math.round(t+(colors[a+1][j]-t)*(f-a)));
+    ctx.fillStyle=v===null?'#415056':'rgb('+color.join(',')+')';ctx.fillRect(k%21*20,Math.floor(k/21)*20,20,20);
+   });
+   for(const [k,col] of [[220,'#fff'],[n,n===220?'#fff':'#ffce21']]){
+    ctx.strokeStyle='#18323b';ctx.lineWidth=5;ctx.strokeRect(k%21*20+1,Math.floor(k/21)*20+1,18,18);
+    ctx.strokeStyle=col;ctx.lineWidth=3;ctx.strokeRect(k%21*20+1,Math.floor(k/21)*20+1,18,18);
+   }
+   const v=value(grid[n]);figure.querySelector('.pick').textContent=(n===220?'中心':'选中')+' · '+(v===null?'缺测':v.toFixed(2)+' K');
+   c.onpointerdown=e=>{const box=c.getBoundingClientRect();draw(Math.min(20,Math.max(0,Math.floor((e.clientX-box.left)*21/box.width)))+21*Math.min(20,Math.max(0,Math.floor((e.clientY-box.top)*21/box.height))))};
+  });
+ }
+ draw(220);
+ document.querySelectorAll('[data-band]').forEach(b=>b.onclick=()=>{band=Number(b.dataset.band);satellite(r)});
+ el('credits').textContent='澳大利亚塔斯马尼亚州 · 21 × 21 个原生像元，色阶超出部分按端点显示。历史回放仅供核对。来源 JMA、NOAA、NASA FIRMS、EC JRC/Google 和 Department of Natural Resources and Environment Tasmania, Fire History, CC BY 3.0 AU。';
+}
+function render(){
+ const items=data[mode],sat=mode==='satellites';
+ el('sat').setAttribute('aria-pressed',sat);el('cam').setAttribute('aria-pressed',!sat);
+ el('jump').innerHTML=items.map((r,i)=>'<option value="'+i+'">'+esc((sat?date(r.date):r.day.slice(0,4)+'-'+r.day.slice(4,6)+'-'+r.day.slice(6))+'　'+r.name)+'</option>').join('');
+ el('jump').value=String(pos);el('count').textContent=(pos+1)+' / '+items.length;
+ el('prev').disabled=pos===0;el('next').disabled=pos===items.length-1;
+ if(sat)satellite(items[pos]);else camera(items[pos]);
+}
+el('prev').onclick=()=>{if(pos>0){pos--;render()}};
+el('next').onclick=()=>{if(pos+1<data[mode].length){pos++;render()}};
+el('jump').onchange=e=>{pos=Number(e.target.value);render()};
+el('sat').onclick=()=>{mode='satellites';pos=0;render()};
+el('cam').onclick=()=>{mode='cameras';pos=0;render()};
+render();
+</script></html>
