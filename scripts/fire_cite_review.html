@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>首烟逐帧复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f7f7;font:14px/1.45 system-ui,sans-serif;color:#193841}
+header{background:#0f393f;color:white;padding:13px 3%;display:flex;flex-wrap:wrap;align-items:center;gap:6px 22px}
+h1{font-size:20px}h2{font-size:17px;overflow-wrap:anywhere}h1,h2,figure,p{margin:0}
+main{width:min(96%,1480px);margin:12px auto}.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button,select,input{font:inherit;color:inherit;border:1px solid #c5d6d9;min-width:0;border-radius:7px;background:white;padding:7px 10px;max-width:100%}
+button,select{cursor:pointer}button:hover{background:#edf7f5}button:disabled{opacity:.55;cursor:default}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #eeaf40}
+#jump{flex:1;min-width:min(220px,100%)}button[aria-pressed=true]{background:#125b55;color:white}
+#overview{margin:10px 0;color:#37555b;font-size:14px}article{padding:14px;background:#fff;border:1px solid #dae5e5;border-radius:12px}
+.between{justify-content:space-between}#period{color:#26605e}#status{font-weight:600;color:#8c460d}
+#pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0}
+figcaption{font-weight:600;margin-bottom:4px}section{display:grid;place-items:center;position:relative;overflow:hidden;background:#13292d;border-radius:8px;min-height:94px}
+.stage{position:relative;max-width:100%}.stage img{display:block;max-height:48vh;max-width:100%}
+.mark{position:absolute;border:2px solid #ffda46;box-shadow:0 0 1px 1px #452e00;pointer-events:none}
+section button{position:absolute;right:6px;top:6px;padding:3px 7px;background:#143940e8;color:white;border-color:#fff8}
+section button:hover{background:#0a5e56}section p{padding:14px 8px;color:#fff}
+figure.full{position:fixed;inset:0;z-index:3;padding:12px;background:#0f393f;color:white;display:flex;flex-direction:column}
+.full section{flex:1;overflow:auto}.full img{max-height:calc(100dvh - 70px)}
+.full.zoom section{display:block}.full.zoom .stage{width:max-content;max-width:none}.full.zoom img{max-width:none;max-height:none}
+.full section button{position:fixed;right:14px;top:5px}.native{display:none}.full .native{display:block;right:85px}
+.full figcaption{margin-right:160px;font-size:13px}
+#scrub{display:flex;align-items:center;gap:8px;margin:10px 0}input[type=range]{flex:1;padding:0;accent-color:#0c6763}
+#methods{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:12px}
+#methods button{display:grid;gap:3px;text-align:left}#methods span,footer,#tip{font-size:13px}
+#methods b{font-weight:650}footer,#tip{color:#4a656d;margin:10px 0}#empty{padding:18px;background:white}
+[hidden]{display:none!important}
+@media(max-width:800px){#methods{grid-template-columns:1fr 1fr}article{padding:9px}button,select{padding:6px 8px}
+h1{font-size:18px}header{padding:9px 3%}.bar{gap:6px}#pair{gap:6px}figcaption{font-size:13px}#methods button{font-size:13px}#jump{width:100%}.stage img{max-height:38vh}}
+</style>
+<header><h1>首烟逐帧复核</h1><span>HPWREN 历史影像　·　UTC</span></header>
+<main>
+<div class="bar">
+<select id="group" aria-label="核对范围">
+<option value="paired">首烟时间可对照</option><option value="onset">全部首烟序列</option>
+<option value="negative">人工确认无烟</option><option value="excluded">排除记录</option>
+</select>
+<select id="kind" aria-label="提示结果"></select>
+<select id="jump" aria-label="拍摄序列"></select>
+<button id="back">上一段</button><button id="next">下一段</button>
+</div>
+<p id="overview"></p>
+<p id="empty" hidden>没有符合条件的序列。<button id="reset">查看全部结果</button></p>
+<article>
+<div class="bar between"><h2 id="name"></h2><span id="period"></span></div>
+<div class="bar between"><span id="status"></span><button id="overlay" aria-pressed="true">隐藏提示框</button></div>
+<div id="pair"></div>
+<div id="scrub"><button id="prev">上一帧</button><input aria-label="拍摄帧" type="range" min="0" id="frame"><button id="forward">下一帧</button></div>
+<div class="bar" id="shortcuts"></div>
+<div id="methods"></div>
+<p id="tip"></p>
+</article>
+<footer>人工时间区间来自 CITE-R。相机原图来自 HPWREN / FIgLib，经 PyroNear 编目。同一场火可能有多个机位。提示框只标出模型关注区域，时间命中不能证明定位正确。历史资料与训练或开发资料有交叉，不作现场验收。</footer>
+</main>
+<script id="records" type="application/json">@@RECORDS@@</script>
+<script>
+'use strict'
+const by=id=>document.getElementById(id),all=JSON.parse(by('records').textContent)
+const el=(tag,value)=>{const e=document.createElement(tag);e.textContent=value;return e}
+const names=['YOLO11n 主警','YOLOv8s','时序复核含主警','SmokeyNet']
+const clock=t=>new Date(t*1000).toISOString().slice(11,19)
+const day=t=>new Date(t*1000).toISOString().slice(0,10)
+const identity=c=>{
+ const place=c.name.slice(9,-c.camera.length-1).replaceAll('_',' ').trim()
+ return day(c.frames[0].t)+' · '+(place&&place.toLowerCase()!=='fire'?place+' · ':'')+c.camera
+}
+const params=new URLSearchParams(location.hash.slice(1))
+const pick=(id,value)=>{if([...by(id).options].some(o=>o.value===value))by(id).value=value}
+let method=['0','1','2','3'].includes(params.get('m'))?Number(params.get('m')):0
+let show=params.get('box')!=='0',items=[],i=0,j=0
+function category(c){
+ const d=c.status[method]
+ if(c.right===null)return !d.scored?'unavailable':d.episodes.length?'episodes':'silent'
+ if(d.within)return 'within'
+ if(d.early||d.uncertain)return 'prior'
+ if(!d.paired)return 'unavailable'
+ if(d.delay===null||d.delay>60)return 'missing'
+ return 'uncertain'
+}
+function result(c,m){
+ const s=c.status[m]
+ if(c.right===null)return s.scored?s.episodes.length+' 段提示':'未能评分'
+ if(s.within)return '及时且无提前提示'
+ if(s.early||s.uncertain)return s.early?'确认无烟时已提示':'区间内已有提示'
+ if(!s.paired)return '首分钟缺测'
+ if(s.delay===null)return '首次有烟起未提示'
+ if(s.delay>60)return '超过首分钟'
+ return '无法证实 60 秒内发现'
+}
+function selectKind(initial){
+ const list=by('kind')
+ list.replaceChildren(new Option('全部结果',''))
+ const options={within:'保守期限内提示',prior:'提前或区间内提示',missing:'首分钟未提示',unavailable:'首分钟缺测',uncertain:'无法证实及时',episodes:'无烟仍提示',silent:'无烟未提示'}
+ for(const [key,title] of Object.entries(options)){
+  const g=by('group').value,neg=['episodes','silent'].includes(key)
+  if(g==='excluded'||(g==='negative')===neg||key==='unavailable')list.add(new Option(g==='negative'&&key==='unavailable'?'缺少可评画面':title,key))
+ }
+ if(method!==0&&by('group').value!=='excluded'){
+  if(by('group').value==='negative')list.add(new Option('主警未提示，本方案有提示','added'))
+  else{list.add(new Option('仅本方案及时','gained'));list.add(new Option('仅主警及时','lost'))}
+ }
+ pick('kind',initial)
+}
+function locate(c){
+ const g=by('group').value
+ return g==='excluded'?!c.retained:g==='paired'?c.matched:c.retained&&((g==='negative')===(c.right===null))
+}
+function list(key,n){
+ const pool=all.filter(locate),kind=by('kind').value
+ items=pool.filter(c=>{
+  const a=c.status[0],b=c.status[method]
+  if(kind==='gained')return !a.within&&b.within
+  if(kind==='lost')return a.within&&!b.within
+  if(kind==='added')return a.episodes.length===0&&b.episodes.length
+  return !kind||category(c)===kind
+ })
+ const jump=by('jump');jump.replaceChildren()
+ items.forEach((c,k)=>jump.add(new Option(identity(c)+' · '+result(c,method),String(k))))
+ const group=by('group').value
+ let message=group==='excluded'?'与其他记录有关联，单独查看':group==='negative'?'有提示的无烟序列 '+pool.filter(c=>category(c)==='episodes').length+' 段':'及时且此前无提示 '+pool.filter(c=>category(c)==='within').length+' 段'
+ by('overview').textContent=names[method]+'　'+message+'　共 '+pool.length+' 段　当前筛选 '+items.length+' 段'
+ i=Math.max(0,items.findIndex(c=>c.name===key));jump.value=String(i)
+ showItem(items[i]?.name===key?n:undefined)
+}
+function showItem(n){
+ const c=items[i];document.querySelector('article').hidden=!c;by('empty').hidden=!!c
+ by('back').disabled=!c||i===0;by('next').disabled=!c||i+1===items.length
+ by('jump').disabled=!c
+ if(!c){save();return}
+ by('jump').value=String(i)
+ const s=c.status[method]
+ const t=c.right??s.episodes[0]??c.frames[Math.min(3,c.frames.length-1)].t
+ const start=c.frames.findIndex(f=>f.t===t)
+ j=Number.isInteger(n)&&n>=0&&n<c.frames.length?n:Math.max(0,start)
+ by('name').textContent=identity(c)
+ by('period').textContent=c.right?'起烟区间 '+clock(c.left)+' 至 '+clock(c.right)+'　间隔 '+(c.right-c.left)+' 秒':'人工确认无烟　可评时长 '+Math.floor(s.seconds/60)+' 分钟'
+ by('status').textContent=names[method]+'　'+result(c,method)+(c.right&&s.delay!==null?s.delay===0?' · 首个有烟帧即提示':' · 首次确认有烟后 '+s.delay+' 秒出现提示':'')
+ by('frame').max=String(c.frames.length-1)
+ const links=by('shortcuts');links.replaceChildren()
+ const at=(text,t)=>{
+  const index=c.frames.findIndex(f=>f.t===t)
+  if(index<0)return
+  const b=el('button',text);b.onclick=()=>go(index);links.append(b)
+ }
+ if(c.right){
+  at('最后无烟',c.left);at('首次有烟',c.right)
+  const pre=c.frames.find(f=>f.t<c.right&&f.flags[method])
+  if(pre)at('提前提示',pre.t)
+  if(s.delay!==null)at('有烟后首个提示',c.right+s.delay)
+ }else s.episodes.forEach((t,k)=>at('第 '+(k+1)+' 段提示',t))
+ by('tip').textContent=c.right?'60 秒从最后一次确认无烟起算。首次确认有烟后，在期限内出现提示且此前无提示，才计入保守及时。':'每次连续观测先预热 3 帧。短时重复提示按 120 秒合并，缺测时长不算作无烟覆盖。'
+ go(j)
+}
+function save(){
+ const query=new URLSearchParams({g:by('group').value,f:by('kind').value,m:method,k:items[i]?.name||'',n:j,box:show?'1':'0'})
+ history.replaceState(null,'','#'+query)
+}
+function photo(frame,caption){
+ const f=el('figure',''),s=el('section',''),stage=el('div','')
+ stage.className='stage'
+ const im=el('img','')
+ im.alt=caption+' '+clock(frame.t)
+ const button=el('button','放大'),native=el('button','原始尺寸')
+ native.className='native'
+ button.onclick=()=>{const yes=f.classList.toggle('full');button.textContent=yes?'还原':'放大';f.classList.remove('zoom');native.textContent='原始尺寸'}
+ native.onclick=()=>{
+  const zoom=f.classList.toggle('zoom');native.textContent=zoom?'适应屏幕':'原始尺寸'
+  if(zoom){
+   const x=box?(box[0]+box[2])/2:.5,y=box?(box[1]+box[3])/2:.5
+   s.scrollTo({left:x*im.clientWidth-s.clientWidth/2,top:y*im.clientHeight-s.clientHeight/2})
+  }else s.scrollTo(0,0)
+ }
+ im.onerror=()=>{if(!f.isConnected)return;f.classList.remove('full');stage.hidden=button.hidden=true;s.append(el('p','无法读取配套原图'));const retry=el('button','重试');retry.onclick=()=>go(j);s.append(retry)}
+ const box=frame.boxes[method]
+ stage.append(im)
+ if(show&&box){
+  const mark=el('div','');mark.className='mark'
+  const [x,y,r,b]=box;Object.assign(mark.style,{left:x*100+'%',top:y*100+'%',width:(r-x)*100+'%',height:(b-y)*100+'%'})
+  stage.append(mark)
+ }
+ f.append(el('figcaption',caption+'　'+clock(frame.t)),s)
+ s.append(stage,native,button);im.src='frames/'+frame.file
+ return f
+}
+function go(n){
+ const c=items[i];if(!c)return
+ j=Math.max(0,Math.min(n,c.frames.length-1))
+ const f=c.frames[j],ref=c.right?c.frames.find(r=>r.t===c.left):c.frames[Math.max(0,j-1)]
+ by('frame').value=String(j);by('prev').disabled=j===0;by('forward').disabled=j+1===c.frames.length
+ by('overlay').hidden=!f.boxes[method]&&!ref.boxes[method]
+ by('overlay').textContent=show?'隐藏提示框':'显示提示框'
+ by('overlay').setAttribute('aria-pressed',String(show))
+ by('pair').replaceChildren(photo(ref,c.right?'最后无烟':j?'上一帧':'首帧'),photo(f,'查看第 '+(j+1)+' 帧'))
+ const cards=by('methods');cards.replaceChildren()
+ names.forEach((name,m)=>{
+  const b=el('button','');b.setAttribute('aria-pressed',String(m===method))
+  b.append(el('b',name),el('span','本帧'+(f.flags[m]===null?'缺测':f.flags[m]?'有提示':'未提示')),el('span',result(c,m)))
+  b.onclick=()=>{method=m;selectKind('');list(c.name,j)}
+  cards.append(b)
+ })
+ save()
+}
+by('group').onchange=()=>{selectKind('');list()}
+by('kind').onchange=()=>list()
+by('jump').onchange=()=>{i=Number(by('jump').value);showItem()}
+by('frame').oninput=()=>go(Number(by('frame').value))
+by('overlay').onclick=()=>{show=!show;go(j)}
+by('prev').onclick=()=>go(j-1);by('forward').onclick=()=>go(j+1)
+by('back').onclick=()=>{i--;showItem()};by('next').onclick=()=>{i++;showItem()}
+by('reset').onclick=()=>{by('kind').value='';list()}
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape'){const b=document.querySelector('figure.full button:not(.native)');if(b)b.click()}})
+pick('group',params.get('g'));selectKind(params.get('f'))
+list(params.get('k'),Number(params.get('n')))
+</script>
+</html>
