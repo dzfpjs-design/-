@@ -1,4 +1,7 @@
 .ia-satellite-status > button { justify-self: start; margin-top: 4px; }
+.ia-desk .ia-observations .ia-report > button[aria-haspopup=dialog] {
+  margin-top: 3px; padding: 4px 10px; min-height: 34px; font-size: 14px;
+}
 dialog.ihi-dialog {
   --size: clamp(160px, calc(100dvh - 420px), 345px);
   box-sizing: border-box; margin: auto; border: 1px solid #d6e1ef; border-radius: 16px;
@@ -101,4 +104,16 @@ dialog.ihi-dialog {
   .ihi-grid time, .ihi-grid figcaption span { font-size: 12px; }
   .ihi-grid output span { font-size: 12px; padding: 2px 4px; }
   .ihi-position { justify-content: center; margin: 0; }
+}
+
+.ihi-position .ihi-event::before {
+  content: ''; display: inline-block; width: 8px; height: 8px;
+  margin-right: 4px; background: #ec2240; border-radius: 50%;
+}
+@media (max-width: 440px) {
+  .ihi-position div:has(.ihi-event) { width: 100%; justify-content: center; gap: 4px; }
+  .ihi-position div:has(.ihi-event) button { padding-inline: 4px; }
+}
+@media (max-width: 359px) {
+  .ihi-position div:has(.ihi-event) button[aria-label] { min-width: 30px; }
 }

@@ -1,6 +1,7 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {AlertTitle,useDisplayReceipt} from './IndustryAlertDisplay.jsx';
+import IndustryInfrared from './IndustryInfrared';
 import './industry-incident.css';
 
 const displayTime=value=>value?new Date(value).toLocaleString('zh-CN',{
@@ -414,12 +415,13 @@ export function useIncident({task,base,requestJSON,locked,deny,recheck}){
   const reviewed=!!evidence?.token&&checked===evidence.token;
   return {alert:snapshot.alert,dispatchGroup:snapshot.dispatch_group,coordination:snapshot.coordination,aircraft:snapshot.aircraft_review,evidence,needsReview,reviewed,
     confirm:value=>check(value?evidence.token:null),stale,reload,busy,error,
+    requestJSON,taskId:task.id,taskVersion:task.version,
     block:deciding&&(stale||needsReview&&!reviewed||busy||(!reviewing&&snapshot.aircraft_review?.pending)),
     token:deciding?evidence?.token:null};
 }
 
 export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
-  const {alert,evidence,stale,busy,error,reload,needsReview,reviewed,confirm}=incident;
+  const {alert,evidence,stale,busy,error,reload,needsReview,reviewed,confirm,requestJSON,taskId,taskVersion}=incident;
   const reports=alert?.reports||[];
   const entries=evidence?.items||[];
   const pair=evidence?.flight_images;
@@ -472,6 +474,11 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
           <small>{[entry.use||verdictLabels[entry.verdict],entry.satellite_received_at?
             '接收 '+displayTime(entry.satellite_received_at)+' · JMA / NOAA':entry.mode,entry.daily&&'已纳入每日汇总',
             entry.triggered&&'关联告警',entry.received&&!entry.satellite_received_at&&!entry.camera_received_at&&'已接收'].filter(Boolean).join(' · ')}</small>
+          {!locked&&!stale&&!busy&&!error&&requestJSON&&evidence.token&&entry.infrared?.key&&
+            <IndustryInfrared key={JSON.stringify([base,taskVersion,evidence.token,entry.infrared.key,entry.observed_at])}
+              name="事件观测" point={entry.infrared} observedAt={entry.observed_at}
+              path={base+'/infrared/'+encodeURIComponent(entry.infrared.key)} requestJSON={requestJSON}
+              taskBase={base} taskId={taskId} taskVersion={taskVersion} evidenceToken={evidence.token}/>}
         </div>)}
       </div>
     </details>}

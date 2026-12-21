@@ -43,7 +43,8 @@ def verify():
         tab.locator('input[autocomplete=username]').fill(username)
         tab.locator('input[type=password]').fill(password)
         tab.locator('form button').first.click()
-        button(tab, '智能体管理').wait_for()
+        if entity not in ('case-images','case-adjacent','case-closed'):
+            button(tab, '智能体管理').wait_for()
         return ctx, tab
 
     def sources():
@@ -82,6 +83,82 @@ def verify():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         context, page = enter(807, 636)
+        if entity in ('case-images','case-adjacent','case-closed'):
+            for width in (807,390):
+                if width == 390:
+                    context.close()
+                    context, page = enter(390,844)
+                page.clock.install()
+                if entity == 'case-closed':
+                    button(page.locator('.ia-filters'), '已归档').click()
+                    entry = page.locator('button.ia-row').filter(has_text='疑似烟雾').first
+                else:
+                    entry = page.locator('button.ia-row').filter(has_text='紧急').first
+                entry.click()
+                assert not button(page, '智能体管理').count()
+                section = page.locator('section.ia-incident-evidence')
+                group = section.locator('details').filter(has_text='多源观测')
+                group.wait_for()
+                if not group.evaluate('el=>el.open'):
+                    group.locator('summary').click()
+                rows = group.locator('.ia-report').filter(has_text='葵花九号')
+                assert rows.count() == 2
+                rows.first.scroll_into_view_if_needed()
+                group.screenshot(path=str(Path(directory)/f'{entity}-sources-{width}.png'))
+                viewer = page.get_by_role('dialog', name='葵花九号红外影像')
+                if entity == 'case-closed':
+                    # A signed location can change even when the image time is identical.
+                    def previous_snapshot(route):
+                        response = route.fetch()
+                        stale = dict(response.json(),evidence='superseded')
+                        route.fulfill(response=response,json=stale)
+                    page.route('**/tasks/*/infrared/*', previous_snapshot, times=1)
+                    button(rows.first, '查看红外影像').click()
+                    viewer.get_by_text('事件观测已更新或无法查看，请重新打开事件。',exact=False).wait_for()
+                    assert not viewer.locator('canvas').count()
+                    button(viewer,'重新加载').click()
+                elif width == 807:
+                    page.route('**/tasks/*/infrared/*',lambda r:r.fulfill(status=503),times=1)
+                    button(rows.first, '查看红外影像').click()
+                    button(viewer, '重新加载').click()
+                else:
+                    button(rows.first, '查看红外影像').click()
+                viewer.locator('canvas[aria-label="本次观测"]').wait_for()
+                assert viewer.locator('canvas').count()==2 and '事件观测' in viewer.locator('.ihi-location').inner_text()
+                assert viewer.evaluate('n=>n.scrollWidth<=n.clientWidth+1 && n.scrollHeight<=n.clientHeight+1')
+                position = viewer.locator('#ihi-position')
+                page.screenshot(path=str(Path(directory)/f'{entity}-infrared-{width}.png'))
+                if entity=='case-adjacent':
+                    assert '事件所在像元' in position.inner_text()
+                    button(viewer,'监测点').click()
+                else:
+                    assert '同一像元' in position.inner_text()
+                values = viewer.locator('output').all_inner_texts()
+                assert '285.98 K' in values[0] and '286.81 K' in values[1]
+                button(viewer, '中红外 B07').click()
+                viewer.locator('canvas[aria-label="本次观测"]').press('ArrowUp')
+                moved = viewer.locator('output').all_inner_texts()
+                assert moved != values
+                page.clock.fast_forward(21000)
+                assert button(viewer, '中红外 B07').get_attribute('aria-pressed') == 'true'
+                assert viewer.locator('output').all_inner_texts()==moved
+                if entity=='case-closed':
+                    page.route('**/tasks/*',lambda r:r.fulfill(status=403),times=1)
+                    page.clock.fast_forward(21000)
+                    viewer.locator('canvas').first.wait_for(state='detached')
+                    assert not viewer.locator('canvas').count()
+                button(viewer, '关闭').click()
+                viewer.wait_for(state='detached')
+                button(rows.last, '查看红外影像').click()
+                viewer.locator('canvas[aria-label="本次观测"]').wait_for()
+                if entity=='case-adjacent':
+                    button(viewer,'监测点').click()
+                assert viewer.locator('canvas').count()==1 and '285.98 K' in viewer.locator('output').inner_text()
+                button(viewer, '关闭').click()
+                viewer.wait_for(state='detached')
+            assert not errors
+            browser.close()
+            return
         if entity == 'infrared':
             page.clock.install()
         dialog = sources()

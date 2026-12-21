@@ -134,7 +134,8 @@ def _check(db, p, app, row):
     closed = row.status == 'completed'
     pins = (previous or {}).get('pins', {})
     # Never backfill an archive with newer observations of the same place.
-    views = incident_readings(db, p, app, row, recorded=list(pins) if closed else None)
+    views = incident_readings(db, p, app, row, recorded=list(pins) if closed else None,
+                              legacy_footprint=closed and 'thermal_geometry' not in (previous or {}))
     if closed:
         views = [v for v in views if pins.get(v['observation_id']) == _pin(v)]
     current = evidence_basis(db, p, app, row, views,
@@ -169,7 +170,7 @@ def verify_decision(db, p, app, row, body):
     if plan and body.evidence_token != current['token']:
         raise HTTPException(409, '请刷新并核对最新警情。')
     action = 'industry.fire.followup' if body.fire_action in ('recheck','respond') else _DECISION
-    audit(db, p, action, row.id, {**current, 'changed': changed, 'conflict': conflict})
+    audit(db, p, action, row.id, {**current, 'changed': changed, 'conflict': conflict, 'thermal_geometry':'ahi-native-1'})
     return plan
 
 
@@ -235,6 +236,10 @@ def attach_evidence(db, p, app, row, result):
         stamp = reference.get('camera_received_at')
         return {'camera_received_at':stamp} if stamp else {}
 
+    from .fire_incident_infrared import windows
+    from .industry_camera import task_point
+    infrared = windows(db, p, readings)
+    location = task_point(db,p,row) if infrared else None
     items = []
     for value in readings:
         key = value['observation_id']
@@ -252,6 +257,7 @@ def attach_evidence(db, p, app, row, result):
         if value.get('thermal_rechecked'):
             summary = summary.replace('热异常待复测', '曾发现热异常')
         items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
+                          **({'infrared':infrared[key].label(location)} if key in infrared else {}),
                           **({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
                                **camera_time(frames[key]),
                                **({'camera_name':names[value['source_id']]} if value['source_id'] in names else {}),

@@ -3,6 +3,7 @@ from base64 import b64encode
 from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import datetime, timedelta
+from hashlib import sha256
 from http.client import HTTPSConnection, HTTPException, IncompleteRead
 import re
 import ssl
@@ -17,6 +18,7 @@ _BUDGET = 53.0
 _WORKERS = BoundedSemaphore(4)
 _LOCK = Lock()
 _CACHE = OrderedDict()
+_ARCHIVE_CACHE = OrderedDict()
 
 
 class NotAvailable(Exception):
@@ -44,7 +46,7 @@ def _remaining(deadline):
     return seconds
 
 
-def _body(response, deadline):
+def _body(response, deadline, expected=None):
     code = response.status
     if code in (403, 404):
         raise NotAvailable("Himawari segment unavailable")
@@ -57,7 +59,8 @@ def _body(response, deadline):
             or response.getheader("Content-Encoding", "identity").lower() != "identity"):
         raise InvalidObject("Expected a bounded, complete S3 object")
     checksum = response.getheader("x-amz-checksum-crc32")
-    if not checksum or response.getheader("x-amz-checksum-type", "FULL_OBJECT") != "FULL_OBJECT":
+    if ((checksum is None and expected is None)
+            or response.getheader("x-amz-checksum-type", "FULL_OBJECT") != "FULL_OBJECT"):
         raise InvalidObject("Missing S3 full-object CRC32")
     size = int(length)
     buf = bytearray()
@@ -67,12 +70,15 @@ def _body(response, deadline):
         if not chunk:
             raise InvalidObject("Truncated S3 object")
         buf.extend(chunk)
-    if len(buf) != size or b64encode(crc32(buf).to_bytes(4, "big")).decode("ascii") != checksum:
+    if expected is not None and sha256(buf).hexdigest() != expected:
+        raise InvalidObject("Archive does not match the accepted satellite receipt")
+    if len(buf) != size or (checksum is not None and
+                            b64encode(crc32(buf).to_bytes(4, "big")).decode("ascii") != checksum):
         raise InvalidObject("S3 length or CRC32 mismatch")
     return bytes(buf)
 
 
-def _download(path, deadline):
+def _download(path, deadline, expected=None):
     # HTTPSConnection has no environment proxies, netrc, redirects or cookie jar.
     # Build TLS explicitly to avoid activating SSLKEYLOGFILE.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -85,7 +91,7 @@ def _download(path, deadline):
                                           "x-amz-checksum-mode": "ENABLED"})
         _remaining(deadline)
         with conn.getresponse() as response:
-            return _body(response, deadline)
+            return _body(response, deadline, expected)
     except IncompleteRead as exc:
         raise InvalidObject("Truncated S3 object") from exc
     except HTTPException as exc:
@@ -95,22 +101,34 @@ def _download(path, deadline):
 
 
 def fetch(slot: datetime, segment: int, band: int) -> bytes:
-    """Fetch one object under a total deadline. Parsing and time policy belong to the caller."""
-    deadline = monotonic() + _BUDGET
+    """Live acquisition always requires the S3 full-object checksum."""
     path = _path(slot, segment, band)
+    return _request(path, monotonic()+_BUDGET, _CACHE, path)
+
+
+def restore(slot: datetime, segment: int, band: int, *, expected: str, deadline: float) -> bytes:
+    """Only for replay of an originally authenticated receipt. Never seed the live cache."""
+    if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
+        raise InvalidObject("Expected an existing SHA-256 receipt")
+    path = _path(slot, segment, band)
+    return _request(path, min(monotonic()+_BUDGET, deadline), _ARCHIVE_CACHE, (path, expected), expected)
+
+
+def _request(path, deadline, cache, cache_key, expected=None):
+    _remaining(deadline)
     with _LOCK:
-        for key in list(_CACHE):
-            if _CACHE[key][0] <= monotonic():
-                del _CACHE[key]
-        if path in _CACHE:
-            return _CACHE[path][1]
+        for key in list(cache):
+            if cache[key][0] <= monotonic():
+                del cache[key]
+        if cache_key in cache:
+            return cache[cache_key][1]
 
     # Socket timeouts alone do not bound DNS resolution or slowly trickling bytes.
     result = Future()
 
     def run():
         try:
-            result.set_result(_download(path, deadline))
+            result.set_result(_download(path, deadline) if expected is None else _download(path, deadline, expected))
         except Exception as exc:
             result.set_exception(exc)
         finally:
@@ -126,7 +144,7 @@ def fetch(slot: datetime, segment: int, band: int) -> bytes:
     data = result.result(timeout=_remaining(deadline))
     _remaining(deadline)
     with _LOCK:
-        _CACHE[path] = (monotonic()+90, data)
-        while len(_CACHE) > 4:
-            _CACHE.popitem(last=False)
+        cache[cache_key] = (monotonic()+90, data)
+        while len(cache) > 4:
+            cache.popitem(last=False)
     return data

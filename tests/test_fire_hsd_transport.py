@@ -115,3 +115,29 @@ class HsdTransport(TestCase):
             with patch.object(hsd, "monotonic", return_value=monotonic()+100):
                 self.assertEqual(hsd.fetch(SLOT, 1, 7), DATA)
             self.assertEqual(download.call_count, 8)
+
+    def test_archive_requires_original_digest_and_never_populates_live_cache(self):
+        from hashlib import sha256
+        self.enterContext(patch.object(hsd, "_ARCHIVE_CACHE", hsd.OrderedDict()))
+        expected = sha256(DATA).hexdigest()
+        def get(pin):
+            return hsd.restore(SLOT,3,7,expected=pin,deadline=monotonic()+3)
+        with self.assertRaises(hsd.InvalidObject):
+            get("")
+        with self.assertRaises(TimeoutError):
+            hsd.restore(SLOT,3,7,expected=expected,deadline=monotonic()-1)
+        self.transport.assert_not_called()
+        for fields in ({"x-amz-checksum-crc32":"wrong"}, {"x-amz-checksum-type":"COMPOSITE"}):
+            self.conn.getresponse.return_value = reply(**fields)
+            with self.assertRaises(hsd.InvalidObject):
+                get(expected)
+        self.conn.getresponse.return_value = reply(**{"x-amz-checksum-crc32":None})
+        self.assertEqual(get(expected), DATA)
+        self.assertFalse(hsd._CACHE)
+        self.conn.getresponse.return_value = reply()
+        with self.assertRaises(hsd.InvalidObject):
+            get('0'*64)
+        self.conn.getresponse.return_value = reply(**{"x-amz-checksum-crc32":None})
+        with self.assertRaises(hsd.InvalidObject):
+            hsd.fetch(SLOT,3,7)
+        self.assertFalse(hsd._CACHE)

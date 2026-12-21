@@ -57,7 +57,7 @@ function move(index,key){
   return index;
 }
 
-function ImageFrame({label,frame,band,index,select}){
+function ImageFrame({label,frame,band,index,select,eventCell}){
   const canvas=useRef(null);
   useLayoutEffect(()=>{
     const ctx=canvas.current.getContext('2d');
@@ -67,7 +67,13 @@ function ImageFrame({label,frame,band,index,select}){
     });
     mark(ctx,center,'#fff');
     if(index!==center)mark(ctx,index,'#ffdb34');
-  },[frame,band,index]);
+    if(Number.isInteger(eventCell)&&eventCell>=0&&eventCell<side*side&&eventCell!==center){
+      ctx.beginPath();
+      ctx.arc((eventCell%side+.5)*cell,(Math.floor(eventCell/side)+.5)*cell,7,0,Math.PI*2);
+      ctx.fillStyle='#ec2240';ctx.fill();
+      ctx.lineWidth=3;ctx.strokeStyle='#fff';ctx.stroke();
+    }
+  },[frame,band,index,eventCell]);
   function pick(event){
     const area=canvas.current.getBoundingClientRect();
     const col=Math.floor((event.clientX-area.left)*side/area.width);
@@ -101,10 +107,13 @@ function ImageFrame({label,frame,band,index,select}){
   </figure>;
 }
 
-function Comparison({current,previous}){
-  const [band,change]=useState(2),[index,select]=useState(center);
+function Comparison({current,previous,incident,eventCell}){
+  const separate=incident&&Number.isInteger(eventCell)&&eventCell>=0&&eventCell<side*side&&eventCell!==center;
+  const [band,change]=useState(2),[index,select]=useState(separate?eventCell:center);
+  const location=!incident?'监测点所在像元':eventCell===center?'监测点与事件在同一像元':
+    separate?'监测点所在像元':eventCell===-1?'事件在图外':'事件位置待确认';
   const {low,high}=bands[band];
-  const controls={band,index,select};
+  const controls={band,index,select,eventCell};
   return <>
     <div className="ihi-bands">
       {bands.map(({name},i)=><button key={name} type="button" aria-pressed={band===i}
@@ -114,26 +123,27 @@ function Comparison({current,previous}){
       <span>≤ {low} K</span><i style={{background:gradient}}/><span>≥ {high} K</span>
       <span><em style={{background:missing}}/>缺测</span>
     </div>
-    {!previous&&<p className="ihi-empty">暂无连续的上次观测</p>}
+    {!previous&&<p className="ihi-empty">{incident?'仅显示本次观测':'暂无连续的上次观测'}</p>}
     <div className="ihi-grid">
       {previous&&<ImageFrame label="上次观测" frame={previous} {...controls}/>}
       <ImageFrame label="本次观测" frame={current} {...controls}/>
     </div>
     <div className="ihi-position">
       <strong id="ihi-position" aria-live="polite" data-center={index===center}>
-        {index===center?'监测点所在像元':'周边像元 · 第 '+(Math.floor(index/side)+1)+' 行 '+(index%side+1)+' 列'}
+        {index===center?location:index===eventCell?'事件所在像元':'周边像元 · 第 '+(Math.floor(index/side)+1)+' 行 '+(index%side+1)+' 列'}
       </strong>
       <div>
         {[['ArrowLeft','←','左'],['ArrowUp','↑','上'],['ArrowDown','↓','下'],['ArrowRight','→','右']].map(([key,icon,text])=>
           <button type="button" key={key} aria-label={'向'+text+'一格'} disabled={move(index,key)===index}
             onClick={()=>select(move(index,key))}>{icon}</button>)}
-        <button type="button" disabled={index===center} onClick={()=>select(center)}>回到监测点</button>
+        {separate&&<button type="button" className="ihi-event" disabled={index===eventCell} onClick={()=>select(eventCell)}>事件位置</button>}
+        <button type="button" disabled={index===center} onClick={()=>select(center)}>{separate?'监测点':'回到监测点'}</button>
       </div>
     </div>
   </>;
 }
 
-function Viewer({name,point,requestJSON,path,observedAt,close}){
+function Viewer({name,point,requestJSON,path,observedAt,close,taskBase,taskId,taskVersion,evidenceToken}){
   const modal=useRef(null);
   const [result,show]=useState(null),[attempt,retry]=useState(0);
   useLayoutEffect(()=>{
@@ -142,42 +152,59 @@ function Viewer({name,point,requestJSON,path,observedAt,close}){
     return ()=>dialog.close();
   },[]);
   useEffect(()=>{
-    let controller,timeout;
+    let controller,timeout,timer;
     function clear(){
       controller?.abort();
       clearTimeout(timeout);
+      clearTimeout(timer);
     }
-    async function read(){
-      clear();show(null);
-      if(document.visibilityState==='hidden')return;
+    const unavailable=taskBase?'事件观测已更新或无法查看，请重新打开事件。':'影像已更新或无权查看，请刷新接收状态。';
+    async function read(check=false){
+      clear();
+      if(!check||document.hidden)show(null);
+      if(document.hidden)return;
       controller=new AbortController();
       const {signal}=controller;
-      timeout=setTimeout(()=>{controller.abort();show({error:'加载超时，请重试。'});},20000);
+      timeout=setTimeout(()=>{controller.abort();show({error:'加载超时，请重试。'});},check?10000:20000);
       try{
-        const pair=await requestJSON(path,{cache:'no-store',signal});
+        // Closed cases have no background task polling. Recheck the same
+        // evidence without fetching the archive again or replacing a draft.
+        const data=await requestJSON(check?taskBase:path,{cache:'no-store',signal});
         if(signal.aborted)return;
-        if(!valid(pair.current)||(observedAt&&micros(observedAt)!==micros(pair.current.observed_at))||
-          (pair.previous!==null&&(!valid(pair.previous)||micros(pair.previous.observed_at)>=micros(pair.current.observed_at))))throw Error();
-        show({pair});
+        if(check){
+          const evidence=data?.incident_evidence;
+          if(data?.id!==taskId||data.version!==taskVersion||evidence?.token!==evidenceToken||
+            !evidence.items?.some(row=>row.infrared?.key===point.key&&row.observed_at===observedAt&&
+              row.infrared.latitude===point.latitude&&row.infrared.longitude===point.longitude&&row.infrared.event_cell===point.event_cell)){
+            show({error:unavailable});return;
+          }
+        }else{
+          if(taskBase&&data.evidence!==evidenceToken){show({error:unavailable});return;}
+          if(!valid(data.current)||(observedAt&&micros(observedAt)!==micros(data.current.observed_at))||
+            (data.previous!==null&&(!valid(data.previous)||micros(data.previous.observed_at)>=micros(data.current.observed_at))))throw Error();
+          show({pair:data});
+        }
+        if(taskBase)timer=setTimeout(()=>read(true),20000);
       }catch(error){
         if(!signal.aborted)show({error:[401,403,404,409,410].includes(error?.status)?
-          '影像已更新或无权查看，请刷新接收状态。':'红外影像加载失败，请重试。'});
+          unavailable:'红外影像加载失败，请重试。'});
       }finally{
         if(!signal.aborted)clearTimeout(timeout);
       }
     }
-    read();
-    document.addEventListener('visibilitychange',read);
-    return ()=>{clear();document.removeEventListener('visibilitychange',read);};
-  },[path,observedAt,requestJSON,attempt]);
+    const refresh=()=>read();
+    refresh();
+    document.addEventListener('visibilitychange',refresh);
+    return ()=>{clear();document.removeEventListener('visibilitychange',refresh);};
+  },[path,observedAt,requestJSON,attempt,taskBase,taskId,taskVersion,evidenceToken,point.key,point.latitude,point.longitude,point.event_cell]);
   return createPortal(<dialog className="ihi-dialog" aria-label="葵花九号红外影像" ref={modal}
     onCancel={e=>e.stopPropagation()} onClose={e=>{if(!e.currentTarget.open)close();}}>
     <div className="ihi-head">
       <h2>葵花九号红外影像</h2>
       <button type="button" onClick={close}>关闭</button>
     </div>
-    <p className="ihi-location"><b>{name}</b>　经度 {point.longitude}°　纬度 {point.latitude}°　北京时间</p>
-    {result?.pair?<Comparison {...result.pair}/>:result?.error?
+    <p className="ihi-location"><b>{name}</b>　{taskBase?'监测点 ':''}经度 {point.longitude}°　纬度 {point.latitude}°　北京时间</p>
+    {result?.pair?<Comparison {...result.pair} incident={!!taskBase} eventCell={point.event_cell}/>:result?.error?
       <div className="ihi-loading" role="alert">
         {result.error}
         <button type="button" onClick={()=>{show(null);retry(n=>n+1);}}>重新加载</button>

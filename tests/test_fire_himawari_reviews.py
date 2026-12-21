@@ -198,7 +198,8 @@ def test_recent_tracks_each_processed_scan_without_accepting_early_votes(client,
                               bt13_k=294, delta_k=76))
             expected = dict(id=obs.id, subject='北区二号林班', scans=list(scans),
                             received_at=reviews._utc(obs.created_at), observed_at=scans[-1]['observed_at'],
-                            latitude=24.51, longitude=117.65, uncertainty_m=1800)
+                            # Native H09 pixel centre and enclosing radius at the configured site.
+                            latitude=24.513271, longitude=117.647332, uncertainty_m=1867)
         # No review version, decision, receipt IDs or raw device payloads in the preview.
         assert _early_inbox(client, endpoint) == dict(empty, recent=[expected])
         for early_id in early_ids:

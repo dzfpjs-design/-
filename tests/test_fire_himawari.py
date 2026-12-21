@@ -22,8 +22,8 @@ from tests.test_setup_trial import _ok
 POINT = dict(longitude=117.65, latitude=24.51)
 
 
-def setup_watch(client):
-    app = smoke_app(client)
+def setup_watch(client, *, application=None):
+    app = application or smoke_app(client)
     p, url, sensor, _ = _sources(client, app)
     assert _ok(client.get(url))['himawari_pair'] is None
     pair = _ok(client.post(url+'/himawari'))
@@ -71,9 +71,11 @@ def simulate(monkeypatch):
     def sample(b07, b13, slot, satellite, lat, lon):
         assert b07 == b'7' and b13 == b'13'
         stamp = slot + timedelta(minutes=3)
-        grid = {(i,j):(289.,288.) for i in range(80,121) for j in range(80,121)}
-        grid[(100,100)] = (370.,294.)
-        return ThermalSample(satellite, (100,100), stamp, stamp, lat, lon, 1800, grid)
+        from generic_agents.fire_hsd import _footprint
+        (x,y), center, radius = _footprint(lat,lon)
+        grid = {(i,j):(289.,288.) for i in range(x-10,x+11) for j in range(y-10,y+11)}
+        grid[x,y] = (370.,294.)
+        return ThermalSample(satellite, (x,y), stamp, stamp, *center, radius, grid)
     monkeypatch.setattr(worker, 'fetch', lambda slot, seg, band: str(band).encode())
     monkeypatch.setattr(worker, 'thermal_sample', sample)
 

@@ -408,6 +408,8 @@ def _reading(db, p, grant, obs, *, checking=False, predecessor=False, with_pixel
             grid = (digest([proof['satellite'], proof['segment'], proof['pixel']])
                     if proof else digest(report['attributes'].get('satellite')))
             context['_pixel'] = (grid, facts['lat'], facts['lon'], facts['radius'])
+            if proof and proof['satellite'] == 'Himawari-9':
+                context['_native_pixel'] = proof['pixel']
         if proof:
             context['satellite_received_at'] = obs.created_at.astimezone(timezone.utc).isoformat()
             if facts and facts.get('persistent') and not predecessor:
@@ -524,7 +526,7 @@ def _incident_filter(db, row, point):
 
 
 def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False,
-          incident=None, recorded=None, checking=False):
+          incident=None, recorded=None, checking=False, legacy_footprint=False):
     if app.get('execution') != 'agents':
         return []
     current = load_app(db, p, app['id'])
@@ -657,7 +659,11 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
             if item and (not alarms_only or item['verdict'] == 'alarm'):
                 if incident is not None and item.get('context'):
                     followup = thermal and obs.observed_at >= incident.created_at + MERGE_WINDOW
-                    relate(item, point, incident, followup=followup)
+                    native = item.pop('_native_pixel', None)
+                    # Preserve the wording signed in old closed decisions, never
+                    # the radius-only policy for new or ongoing investigations.
+                    relate(item, point, incident, followup=followup,
+                           native_pixel=None if legacy_footprint and recorded is not None else native)
                     if followup and not (item.get('context_alert') or item.get('thermal_update')):
                         continue
                     if thermal:
@@ -702,12 +708,12 @@ def read_observations(db, p, app, row, *, since=None):
     return _read(db, p, app, subject=row.subject, business_key=row.business_key, since=since)
 
 
-def incident_readings(db, p, app, row, *, recorded=None):
+def incident_readings(db, p, app, row, *, recorded=None, legacy_footprint=False):
     if ((row.workspace_id, row.app_id, row.release_id) != (p.workspace_id, app['id'], app['release_id'])
             or not row.subject or recorded == []):
         return []
     return _read(db, p, app, subject=row.subject, business_key=row.business_key, incident=row,
-                 recorded=recorded)
+                 recorded=recorded, legacy_footprint=legacy_footprint)
 
 
 def list_smoke_signals(db, p, app):

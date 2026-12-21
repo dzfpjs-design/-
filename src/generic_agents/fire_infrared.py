@@ -13,6 +13,23 @@ _PERIOD = timedelta(minutes=10)
 _FIELDS = ('observed_at', 'observed13_at', 'quality', 'daylight', 'anomaly')
 
 
+CENTER = 220
+
+
+def event_cell(pixel, point):
+    """Position on the native 21 by 21 image. None is unlocated, -1 is outside."""
+    if not point:
+        return None
+    try:
+        x, y = _pixel(point['lat'], point['lon'])
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return -1
+    dx, dy = x-pixel[0], y-pixel[1]
+    if max(abs(dx), abs(dy)) > 10:
+        return -1
+    return CENTER + dy*21 + dx
+
+
 def retain(data, sample, point, result, slot, observation_id, receipt):
     """Persist only the newest two frames. The small digest stays on the receipt."""
     x, y = sample.pixel

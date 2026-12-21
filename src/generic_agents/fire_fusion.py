@@ -73,7 +73,7 @@ def project(metric, attributes, observed_at):
                 persistent=consecutive>=3, anomaly=anomaly)
 
 
-def relate(item, point, task, *, followup=False):
+def relate(item, point, task, *, followup=False, native_pixel=None):
     facts = item.get('context')
     if not facts:
         return
@@ -88,7 +88,13 @@ def relate(item, point, task, *, followup=False):
             label+='，待确认现场位置'
         else:
             distance=_distance(point, facts['lat'], facts['lon'])
-            if distance>facts['radius']:
+            from .fire_infrared import CENTER, event_cell
+            # A circumscribing radius includes corners of other AHI cells.
+            # Preserve the lead for human review without giving it a site vote.
+            if native_pixel is not None and event_cell(native_pixel,point) != CENTER:
+                prefix = '监测点疑有热异常，' if facts.get('anomaly') or facts.get('fixed_review') else '监测点'
+                label = prefix+'与事件位置不在同一像元，需另行核查'
+            elif distance>facts['radius']:
                 label='热红外像元未覆盖已确认位置'
             else:
                 label+=f"。距像元中心约 {distance:.0f} 米，足迹半径约 {facts['radius']:.0f} 米"
