@@ -39,6 +39,8 @@ def test_worker_capture_ignores_replay_foreign_and_changed_sources(window):  # n
             (source, {'receipt':str(uuid4())}), (source, {'secondary':-1}),
             (source, {'alarm_watch':'old camera'}), (source, {'review_features':None}),
             (source, {'view_changed':True}), (source, {'watch':str(uuid4())}),
+            (source, {'view_unverified':True,'picture_issue':'limited'}),
+            (source, {'picture_issue':'unconfirmed'}),
         ):
             previous = obj.data
             obj.data = dict(previous,**changes)

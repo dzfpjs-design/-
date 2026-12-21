@@ -167,6 +167,9 @@ class Background(TestCase):
             first = self.batch(0, 0, 4)
             later = self.batch(0, 8, 9)
             self.assertEqual([r['view_check'] for r in first+later], ['checking']*2+['unconfirmed']*2)
+            from generic_agents.fire_visibility import breaks_view, picture_issue
+            self.assertFalse(any(breaks_view(r) for r in first))
+            self.assertTrue(all(breaks_view(r) and picture_issue(r)=='unconfirmed' for r in later))
             self.assertTrue(all(_state(r)==_UNCERTAIN and r['alarm'] for r in first+later))
             self.assertEqual(self.batch(0, 18)[0]['view_check'], 'checking')
             self.window['segment'] = 'new'

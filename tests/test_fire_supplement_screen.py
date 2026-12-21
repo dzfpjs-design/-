@@ -111,12 +111,7 @@ else:
     from tests.test_industry_video import _station,process,worker
     from tests.test_setup_trial import _ok
 
-    @pytest.mark.skipif(not os.getenv('GA_FIRE_PROJECT_CLOCKS'),reason='Needs verified original camera files')
-    def test_actual_alarm_and_original_area_survive_reload(client,account,monkeypatch,tmp_path):
-        from uuid import uuid4
-        known,pin = PINS[0]
-        original = (Path(os.environ['GA_FIRE_TUNE'])/'data/timeline'/(known+'.watch.jpg')).read_bytes()
-        assert sha256(original).hexdigest()==pin
+    def camera_switch(monkeypatch, *, before_lock=False):
         clocks = Path(os.environ['GA_FIRE_PROJECT_CLOCKS'])
         _,source,_ = next(v for v in controls_for(clocks) if v[0]=='project06')
         switched = (source/'236.jpg').read_bytes()
@@ -126,6 +121,8 @@ else:
         fixed = verified_json(root/'index.json',ARCHIVE)['clips']['project07-label']['frames'][:3]
         timeline = [(v['t_ms'],photo(root,v['file'],v['sha256'])) for v in fixed]
         assert [t for t,_ in timeline]==[0,2000,4000]
+        if before_lock:
+            timeline.pop()
         timeline.append((4500,switched))
         def read(gateway,channel,deadline,permit,submit):
             batch = Capture()
@@ -136,6 +133,51 @@ else:
             time.sleep(4.51)
             permit()
             submit(batch)
+        monkeypatch.setattr(worker,'read_segment',read)
+        return timeline
+
+    @pytest.mark.skipif(not os.getenv('GA_FIRE_PROJECT_CLOCKS'),reason='Needs verified original camera files')
+    def test_real_smoke_before_view_lock_stays_separate_from_sensor(client,account,monkeypatch):
+        from sqlalchemy import select
+        from sqlalchemy.orm import Session
+        from generic_agents.fire_review import FireFrame
+        from generic_agents.industry_automation import IndustryAlarm
+        from generic_agents.industry_worker import process_workspace
+        from tests.test_fire_obscured_evidence import locate
+        from tests.test_industry_observation import _ingest
+
+        for active in _station(client,account):
+            wid,url,current,_,sensor = active
+            start(client,active)
+            other = _ingest(client,sensor,{'smoke_concentration':87})
+            process_workspace(wid)
+            timeline = camera_switch(monkeypatch,before_lock=True)
+            assert worker.watch_once(wid)
+            latest = current()['latest']
+            assert latest['view_check']=='unconfirmed' and latest['alarm']
+            signal = latest['signal']
+            for _ in logs(wid):
+                process(wid)
+            engine().dispose()
+            with Session(engine()) as db:
+                tasks = {v.signal_id:v.task_id for v in db.scalars(
+                    select(IndustryAlarm).filter_by(workspace_id=wid))}
+                assert tasks[signal]!=tasks[other]
+                assert db.scalar(select(FireFrame.id).filter_by(workspace_id=wid,signal=signal)) is None
+            path = url+'/tasks/'+tasks[signal]
+            locate(client,path)
+            evidence = _ok(client.get(path))['incident_evidence']
+            frame, = [v for v in evidence['items'] if v.get('frame')==signal]
+            assert frame['triggered'] and frame['use']=='需补充观测'
+            assert '摄像头' not in evidence['fusion']['sources']
+            assert client.get(path+'/frames/'+signal).content==timeline[-1][1]
+
+    @pytest.mark.skipif(not os.getenv('GA_FIRE_PROJECT_CLOCKS'),reason='Needs verified original camera files')
+    def test_actual_alarm_and_original_area_survive_reload(client,account,monkeypatch,tmp_path):
+        from uuid import uuid4
+        known,pin = PINS[0]
+        original = (Path(os.environ['GA_FIRE_TUNE'])/'data/timeline'/(known+'.watch.jpg')).read_bytes()
+        assert sha256(original).hexdigest()==pin
         for active in _station(client,account):
             wid,url,current,_,_ = active
             start(client,active)
@@ -143,7 +185,9 @@ else:
                                   view_id='b'*64,threshold=.5),worker.models())
             assert out['alarm']
             path = opening(client,active,original,out['smoke_probability'])
-            monkeypatch.setattr(worker,'read_segment',read)
+            timeline = camera_switch(monkeypatch)
+            switched = timeline[-1][1]
+            independent = sha256(switched).hexdigest()
             assert worker.watch_once(wid)
             engine().dispose()
             row = current()
@@ -163,11 +207,12 @@ else:
             assert client.get(alarm_path+'/frames/'+row['latest']['signal']).content==switched
             assert not any(x.get('frame')==row['latest']['signal'] for x in original_case)
             with _workbench(active,monkeypatch) as link:
-                payload = [link,*account[:2],str(tmp_path),independent,[pin,fixed[2]['sha256']]]
+                supplement_pin = sha256(timeline[2][1]).hexdigest()
+                payload = [link,*account[:2],str(tmp_path),independent,[pin,supplement_pin]]
                 subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'],__file__],input=json.dumps(payload),
                                text=True,check=True,timeout=75)
             engine().dispose()
-            verify = [wid,dict(client.cookies),[path,extra['frame'],fixed[2]['sha256']],
+            verify = [wid,dict(client.cookies),[path,extra['frame'],supplement_pin],
                       [alarm_path,row['latest']['signal'],independent]]
             subprocess.run([sys.executable,__file__,'--verify-persisted'],input=json.dumps(verify),
                            env=dict(os.environ,GA_STORAGE_DIR=str(settings().storage_dir)),

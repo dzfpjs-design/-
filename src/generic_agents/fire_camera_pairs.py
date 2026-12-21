@@ -183,12 +183,13 @@ def _picture(db, p, app, entry):
     # The receipt above has verified this specific watch, image and source.
     # Keep only the regions signed for this frame, never a later camera result.
     from .fire_alarm_areas import checked
+    from .industry_incidents import _uncertain_view
     from .industry_video import _row
     watch = _row(db,p,grant)
     regions = checked(watch,grant,obs.id,photo,video) if watch and watch.enabled else []
     return (dict(task=task.id, frame=obs.id, observed_at=item['observed_at'],
                  **({'smoke_regions':regions} if regions else {}),
-                 view_changed=bool(video.get('view_changed'))), photo['sha'])
+                 view_changed=bool(_uncertain_view(video))), photo['sha'])
 
 
 def _view(db, p, app, first, second, current, pictures=None):

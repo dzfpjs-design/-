@@ -225,9 +225,11 @@ def blockers(used, views, known):
     return sorted(reasons)
 
 
-def incident(views, scored, used, known):
+def incident(views, scored, used, known, quarantined_sources=()):
     """Use one global first-visible clock. A later camera never restarts the minute."""
     reasons = blockers(used, views, known)
+    if any(v["case"]["source_sha256"] in quarantined_sources for v in views):
+        reasons = sorted(set(reasons) | {"dependency_overlap"})
     visible = [v["case"] for v in views if v["case"]["answer"]["verdict"] == "smoke"]
     ids = sorted(v["case"]["id"] for v in views)
     if not visible:
@@ -310,7 +312,7 @@ def incident(views, scored, used, known):
     )
 
 
-def join(snapshot, scored, links, packets, agency, used, known):
+def join(snapshot, scored, links, packets, agency, used, known, *, quarantined_sources=()):
     fields(used, "weights development calibration")
     check(isinstance(used["weights"], dict))
     usage_ids = []
@@ -383,7 +385,7 @@ def join(snapshot, scored, links, packets, agency, used, known):
         check(ids[uid] == link["dispatch"], "Agency identifier conflict")
         by_event[uid].append(dict(case=c, irwin=uid, camera=station, rows=rows))
     events = {
-        uid: incident(members, scored, used, known) for uid, members in by_event.items()
+        uid: incident(members, scored, used, known, quarantined_sources) for uid, members in by_event.items()
     }
     visible = [v for v in events.values() if v["status"] == "visible"]
     return dict(

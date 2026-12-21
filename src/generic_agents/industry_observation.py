@@ -506,6 +506,7 @@ def _incident_filter(db, row, point):
         visible |= assigned.where(Audit.data['supplement_task'].as_string()==row.id,
             Audit.data['signal_missing'].as_boolean().is_not(True),
             Audit.data['view_changed'].as_boolean().is_not(True),
+            Audit.data['view_unverified'].as_boolean().is_not(True),
             Audit.data['picture_issue'].as_string().is_(None),
             Audit.data['supplement_key'].as_string()==digest([row.id,point['revision']])).exists()
     # A previous case can still be under review after its intake window.

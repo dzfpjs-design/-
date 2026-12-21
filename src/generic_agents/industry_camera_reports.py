@@ -279,7 +279,8 @@ def references(db, p, row, readings):
                     and finding.data.get('supplement_grant')==ids[key]['grant_id']
                     and finding.data.get('supplement_version')==ids[key]['grant_version']
                     and ids[key].get('coverage')=='inside'
-                    and not any(finding.data.get(k) for k in ('signal_missing','view_changed','picture_issue'))):
+                    and not any(finding.data.get(k) for k in
+                                ('signal_missing','view_changed','view_unverified','picture_issue'))):
                 result[key]['supplement'] = True
     return result
 

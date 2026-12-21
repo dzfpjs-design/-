@@ -11,7 +11,7 @@ from .contracts import digest
 from .fire_notice import marker, was_delayed
 from .industry_camera import footprint_overlaps
 from .industry_camera_reports import _ACTION
-from .industry_incidents import _frame_audit, is_smoke
+from .industry_incidents import _frame_audit, _uncertain_view, is_smoke
 from .industry_observation import _grants, _reading, _recipients, _valid
 from .industry_preview import load_app
 from .industry_task_models import IndustryIncident, IndustryTaskRequest
@@ -41,7 +41,7 @@ def _current(db, p, watch, grant, frame, at):
     photo = _frame_audit(db, actor, frame.signal, _ACTION)
     obs = scoped(db, Observation, frame.signal, p)
     if (source['watch'] != watch.id or source['endpoint'] != watch.data['endpoint']
-            or source.get('signal_missing') or source.get('view_changed')
+            or source.get('signal_missing') or _uncertain_view(source)
             or db.scalar(select(was_delayed(p.workspace_id, frame.signal)))
             or source['models'] != watch.data['models'] or source.get('alarm_watch')
             or photo['app'] != grant.app_id or photo['release'] != grant.release_id

@@ -9,6 +9,8 @@ from datetime import datetime
 from hashlib import sha256
 import json
 
+from .fire_visibility import breaks_view
+
 MAX_VIEWS = 16
 MAX_SECONDS = 6
 MAX_GAP = 2
@@ -118,7 +120,7 @@ def handoff(detector,frames,context,rows,window):
             still=[view.pixels_sha256.hex(),at.isoformat(),1]
         # Never carry a weak match through an unconfirmed change of scene,
         # even if a later frame in the same batch returns to the original view.
-        if (not view or view.descriptors is None or row.get('view_changed') or row.get('view_check') == 'transition'
+        if (not view or view.descriptors is None or breaks_view(row)
                 or row.get('visibility')!='detail'
                 or row.get('observation_issue') in ('low_detail','stale','frozen','auxiliary_unavailable')):
             prior.clear()

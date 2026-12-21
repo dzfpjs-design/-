@@ -41,6 +41,7 @@ def test_degraded_or_multiple_targets_have_no_candidate():
     assert qualify()['single_sample']
     for bad in [dict(other_primary=[{}]),dict(secondary_score=None),dict(secondary_box=[.6,.7,.63,.74]),
                 dict(observation_issue='frozen'),dict(learned=True),dict(view_changed=True),
+                dict(view_check='unconfirmed'), dict(view_check='transition'), dict(comparison_failed=True),
                 dict(signal_missing=True),dict(visibility='limited'),dict(category='broad'),dict(media_clock=None)]:
         assert not qualify(**bad)
 

@@ -8,6 +8,7 @@ from PIL import Image
 
 from .contracts import digest
 from .fire_sparse import background, same_scene
+from .fire_visibility import breaks_view
 from .observation_integrity import CHECK_ERRORS
 from .smoke_sequence import _aligned, _box, _unit
 
@@ -27,14 +28,13 @@ def _region(item):
         or not _unit(secondary)
         or item.get("visibility") != "detail"
         or item.get("observation_issue") not in (None, "single_frame")
+        or breaks_view(item)
         or any(
             item.get(k)
             for k in (
-                "view_changed",
                 "signal_missing",
                 "learned",
                 "other_primary",
-                "comparison_failed",
             )
         )
         or item.get("alarm")
@@ -222,7 +222,7 @@ def pending(db, p, app, row, sign, previous):
             if (
                 frame.get("category") != "alert"
                 or frame.get("supplement_task")
-                or frame.get("view_changed")
+                or breaks_view(frame)
                 or frame.get("segment_batch") is not None
             ):
                 return False

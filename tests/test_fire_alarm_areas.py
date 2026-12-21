@@ -83,6 +83,7 @@ def test_close_broad_or_uncertain_second_region_only_shows_primary(fields):
 @pytest.mark.parametrize('fields', [
     dict(secondary_box=LEFT, alarm=False), dict(box=None), dict(category='broad'), dict(adjacent={}),
     dict(observation_issue='stale'), dict(view_changed=True), dict(signal_missing=True),
+    dict(view_check='unconfirmed'), dict(view_unverified=True), dict(picture_issue='unconfirmed'),
     dict(visibility='limited'), dict(visibility='unknown'),
     dict(follow_up_box=LEFT), dict(box=[None,0,1,1]),
 ])

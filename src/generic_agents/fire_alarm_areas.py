@@ -78,7 +78,7 @@ def checked(watch, grant, signal, photo, video):
             return []
     if (not isinstance(areas, list) or len(areas) not in (1, 2) or not _primary(category, areas[0])
             or areas[0] != _primary(category, video.get('box')) or (category == 'broad' and len(areas) != 1)
-            or video.get('signal_missing') or video.get('view_changed')
+            or video.get('signal_missing') or breaks_view(video)
             or video.get('alarm_grant') != grant.id or video.get('watch') != watch.id
             or video.get('alarm_areas_key') != _binding(watch, grant, signal, photo['image'], photo['sha'], areas, extras)):
         return []
@@ -100,7 +100,7 @@ def display(db, p, app, item, photo):
 
     if (item.get('source') != 'camera' or item.get('verdict') != 'alarm'
             or item.get('startup_mode') != 'automatic' or item.get('signal_missing')
-            or item.get('view_changed') or photo.get('gateway_upload') or 'gateway_marker' in photo):
+            or breaks_view(item) or photo.get('gateway_upload') or 'gateway_marker' in photo):
         return {}
     try:
         signal = item['observation_id']

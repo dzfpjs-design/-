@@ -246,7 +246,7 @@ def _check_review(db,entry,frame):
 
 def _window_binding(db,watch,grant,entry,frame,obs):
     """Match the saved sequence to the audited capture and original photo."""
-    from .industry_incidents import _frame_audit
+    from .industry_incidents import _frame_audit, _uncertain_view
     from .industry_camera_reports import _ACTION
     from types import SimpleNamespace
 
@@ -258,7 +258,7 @@ def _window_binding(db,watch,grant,entry,frame,obs):
     log = _frame_audit(db,actor,frame.signal,'industry.video.frame')
     photo = _frame_audit(db,actor,frame.signal,_ACTION)
     stamp = info['alarm']
-    _check(not log.get('signal_missing') and not log.get('view_changed')
+    _check(not log.get('signal_missing') and not _uncertain_view(log)
            and log['alarm_watch']==info['marker'] and log['receipt']==info['receipt']
            and log['media_clock']==dict(pts_us=stamp['pts'],ordinal=stamp['ordinal'])
            and frame.observed==obs.observed_at==datetime.fromisoformat(stamp['at'])

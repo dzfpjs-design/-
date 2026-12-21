@@ -110,8 +110,8 @@ def _frame_audit(db, p, signal, action):
 
 
 def _uncertain_view(frame):
-    return (frame.get('view_changed') or frame.get('view_unverified')
-            or frame.get('picture_issue') == 'unconfirmed')
+    from .fire_visibility import breaks_view
+    return breaks_view(frame)
 
 
 def _live_frame(db, p, watch, grant, signal, proof, first, *, successor=None, historical_anchor=False):

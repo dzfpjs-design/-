@@ -15,7 +15,7 @@ from .config import settings
 from .db import engine
 from . import fire_batch_locations as locations
 from .fire_batch_locations import primary as _alarm_box
-from .fire_visibility import visibility_status, picture_issue, breaks_view
+from .fire_visibility import visibility_status, picture_issue, breaks_view, unconfirmed
 from .fire_media_clock import ReadPermit, arrival_breaks
 from . import fire_temporal_locations as temporal_locations
 from .fire_watch_focus import location as watch_location, weak_detail
@@ -320,7 +320,7 @@ def _restart_changed_view(data, last, result):
     latest = data.get('latest') or {}
     return bool(not last or not last['alarm'] or not (last.get('view_changed') or last.get('view_unverified'))
                 or data.get('issue') or not latest.get('alarm')
-                or not (latest.get('last_view_changed') or latest.get('view_check') in ('transition', 'failed'))
+                or not (latest.get('last_view_changed') or unconfirmed(latest))
                 or _new_location(last, result))
 
 
@@ -445,7 +445,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
         secondary=result['secondary_score'], box=result.get('follow_up_box'), reason=result['reason']))
     # The photo and its signal are retained above. A scene outside the
     # confirmed view cannot teach this camera's local review model.
-    if not (missing or changed or issue in ('stale','frozen','unconfirmed') or (requested_view and issue)) and (
+    if not (missing or breaks_view(result) or issue in ('stale','frozen') or (requested_view and issue)) and (
             'adjacent' not in result or result.get('view_stable') is True):
         register(db,row,grant,signal,stamp,photo,result,extra,
                  temporal=result['temporal_review'] if matched else None)
@@ -521,12 +521,24 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if recheck.pending(row.data) or (sequence is None and row.data.get('requested')):
         row.data, checking = recheck.due(row.data, batch, media_monitor.clock(db), poll=sequence is None)
     manual = bool(extra or row.data.get('requested'))
+    cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
+    # On re-entry the same view status must govern the original, its
+    # downstream evidence and the screen. Initial cold start remains checking.
+    pending = unconfirmed(row.data.get('latest') or {})
+    for i, result in enumerate(results):
+        if i in cuts or i in (getattr(batch,'cuts',None) or ()):
+            pending = True
+        if pending and result.get('view_check')=='checking':
+            result['view_check'] = 'unconfirmed'
+        if breaks_view(result):
+            pending = True
+        elif result.get('view_stable') is True:
+            pending = False
     boost(db,row,grant,[r for r in results if not r.get('signal_missing') and not breaks_view(r)])
     from .fire_sampling import hide_suggestions
     rank_weak = not (manual or checking or any(hide_suggestions(row,t) for t,_ in batch))
     threshold = grant.data['threshold'] if rank_weak else None
     last = _last_alarm(db, p, row, grant, results)
-    cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
     window = min(180, grant.data['max_age_seconds']*.8)
     from .fire_notice import marker
     # Select the independent alarm photos before assigning the one task receipt.
@@ -853,16 +865,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if any(r.get('comparison_failed') for r in results):
         item['view_check'] = 'failed'
         quality = '连续画面对比暂不可用，请核对单帧画面。'
+    elif unconfirmed(result):
+        item['view_check'] = result.get('view_check') or 'unconfirmed'
     elif results[-1].get('view_check'):
         item['view_check'] = results[-1]['view_check']
-    elif result.get('view_check') == 'transition':
-        item['view_check'] = 'transition'
-    if item.get('view_check') == 'checking' and (
-            cuts or getattr(batch, 'cuts', None) or
-            (data.get('latest') or {}).get('view_check') in ('unconfirmed', 'transition', 'failed')):
-        # Repeated clock breaks must not leave the operator seeing an endless
-        # warm-up. This carries no location or image evidence across a break.
-        item['view_check'] = 'unconfirmed'
     if view_break:
         needs = True
     if visibility:

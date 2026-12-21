@@ -75,7 +75,8 @@ def test_evidence_tracks_the_published_photo_not_the_batch(client, station, monk
 
 
 @pytest.mark.parametrize('sensor_first', [False, True])
-@pytest.mark.parametrize('flags',[dict(view_changed=True),dict(view_check='transition'),dict(comparison_failed=True)])
+@pytest.mark.parametrize('flags',[dict(view_changed=True),dict(view_check='transition'),
+                                  dict(comparison_failed=True),dict(view_check='unconfirmed')])
 def test_shifted_camera_and_sensor_cannot_absorb_one_another(client, station, monkeypatch, sensor_first,flags):
     wid, url, current, _, sensor = station
     alarm = dict(worker.infer()[0], **flags, visibility='detail')
@@ -152,16 +153,30 @@ def test_supplement_retries_until_a_usable_frame(client, station, monkeypatch, f
         assert watch.data['covered']==[key] and not watch.data.get('supplement_wait')
 
 
-def test_transition_alarm_reaches_duty_without_lending_location_or_training(client, station, monkeypatch):
+@pytest.mark.parametrize('view,quality,issue',[
+    ('transition',{},'unconfirmed'),
+    ('unconfirmed',{},'unconfirmed'),
+    ('checking',{},'unconfirmed'),
+    ('transition',{'visibility':'limited'},'limited'),
+    ('transition',{'visibility':'limited','lower_detail_only':True},'lower'),
+    ('failed',{'visibility':'unknown'},'unknown'),
+])
+def test_transition_alarm_reaches_duty_without_lending_location_or_training(client, station, monkeypatch,
+                                                                          view,quality,issue):
     wid, url, current, _, _ = station
-    alarm = dict(worker.infer()[0], visibility='detail', view_check='transition')
+    alarm = dict(worker.infer()[0], visibility='detail')
+    alarm.update(quality)
+    alarm.update({'comparison_failed':True} if view=='failed' else {'view_check':view})
     with Session(engine()) as db, db.begin():
         watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
         watch.data = dict(watch.data, referral_view='earlier')
+        if view=='checking':
+            watch.data = dict(watch.data,latest={'view_check':'unconfirmed'})
     monkeypatch.setattr(worker,'infer',lambda *a:[alarm])
     assert worker.watch_once(wid)
     latest = current()['latest']
-    assert latest['alarm'] and latest['view_check']=='transition' and not latest.get('view_changed')
+    expected = 'unconfirmed' if view=='checking' else view
+    assert latest['alarm'] and latest['view_check']==expected and not latest.get('view_changed')
     signal = latest['signal']
     process(wid)
     engine().dispose()
@@ -169,7 +184,8 @@ def test_transition_alarm_reaches_duty_without_lending_location_or_training(clie
         watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
         assert not watch.data.get('referral_view')
         log = db.scalar(select(Audit).filter_by(workspace_id=wid,object_id=signal,action='industry.video.frame'))
-        assert log.data['picture_issue']=='unconfirmed' and not log.data['referral_view']
+        assert log.data.get('view_unverified') and not log.data.get('referral_view')
+        assert log.data['picture_issue']==issue
         assert db.scalar(select(FireFrame.id).filter_by(workspace_id=wid,signal=signal)) is None
         task = db.scalar(select(IndustryAlarm.task_id).filter_by(workspace_id=wid,signal_id=signal))
     path = url+'/tasks/'+task
@@ -180,7 +196,8 @@ def test_transition_alarm_reaches_duty_without_lending_location_or_training(clie
     assert '摄像头' not in evidence['fusion']['sources']
 
 
-@pytest.mark.parametrize('problem', [dict(view_changed=True),dict(view_check='transition'),dict(comparison_failed=True)])
+@pytest.mark.parametrize('problem', [dict(view_changed=True),dict(view_check='transition'),
+                                     dict(comparison_failed=True),dict(view_check='unconfirmed')])
 def test_alarm_restarts_on_view_loss_and_recovery_without_flooding(station, monkeypatch, problem):
     wid, _, current, _, _ = station
     alarm = dict(worker.infer()[0], category='alert', follow_up_box=[.1,.1,.2,.2])
@@ -216,6 +233,8 @@ def test_obscured_alarm_is_not_an_independent_vote_or_clearance():
     sensor = dict(source='sensor', verdict='alarm')
     camera = dict(source='camera', verdict='alarm', coverage='inside', view_changed=True)
     assert combine([sensor,camera], [], None, has_location=True)['sources']==['烟雾传感器']
+    pending = dict(camera,view_changed=False,view_unverified=True)
+    assert combine([sensor,pending],[],None,has_location=True)['sources']==['烟雾传感器']
     field = [dict(findings=dict(field='clear'))]
     blocked = combine([camera],field,None,has_location=True)
     assert not blocked['sources'] and blocked['conflict']

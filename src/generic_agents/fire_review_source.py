@@ -14,7 +14,7 @@ def capture(db, p, watch, grant, obs, frame):
     """Validate a historical read against the permissions at capture, including weak frames."""
     from .fire_notice import marker
     from .industry_camera_reports import _ACTION
-    from .industry_incidents import _frame_audit
+    from .industry_incidents import _frame_audit, _uncertain_view
     from .industry_observation import _reading, _excluded
     from .industry_video import consent_matches, CONTINUOUS_SECONDS
     from .models import VideoReadReservation
@@ -38,7 +38,7 @@ def capture(db, p, watch, grant, obs, frame):
         if (source['watch'] != watch.id or source['endpoint'] != watch.data['endpoint']
                 or source['models'] != features['models'] or source['secondary'] != features['secondary_score']
                 or source['review_features'] != digest(features)
-                or source.get('signal_missing') or source.get('view_changed')
+                or source.get('signal_missing') or _uncertain_view(source)
                 or source.get('picture_issue') in ('stale','frozen')
                 or _excluded(source) or _excluded(photo) or photo.get('gateway_upload')
                 or photo['app'] != grant.app_id or photo['release'] != grant.release_id

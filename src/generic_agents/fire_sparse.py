@@ -5,6 +5,7 @@ from io import BytesIO
 from PIL import Image,ImageChops,ImageStat
 
 from .contracts import digest
+from .fire_visibility import breaks_view
 from .smoke_sequence import _aligned,_box,_unit
 
 
@@ -19,7 +20,7 @@ def sample(signal,receipt,batch,result,sha):
     secondary = result.get('secondary_score')
     if (not box or result.get('category')!='alert' or not result.get('alarm')
             or not result.get('media_clock') or result.get('visibility')!='detail'
-            or result.get('view_changed') or result.get('signal_missing') or result.get('learned')
+            or breaks_view(result) or result.get('signal_missing') or result.get('learned')
             or result.get('other_primary') or result.get('observation_issue') in ('stale','frozen','low_detail')
             or result.get('follow_up_box')!=result['box']
             or max(box[2]-box[0],box[3]-box[1])>.15

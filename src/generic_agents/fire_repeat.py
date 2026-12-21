@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 
 from .fire_watch_focus import auxiliary
+from .fire_visibility import breaks_view
 from .smoke_regions import distinct
 from .smoke_sequence import _aligned, _box, _unit
 
@@ -15,7 +16,7 @@ def _wide(value):
 def advance(data, serial, stamp, result, signal):
     """Stay within one camera read. At most one weak batch may bridge two alarms."""
     prior = data.pop('repeat_track',None)
-    if (serial is None or not _unit(result.get('secondary_score')) or result.get('view_changed')
+    if (serial is None or not _unit(result.get('secondary_score')) or breaks_view(result)
             or result.get('signal_missing') or result.get('other_primary')):
         return None
     box = _wide(result.get('box'))
@@ -81,7 +82,7 @@ def pending_repeat(db,p,app,row,sign,previous):
             frame = current if key == signal else _frame_audit(db,p,key,'industry.video.frame')
             other = _wide(frame.get('box'))
             if (not box or not other or not _aligned(box,other,.5)
-                    or frame['category']!='broad' or frame.get('view_changed')
+                    or frame['category']!='broad' or breaks_view(frame)
                     or frame.get('signal_missing') or frame.get('supplement_task')
                     or frame.get('picture_issue') or frame.get('other_primary')
                     or frame['watch']!=current['watch'] or frame['receipt']!=current['receipt']):

@@ -180,7 +180,7 @@ def combine(readings, records, flight, *, has_location):
         if item.get('signal_missing'):
             missing=True
             continue
-        if item.get('view_changed'):
+        if item.get('view_changed') or item.get('view_unverified'):
             changed=True
             weak |= item.get('verdict') == 'alarm'
             continue

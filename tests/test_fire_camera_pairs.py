@@ -32,6 +32,17 @@ def pair(stream, station, client):
     return duty, other, path, older, newer, first, second
 
 
+def test_unconfirmed_picture_stays_marked_on_both_comparisons(pair,stream):
+    duty, _, path, older, newer, first, _ = pair
+    wid, _ = stream
+    with Session(engine()) as db, db.begin():
+        log = db.scalar(select(Audit).filter_by(workspace_id=wid,object_id=first,action='industry.video.frame'))
+        log.data = dict(log.data,view_unverified=True,picture_issue='limited')
+    for task,peer in ((newer,older),(older,newer)):
+        view = _ok(duty.get(path+task+'/camera-pairs/'+peer))
+        assert [item['frame'] for item in view['items'] if item['view_changed']]==[first]
+
+
 def test_paired_review_persists_without_borrowing_or_signing(pair, stream, station):
     duty, other, path, older, newer, first, second = pair
     wid, _ = stream

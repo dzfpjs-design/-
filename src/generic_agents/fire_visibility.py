@@ -109,10 +109,16 @@ ISSUE_TEXT = {'frozen':'画面冻结', 'stale':'画面时间异常', 'limited':'
               'unconfirmed':'监测区域待核实'}
 
 
+def unconfirmed(result):
+    """Recognize both live detector status and the archived per-image flags."""
+    return (result.get('view_check') in ('transition','unconfirmed','failed')
+            or result.get('picture_issue')=='unconfirmed' or bool(result.get('view_unverified'))
+            or bool(result.get('comparison_failed')))
+
+
 def breaks_view(result):
     """Stop location-based suppression before there is enough evidence to report a pan."""
-    return bool(result.get('view_changed') or result.get('view_check') == 'transition'
-                or result.get('comparison_failed'))
+    return bool(result.get('view_changed') or unconfirmed(result))
 
 
 def picture_issue(result):
@@ -126,7 +132,7 @@ def picture_issue(result):
         return 'limited'
     if result.get('visibility') == 'unknown':
         return 'unknown'
-    if result.get('view_check') == 'transition' or result.get('comparison_failed'):
+    if unconfirmed(result):
         return 'unconfirmed'
     return None
 
