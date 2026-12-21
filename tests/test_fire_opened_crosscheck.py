@@ -127,6 +127,26 @@ class CrosscheckTests(TestCase):
             with self.assertRaises(ValueError):
                 audit.reviewed(f.out, f.out, lock)
 
+    def test_corrected_fire_cannot_reassign_the_clock_and_still_excludes_other_views(self):
+        f = self.fixture()
+        f.links[prior.X].update(irwin=prior.B, dispatch="B")
+        with patch.object(units, "registry", return_value=prior.FIRES), \
+                patch.object(audit, "build", return_value=(f.known, {})):
+            result = audit.reviewed(f.out, f.out, f.dossier())
+            self.assertEqual(result["unlinked"], [prior.X])
+            self.assertEqual(result["conflicting_links"], [prior.X])
+            self.assertEqual(result["events"][prior.B]["cases"], [prior.Z])
+            self.assertEqual(result["blockers"], {"identity_conflict": 2})
+            self.assertEqual(result["status_counts"]["temporal"], {"quarantined": 2})
+            f.links[prior.X].update(irwin=prior.C, dispatch="C")
+            result = audit.reviewed(f.out, f.out, f.dossier())
+            self.assertNotIn(prior.C, result["events"])
+            self.assertEqual(result["linked_exclusions"], 3)
+            self.assertEqual(result["blockers"], {"identity_conflict": 1, "dependency_overlap": 2})
+            f.links[prior.X].update(camera="other-camera")
+            with self.assertRaisesRegex(ValueError, "Camera does not match"):
+                audit.reviewed(f.out, f.out, f.dossier())
+
     @skipUnless(os.getenv("GA_FIRE_OPENED_ROOT"), "Needs opened development inventories")
     def test_frozen_development_union(self):
         root = Path(os.environ["GA_FIRE_OPENED_ROOT"])

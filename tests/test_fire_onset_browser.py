@@ -46,7 +46,14 @@ def _browser():
             expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 1')
             fetched=[]
             page.on('request',lambda req:fetched.append(req.url) if '/before/' in req.url else None)
-            page.locator('section.ia-inbox button.ia-alert-item').filter(has_text='疑似烟雾').first.click()
+            with page.expect_response(lambda response: response.request.method=='GET' and
+                                      '/tasks/' in response.url and '/' not in response.url.rsplit('/tasks/',1)[1]) as detail:
+                page.locator('section.ia-inbox button.ia-alert-item').filter(has_text='疑似烟雾').first.click()
+            assert detail.value.ok
+            evidence=detail.value.json()['incident_evidence']['items']
+            signal=next(item for item in evidence if item.get('triggered'))
+            assert len((signal.get('before_alarm') or {}).get('frames',[]))==len(pair)-1
+            assert not any(signal.get(k) for k in ('supplement','historical','delayed','review_only','picture_issue'))
             compare=page.get_by_role('button',name='对比报警前画面',exact=True).first
             expect(compare).to_be_visible()
             assert not fetched
@@ -60,10 +67,11 @@ def _browser():
             assert len(pair)>2
             assert all(url.endswith('/before/'+str(len(pair)-2)) for url in fetched) and len(fetched)==2
             dialog.get_by_role('button',name='4×',exact=True).click()
-            buttons.first.click()
+            dialog.get_by_role('button',name='看最早一张').click()
             check_photos([pair[0],pair[-1]])
+            expect(buttons.first).to_have_attribute('aria-pressed','true')
             expect(dialog.get_by_role('button',name='4×',exact=True)).to_have_attribute('aria-pressed','true')
-            buttons.last.click()
+            dialog.get_by_role('button',name='看最近一张').click()
             check_photos(pair[-2:])
             dialog.get_by_role('button',name='全图',exact=True).click()
             for w,h in [(1280,800),(807,636),(390,730),(360,640)]:
@@ -215,6 +223,13 @@ def _browser():
         assert 2<=rail.count()<=8
         check_photos()
         last=rail.last
+        if phase=='mark':
+            dlg.get_by_role('button',name='看最早一张').click()
+            expect(rail.first).to_have_attribute('aria-pressed','true')
+            expect(dlg.locator('.ifo-tools b')).to_contain_text('相差')
+            dlg.get_by_role('button',name='看最近一张').click()
+            expect(last).to_have_attribute('aria-pressed','true')
+            check_photos()
         votes=dlg.locator('.ifo-votes')
         def vote(label):
             votes.locator('[data-label="'+label+'"]').click()
@@ -234,6 +249,7 @@ def _browser():
             zoom.click()
             expect(zoom).to_have_attribute('aria-pressed','true')
             dlg.get_by_role('button',name='标记烟羽').click()
+            expect(dlg.get_by_role('button',name='看最早一张')).to_be_disabled()
             draw_box()
             dlg.get_by_role('button',name='取消',exact=True).click()
             expect(dlg.locator('.ifo-box')).to_have_count(0)
@@ -379,6 +395,9 @@ else:
                 pair=[info['frames'][-1]['sha'],info['alarm']['sha']]
                 assert set(pair)<={sha256(raw).hexdigest() for _,_,raw in frames}
                 burst=[f['sha'] for f in info['frames']]+[pair[-1]]
+            details = _ok(client.get(url+'/tasks/'+task['id']))['incident_evidence']['items']
+            prior = next(it.get('before_alarm') for it in details if it.get('triggered'))
+            assert prior and [f['at'] for f in prior['frames']] == [f['at'] for f in info['frames']]
             visit('receive',burst)
             # The operator created in this disposable test workspace has no reusable login.
             from uuid import uuid4

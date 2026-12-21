@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {Photo,Timeline,usePhoto,viewport} from './IndustryFireOnset';
+import {JumpReference,Photo,Timeline,usePhoto,viewport} from './IndustryFireOnset';
 import {delayLabel,micros} from './fire-onset-delay.mjs';
 import './industry-before-alarm.css';
 
@@ -68,7 +68,8 @@ function Compare({url,requestFile,regions,data,onDenied}){
       {!!mismatch&&<span role="alert">画面比例不同，仅显示全图</span>}
     </div>
     <div className="ifo-pair">
-      <Photo key={index} title="报警前画面" photo={before} at={selected.at} guide="报警位置对照" {...shared}/>
+      <Photo key={index} title="报警前画面" photo={before} at={selected.at} guide="报警位置对照" {...shared}
+        jump={<JumpReference {...{frames,selected,select}}/>}/>
       <Photo title="报警原图" photo={original} at={alarm} guide="报警位置" {...shared}/>
     </div>
     <Timeline {...{frames,selected,select,alarm}} describe={f=>'早 '+difference(f)}/>

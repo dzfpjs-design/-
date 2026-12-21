@@ -1,8 +1,11 @@
 """Synthetic review DB, scores and registry. Never open any real reserved pack."""
 
 from copy import deepcopy
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -43,6 +46,43 @@ def usage():
 
 
 class IncidentTests(unittest.TestCase):
+    def test_original_clock_index_reads_both_batches_without_any_footage(self):
+        start = int(datetime(2023, 1, 4, 8, tzinfo=timezone.utc).timestamp())
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            first, second = (root / name / "clocks" for name in ("新火情留出-1221", "新火情补充-1222"))
+            clips = root / "首分钟候选复查-1220/archive/index.json"
+            archive = root / "林区远景细节-1222/同视场分组/holdout.json"
+            for path in (first, second, clips.parent, archive.parent):
+                path.mkdir(parents=True)
+            rows, prior, blocks = [], [], {}
+            for i in range(113):
+                uid = str(UUID(int=i+1))
+                stem = f"20230104_North{i}_Q1"
+                raw = "".join(f"{start+i+30*n}.jpg\n" for n in range(180)).encode()
+                path = (first if i < 86 else second) / (stem + ".txt")
+                path.write_bytes(raw)
+                source = digest(stem)
+                blocks[uid] = str(i % 41)
+                rows.append(dict(sha256=source, stem=stem, day="20230104", reported=start+1800,
+                                 clock=sha256(raw).hexdigest(), instrument=f"North{i}", irwin=uid,
+                                 official_id=str(i), field_evidence=False, acceptance=False,
+                                 visible_smoke=None, first_visible=None))
+                if i < 86:
+                    prior.append(dict(stem=stem, sha256=source))
+            clips.write_bytes(encode(prior))
+            pack = dict(clips=digest(prior), events=rows, blocks=blocks)
+            archive.write_bytes(encode(pack))
+            with patch.object(units, "HOLDOUT", digest(pack)), patch.object(units, "CLIPS", digest(prior)):
+                records = units.capture_index(root)
+                self.assertEqual(len(records), 113)
+                self.assertEqual(records[rows[85]["sha256"]]["epochs"][0], start+85)
+                self.assertEqual(records[rows[86]["sha256"]]["station"], "north86")
+                self.assertEqual(records[rows[-1]["sha256"]]["epochs"][-1], start+112+30*179)
+                path.write_bytes(raw.replace(str(start+112).encode(), str(start+113).encode(), 1))
+                with self.assertRaisesRegex(ValueError, "Source changed"):
+                    units.capture_index(root)
+
     def fixture(self, locations=None, answers=None):
         self.known = (set(), set(), set())
         exposure = patch.object(units, "opened", return_value=self.known)
@@ -86,6 +126,19 @@ class IncidentTests(unittest.TestCase):
                 ),
             )
         self.used = usage()
+        # Independent metadata snapshot, deliberately detached from editable
+        # links, relative timestamps and the packets that are being reviewed.
+        self.captures = {
+            c["source_sha256"]: dict(
+                epochs=[p["epoch"] for p in self.rows[c["id"]]],
+                station=self.links[c["id"]]["camera"],
+                identity=units.canonical(self.links[c["id"]]["irwin"]),
+                dispatch=self.links[c["id"]]["dispatch"], block=c["group"],
+            ) for c in self.review["cases"]
+        }
+        captures = patch.object(units, "capture_index", return_value=self.captures)
+        captures.start()
+        self.addCleanup(captures.stop)
 
     def report(self):
         return units.join(
@@ -273,6 +326,50 @@ class IncidentTests(unittest.TestCase):
         del original["cases"][0]["reviews"]["b"]
         with self.assertRaises(ValueError):
             units.check_export(original)
+
+    def test_other_registered_identity_is_disputed_not_a_new_incident(self):
+        self.fixture()
+        self.links[X].update(irwin=C, dispatch="C")
+        # C exists, but neither presence in a catalog nor a newly sealed
+        # comparison authorizes assigning this camera's smoke to C.
+        with patch.object(units, "registry", return_value=FIRES):
+            report = units.reviewed(self.out, self.out, self.dossier())
+        self.assertEqual(report["conflicting_links"], [X])
+        self.assertEqual(report["unlinked"], [X])
+        self.assertNotIn(C, report["events"])
+        self.assertEqual(report["events"][A]["cases"], [Y])
+        self.assertEqual(report["events"][A]["blockers"], ["identity_conflict"])
+        self.assertEqual(report["events"][A]["arms"]["temporal"]["status"], "quarantined")
+        self.assertEqual(report["events"][B]["blockers"], [])
+
+    def test_camera_and_every_epoch_are_bound_to_source_not_the_resealed_dossier(self):
+        self.fixture()
+        with patch.object(units, "registry", return_value=FIRES):
+            self.links[X]["camera"] = self.links[X]["camera"].upper()
+            lock = self.dossier()
+            self.assertEqual(units.reviewed(self.out, self.out, lock)["conflicting_links"], [])
+            with patch.dict(self.links[X], camera="Other-Camera"), self.assertRaisesRegex(
+                    ValueError, "Camera does not match"):
+                units.reviewed(self.out, self.out, self.dossier())
+            lock = self.dossier()
+            original = self.captures[self.links[X]["source_sha256"]]
+            epochs = original["epochs"]
+            for moved in ([t+86400 for t in epochs], epochs[:-1]+[epochs[-1]+1], epochs[:-1]):
+                with patch.dict(original, epochs=moved), self.assertRaisesRegex(ValueError, "Camera clock"):
+                    units.reviewed(self.out, self.out, lock)
+            with patch.dict(original, block="different"), self.assertRaisesRegex(ValueError, "block changed"):
+                units.reviewed(self.out, self.out, lock)
+
+    def test_unidentified_link_and_unknown_prior_use_still_prevent_credit(self):
+        self.fixture()
+        self.links[X].update(irwin=None, dispatch=None)
+        self.used["development"][0]["irwin"] = None
+        with patch.object(units, "registry", return_value=FIRES):
+            result = units.reviewed(self.out, self.out, self.dossier())
+        self.assertEqual(result["unlinked"], [X])
+        self.assertEqual(result["conflicting_links"], [])
+        self.assertEqual(result["blockers"]["unresolved_usage_identity"], 2)
+        self.assertEqual(result["status_counts"]["temporal"], {"quarantined": 2})
 
     def test_unlocked_review_or_fabricated_timing_rejected(self):
         self.fixture()

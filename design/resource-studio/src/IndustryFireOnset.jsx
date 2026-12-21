@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {delayLabel,delayRange,dutyDisplay,onsetDelay,reviewedOnset} from './fire-onset-delay.mjs';
+import {delayLabel,delayRange,dutyDisplay,micros,onsetDelay,reviewedOnset} from './fire-onset-delay.mjs';
 import './industry-fire-onset.css';
 
 const labels={clear:'未见烟',smoke:'可见烟',uncertain:'看不清',other:'仅别处有烟'};
@@ -10,7 +10,7 @@ const equalBox=(a,b)=>a==null?b==null:validBox(b)&&a.every((x,i)=>x===b[i]);
 const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hourCycle:'h23',
   hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3});
 const day=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
-const valid=at=>typeof at==='string'&&Number.isFinite(Date.parse(at));
+const valid=at=>micros(at)!==null;
 const date=at=>day.format(new Date(at));
 function Time({at,alarm}){
   if(!at)return <>暂无记录</>;
@@ -28,9 +28,9 @@ function checked(data,at){
       ||(f.region!=null&&(!validBox(f.region)||!['smoke','other'].includes(f.needs_review?f.previous_label:f.label)))
       ||(f.needs_review&&(f.label!==null||!['smoke','other'].includes(f.previous_label)))
       ||((f.label==='other'||f.previous_label==='other')&&!f.region)
-      ||Date.parse(f.at)>Date.parse(data.alarm_at)||!(f.label===null||Object.hasOwn(labels,f.label)))
+      ||micros(f.at)>=micros(data.alarm_at)||!(f.label===null||Object.hasOwn(labels,f.label)))
     ||new Set(data.frames.map(f=>f.index)).size!==data.frames.length)throw Error();
-  return {...data,frames:[...data.frames].sort((a,b)=>Date.parse(a.at)-Date.parse(b.at)||a.index-b.index)};
+  return {...data,frames:[...data.frames].sort((a,b)=>micros(a.at)-micros(b.at)||a.index-b.index)};
 }
 
 // A stalled response must not trap the reviewer behind disabled controls.
@@ -90,7 +90,7 @@ function viewport(k,x=.5,y=.5){
   return {k,x:clamp(x),y:clamp(y)};
 }
 
-function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide}){
+function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide,jump}){
   const drag=useRef(null);
   const [outline,preview]=useState(null);
   const {k,x,y}=view;
@@ -142,7 +142,7 @@ function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide}){
   }
   const box=outline||region;
   return <figure>
-    <figcaption><b>{title}</b><Time at={at} alarm={alarm}/></figcaption>
+    <figcaption><b>{title}</b>{jump}<Time at={at} alarm={alarm}/></figcaption>
     <div className="ifo-viewer">
       {photo.failed?<button type="button" onClick={photo.retry}>重试加载{title}</button>:
         <>{!photo.ratio&&<span role="status">正在加载画面…</span>}
@@ -161,6 +161,14 @@ function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide}){
         </>}
     </div>
   </figure>;
+}
+
+export function JumpReference({frames,selected,select,disabled}){
+  if(frames.length<2)return null;
+  const oldest=frames[0]===selected;
+  const target=oldest?frames.at(-1):frames[0];
+  return <button type="button" className="ifo-jump" disabled={disabled}
+    onClick={()=>select(target.index)}>{oldest?'看最近一张':'看最早一张'}</button>;
 }
 
 function Timeline({frames,selected,select,alarm,disabled,describe}){
@@ -321,7 +329,8 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
       </section>:<>
         <Summary data={data}/>
         <div className="ifo-tools">
-          <b>{editing?'拖框标出烟羽':selected.needs_review?'报警位置已变，请重新核对':'报警前画面'} {data.frames.indexOf(selected)+1} / {data.frames.length}</b>
+          <b aria-live="polite">{editing?'拖框标出烟羽':selected.needs_review?'报警位置已变，请重新核对':
+            '相差 '+delayLabel((micros(data.alarm_at)-micros(selected.at))/1000000)}　{data.frames.indexOf(selected)+1}/{data.frames.length}</b>
           <div role="group" aria-label="两图同步缩放">
             {target&&<button type="button" disabled={!ready} onClick={()=>move(viewport(4,
               (target[0]+target[2])/2,(target[1]+target[3])/2))}>定位烟羽</button>}
@@ -333,6 +342,7 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
         </div>
         <div className="ifo-pair">
           <Photo key={index} title="报警前画面" photo={left} at={selected.at} alarm={data.alarm_at}
+            jump={<JumpReference frames={data.frames} selected={selected} select={choose} disabled={editing||saving||!!retry}/>}
             region={draft||selected.region} other={!draft&&(selected.label==='other'||selected.needs_review)}
             draw={editing&&!blocked&&!retry?draw:null} {...{view,move,ready}}/>
           <Photo title="报警原图" photo={right} at={data.alarm_at} alarm={data.alarm_at}

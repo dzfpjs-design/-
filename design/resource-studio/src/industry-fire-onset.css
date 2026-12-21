@@ -73,6 +73,10 @@
 .ifo-pair {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px}
 .ifo-dialog figure {margin:0; display:flex; flex-direction:column; gap:4px}
 .ifo-dialog figcaption {flex-wrap:wrap; gap:0 6px}
+.ifo-dialog figcaption .ifo-jump {
+  margin-right:auto; color:var(--accent); background:transparent; border-color:transparent;
+  padding:3px 5px; line-height:1.25; font-size:12px;
+}
 .ifo-viewer {
   position:relative; display:grid; place-items:center; grid-template-columns:minmax(0,1fr);
   flex:1; min-height:min(145px,var(--photo-h)); overflow:hidden;

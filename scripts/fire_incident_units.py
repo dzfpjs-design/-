@@ -11,6 +11,7 @@ import re
 from uuid import UUID
 
 from scripts import fire_blind_intervals as intervals
+from scripts.fire_archive_clips import CLIPS, chronology
 from scripts.fire_blind_archive import HOLDOUT
 from scripts.fire_blind_infer import ARMS, check, digest, freeze
 from scripts.fire_blind_server import private_folder
@@ -225,11 +226,13 @@ def blockers(used, views, known):
     return sorted(reasons)
 
 
-def incident(views, scored, used, known, quarantined_sources=()):
+def incident(views, scored, used, known, quarantined_sources=(), *, disputed=False):
     """Use one global first-visible clock. A later camera never restarts the minute."""
     reasons = blockers(used, views, known)
     if any(v["case"]["source_sha256"] in quarantined_sources for v in views):
         reasons = sorted(set(reasons) | {"dependency_overlap"})
+    if disputed:
+        reasons = sorted(set(reasons) | {"identity_conflict"})
     visible = [v["case"] for v in views if v["case"]["answer"]["verdict"] == "smoke"]
     ids = sorted(v["case"]["id"] for v in views)
     if not visible:
@@ -312,7 +315,37 @@ def incident(views, scored, used, known, quarantined_sources=()):
     )
 
 
-def join(snapshot, scored, links, packets, agency, used, known, *, quarantined_sources=()):
+def capture_index(root):
+    """Original HPWREN time axis and selected registration, never pixels or review answers."""
+    pack = locked(root / "林区远景细节-1222/同视场分组/holdout.json", HOLDOUT)
+    clips = locked(root / "首分钟候选复查-1220/archive/index.json", CLIPS)
+    prior = {v["stem"]: v["sha256"] for v in clips}
+    check(len(prior) == len(clips) == 86 and pack["clips"] == CLIPS)
+    result = {}
+    for event in pack["events"]:
+        source, stem = pin(event["sha256"]), event["stem"]
+        check(source not in result and event["visible_smoke"] is None
+              and event["first_visible"] is None and event["acceptance"] is False
+              and event["field_evidence"] is False)
+        if stem in prior:
+            check(prior.pop(stem) == source)
+            base = root / "新火情留出-1221"
+        else:
+            base = root / "新火情补充-1222"
+        path = base / "clocks" / (stem + ".txt")
+        check(path.resolve() == path.absolute(), "Invalid original clock")
+        stamps = chronology(read(path, event["clock"]), event["day"],
+                            int(stem.rsplit("_Q", 1)[1]), event["reported"])
+        result[source] = dict(
+            epochs=stamps, station=camera(event["instrument"]),
+            identity=canonical(event["irwin"]), dispatch=event["official_id"],
+            block=pack["blocks"][event["irwin"]],
+        )
+    check(not prior and len(result) == ARCHIVE_SHAPE[0], "Incomplete capture records")
+    return result
+
+
+def join(snapshot, scored, links, packets, agency, used, known, *, quarantined_sources=(), captures=None):
     fields(used, "weights development calibration")
     check(isinstance(used["weights"], dict))
     usage_ids = []
@@ -341,6 +374,10 @@ def join(snapshot, scored, links, packets, agency, used, known, *, quarantined_s
     seen_clock = set()
     by_event = defaultdict(list)
     unresolved = []
+    conflicts, disputed = [], set()
+    blocks, inverse = {}, {}
+    if captures is not None:
+        check({c["source_sha256"] for c in cases.values()} == captures.keys(), "Changed camera archive")
     for key, c in cases.items():
         link = links[key]
         fields(link, "irwin dispatch camera source_sha256 epoch frame_sha256")
@@ -352,6 +389,15 @@ def join(snapshot, scored, links, packets, agency, used, known, *, quarantined_s
         )
         seen_media.add(source)
         rows = packets[key]
+        if captures is not None:
+            original = captures[source]
+            check(station == original["station"], "Camera does not match original footage")
+            check([row["epoch"] for row in rows] == original["epochs"]
+                  and [plus(c["start_epoch"], t) for t in c["times"]] == original["epochs"],
+                  "Camera clock does not match original footage")
+            block, alias = original["block"], c["group"]
+            check(blocks.setdefault(block, alias) == alias and inverse.setdefault(alias, block) == block,
+                  "Camera dependency block changed")
         check(
             link["epoch"]
             == (
@@ -380,12 +426,23 @@ def join(snapshot, scored, links, packets, agency, used, known, *, quarantined_s
         if link["irwin"] is None:
             check(link["dispatch"] is None)
             unresolved.append(key)
+            if captures is not None:
+                disputed.add(original["identity"])
             continue
         uid = canonical(link["irwin"])
         check(ids[uid] == link["dispatch"], "Agency identifier conflict")
+        if captures is not None and (uid != original["identity"] or link["dispatch"] != original["dispatch"]):
+            # Keep the corrected and original claims for dependency screening.
+            # Neither proves which fire the footage shows; a reassigned view
+            # cannot establish (or restart) a different incident's clock.
+            conflicts.append(key)
+            unresolved.append(key)
+            disputed.update((uid, original["identity"]))
+            continue
         by_event[uid].append(dict(case=c, irwin=uid, camera=station, rows=rows))
     events = {
-        uid: incident(members, scored, used, known, quarantined_sources) for uid, members in by_event.items()
+        uid: incident(members, scored, used, known, quarantined_sources, disputed=uid in disputed)
+        for uid, members in by_event.items()
     }
     visible = [v for v in events.values() if v["status"] == "visible"]
     return dict(
@@ -395,6 +452,7 @@ def join(snapshot, scored, links, packets, agency, used, known, *, quarantined_s
         registered=len(events),
         views=len(cases),
         unlinked=sorted(unresolved),
+        conflicting_links=sorted(conflicts),
         events=events,
         visible=len(visible),
         status_counts={
@@ -486,6 +544,7 @@ def reviewed(root, folder, lock_sha):
         registry(root),
         data["usage"],
         opened(root),
+        captures=capture_index(root),
     )
     return dict(
         result,

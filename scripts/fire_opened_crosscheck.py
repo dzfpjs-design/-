@@ -183,8 +183,10 @@ def reviewed(root, folder, lock_sha):
         packets[key] = rows
     excluded = dependencies(root,cases,data["usage"],known,packets,data["links"])
     after = units.join(data["export"], data["comparison"], data["links"], packets,
-                       units.registry(root), data["usage"], known,quarantined_sources=excluded)
+                       units.registry(root), data["usage"], known, quarantined_sources=excluded,
+                       captures=units.capture_index(root))
     check(before["events"].keys() == after["events"].keys())
+    check(before["unlinked"] == after["unlinked"] and before["conflicting_links"] == after["conflicting_links"])
     additional = 0
     for uid, old in before["events"].items():
         new = after["events"][uid]

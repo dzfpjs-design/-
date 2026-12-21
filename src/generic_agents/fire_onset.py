@@ -130,8 +130,18 @@ class BeforeAlarm:
                 continue
             self.history.append(item)
             self.size += len(raw)
-            while len(self.history)>120 or self.size>BYTE_LIMIT*3 or _seconds(item,self.history[0])>60:
+            while _seconds(item,self.history[0])>60:
                 self.size -= len(self.history.popleft()[4])
+            while len(self.history)>120 or self.size>BYTE_LIMIT*3:
+                # Keep the oldest reference and the actual latest sample for
+                # the next continuity check. Thin densely sampled stretches
+                # first, with extra precision close to the alarm. No resampling
+                # across a clock break or an unusable view.
+                rows = list(self.history)
+                drop = min(range(1,len(rows)-1), key=lambda j:
+                           _seconds(rows[j+1],rows[j-1]) / (2+min(20,_seconds(item,rows[j]))))
+                self.size -= len(rows[drop][4])
+                del self.history[drop]
         return selected
 
     def choose(self,anchor):
@@ -140,7 +150,9 @@ class BeforeAlarm:
         used = {anchor[3]}
         chosen = []
         size = 0
-        for seconds in (.5,1.5,3,6,12,22,36,55):
+        # The byte cap may be reached before all eight targets fit. Save a
+        # near and a distant reference before filling the intermediate times.
+        for seconds in (.5,55,3,12,1.5,6,22,36):
             options = [r for r in rows if r[3] not in used and size+len(r[4])<=BYTE_LIMIT]
             if not options:
                 break
