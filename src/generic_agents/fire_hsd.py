@@ -30,6 +30,10 @@ class SolarInterference(HSDValidationError):
     """JMA HSD quality flag 1, bit 2 (MSB first). Never valid thermal evidence."""
 
 
+class ObservationInterrupted(HSDValidationError):
+    """Unloading or eclipse in a valid JMA operation flag. Do not score the pair."""
+
+
 def _require(condition, message):
     if not condition:
         raise HSDValidationError(message)
@@ -179,7 +183,7 @@ def _band(blob, band, satellite, slot, pixel):
      header, payload, quality, version, filename) = unpack_from('<HB16s16s4s2sHdddIIB3x32s128s', blocks[1])
     _require((count, endian, region, header, payload) == (11, 0, b'FLDK', size, _PAYLOAD)
              and center.rstrip(b'\0 ') == b'MSC' and status == b'RT'
-             and quality in (0, 0x40) and version.rstrip(b'\0 ') == b'1.3', '卫星产品版本、状态或影像范围不支持')
+             and not (quality & ~0x45) and version.rstrip(b'\0 ') == b'1.3', '卫星产品版本、状态或影像范围不支持')
     _require(name.rstrip(b'\0 ') == satellite.encode() and filename.rstrip(b'\0 ') == expected.encode()
              and timeline == slot.hour*100+slot.minute, '卫星、时次、波段或分段身份不符')
     offset = (slot-_MJD).total_seconds()/86400
@@ -206,9 +210,7 @@ def _band(blob, band, satellite, slot, pixel):
         for x in range(max(1, col-10), min(_WIDTH+1, col+11)):
             count = unpack_from('<H', data, size+2*((y-first)*_WIDTH+x-1))[0]
             values[x, y] = kelvin(count)
-    if quality == 0x40:
-        raise SolarInterference('卫星影像可能受太阳光干扰')
-    return stamp, values
+    return stamp, values, quality
 
 
 def thermal_sample(b07, b13, slot, satellite, latitude, longitude):
@@ -217,9 +219,15 @@ def thermal_sample(b07, b13, slot, satellite, latitude, longitude):
              and (slot.minute % 10, slot.second, slot.microsecond) == (0, 0, 0), '请使用 UTC 整十分钟的卫星时次')
     _require(isinstance(satellite, str) and satellite in _SATELLITES, '仅支持葵花 8 号和 9 号卫星')
     pixel, center, radius = _footprint(latitude, longitude)
-    stamp, sw = _band(b07, 7, satellite, slot, pixel)
-    other, lw = _band(b13, 13, satellite, slot, pixel)
+    stamp, sw, first = _band(b07, 7, satellite, slot, pixel)
+    other, lw, second = _band(b13, 13, satellite, slot, pixel)
     _require(abs((other-stamp).total_seconds()) <= 60, '两个波段未同步采集')
+    # Validate both complete segments before attributing a gap to the satellite.
+    # JMA HSD 1.3, basic information block, quality flag 1, bits 6 and 8 (MSB first).
+    if (first | second) & 0x05:
+        raise ObservationInterrupted('卫星运行状态影响本次观测')
+    if (first | second) & 0x40:
+        raise SolarInterference('卫星影像可能受太阳光干扰')
     grid = {p: (value, lw[p]) if value is not None and lw[p] is not None else None
             for p, value in sw.items()}
     return ThermalSample(satellite, pixel, stamp, other, *center, radius, grid,

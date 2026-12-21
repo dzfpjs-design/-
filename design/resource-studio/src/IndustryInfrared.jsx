@@ -95,7 +95,7 @@ function ImageFrame({label,frame,band,index,select,eventCell}){
       {sameDay&&<span>{day.format(first)}</span>}
       {sameDay&&clock.format(first)===clock.format(second)?<time>{clock.format(first)}</time>:
         [first,second].map((stamp,i)=><time key={i}>{i?'B13':'B07'} {!sameDay&&day.format(stamp)+' '}{clock.format(stamp)}</time>)}
-      <span data-attention={frame.quality!=='usable'||frame.anomaly}>监测点 · {state}</span>
+      <span data-attention={frame.quality!=='usable'||frame.anomaly}>监测点 · <span className="ihi-verdict">{state}</span></span>
     </figcaption>
     <canvas tabIndex={0} aria-label={label} aria-describedby="ihi-position" ref={canvas}
       width={cell*side} height={cell*side} onClick={pick} onKeyDown={onKey}/>
@@ -203,7 +203,7 @@ function Viewer({name,point,requestJSON,path,observedAt,close,taskBase,taskId,ta
       <h2>葵花九号红外影像</h2>
       <button type="button" onClick={close}>关闭</button>
     </div>
-    <p className="ihi-location"><b>{name}</b>　{taskBase?'监测点 ':''}经度 {point.longitude}°　纬度 {point.latitude}°　北京时间</p>
+    <p className="ihi-location"><b>{name}</b>　<span>{taskBase?'监测点 ':''}经度 {point.longitude}°</span>　<span>纬度 {point.latitude}°</span>　<span>北京时间</span></p>
     {result?.pair?<Comparison {...result.pair} incident={!!taskBase} eventCell={point.event_cell}/>:result?.error?
       <div className="ihi-loading" role="alert">
         {result.error}

@@ -162,6 +162,30 @@ def verify():
         if entity == 'infrared':
             page.clock.install()
         dialog = sources()
+        if entity in ('interrupted','waiting-image','resumed'):
+            state, expected = {
+                'interrupted': ('interrupted',('卫星运行状态','未采用','本次影像时间','上次观测','下次接收')),
+                'waiting-image': ('waiting',('暂未收到','本次影像时间','上次观测','下次重试')),
+                'resumed': ('processed',('已分析','观测','下次接收')),
+            }[entity]
+            for width in (807,390):
+                if width==390:
+                    context.close()
+                    context,page=enter(390,844)
+                    dialog=sources()
+                panel=dialog.locator(f'.ia-satellite-status[data-state="{state}"]')
+                panel.wait_for()
+                message=panel.inner_text()
+                assert all(t in message for t in expected),message
+                assert '核对接收设置' not in message and panel.evaluate('n=>n.scrollWidth<=n.clientWidth+1')
+                if entity=='resumed':
+                    assert not any(t in message for t in ('暂未收到','本次影像时间','上次观测'))
+                else:
+                    assert '已分析' not in message and not panel.locator('canvas').count()
+                panel.screenshot(path=str(Path(directory)/f'{entity}-{width}.png'))
+            assert not errors
+            browser.close()
+            return
         if entity == 'solar':
             for width in (807,390):
                 if width==390:
@@ -460,6 +484,88 @@ else:
         assert _ok(client.get(current)) == frames
         clock[0] += timedelta(minutes=40)
         assert client.get(current).status_code == 404
+
+    @pytest.mark.skipif(not (os.getenv('GA_PLAYWRIGHT_PYTHON') and os.getenv('GA_FIRE_QPWS')),
+                        reason='Requires the opened Queensland development sequence and browser')
+    def test_operational_gap_and_missing_slots_recover_in_workbench(client,account,monkeypatch,tmp_path,request):
+        from datetime import datetime,timedelta
+        from sqlalchemy import event,select
+        from sqlalchemy.orm import Session
+        from generic_agents import industry_himawari
+        from generic_agents.db import engine
+        from generic_agents.models import Observation
+        from scripts import fire_qld_recovery as original
+        from tests import test_fire_himawari as origin
+        root=Path(os.environ['GA_FIRE_QPWS'])
+        folder=Path(os.getenv('GA_FIRE_QPWS_SCREEN',str(tmp_path)))
+        pins=original.verified_json(root/'recovery/sequence.json',
+            '7b0e74fc4286046fbef9df42c49400120ffbc7ce9d4c4aba64faaacf466af6af')['files']
+        base=original.verified_json(root/'development/scans.json',original.DEV)['files']
+        monkeypatch.setattr(origin,'POINT',original.POINT)
+        instance,ws,_,url,_=origin.setup_watch(client)
+        initial=original.SLOTS[6]
+        clock=[initial+timedelta(minutes=15)]
+        # Keep the receiving station and the database on the same replay clock.
+        def received(mapper,connection,row):
+            if row.workspace_id==ws:
+                row.created_at=clock[0]
+        event.listen(Observation,'before_insert',received)
+        request.addfinalizer(lambda:event.remove(Observation,'before_insert',received))
+        for module in (origin.worker,industry_himawari):
+            monkeypatch.setattr(module,'now',lambda:clock[0])
+        def fetch(slot,seg,band):
+            assert seg==8 and slot in original.SLOTS
+            name=f'HS_H09_{slot:%Y%m%d_%H%M}_B{band:02d}_FLDK_R20_S{seg:02d}10.DAT.bz2'
+            if pins[name] is None:
+                raise origin.worker.NotAvailable()
+            data=(root/('development' if name in base else 'recovery')/name).read_bytes()
+            assert original.digest(data)==pins[name]
+            return data
+        monkeypatch.setattr(origin.worker,'fetch',fetch)
+        origin.due(ws)
+        previous=None
+        for i,slot in enumerate(original.SLOTS[6:14]):
+            clock[0]=slot+timedelta(minutes=15)
+            assert origin.worker.watch_once(ws)
+            engine().dispose()
+            status=origin.status(client,url)
+            if i in (0,7):
+                with Session(engine()) as db:
+                    receipt=db.scalar(select(origin.Receipt).filter_by(workspace_id=ws,slot=slot))
+                    job=db.scalar(select(origin.Job.id).filter_by(workspace_id=ws,
+                                  idempotency_key='extract:'+receipt.observation_id))
+                assert origin.process_once(job,workspace_id=ws,deliver=False)
+                engine().dispose()
+                status=origin.status(client,url)
+                assert status['state']=='processed' and 'unavailable_slot' not in status
+                assert datetime.fromisoformat(status['received_at'])==clock[0]
+                assert status['observed_at']!=previous
+                previous=status['observed_at']
+                assert origin.count(ws)==(2 if i else 1)
+                if i:
+                    inspect_workspace(instance,account,monkeypatch,folder,'resumed')
+            else:
+                missing=i==4
+                assert status['state']==('waiting' if missing else 'interrupted')
+                assert status['observed_at']==previous and datetime.fromisoformat(status['unavailable_slot'])==slot
+                assert origin.count(ws)==1 and not any(k in status for k in ('summary','infrared'))
+                next_at=datetime.fromisoformat(status['next_attempt'])
+                assert next_at==(clock[0]+timedelta(seconds=15) if missing else
+                                slot+timedelta(minutes=10)+origin.worker._AVAILABILITY)
+                assert not origin.worker.watch_once(ws)
+                if i in (1,4):
+                    inspect_workspace(instance,account,monkeypatch,folder,
+                                      'waiting-image' if missing else 'interrupted')
+                    engine().dispose()
+                    assert origin.status(client,url)==status
+                if missing:
+                    clock[0]=next_at
+                    assert origin.worker.watch_once(ws) and origin.count(ws)==1
+        with Session(engine()) as db:
+            receipts=db.scalars(select(origin.Receipt).filter_by(workspace_id=ws)).all()
+            assert {v.slot for v in receipts}=={initial,original.SLOTS[13]}
+            assert all(not v.data.get('episode') for v in receipts)
+
 
     def inspect_workspace(instance, account, monkeypatch, tmp_path, entity):
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0,

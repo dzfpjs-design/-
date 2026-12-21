@@ -166,6 +166,29 @@ def test_solar_risk_is_identified_only_on_otherwise_valid_segments(band):
     assert not isinstance(changed.value,SolarInterference)
 
 
+@pytest.mark.parametrize('band',[7,13])
+@pytest.mark.parametrize('flag',[1,4,65])
+def test_operational_interruption_never_becomes_temperature_or_bad_configuration(band,flag):
+    from generic_agents.fire_hsd import ObservationInterrupted
+    raw=bytearray(_raw(band))
+    def decode():
+        blob=bz2.compress(raw)
+        return _read(a=blob) if band==7 else _read(b=blob)
+    raw[3+75]=flag
+    with pytest.raises(ObservationInterrupted):
+        decode()
+    for bad in (0x81,0x84,0x11,0x09,0x03):
+        raw[3+75]=bad
+        with pytest.raises(HSDValidationError) as exc:
+            decode()
+        assert not isinstance(exc.value,ObservationInterrupted)
+    raw[3+75]=flag
+    raw[3+111]=0
+    with pytest.raises(HSDValidationError) as exc:
+        decode()
+    assert not isinstance(exc.value,ObservationInterrupted)
+
+
 def test_invalid_centre_counts_are_unknown_and_not_clear():
     for invalid in (65534, 65535):
         data = bytearray(_raw())

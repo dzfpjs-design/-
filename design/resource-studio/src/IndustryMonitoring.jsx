@@ -87,23 +87,25 @@ function savedHeat(value,expected){
 }
 const reception={waiting:'等待接收',receiving:'正在接收',pending:'等待分析',retry:'等待重试',
   solar:'可能受太阳光干扰，本次影像未采用',
+  interrupted:'受卫星运行状态影响，本次影像未采用',
   processed:'已分析',delayed:'接收延迟',blocked:'接收受阻',stopped:'已停止接收',invalid:'请核对接收设置'};
 const localTime=value=>new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',
   month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
 function Reception({point,bound,status,name,url,requestJSON,verified}){
   const state=bound?status?.state:'stopped';
+  const waiting=state==='waiting'&&!!status.unavailable_slot;
   return <div className="ia-satellite-status" data-state={state}>
-    <span>葵花九号 · JMA / NOAA　<b>{reception[state]||'接收状态待更新'}</b></span>
+    <span>葵花九号 · JMA / NOAA　<b>{waiting?'本次影像暂未收到':reception[state]||'接收状态待更新'}</b></span>
     {pointOK(point)&&<small>经度 {point.longitude}°　纬度 {point.latitude}°
       {!!point.fixed_sources?.length&&'　固定热源 '+point.fixed_sources.length+' 处'}</small>}
-    {state==='solar'&&status?.unavailable_slot&&<small>受影响时次 {localTime(status.unavailable_slot)}</small>}
+    {bound&&status?.unavailable_slot&&<small>{state==='solar'?'受影响时次':'本次影像时间'} {localTime(status.unavailable_slot)}</small>}
     {(status?.observed_at||status?.received_at)&&<small>
-      {state==='solar'&&'上次'}
+      {!['pending','processed'].includes(state)&&'上次'}
       {status.observed_at&&'观测 '+localTime(status.observed_at)+'　'}
       {status.received_at&&'接收 '+localTime(status.received_at)}</small>}
     {bound&&status?.summary&&<small>{status.summary}</small>}
     {bound&&status?.next_attempt&&!['stopped','receiving'].includes(state)&&<small>
-      {['retry','delayed','blocked','invalid'].includes(state)?'下次重试':'下次接收'} {localTime(status.next_attempt)}</small>}
+      {waiting||['retry','delayed','blocked','invalid'].includes(state)?'下次重试':'下次接收'} {localTime(status.next_attempt)}</small>}
     {verified&&state==='processed'&&status.infrared&&<IndustryInfrared
       key={JSON.stringify([url,status.infrared,status.observed_at,status.received_at,point])}
       path={url+'/himawari/'+encodeURIComponent(status.infrared)+'/images'}

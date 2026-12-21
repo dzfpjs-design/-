@@ -51,6 +51,9 @@ dialog.ihi-dialog {
 .ihi-grid figcaption span { display: block; font-size: 13px; color: #526782; }
 .ihi-grid figcaption span[data-attention=false] { color: #126650; }
 .ihi-grid figcaption span[data-attention=true] { color: #a0430a; }
+.ihi-dialog .ihi-location { text-wrap: balance; }
+.ihi-location span, .ihi-grid figcaption .ihi-verdict { display: inline-block; max-width: 100%; }
+.ihi-grid figcaption .ihi-verdict { color: inherit; font-size: inherit; text-wrap: balance; }
 .ihi-grid canvas {
   display: block; width: 100%; aspect-ratio: 1; border-radius: 4px; cursor: crosshair;
   touch-action: manipulation;

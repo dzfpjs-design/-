@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from .contracts import digest, ObservationCreate
 from .db import engine
-from .fire_hsd import SolarInterference, segment_number, thermal_sample
+from .fire_hsd import ObservationInterrupted, SolarInterference, segment_number, thermal_sample
 from .fire_hsd_transport import fetch, NotAvailable
 from .fire_thermal import FixedHeatSource, advance, assess_series, attributes
 from .industry_automation import IndustryAutomation
@@ -138,7 +138,7 @@ def _failed(workspace, ticket, state):
         if not row or row.data.get('lease') != ticket[1] or not row.enabled:
             return
         at = now()
-        if state == 'solar':
+        if state in ('solar','interrupted'):
             # A flagged archive cannot be fixed by re-fetching the same slot.
             # Advance the schedule without writing a receipt or clearing old evidence.
             row.due = max(at, ticket[2] + _PERIOD + _AVAILABILITY)
@@ -148,6 +148,8 @@ def _failed(workspace, ticket, state):
         wait = min(180, 15 * 2**(attempts-1)) if state in ('waiting','retry') else 180
         row.due = max(at, min(at + timedelta(seconds=wait), ticket[2] + _PERIOD + _AVAILABILITY))
         row.data = dict(row.data, lease=None, state=state, attempts=attempts)
+        if state=='waiting':
+            row.data = dict(row.data, waiting_slot=ticket[2].isoformat())
 
 
 def watch_once(workspace):
@@ -174,6 +176,8 @@ def watch_once(workspace):
         _failed(workspace, ticket, 'blocked')
     except SolarInterference:
         _failed(workspace, ticket, 'solar')
+    except ObservationInterrupted:
+        _failed(workspace, ticket, 'interrupted')
     except ValueError:
         _failed(workspace, ticket, 'invalid')
     except Exception as exc:
