@@ -1,6 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
-import {delayLabel,dutyDisplay,onsetDelay} from './fire-onset-delay.mjs';
+import {delayLabel,delayRange,dutyDisplay,onsetDelay,reviewedOnset} from './fire-onset-delay.mjs';
 import './industry-fire-onset.css';
 
 const labels={clear:'未见烟',smoke:'可见烟',uncertain:'看不清',other:'仅别处有烟'};
@@ -193,17 +193,21 @@ export {Photo,Timeline,usePhoto,viewport};
 
 function Summary({data}){
   const time=at=><Time at={at} alarm={data.alarm_at}/>;
-  const duty=dutyDisplay(data),delay=onsetDelay(data);
+  const duty=dutyDisplay(data),delay=onsetDelay(data),range=delayRange(data);
+  const reviewed=reviewedOnset(data);
+  const title=!reviewed?'首次见烟':reviewed.clear==null?'最早可见烟画面':'未见烟至可见烟';
   const admin=data.admin_shown_at??(data.display_role==='admin'?data.shown_at:null);
   return <dl className="ifo-summary">
-    <div><dt>{data.clear_at?'未见烟至可见烟':'最早可见烟画面'}</dt><dd>{data.clear_at&&<>{time(data.clear_at)} 至 </>}{time(data.smoke_at)}</dd></div>
+    <div data-confirmed={!!reviewed}><dt>{title}</dt><dd>{reviewed?
+      <>{reviewed.clear!=null&&<>{time(data.clear_at)} 至 </>}{time(data.smoke_at)}</>:
+      data.frames.some(f=>f.needs_review)?'位置待核对':'尚未确认'}</dd></div>
     <div><dt>报警画面时间</dt><dd>{time(data.alarm_at)}</dd></div>
     <div><dt>{data.opening?'报警登记时间':'并入事件时间'}</dt><dd>{time(data.posted_at)}</dd></div>
-    {delay&&<div className="ifo-delay">
-      <dt>见烟画面收图至值班页显示</dt>
-      <dd title={delay.total+' 秒'}>{delayLabel(delay.total)}</dd>
+    {delay&&range&&<div className="ifo-delay">
+      <dt>见烟至值班页显示（按收图时间）</dt>
+      <dd>{range.text}{range.warning&&<strong>{range.warning}</strong>}</dd>
       <dd>
-        <span title={delay.untilPosted+' 秒'}>收图至登记 {delayLabel(delay.untilPosted)}</span>
+        <span title={delay.untilPosted+' 秒'}>见烟画面收图至登记 {delayLabel(delay.untilPosted)}</span>
         <span title={delay.afterPosted+' 秒'}>登记至显示 {delayLabel(delay.afterPosted)}</span>
       </dd>
     </div>}

@@ -22,21 +22,48 @@ export function dutyDisplay(data){
   return data.assigned_shown_at??(data.display_role==='assigned'?data.shown_at:null);
 }
 
-export function onsetDelay(data){
-  if(data.opening!==true||!Array.isArray(data.frames)||data.frames.some(f=>f.needs_review))return null;
-  const smoke=micros(data.smoke_at),alarm=micros(data.alarm_at);
-  const posted=micros(data.posted_at),shown=micros(dutyDisplay(data));
-  if([smoke,alarm,posted,shown].includes(null)||smoke>=alarm||alarm>posted||posted>shown)return null;
-  // Without a positive pre-alarm review, smoke_at falls back to the alarm itself.
-  const first=data.frames.find(f=>f.label==='smoke');
-  if(!first||micros(first.at)!==smoke)return null;
-  if(data.clear_at!=null){
-    const clear=micros(data.clear_at);
-    if(clear==null||clear>=smoke)return null;
+export function reviewedOnset(data){
+  // The API retains the alarm time in smoke_at even after the last mark is withdrawn.
+  const alarm=micros(data.alarm_at);
+  if(alarm==null||!Array.isArray(data.frames))return null;
+  let previous=null,clear=null,smoke=null;
+  for(const f of data.frames){
+    const at=micros(f.at);
+    if(f.needs_review||at==null||at>=alarm||(previous!=null&&at<=previous))return null;
+    previous=at;
+    if(smoke!=null)continue;
+    if(f.label==='clear')clear=at;
+    if(f.label==='smoke')smoke=at;
   }
+  if(smoke==null||smoke!==micros(data.smoke_at))return null;
+  if(data.clear_at==null)clear=null;
+  else if(clear==null||clear!==micros(data.clear_at))return null;
+  return {clear,smoke,alarm};
+}
+
+export function onsetDelay(data){
+  const point=reviewedOnset(data);
+  if(data.opening!==true||!point)return null;
+  const {smoke,alarm}=point;
+  const posted=micros(data.posted_at),shown=micros(dutyDisplay(data));
+  if(posted==null||shown==null||alarm>posted||posted>shown)return null;
   return {
     total:(shown-smoke)/1e6,
     untilPosted:(posted-smoke)/1e6,
     afterPosted:(shown-posted)/1e6,
   };
+}
+
+// Bracket the transition on the platform receipt clock. Do not assign field
+// capture times or round a late notification into the first minute.
+export function delayRange(data){
+  if(!onsetDelay(data))return null;
+  const {clear,smoke}=reviewedOnset(data);
+  const shown=micros(dutyDisplay(data));
+  const lower=shown-smoke,upper=clear==null?null:shown-clear;
+  const start=Math.floor(lower/100000)/10;
+  const text=upper==null?(start?'至少 '+start+' 秒':'上限未知'):
+    start+'–'+Math.ceil(upper/100000)/10+' 秒';
+  const warning=lower>60000000?'已超过 60 秒':upper>60000000?'可能超过 60 秒':'';
+  return {text,warning};
 }

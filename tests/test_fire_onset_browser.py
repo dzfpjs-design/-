@@ -181,15 +181,21 @@ def _browser():
         dlg.wait_for()
         delay=dlg.locator('.ifo-delay')
 
-        def check_delay():
+        def check_delay(bounded=True):
             from datetime import datetime
+            from math import floor,ceil
             expect(delay).to_be_visible()
             raw=dlg.locator('.ifo-summary time').evaluate_all('els=>els.map(el=>el.dateTime)')
             smoke,_,posted,duty,_=(datetime.fromisoformat(t.replace('Z','+00:00')) for t in raw[-5:])
             seconds=(duty-smoke).total_seconds()
             total=delay.locator('dd').first
-            expect(total).to_have_text(re.compile(r'^[<>]?\d+(?:\.\d)? 秒$'))
-            assert float(total.get_attribute('title').split()[0])==seconds
+            minimum = floor(seconds*10)/10
+            if bounded:
+                clear = datetime.fromisoformat(raw[-6].replace('Z','+00:00'))
+                maximum = ceil((duty-clear).total_seconds()*10)/10
+                expect(total).to_contain_text(f'{minimum:g}–{maximum:g} 秒')
+            else:
+                expect(total).to_contain_text(f'至少 {minimum:g} 秒' if minimum else '上限未知')
             for label,delta in [('收图至登记',posted-smoke),('登记至显示',duty-posted)]:
                 elapsed=delay.locator('span',has_text=label).get_attribute('title')
                 assert float(elapsed.split()[0])==delta.total_seconds()
@@ -223,6 +229,7 @@ def _browser():
             expect(dlg.get_by_role('button',name='关闭')).to_be_disabled()
         if phase=='mark':
             expect(delay).to_have_count(0)
+            expect(dlg.locator('[data-confirmed=false]')).to_contain_text('尚未确认')
             zoom=dlg.get_by_role('button',name='2×',exact=True)
             zoom.click()
             expect(zoom).to_have_attribute('aria-pressed','true')
@@ -247,7 +254,7 @@ def _browser():
             expect(delay).to_have_count(0)
             vote('smoke')
             expect(last).to_have_attribute('data-label','smoke')
-            check_delay()
+            check_delay(False)
             rail.first.click()
             vote('clear')
             expect(rail.first).to_have_attribute('data-label','clear')
@@ -273,7 +280,12 @@ def _browser():
             expect(delay).to_have_count(0)
             vote('uncertain')
             expect(last).to_have_attribute('data-label','uncertain')
-        expect(dlg.locator('.ifo-summary')).to_contain_text('未见烟至可见烟')
+        if phase=='mark':
+            expect(dlg.locator('[data-confirmed=true]')).to_contain_text('未见烟至可见烟')
+        else:
+            expect(dlg.locator('[data-confirmed=false]')).to_contain_text('尚未确认')
+            expect(dlg.locator('[data-confirmed=false] time')).to_have_count(0)
+            expect(delay).to_have_count(0)
         expect(dlg.locator('.ifo-summary')).to_contain_text('值班页面首次显示')
         expect(dlg.locator('.ifo-summary dt',has_text='管理页面首次显示')).to_be_visible()
         expect(dlg.locator('.ifo-summary div').last.locator('dd time')).to_have_count(2)
