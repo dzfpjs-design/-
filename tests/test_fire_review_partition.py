@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from generic_agents import fire_review_partition as split
+from generic_agents.contracts import digest
 from generic_agents.db import engine
 from generic_agents.fire_camera_pairs import _ACTION
 from generic_agents.fire_learning import train
@@ -14,7 +15,7 @@ from generic_agents.fire_review import FireBook, FireFrame, _learn
 from generic_agents.industry_observation import IndustryObservationGrant
 from generic_agents.industry_task_models import IndustryTask
 from generic_agents.industry_video import IndustryVideoWatch
-from generic_agents.models import Observation, now
+from generic_agents.models import Audit, Observation, now
 from generic_agents.security import Principal
 from generic_agents.services import audit
 from tests.test_fire_learning import _data, _frame
@@ -49,6 +50,36 @@ def test_fixed_day_roles_and_transitive_cases_do_not_leak():
     for extra in [('c', other, yes), ('b', day, no)]:
         assert split.examples('cam', records+[extra], links) == base[2:]
     assert split.examples('cam', records, links+[('a', 'd')]) == []
+
+
+def test_newly_linked_evidence_only_vetoes_old_scores_and_never_renames_them():
+    days = {split.role('cam', f'2026-05-{d:02}'): f'2026-05-{d:02}' for d in range(1,32)}
+    day,other = days['train'],days['holdout']
+    smoke = {'positive': True, 'secondary_score': .8}
+    original = [(3,'old',('z',day,smoke))]
+    links = [('a','bridge'),('bridge','z')]
+    before = split.snapshot('cam',original,[],3)
+    for task,label,stamp in [('a',True,day),('another',False,other)]:
+        extra = (5,'new',(task,stamp,dict(smoke,positive=label)))
+        assert split.snapshot('cam',original+[extra],links,3)==before
+        assert len(split.snapshot('cam',original+[extra],links,5)[0])==2
+    for label,stamp in [(False,day),(True,other)]:
+        extra = (5,'new',('a',stamp,dict(smoke,positive=label)))
+        rows,proof = split.snapshot('cam',original+[extra],links,3)
+        assert not rows and proof!=before[1]
+    duplicate = dict(smoke,frame_sha256='a'*64)
+    values = [(3,'initial',('one',day,duplicate)),(5,'later',('two',other,duplicate))]
+    assert not split.snapshot('cam',values,[],3)[0]
+    assert not split.snapshot('cam',values,[],5)[0]
+
+
+def test_previous_policy_is_not_eligible_for_activation_or_rollback():
+    old = dict(revision=2,partition='observed-shanghai-linked-origin-v2')
+    saved = dict(authorized_by='admin',active=old,candidate=old,history=[old],spot_basis='proof')
+    value = split.usable(saved)
+    assert value['needs_evaluation'] and value['authorized_by']=='admin' and value['spot_basis']=='proof'
+    assert not value.get('candidate') and not value.get('active') and not value['history']
+    assert saved['active']==old and not split.current(old)
 
 
 def test_discarded_cases_can_veto_but_never_score_a_hit():
@@ -132,3 +163,96 @@ def test_late_batches_drift_new_evidence_and_rollback(client, station):
         assert replay['report']['train_negative'] == 2
         book = db.scalar(select(FireBook).filter_by(workspace_id=wid))
         assert not book.data.get('active')
+
+
+@pytest.mark.parametrize('case', ['conflict','cross_day','consistent'])
+@pytest.mark.parametrize('degraded', [False, True], ids=['both-models','primary-only'])
+def test_late_first_label_rechecks_the_active_incident_and_rollback(client, station, case, degraded):
+    wid, url, current, _, _ = station
+    path = _endpoint(url,current)
+    assert worker.watch_once(wid)
+    process(wid)
+    with Session(engine()) as db, db.begin():
+        labels = _seed(db,wid)
+        row = db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
+        def role(f):
+            return split.role(row.channel_id,f.observed.astimezone(split.LOCAL).date().isoformat())
+        last = db.get(FireFrame,labels[-1]['frame_id'])
+        assert role(last)=='train' and labels[-1]['label']=='smoke'
+        target = next(f for item in labels[:-1]
+                      if item['label']==('clear' if case=='conflict' else 'smoke')
+                      and role(f:=db.get(FireFrame,item['frame_id']))==(
+                          'holdout' if case=='cross_day' else 'train'))
+        # A previously unlabelled supplement to the same archived incident.
+        last.task_id = target.task_id
+        if degraded:
+            # Isolate missing auxiliary scores while retaining the original observation.
+            features = dict(last.data['features'], secondary_score=None, secondary_box=None)
+            last.data = dict(last.data, features=features)
+            source = db.scalar(select(Audit).filter_by(workspace_id=wid, object_id=last.signal,
+                                                       action='industry.video.frame'))
+            source.data = dict(source.data, secondary=None, review_features=digest(features))
+    for item in labels[:-1]:
+        _change(client,path,'label',**item)
+    original = _change(client,path,'authorize')
+    assert original['candidate']['recommended']
+    revision = original['version']
+    assert _change(client,path,'publish')['active']
+    _check_model(wid,revision)
+    decision = _change(client,path,'label',**labels[-1])
+    engine().dispose()
+    keep = case=='consistent'
+    assert decision['active'] is keep
+    if degraded and keep:
+        for field in ('train_positive', 'train_negative', 'holdout_positive', 'holdout_negative'):
+            assert decision['candidate'][field] == original['candidate'][field]
+    _check_model(wid,revision if keep else None)
+    with Session(engine()) as db:
+        row = db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
+        grant = db.get(IndustryObservationGrant,row.grant_id)
+        p = Principal(row.actor_id,wid,'admin','')
+        check,_ = _learn(db,p,grant,row,revision,verify=True)
+        book = db.scalar(select(FireBook).filter_by(workspace_id=wid))
+        if keep:
+            assert check == book.data['active']
+        else:
+            assert not book.data.get('active') and not book.data.get('history')
+            assert not check or not check['recommended']
+            assert '原补查规则' in decision['note']
+
+
+def test_rollback_after_supplement_association_cannot_reintroduce_contamination(client,station):
+    wid,url,current,_,_ = station
+    path = _endpoint(url,current)
+    assert worker.watch_once(wid)
+    process(wid)
+    with Session(engine()) as db, db.begin():
+        labels = _seed(db,wid)
+    for item in labels[:-1]:
+        _change(client,path,'label',**item)
+    old = _change(client,path,'authorize')
+    assert _change(client,path,'publish')['active']
+    newer = _change(client,path,'label',**labels[-1])
+    assert _change(client,path,'publish')['previous']
+    _check_model(wid,newer['version'])
+    # Restore an association that was missing when both versions were evaluated.
+    # The late label is positive and has no position, so a score veto alone
+    # would let the mixed case travel back into the historical version.
+    with Session(engine()) as db, db.begin():
+        clear = next(x for x in labels[:-1] if x['label']=='clear')
+        db.get(FireFrame,labels[-1]['frame_id']).task_id = db.get(FireFrame,clear['frame_id']).task_id
+        book = db.scalar(select(FireBook).filter_by(workspace_id=wid))
+        assert book.data['history'][-1]['revision']==old['version']
+    engine().dispose()
+    after = _change(client,path,'rollback')
+    assert not after['active'] and not after['previous']
+    assert not after['candidate'] and after['needs_evaluation']
+    assert client.post(path,json=dict(request_id=str(uuid4()),version=after['version'],
+                                     action='publish')).status_code==409
+    engine().dispose()
+    _check_model(wid,None)
+    with Session(engine()) as db:
+        book = db.scalar(select(FireBook).filter_by(workspace_id=wid))
+        assert not book.data.get('history') and not book.data.get('active')
+        assert dict(db.execute(select(FireFrame.id,FireFrame.label).filter_by(workspace_id=wid)).all())[
+            labels[-1]['frame_id']]=='smoke'

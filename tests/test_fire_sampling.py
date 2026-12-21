@@ -274,11 +274,18 @@ def test_missing_or_displaced_spot_blocks_inference_and_rollback(client, station
     _check_model(wid, None)
     status = _change(client, path, 'rollback')
     assert not status['active'] and not status['previous'] and status['blocked_by_sample']
+    assert not status['candidate']['recommended']
+    assert client.post(path, json=dict(action='publish', version=status['version'],
+                                       request_id=str(uuid4()))).status_code == 409
     with Session(engine()) as db, db.begin():
         frame = db.get(SpotFrame, frame_id)
         frame.data = {**frame.data, 'region':region}
+    engine().dispose()
     assert _read(client, path)['candidate']['recommended']
     _check_model(wid, None)
+    assert _change(client, path, 'publish')['active']
+    engine().dispose()
+    _check_model(wid, candidate['version'])
 
 
 def test_legacy_sample_needs_matching_receipts_before_new_proof(client, station, monkeypatch):

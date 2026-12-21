@@ -346,23 +346,26 @@ def _example(frame):
 
 
 def _learn(db,p,grant,row,revision,verify=False,*,pending=None):
+    candidate,note,_ = _evaluate(db,p,grant,row,revision,verify,pending=pending)
+    return candidate,note
+
+
+def _evaluate(db,p,grant,row,revision,verify=False,*,pending=None,active=None):
+    """Validate the serving version and build the next one from a single database read."""
     from .fire_learning import train
     from .fire_review_source import capture
     s=samples.SpotFrame
     duplicate=select(s.id).where(s.workspace_id==p.workspace_id,s.scope==_scope(row),
                                 s.sha==FireFrame.data['sha'].as_string()).exists()
     query=_closed(p,grant,row).where(FireFrame.label.in_(['smoke','clear']),~duplicate)
-    records=[]
+    captures=[]
     challenges=[]
-    origins=[]
     omitted=0
     query=query.add_columns(Observation).order_by(FireFrame.observed,FireFrame.id)
     for frame,task,observation in db.execute(query):
         if (not isinstance(frame.data,dict) or not isinstance(frame.data.get('features'),dict)
                 or type(frame.data.get('label_revision',0)) is not int):
-            return None,'请先核对归档复核记录。'
-        if frame.data['features'].get('secondary_score') is None:
-            continue
+            return None,'请先核对归档复核记录。',False
         origin=capture(db,p,row,grant,observation,frame)
         if origin is None:
             omitted+=1
@@ -373,29 +376,42 @@ def _learn(db,p,grant,row,revision,verify=False,*,pending=None):
             except (HTTPException,OSError):
                 if pending is not None:
                     pending['needs_evaluation']=True
-                return None,'请在原图恢复后重新评估。'
+                return None,'请在原图恢复后重新评估。',False
         try:
             day=partition.capture_day(frame.observed,observation.observed_at)
         except ValueError as exc:
-            return None,str(exc)
+            return None,str(exc),False
         example=_example(frame)
         # Later findings can block a rollback but never improve an old score.
-        challenges.append(example)
-        if frame.data.get('label_revision',0)<=revision:
-            records.append((task.id,day,example))
-            origins.append(origin)
+        # A human decision is evidence about the incident even if the auxiliary
+        # detector was down. Never predict or score on a missing feature.
+        if example.get('secondary_score') is not None:
+            challenges.append(example)
+        captures.append((frame.data.get('label_revision',0),origin,(task.id,day,example)))
     note=f'有 {omitted} 张画面无法核实采集来源，已排除。' if omitted else ''
+    supported=False
     try:
-        examples=partition.examples(row.channel_id,records,partition.links(db,p.workspace_id,grant))
+        pairs=partition.links(db,p.workspace_id,grant)
+        supported=partition.still_supported(active,row.channel_id,captures,pairs,challenges)
+        examples,proof=partition.snapshot(row.channel_id,captures,pairs,revision)
         candidate=train(examples,threshold=grant.data['threshold'])
         reason=partition.objection(candidate['model'],challenges)
         if reason:
             candidate.update(recommended=False,reason=reason)
     except ValueError as exc:
-        return None,note+str(exc)
-    candidate.update(revision=revision,partition=partition.POLICY,
-                     training_digest=digest([partition.POLICY,origins,records,examples]))
-    return candidate,note+candidate['reason']
+        return None,note+str(exc),supported
+    candidate.update(revision=revision,partition=partition.POLICY,training_digest=proof)
+    return candidate,note+candidate['reason'],supported
+
+
+def _revalidated(db,p,grant,row,target):
+    if not target:
+        return False
+    try:
+        check,_=_learn(db,p,grant,row,target['revision'],verify=True)
+        return bool(check and check['recommended'] and digest(check)==digest(target))
+    except (HTTPException, KeyError, TypeError, ValueError, OverflowError, AttributeError):
+        return False
 
 
 @router.post('')
@@ -420,7 +436,8 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
     repeat=db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id,action=event,object_id=key))
     if repeat:
         if repeat.actor_id==p.user_id and repeat.data['signature']==sig:
-            if body.action=='hint_label' or (body.region and repeat.data.get('previous') and not repeat.data.get('active')):
+            if body.action=='hint_label' or (body.action in ('label','spot_label')
+                    and repeat.data.get('previous') and not repeat.data.get('active')):
                 return dict(ok=True, restored=bool(repeat.data.get('previous') and not repeat.data.get('active')))
             return {'ok':True}
         raise HTTPException(409,'复核请求已变化，请刷新后重试。')
@@ -481,18 +498,14 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         if spot:
             data['spot_basis']=samples.basis(db,row)
         if learning and not (spot or hint):
-            data['candidate'],data['note']=_learn(
-                db,p,grant,row,version,verify=bool(data.get('needs_evaluation')),pending=data)
+            data['candidate'],data['note'],supported=_evaluate(
+                db,p,grant,row,version,verify=bool(data.get('needs_evaluation')),pending=data,
+                active=previous)
             if data['candidate']:
                 data.pop('needs_evaluation',None)
-            if (previous and not correction and frame.label in ('smoke','clear')
-                    and frame.data['features'].get('secondary_score') is not None):
-                try:
-                    unsafe=bool(partition.objection(previous['model'],[_example(frame)]))
-                except (KeyError,TypeError,ValueError,OverflowError):
-                    unsafe=True
-                if unsafe:
-                    data.update(active=None,history=[],note='补查与新复核结果不符，已恢复原补查规则。')
+            if previous and not correction and not supported:
+                detail=data['note'] if data.get('needs_evaluation') else ''
+                data.update(active=None,history=[],note='复核依据已变化，已恢复原补查规则。'+detail)
         if hint and previous:
             try:
                 unsafe=counts_as_error(hints.challenge(db,p,row,grant,previous))
@@ -528,12 +541,11 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         candidate=data.get('candidate')
         if not candidate or not candidate['recommended'] or (previous and previous['revision']==candidate['revision']):
             raise HTTPException(409,'暂无可启用的补查模型。')
-        check,_=_learn(db,p,grant,row,candidate['revision'],verify=True)
-        if not check or not check['recommended'] or digest(check)!=digest(candidate):
+        if not _revalidated(db,p,grant,row,candidate):
             raise HTTPException(409,'核验依据已变化，请重新复核。')
-        if counts_as_error(samples.challenge(db,row,check,verify=True)):
+        if counts_as_error(samples.challenge(db,row,candidate,verify=True)):
             raise HTTPException(409,'补查结果与抽查标记不符，已保留原方案。')
-        if counts_as_error(hints.challenge(db,p,row,grant,check,verify=True)):
+        if counts_as_error(hints.challenge(db,p,row,grant,candidate,verify=True)):
             raise HTTPException(409,'补查结果与复核标记不符，暂不能启用。')
         if previous:
             data['history']=[*data.get('history',[]),previous][-5:]
@@ -547,15 +559,18 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         target=history.pop() if history else None
         if target:
             try:
-                check,_=_learn(db,p,grant,row,target['revision'],verify=True)
-                safe=(check and digest(check)==digest(target) and hints.intact(db,row,grant,book)
+                safe=(_revalidated(db,p,grant,row,target) and hints.intact(db,row,grant,book)
                       and samples.intact(db,row,book,verify=True)
-                      and not counts_as_error(samples.challenge(db,row,check,verify=True))
-                      and not counts_as_error(hints.challenge(db,p,row,grant,check,verify=True)))
+                      and not counts_as_error(samples.challenge(db,row,target,verify=True))
+                      and not counts_as_error(hints.challenge(db,p,row,grant,target,verify=True)))
             except (HTTPException, KeyError, TypeError, ValueError, OverflowError, AttributeError):
                 safe=False
             if not safe:
                 target,history=None,[]
+                # A damaged spot check can be repaired separately. Retain a
+                # candidate only if its training evidence still reproduces it.
+                if not _revalidated(db,p,grant,row,data.get('candidate')):
+                    data.update(candidate=None,needs_evaluation=True)
         data.update(active=target,history=history,note='已退回上一版。' if target else '已恢复原补查规则。')
     book.version=version
     book.data=data
@@ -565,6 +580,6 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
         previous=previous and previous['revision'],active=(data.get('active') or {}).get('revision'),
         basis=(data.get('candidate') or {}).get('training_digest')))
     db.commit()
-    if body.action=='hint_label' or (body.region and previous and not data.get('active')):
+    if body.action=='hint_label' or (body.action in ('label','spot_label') and previous and not data.get('active')):
         return dict(ok=True, restored=bool(previous and not data.get('active')))
     return {'ok':True}

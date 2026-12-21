@@ -56,6 +56,33 @@ def _browser():
                 assert panel.evaluate('node => node.scrollWidth <= node.clientWidth + 1')
                 panel.screenshot(path=os.path.join(directory, state + '.png'))
 
+        if phase=='conflict':
+            assert data['active'] and data['pending']==1
+            expect(button('退回原方案')).to_be_enabled()
+
+            def lose_reply(route):
+                if route.request.method=='POST':
+                    reply=route.fetch()
+                    assert reply.ok and reply.json().get('restored')
+                    route.abort()
+                else:
+                    route.continue_()
+            page.route('**/review',lose_reply,times=1)
+            button('有烟').click()
+            expect(button('重试保存')).to_be_visible()
+            assert save('重试保存')=='label'
+            expect(review.get_by_text('已保存，已恢复原补查规则',exact=True)).to_be_visible()
+            expect(button('退回原方案')).to_have_count(0)
+            page.reload()
+            data = open_review()
+            assert data['learning'] and not data['active'] and not data['previous'] and not data['pending']
+            expect(review.locator('.ivr-model')).to_contain_text('已恢复原补查规则')
+            expect(button('启用补查方案')).to_have_count(0)
+            capture('conflict')
+            assert not errors
+            browser.close()
+            return
+
         if phase == 'suspended':
             assert data['suspended'] and not data['active'] and not data['previous']
             expect(review.get_by_text('已暂停', exact=True)).to_be_visible()
@@ -165,6 +192,39 @@ else:
                             secondary_score=.9, alarm=True, follow_up=True,
                             category='broad', reason='云雾干扰待核实')])
         yield from _station(client, account)
+
+    @pytest.mark.skipif(os.getenv('GA_FIRE_REVIEW_UPGRADE') != '1',
+                        reason='Requires installed detectors, the built desk, Chromium and isolated PostgreSQL')
+    def test_conflicting_supplement_retires_active_after_lost_approval_response(client,account,station):
+        from generic_agents import fire_review_partition as policy
+        from generic_agents.industry_video import IndustryVideoWatch
+        wid,url,current,_,_ = station
+        assert worker.watch_once(wid)
+        process(wid)
+        with Session(engine()) as db, db.begin():
+            labels=_seed(db,wid)
+            row=db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
+            extra=db.get(FireFrame,labels[-1]['frame_id'])
+            extra.task_id=next(f.task_id for label in labels[:-1] if label['label']=='clear'
+                and policy.role(row.channel_id,(f:=db.get(FireFrame,label['frame_id'])).observed
+                    .astimezone(policy.LOCAL).date().isoformat())=='train')
+        path=_endpoint(url,current)
+        for label in labels[:-1]:
+            _change(client,path,'label',**label)
+        first=_change(client,path,'authorize')
+        assert _change(client,path,'publish')['active']
+        _check_model(wid,first['version'])
+        engine().dispose()
+        subprocess.run([sys.executable,__file__,'--serve'],
+            env={**os.environ,'GA_STORAGE_DIR':str(settings().storage_dir)},
+            input=json.dumps([url,wid,account[:2],path,'conflict']),text=True,check=True,timeout=120)
+        engine().dispose()
+        _check_model(wid,None)
+        with Session(engine()) as db:
+            book=db.scalars(select(FireBook).filter_by(workspace_id=wid)).one()
+            assert book.version==first['version']+2 and not book.data.get('history')
+            assert not book.data.get('active')
+            assert db.get(FireFrame,labels[-1]['frame_id']).label=='smoke'
 
     @pytest.mark.skipif(os.getenv('GA_FIRE_REVIEW_UPGRADE') != '1',
                         reason='Requires installed detectors, the built desk, Chromium and isolated PostgreSQL')

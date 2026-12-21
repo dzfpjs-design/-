@@ -8,7 +8,7 @@ from sqlalchemy import select
 from .contracts import digest
 from .models import Audit
 
-POLICY = 'observed-shanghai-linked-origin-v2'
+POLICY = 'observed-shanghai-linked-origin-v3'
 LOCAL = ZoneInfo('Asia/Shanghai')
 
 
@@ -91,19 +91,58 @@ def components(tasks, pairs):
     return {key: canonical[root(key)] for key in tasks}
 
 
-def examples(channel, records, pairs):
-    grouped = components({task for task, _, _ in records}, pairs)
+def examples(channel, records, pairs, *, later=()):
+    # New evidence can disqualify an older component. It must never contribute
+    # a row or change the canonical identity of an otherwise unchanged sample.
+    all_rows = [*records, *later]
+    grouped = components({task for task, _, _ in all_rows}, pairs)
+    names = {}
+    for task in sorted({t for t, _, _ in records}):
+        names.setdefault(grouped[task],task)
     roles = defaultdict(set)
     labels = defaultdict(set)
-    for task, day, row in records:
+    for task, day, row in all_rows:
         key = grouped[task]
         roles[key].add(role(channel, day))
         labels[key].add(row['positive'])
     # Day assignments may already have been used by an older model. Moving
     # even one day when a late record arrives would contaminate its holdout.
     eligible = {key for key in roles if len(roles[key]) == len(labels[key]) == 1}
-    return [dict(row, group=grouped[task], split=role(channel, day), captured_day=day)
+    return [dict(row, group=names[grouped[task]], split=role(channel, day), captured_day=day)
             for task, day, row in records if grouped[task] in eligible]
+
+
+def snapshot(channel, captures, pairs, revision):
+    """Reconstruct a release from its own rows under today's exclusion rules."""
+    records,origins,later = [],[],[]
+    owners = {}
+    links = list(pairs)
+    for version,origin,record in captures:
+        task,_,frame = record
+        # A redirected copy of the exact same capture remains dependent even
+        # when no one has explicitly associated its two incident records.
+        sha = frame.get('frame_sha256')
+        if sha and (first:=owners.setdefault(sha,task))!=task:
+            links.append((first,task))
+        # Auxiliary outages can disqualify a mixed incident but cannot
+        # contribute an example to either training or holdout metrics.
+        if version<=revision and frame.get('secondary_score') is not None:
+            records.append(record)
+            origins.append(origin)
+        else:
+            later.append(record)
+    eligible = examples(channel,records,links,later=later)
+    return eligible,digest([POLICY,origins,records,eligible])
+
+
+def still_supported(active,channel,captures,pairs,challenges):
+    if not current(active):
+        return False
+    try:
+        _,proof = snapshot(channel,captures,pairs,active['revision'])
+        return proof==active['training_digest'] and not objection(active['model'],challenges)
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return False
 
 
 def objection(model, rows):
