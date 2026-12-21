@@ -19,6 +19,7 @@ from scripts.fire_blind_time import difference, plus, valid_seconds
 
 ORIGIN = "dd232b4eedebf3a3881ad57bf9ff3e75bd9562b853a072dec89f036e871b0648"
 REGISTRY = "cd6bb481f26b552fc45f42d4ab0e2531f538f2f7767dea1466ea041e4dd5b4e3"
+CITE_AGENCY = "83bd65760f7d603a5dc22b5a48249d22a253925dd376c8facbf2eee906574f9e"
 WEIGHTS = [
     "15b1d3759e7859a36f03fd1363ddc7e51a5811d58d6299f2d4b306b42954b8b5",
     "a57792ebf357366d93c1ab01f9e9054c306ed2fad6cddf8df5fc2bd2df9005bf",
@@ -67,9 +68,58 @@ def canonical(value):
     return str(UUID(value))
 
 
-def registry(root):
-    # Only this previously verified public agency snapshot is supported.
+def development_registry(root):
+    # Preserve the historic baseline and its existing inputs.
     return locked(root / "事故核对/WFIGS-geo/wfigs.json", REGISTRY)
+
+
+def merge_registries(batches):
+    """One WFIGS identity may occur in overlapping queries. Never pick a winner."""
+    merged = {}
+    for batch in batches:
+        seen = set()
+        for row in batch:
+            uid = canonical(row["IrwinID"])
+            check(uid not in seen, "Duplicate IRWIN within one snapshot")
+            seen.add(uid)
+            # OBJECTID is local to the service. Only the legacy export adds
+            # geometry columns. All common agency fields must agree exactly.
+            record = {k: v for k, v in row.items()
+                      if k not in ("OBJECTID", "mapLatitude", "mapLongitude")}
+            record["IrwinID"] = uid
+            previous = merged.setdefault(uid, record)
+            if previous is not record:
+                check(digest(previous) == digest(record), "Conflicting WFIGS identity")
+    # Different IRWINs sharing a dispatch number must survive this merge so
+    # identities() rejects either claim without rejecting unrelated incidents.
+    return list(merged.values())
+
+
+def registry(root):
+    """Review-time identities only. No media, review answers, scores or network."""
+    def source(path, expected):
+        check(path.resolve() == path.absolute(), "Linked agency source")
+        return locked(path, expected)
+
+    pack = source(root / "林区远景细节-1222/同视场分组/holdout.json", HOLDOUT)
+    first, more, late = pack["registry"]
+    initial = root / "新火情留出-1221"
+    camera = [
+        *source(initial / "events.json", first)["response"]["features"],
+        *source(initial / "extra.json", more),
+        *source(root / "新火情补充-1222/late.json", late)["features"],
+    ]
+    check(len(camera) == 1700, "Incomplete camera registry")
+    batches = [development_registry(root), [f["attributes"] for f in camera]]
+    agencies = root / "火场反查与同刻前序-0204/agencies"
+    ledger = source(agencies / "api.json", CITE_AGENCY)
+    for name, entry in ledger.items():
+        if re.fullmatch(r"wf-[a-f0-9]{16}\.json", name):
+            result = source(agencies / name, entry["sha256"])
+            check(not result.get("exceededTransferLimit"), "Incomplete WFIGS query")
+            batches.append([f["attributes"] for f in result["features"]])
+    check(len(batches) == 6, "Missing CITE-R registry")
+    return merge_registries(batches)
 
 
 def identities(rows, needed):
@@ -104,7 +154,7 @@ def development(root):
     ledger = locked(root / "独立火情溯源/事件与画面.json", ORIGIN)
     events = ledger["events"]
     guard(events)
-    ids = identities(registry(root), [e["irwin"] for e in events])
+    ids = identities(development_registry(root), [e["irwin"] for e in events])
     cases = []
     for event in events:
         uid = canonical(event["irwin"])
@@ -551,6 +601,7 @@ def reviewed(root, folder, lock_sha):
         mode="reviewed_diagnostic",
         evidence=lock_sha,
         agency=REGISTRY,
+        agency_supplements=dict(camera_manifest=HOLDOUT, cite_index=CITE_AGENCY),
         known_development=ORIGIN,
     )
 

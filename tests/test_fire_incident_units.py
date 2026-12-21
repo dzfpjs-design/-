@@ -1,9 +1,10 @@
-"""Synthetic review DB, scores and registry. Never open any real reserved pack."""
+"""Synthetic reviews plus an opt-in check of agency identities and capture clocks only."""
 
 from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -46,6 +47,43 @@ def usage():
 
 
 class IncidentTests(unittest.TestCase):
+    def test_registry_overlap_requires_exact_identity(self):
+        original = dict(FIRES[0], FireDiscoveryDateTime=1000, OBJECTID=7, mapLatitude=33.5)
+        newer = dict(FIRES[0], IrwinID="{"+A+"}", FireDiscoveryDateTime=1000, OBJECTID=12)
+        rows = units.merge_registries([[original], [newer, FIRES[1]]])
+        self.assertEqual(units.identities(rows, [A, B]), {A: "A", B: "B"})
+        with self.assertRaisesRegex(ValueError, "Duplicate IRWIN"):
+            units.merge_registries([[original, newer]])
+        for changes in (dict(FireDiscoveryDateTime=1001), dict(IsValid=True),
+                        dict(CpxID=C), dict(UniqueFireIdentifier="other")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "Conflicting WFIGS"):
+                units.merge_registries([[original], [dict(newer, **changes)]])
+
+    def test_reused_dispatch_keeps_both_identities_and_blocks_only_those_claims(self):
+        rows = units.merge_registries([FIRES[:2], [dict(FIRES[2], UniqueFireIdentifier="A")]])
+        self.assertEqual(units.identities(rows, [B]), {B: "B"})
+        for identity in (A, C):
+            with self.assertRaisesRegex(ValueError, "Not a unique"):
+                units.identities(rows, [identity])
+        with self.assertRaisesRegex(ValueError, "Unregistered"):
+            units.identities(rows, [str(UUID(int=4))])
+
+    @unittest.skipUnless(os.getenv("GA_FIRE_OPENED_ROOT"), "Requires verified offline registries")
+    def test_all_capture_and_opened_ids_have_unique_official_matches(self):
+        from scripts import fire_opened_crosscheck
+
+        root = Path(os.environ["GA_FIRE_OPENED_ROOT"]).resolve()
+        cameras = units.capture_index(root)
+        expected = {v["identity"]: v["dispatch"] for v in cameras.values()}
+        opened, _, _ = fire_opened_crosscheck.opened(root)
+        baseline = {units.canonical(r["IrwinID"]) for r in units.development_registry(root)}
+        self.assertEqual((len(expected), len(opened)), (113, 37))
+        self.assertEqual((len(expected.keys()-baseline), len(opened-baseline)), (107, 6))
+        merged = units.registry(root)
+        self.assertEqual(len(merged), 19168)
+        self.assertEqual(units.identities(merged, expected), expected)
+        self.assertEqual(set(units.identities(merged, opened)), opened)
+
     def test_original_clock_index_reads_both_batches_without_any_footage(self):
         start = int(datetime(2023, 1, 4, 8, tzinfo=timezone.utc).timestamp())
         with TemporaryDirectory() as folder:
