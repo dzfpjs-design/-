@@ -48,21 +48,28 @@ def exercise():
                 expect(lines.last).to_contain_text('2024/12/26')
             assert target.evaluate('document.documentElement.scrollWidth <= innerWidth')
         dest = Path(directory)
-        if phase == -3:
+        if phase in (-3, -4):
             for size in (1240, 390):
                 page.set_viewport_size(dict(width=size, height=840))
                 if size == 390:
                     page.reload()
                 box(page).locator('.ih-summary').click()
-                for text in ('1 处复测受限','上次热异常','本次复测受限','温度与周边对比结果不一致'):
+                reason = '卫星观测中断' if phase == -4 else '温度与周边对比结果不一致'
+                for text in ('1 处复测受限','上次热异常','本次复测受限',reason):
                     expect(box(page)).to_contain_text(text)
                 expect(box(page)).not_to_contain_text('待复核')
                 expect(box(page)).not_to_contain_text('待复测')
-                expect(box(page).get_by_role('table',name='上次热异常观测').locator('tbody tr')).to_have_count(1)
+                rows = box(page).get_by_role('table',name='上次热异常观测').locator('tbody tr')
+                expect(rows).to_have_count(3 if phase == -4 else 1)
+                if phase == -4:
+                    expect(box(page)).to_contain_text('需现场核查')
+                    expect(box(page)).not_to_contain_text('连续 3 次热异常')
+                    box(page).get_by_text('查看上次复核依据', exact=True).click()
+                    expect(box(page).get_by_role('table',name='上次复核依据')).to_be_visible()
                 expect(box(page).locator('fieldset')).to_have_count(0)
                 expect(button(page,'保存意见')).to_have_count(0)
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-                box(page).screenshot(path=dest/f'interrupted-{size}.png')
+                box(page).screenshot(path=dest/f'interrupted-{phase}-{size}.png')
             assert not errors
             browser.close()
             return
@@ -142,6 +149,13 @@ else:
             scan(i)
         assert read()['pending']==1
         browser_rounds(app,account,monkeypatch,tmp_path,read,lambda:scan(3))
+
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'),reason='Needs the real browser and built workbench')
+    def test_satellite_outage_keeps_previous_decision(client, inbox, account, monkeypatch, tmp_path):  # noqa: F811
+        from tests.test_fire_review_outage import reviewed_outage
+        app, _, _, _, _, _, _, read, _ = inbox
+        reviewed_outage(client, inbox, monkeypatch)
+        browser_rounds(app,account,monkeypatch,tmp_path,read,None,early=4)
 
     @pytest.mark.skipif(not (os.getenv('GA_PLAYWRIGHT_PYTHON') and os.getenv('GA_H09_ARCHIVE')),
                         reason='Needs archived H09 Grampians infrared bands and the browser')

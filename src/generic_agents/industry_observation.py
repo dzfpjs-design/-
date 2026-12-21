@@ -445,26 +445,27 @@ def _thermal_history(items):
     Earlier leads still require review even when the next pass is clear.
     """
     latest = {}
-    rechecked = set()
     for item in items:
-        pixel = item.pop('_pixel', None)
-        if pixel is None or not (item.get('thermal_update') or item.get('context_alert')):
-            if not item.get('thermal_update'):
-                yield item
+        pixel = item.get('_pixel')
+        if pixel is None:
             continue
         recent = latest.setdefault(pixel, item)
-        if item.get('thermal_update'):
-            continue
-        if recent['observed_at'] == item['observed_at']:
-            if recent.get('thermal_update'):
-                latest[pixel] = item  # Simultaneous reports cannot establish a later change.
-        else:
-            item['thermal_rechecked'] = True
-            if recent.get('thermal_update'):
-                rechecked.add(pixel)
+        # During intake even a quiet or obscured pixel can be a recheck.
+        # The exact pixel key includes the instrument and reported geometry.
+        if item.get('context_alert'):
+            if recent['observed_at'] == item['observed_at']:
+                latest[pixel] = item  # simultaneous reports never supersede a lead
+            else:
+                item['thermal_rechecked'] = True
+                if not recent.get('context_alert'):
+                    recent['rechecks_lead'] = True
+    for item in items:
+        item.pop('_pixel', None)
+        if item.pop('rechecks_lead', False):
+            item['thermal_update'] = True
+        elif item.get('thermal_update'):
+            continue  # outside intake, show only a recheck of a valid earlier lead
         yield item
-    for pixel in rechecked:
-        yield latest[pixel]
 
 
 def _incident_filter(db, row, point):
@@ -523,7 +524,7 @@ def _incident_filter(db, row, point):
                  & (Observation.observed_at >= row.created_at + MERGE_WINDOW))
         if following:
             later &= Observation.observed_at < following
-    return visible, later, ~earlier.exists()
+    return visible, later, ~earlier.exists(), following
 
 
 def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_only=False,
@@ -558,8 +559,8 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
     if subject is not None:
         grants = grants.where(IndustryObservationGrant.data['subject'].as_string() == subject)
     point = task_point(db, p, incident) if incident is not None else None
-    case_filter, later, thermal_available = (_incident_filter(db, incident, point)
-        if incident is not None and recorded is None else (None, None, None))
+    case_filter, later, thermal_available, following = (_incident_filter(db, incident, point)
+        if incident is not None and recorded is None else (None, None, None, None))
     answers = []
     for grant in db.scalars(grants.execution_options(populate_existing=True)):
         if grant.data['metric'] in CONTEXT and (alarms_only or (incident is None and not checking)):
@@ -680,7 +681,14 @@ def _read(db, p, app, *, subject=None, business_key=None, since=None, alarms_onl
                 if not alarms_only and incident is None:
                     # Per source and object, use the latest valid receipt only.
                     break
-        answers.extend(_thermal_history(thermal_items))
+        for item in _thermal_history(thermal_items):
+            if (recorded is None and item.get('context_alert') and not item.get('thermal_rechecked')
+                    and grant.data.get('himawari') and incident.status != 'completed'
+                    and app['release_id'] == current['release_id']):
+                gap = ahi.interruption(db, grant, item['observation_id'])
+                if gap and (not following or datetime.fromisoformat(gap['interrupted_at']) < following):
+                    item.update(thermal_rechecked=True, scan_gap=gap)
+            answers.append(item)
     from .industry_camera_reports import mark_missing
     mark_missing(db, p, answers, alarms_only=alarms_only, incident=incident)
     if checking:

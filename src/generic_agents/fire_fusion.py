@@ -49,6 +49,14 @@ def project(metric, attributes, observed_at):
     quality = attributes.get('quality')
     if not isinstance(quality,str):
         return None
+    # A contradictory uploaded classification can support neither an
+    # anomaly nor an all-clear. Never coerce numeric or string mask flags.
+    if quality == 'usable':
+        cloud, water = (attributes.get(key, False) for key in ('cloud_masked', 'water_masked'))
+        if cloud is True:
+            quality = 'possibly_obscured'
+        elif cloud is not False or water is not False:
+            quality = 'suspect'
     if metric == 'thermal_anomaly' and quality == 'fixed_source' and fixed_overlap_review(attributes, stamp):
         return dict(kind='gap', fixed_review=True, text='邻近固定热源，双波段相对周边明显升温，需补充观测',
                     lat=attributes['latitude'], lon=attributes['longitude'], radius=attributes['uncertainty_m'])
@@ -165,8 +173,8 @@ def combine(readings, records, flight, *, has_location):
     weather=False
     visibility_limited=False
     satellite=False
+    earlier_heat=False
     fixed_review=False
-    followup=False
     current_followup=False
     updates=[]
     advisory=False
@@ -185,13 +193,18 @@ def combine(readings, records, flight, *, has_location):
             weak |= item.get('verdict') == 'alarm'
             continue
         if item.get('context'):
-            if item.get('thermal_update'):
+            if item.get('thermal_rechecked') and item.get('context_alert'):
+                earlier_heat=True
+                if item.get('scan_gap'):
+                    update = item['scan_gap']['reason'] + '，请补充其他观测'
+                    if update not in updates:
+                        updates.append(update)
+            elif item.get('thermal_update'):
                 update = '同一像元复测' + item['context']['text'].replace('像元质量存疑', '结果存疑')
                 if update not in updates:
                     updates.append(update)
             elif item.get('thermal_followup') and item.get('context_alert'):
-                followup=True
-                current_followup |= not item.get('thermal_rechecked')
+                current_followup=True
                 fixed_review |= item['context'].get('fixed_review',False)
             elif item.get('context_alert') and item['context'].get('fixed_review'):
                 fixed_review=True
@@ -251,7 +264,7 @@ def combine(readings, records, flight, *, has_location):
         reasons.append('现场反馈'+{'alarm':'发现异常','clear':'未见异常','unknown':'暂无法判断'}[field])
     if not (readings or flight or field):
         return None
-    conflict=bool(field=='clear' and (sources or satellite or followup or fixed_review or advisory or weak))
+    conflict=bool(field=='clear' and (sources or satellite or current_followup or earlier_heat or fixed_review or advisory or weak))
     if conflict:
         title='现场反馈与异常线索不一致，请复核'
     elif field=='alarm':

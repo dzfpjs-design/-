@@ -49,6 +49,9 @@ def _claim(workspace):
             return
         lease = uid()
         row.due = at + _LEASE
+        if row.data.get('state') in ('solar', 'interrupted') and row.data.get('slot'):
+            # Preserve a skipped scan recorded before last_interruption existed.
+            row.data = dict(row.data, last_interruption=dict(state=row.data['state'], slot=row.data['slot']))
         row.data = dict(row.data, state='receiving', lease=lease)
         return row.id, lease, slot
 
@@ -142,7 +145,8 @@ def _failed(workspace, ticket, state):
             # A flagged archive cannot be fixed by re-fetching the same slot.
             # Advance the schedule without writing a receipt or clearing old evidence.
             row.due = max(at, ticket[2] + _PERIOD + _AVAILABILITY)
-            row.data = dict(row.data, lease=None, state=state, attempts=0, slot=ticket[2].isoformat())
+            row.data = dict(row.data, lease=None, state=state, attempts=0, slot=ticket[2].isoformat(),
+                            last_interruption=dict(state=state, slot=ticket[2].isoformat()))
             return
         attempts = min(row.data.get('attempts', 0) + 1, 5)
         wait = min(180, 15 * 2**(attempts-1)) if state in ('waiting','retry') else 180

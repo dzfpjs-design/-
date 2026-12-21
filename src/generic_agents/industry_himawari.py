@@ -171,6 +171,35 @@ def proof(db, grant, obs):
     return dict(receipt.data, slot=receipt.slot) if audit == expected else None
 
 
+def interruption(db, grant, observation_id, *, watch=None):
+    """A missed scan is a limitation on an earlier verified reading, never a new observation."""
+    if not grant.bound or not grant.data.get('himawari'):
+        return
+    if watch is None:
+        watch = db.scalar(select(HimawariWatch).filter_by(workspace_id=grant.workspace_id,
+                          grant_id=grant.id).execution_options(populate_existing=True))
+    if (not watch or not watch.enabled or watch.workspace_id != grant.workspace_id
+            or watch.grant_id != grant.id or watch.data.get('revision') != grant.version
+            or watch.data.get('binding') != digest(grant.data)):
+        return
+    # Keep the last known gap through retry and pending extraction. An older
+    # deployment recorded the interruption only in the current watch state.
+    gap = watch.data.get('last_interruption', watch.data)
+    if not isinstance(gap, dict) or gap.get('state') not in ('solar', 'interrupted'):
+        return
+    try:
+        at = datetime.fromisoformat(gap['slot'])
+        if at > now() or at > datetime.fromisoformat(watch.data['slot']):
+            return
+    except (TypeError, KeyError, ValueError, OverflowError):
+        return
+    previous = db.scalar(select(HimawariReceipt.slot).filter_by(workspace_id=grant.workspace_id,
+                         grant_id=grant.id, grant_version=grant.version, observation_id=observation_id))
+    if previous and previous < at:
+        return dict(interrupted_at=at.astimezone(timezone.utc).isoformat(),
+                    reason='太阳干扰' if gap['state']=='solar' else '卫星观测中断')
+
+
 class HeatReview(Contract):
     version: int = Field(strict=True, ge=0)
     decision: Literal['verify', 'known', 'uncertain']

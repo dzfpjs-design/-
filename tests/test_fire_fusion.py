@@ -66,6 +66,20 @@ def test_masked_pixels_are_observation_gaps_even_if_alarm_flag_supplied(quality)
     assert not result['sources'] and '不足以排除' in result['title']
 
 
+@pytest.mark.parametrize('flags', [{'cloud_masked': True}, {'water_masked': True},
+                                   {'cloud_masked': 0}, {'water_masked': 'false'},
+                                   {'water_masked': None}])
+@pytest.mark.parametrize('hot', [True, False])
+def test_explicit_mask_or_invalid_flag_prevents_both_heat_and_clear(flags, hot):
+    stamp = now()
+    attrs = dict(_hotspot(stamp), **flags)
+    if not hot:
+        attrs.update(anomaly=False, persistent=False, consecutive=0)
+    item = _read('thermal_anomaly', attrs, stamp, stamp)
+    assert item['context']['kind'] == 'gap' and not item.get('context_alert')
+    assert '补充观测' in item['summary'] and '未发现' not in item['summary']
+
+
 def test_single_pixel_can_require_review_but_is_not_independent_corroboration():
     stamp = now()
     attrs = dict(_hotspot(stamp), consecutive=1, persistent=False)
@@ -79,6 +93,43 @@ def test_single_pixel_can_require_review_but_is_not_independent_corroboration():
         weather = _read('fire_weather', dict(wind_m_s=10, humidity_pct=25), stamp, late)
         assert not distant.get('context_alert') and not weather.get('exposure')
         assert not combine([distant, weather], field, None, has_location=True)['conflict']
+
+
+@pytest.mark.parametrize('minutes', [10, 20])
+@pytest.mark.parametrize('change', [
+    dict(quality='possibly_obscured'), dict(quality='fixed_source'),
+    dict(anomaly=False, consecutive=0, persistent=False), dict(consecutive=1, persistent=False),
+])
+def test_later_reading_changes_only_its_own_pixel_and_preserves_review(minutes, change):
+    from generic_agents.industry_observation import _thermal_history
+    incident = now()
+    field = [{'findings': {'field': 'clear'}}]
+
+    def reading(offset, pixel, **attrs):
+        at = incident + timedelta(minutes=offset)
+        context = project('thermal_anomaly', dict(_hotspot(at), **attrs), at)
+        row = dict(observed_at=at.isoformat(), context=context, _pixel=pixel)
+        relate(row, NORTH, SimpleNamespace(created_at=incident), followup=offset >= 15)
+        return row
+
+    updated = list(_thermal_history([reading(minutes, 'A', **change), reading(0, 'A')]))
+    vote = combine(updated, field, None, has_location=True)
+    assert len(updated) == 2 and updated[-1]['thermal_rechecked']
+    assert not vote['sources'] and vote['conflict']
+    separate = list(_thermal_history([reading(minutes, 'B', **change), reading(0, 'A')]))
+    assert not separate[-1].get('thermal_rechecked')
+    assert combine(separate, field, None, has_location=True)['sources'] == ['卫星热异常']
+
+
+def test_same_time_does_not_establish_recheck_or_hide_new_independent_reading():
+    from generic_agents.industry_observation import _thermal_history
+    at = now()
+    hot = _read('thermal_anomaly', _hotspot(at), at, at)
+    cloudy = _read('thermal_anomaly', dict(_hotspot(at), cloud_masked=True), at, at)
+    for pair in [(cloudy, hot), (hot, cloudy)]:
+        views = list(_thermal_history([dict(row, _pixel='A') for row in pair]))
+        assert all(not v.get('thermal_rechecked') and not v.get('thermal_update') for v in views)
+        assert combine(views, [], None, has_location=True)['sources'] == ['卫星热异常']
 
 
 def test_fusion_counts_aligned_modalities_once_and_keeps_unaligned_reports_for_review():
@@ -388,6 +439,75 @@ def test_himawari_later_scan_updates_the_lead_without_clearing_it(client, monkey
     _ok(client.post('/api/observations/'+obs.id+'/verify', json=dict(
         decision='rejected', expected_version=obs.version, reason='复测图像不可用')))
     assert evidence()['items'] == before['items']
+
+
+@pytest.mark.parametrize(('kind', 'label'), [
+    ('cloud', '复测可能有云层遮挡'), ('quiet', '复测未发现热异常'),
+    ('interrupted', '卫星观测中断'), ('solar', '太阳干扰')])
+def test_intake_persistent_heat_loses_current_support_on_next_scan(client, monkeypatch, kind, label):
+    from dataclasses import replace
+    from tests import test_fire_himawari as h09
+
+    h09.freeze_scans(monkeypatch)
+    slot = h09.worker._latest(now())
+    app, ws, sensor, url, _ = h09.setup_watch(client)
+    path = h09.place_fire(client, app, ws, sensor)
+    _age_case(path, 21)
+    h09.simulate(monkeypatch)
+    acquire = h09.worker.thermal_sample
+
+    def sample(b7, b13, stamp, *params):
+        scan = acquire(b7, b13, stamp, *params)
+        if stamp != slot:
+            return scan
+        if kind == 'solar':
+            raise h09.worker.SolarInterference()
+        if kind == 'interrupted':
+            raise h09.worker.ObservationInterrupted()
+        if kind == 'cloud':
+            return replace(scan, cloud_masked=True)
+        return replace(scan, grid={**scan.grid, scan.pixel: (289., 288.)})
+
+    monkeypatch.setattr(h09.worker, 'thermal_sample', sample)
+    monkeypatch.setattr(h09.worker, 'now', lambda: at)
+
+    def evidence():
+        engine().dispose()
+        return _ok(client.get(path))['incident_evidence']
+
+    for index in (3, 2, 1):
+        at = slot + timedelta(minutes=13 - index*10)
+        h09.due(ws)
+        assert h09.worker.watch_once(ws)
+        assert h09.verify_job(ws)['consecutive'] == 4-index
+    before = evidence()
+    assert '卫星热异常' in before['fusion']['sources']
+    at = slot + timedelta(minutes=13)
+    h09.due(ws)
+    assert h09.worker.watch_once(ws)
+    if kind in ('cloud', 'quiet'):
+        assert h09.verify_job(ws)['consecutive'] == 0
+    else:
+        assert h09.status(client, url)['state'] == kind
+        assert h09.count(ws) == 3
+    after = evidence()
+    assert after['token'] != before['token']
+    assert after['fusion']['sources'] == ['烟雾传感器']
+    assert any(label in text for text in after['fusion']['reasons'])
+    assert '仍需核查' in after['fusion']['title']
+    assert any('此前连续 3 次热异常' in it['summary'] for it in after['items'])
+    assert sum(it['triggered'] for it in after['items']) == 1
+    assert evidence()['token'] == after['token']
+    if kind in ('interrupted', 'solar'):
+        # A retry changes watch.state without delivering a replacement image.
+        at += timedelta(minutes=10)
+        def wait(*args):
+            raise h09.worker.NotAvailable()
+        monkeypatch.setattr(h09.worker, 'fetch', wait)
+        h09.due(ws)
+        assert h09.worker.watch_once(ws)
+        assert evidence()['token'] == after['token']
+        assert evidence()['fusion'] == after['fusion']
 
 
 def test_latest_recheck_needs_a_live_lead_in_the_same_pixel(client, monkeypatch):

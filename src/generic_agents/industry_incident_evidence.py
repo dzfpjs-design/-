@@ -74,6 +74,14 @@ def evidence_basis(db, p, app, row, readings, *, renewed=None, revisions_at_clos
         renewed = _renewed_alerts(db, app, row)
     from .industry_fire import revisions
     links = revisions(db, p, app, row) if revisions_at_close is None else revisions_at_close
+    if revisions_at_close is None:
+        gaps = {v['observation_id']: v['scan_gap'] for v in readings if v.get('scan_gap')}
+        if gaps:
+            links['scan_gaps'] = gaps
+        # An open form from before the revision must not approve an outdated
+        # corroboration even if both original observation receipts still match.
+        if any(v.get('thermal_rechecked') and v.get('persistent') for v in readings):
+            links['thermal_history'] = 'latest-per-pixel'
     from .fire_neighbor_review import revision
     extra = revision(db, row, pins)
     basis = digest({**({'neighbor_revision': extra} if extra else {}), **links, 'task': row.id, 'release': row.release_id, 'measurements': pins,
@@ -138,6 +146,11 @@ def _check(db, p, app, row):
                               legacy_footprint=closed and 'thermal_geometry' not in (previous or {}))
     if closed:
         views = [v for v in views if pins.get(v['observation_id']) == _pin(v)]
+        gaps = (previous or {}).get('links', {}).get('scan_gaps', {})
+        for view in views:
+            gap = gaps.get(view['observation_id'])
+            if gap:
+                view.update(thermal_rechecked=True, scan_gap=gap)
     current = evidence_basis(db, p, app, row, views,
         renewed=(previous or {}).get('renewed', []) if closed else None,
         revisions_at_close=(previous or {}).get('links', {}) if closed else None)
@@ -255,7 +268,15 @@ def attach_evidence(db, p, app, row, result):
         # assessment. Only its current display reflects subsequent scans.
         summary = value['summary'].split('：', 1)[-1]
         if value.get('thermal_rechecked'):
-            summary = summary.replace('热异常待复测', '曾发现热异常')
+            if '热异常待复测' in summary:
+                summary = summary.replace('热异常待复测', '曾发现热异常')
+            else:
+                summary = '此前' + summary.removeprefix('核查期间')
+            if value.get('scan_gap'):
+                summary = value['scan_gap']['reason'] + '，' + summary
+            use = '先前热源线索'
+        elif value.get('thermal_update') and not summary.startswith('复测'):
+            summary = '复测' + summary.replace('像元质量存疑', '结果存疑')
         items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
                           **({'infrared':infrared[key].label(location)} if key in infrared else {}),
                           **({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),

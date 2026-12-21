@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from .contracts import digest
 from .industry_automation import settings_for
-from .industry_himawari import HimawariReceipt as Receipt, HimawariWatch as Watch, prior_run, suitable
+from .industry_himawari import HimawariReceipt as Receipt, HimawariWatch as Watch, interruption, prior_run, suitable
 from .industry_observation import IndustryObservationGrant as Grant, _grants, _reading, _recipients, _valid
 from .models import Audit, Observation, now
 from .observation_integrity import CHECK_ERRORS
@@ -32,7 +32,7 @@ def _utc(value):
 
 
 def _evidence(db, p, grant, lock, *, archived=None, recent_id=None,
-              include_interrupted=False, followed_by=None, historical=False):
+              include_interrupted=False, followed_by=None, historical=False, check_outage=False):
     """Validate the same receipt chain for display and review. Short runs are read-only."""
     query = select(Receipt, Observation).join(Observation, Observation.id == Receipt.observation_id).where(
         Receipt.workspace_id == p.workspace_id, Receipt.grant_id == grant.id,
@@ -77,11 +77,11 @@ def _evidence(db, p, grant, lock, *, archived=None, recent_id=None,
     if followed_by:
         successor, scan = followed_by
         interval = (scan.observed_at - last.observed_at).total_seconds()
-        if (persistent or not 540 <= interval <= 660
+        if ((persistent and historical) or not 540 <= interval <= 660
                 or any(receipt.data[k] != successor.data[k] for k in ('satellite', 'segment', 'pixel'))):
             return
         recent_id = last.id
-    if not persistent and (lock or archived or last.id != recent_id):
+    if not persistent and (lock or archived or (last.id != recent_id and not check_outage)):
         return
     support = []
     count = prior_run(db, p, grant, receipt.slot, receipt.data['pixel'], last.observed_at,
@@ -224,9 +224,12 @@ def reviews(db, p, app, episode=None, body=None, *, include_recent=False, includ
                     or watch.data['binding'] != digest(grant.data) or not _recipients(app, grant.data)
                     or not _valid(db, p, grant) or not suitable(db, p, grant.source_id, grant.extractor_id)):
                 continue
-            recent_id = watch.data.get('last') if extra and watch.data.get('state')=='pending' else None
+            pending = watch.data.get('state') == 'pending'
+            recent_id = watch.data.get('last') if extra and pending else None
+            check_outage = 'interrupted' in extra and (watch.data.get('state') in ('solar', 'interrupted')
+                                                     or 'last_interruption' in watch.data)
             triple = _evidence(db, p, grant, lock, recent_id=recent_id,
-                               include_interrupted=bool(recent_id and include_interrupted))
+                               include_interrupted=bool(recent_id and include_interrupted), check_outage=check_outage)
             if (recent_id and include_interrupted and not lock and
                     (not triple or (len(triple['scans']) == 1 and 'interrupted_at' not in triple))):
                 try:
@@ -235,6 +238,21 @@ def reviews(db, p, app, episode=None, body=None, *, include_recent=False, includ
                     # A broken older receipt must never hide a fresh anomaly.
                     pass
             if not triple or (lock and triple['id'] != episode):
+                continue
+            # A rejected HSD pair creates no receipt. The episode ID can
+            # predate its newest validated observation by several slots.
+            gap = interruption(db, grant, triple['ids'][-1], watch=watch)
+            if gap or ('interrupted_at' in triple and len(triple['scans']) == 3):
+                if lock or 'interrupted' not in extra:
+                    continue
+                if len(triple['scans']) == 3:
+                    history, _ = _item(db, p, grant, triple, False)
+                    history.pop('version')
+                else:
+                    triple.pop('ids')
+                    history = dict(triple, subject=grant.data['subject'],
+                                   observed_at=triple['scans'][-1]['observed_at'])
+                interrupted.append({**history, **(gap or {})})
                 continue
             if len(triple['scans']) < 3:
                 limited = 'interrupted_at' in triple

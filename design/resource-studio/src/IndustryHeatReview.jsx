@@ -49,23 +49,31 @@ function Scans({rows,label}){
   </table>;
 }
 
+function validReview(r){
+  if(!r.decision)return true;
+  return Object.hasOwn(choices,r.decision)&&Number.isFinite(Date.parse(r.reviewed_at))&&
+    Array.isArray(r.reviewed_scans)&&r.reviewed_scans.length===3&&
+    r.reviewed_scans.every(s=>Number.isFinite(Date.parse(s?.observed_at))&&
+      [s.bt07_k,s.bt13_k,s.delta_k].every(Number.isFinite))&&r.reviewed_observed_at===r.reviewed_scans.at(-1).observed_at;
+}
+
 function check(data){
   if(!Array.isArray(data?.items)||data.items.some(r=>!r?.id||!Number.isSafeInteger(r.version)||
     typeof r.subject!=='string'||![r.latitude,r.longitude,r.uncertainty_m].every(Number.isFinite)||
     ![r.received_at,r.observed_at].every(t=>Number.isFinite(Date.parse(t)))||
-    (r.decision&&(!Object.hasOwn(choices,r.decision)||!Number.isFinite(Date.parse(r.reviewed_at))))||
-    [r.scans,...(r.decision?[r.reviewed_scans]:[])].some(a=>!Array.isArray(a)||a.length!==3||
-      a.some(s=>!s||!Number.isFinite(Date.parse(s.observed_at))||![s.bt07_k,s.bt13_k,s.delta_k].every(Number.isFinite))))||
+    !validReview(r)||!Array.isArray(r.scans)||r.scans.length!==3||
+    r.scans.some(s=>!s||!Number.isFinite(Date.parse(s.observed_at))||![s.bt07_k,s.bt13_k,s.delta_k].every(Number.isFinite)))||
     data.items.filter(r=>!r.decision).length!==data.pending)throw Error();
   const interrupted=data.interrupted===undefined?[]:data.interrupted;
   if(!Array.isArray(data.recent)||!Array.isArray(interrupted)||
     data.items.some(r=>r.follow_up!=null)||[...data.items,...data.recent].some(r=>r?.interrupted_at!=null)||
     interrupted.some(r=>!Number.isFinite(Date.parse(r?.interrupted_at))||
       Date.parse(r.interrupted_at)<=Date.parse(r.observed_at)||typeof r.reason!=='string'||!r.reason.trim())||
-    [...data.recent,...interrupted].some(r=>!r?.id||r.decision||r.version!=null||
+    [...data.recent,...interrupted].some(r=>!r?.id||r.version!=null||
     typeof r.subject!=='string'||![r.latitude,r.longitude,r.uncertainty_m].every(Number.isFinite)||
     ![r.received_at,r.observed_at].every(t=>Number.isFinite(Date.parse(t)))||
-    !Array.isArray(r.scans)||![1,2].includes(r.scans.length)||r.scans.at(-1)?.observed_at!==r.observed_at||!validFollow(r)||
+    !Array.isArray(r.scans)||r.scans.at(-1)?.observed_at!==r.observed_at||!validFollow(r)||
+    (r.scans.length===3?(!r.interrupted_at||r.follow_up||!validReview(r)):(![1,2].includes(r.scans.length)||r.decision))||
     r.scans.some(s=>!Number.isFinite(Date.parse(s?.observed_at))||![s.bt07_k,s.bt13_k,s.delta_k].every(Number.isFinite))))throw Error();
   const monitoring=[...data.recent,...interrupted].map(r=>({...r,recent:true}));
   if(monitoring.some(r=>r.follow_up))monitoring.sort((a,b)=>Date.parse(observed(b))-Date.parse(observed(a)));
@@ -178,12 +186,13 @@ export default function HeatReview({base,requestJSON,locked}){
           <div><strong>上次热异常</strong><time dateTime={item.observed_at}>{clock(item.observed_at)}</time>
             <span>北京时间</span></div>
           <Scans rows={item.scans} label="上次热异常观测"/>
+          {item.decision&&<div className="ih-meta"><strong>上次意见　{choices[item.decision]} · {clock(item.reviewed_at)}</strong></div>}
         </section>:<>
           <Scans rows={item.scans} label={item.recent?'待复测观测':'最近三次卫星观测'}/>
           <div className="ih-meta">接收时间 {clock(item.received_at)}（北京时间）{item.decision&&
             <strong>上次意见　{choices[item.decision]} · {clock(item.reviewed_at)}</strong>}</div>
         </>}
-        {newer(item)&&<details><summary>有新观测，查看上次复核依据</summary>
+        {newer(item)&&<details><summary>{item.interrupted_at?'查看上次复核依据':'有新观测，查看上次复核依据'}</summary>
           <Scans rows={item.reviewed_scans} label="上次复核依据"/></details>}
         {!item.recent&&<fieldset disabled={locked||busy}><legend>复核意见</legend><div className="ih-choices">
           {Object.entries(choices).map(([k,label])=><button key={k} type="button" aria-pressed={choice===k}

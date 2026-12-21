@@ -79,6 +79,12 @@ def _nearby(db, p, grant, frame, at, view):
     facts = item.get('context') or {}
     if 'radius' in facts and not footprint_overlaps(view, facts, facts['radius']):
         return None
+    if grant.data.get('himawari'):
+        from .industry_himawari import interruption
+        gap = interruption(db, grant, obs.id)
+        if gap:
+            return dict(at=gap['interrupted_at'], kind='gap', level='watch',
+                        text=gap['reason'] + '，需补充观测')
     kind = facts.get('kind', 'sensor')
     level = 'info'
     text = facts.get('text') or item['summary']
@@ -117,7 +123,7 @@ def _satellite_check(db, p, grant, at, expires):
     # Caller has already checked the live binding, object and workflow recipient.
     plan = ahi.status(db,p,grant,True)
     state = plan['state']
-    if state not in ('waiting','processed','receiving','pending','retry','solar'):
+    if state not in ('waiting','processed','receiving','pending','retry','solar','interrupted'):
         return None
     due = datetime.fromisoformat(plan['next_attempt'])
     if state in ('receiving','pending') or due <= at:
@@ -126,7 +132,7 @@ def _satellite_check(db, p, grant, at, expires):
     if due>=expires:
         return None
     hint = dict(refresh_in=min(30,max(2,(due-at).total_seconds()+1)))
-    if state in ('waiting','processed'):
+    if state in ('waiting','processed','solar','interrupted'):
         hint['next_attempt'] = due.isoformat()
     return hint
 
