@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src 'self' file:;script-src 'unsafe-inline';style-src 'unsafe-inline';base-uri 'none';form-action 'none'">
+<title>远景烟雾复核</title>
+<style>
+*{box-sizing:border-box;min-width:0;min-height:0}
+body{margin:0;padding:14px;display:grid;grid-template-rows:auto auto 1fr auto;gap:12px;height:100vh;height:100dvh;background:#eef3f4;color:#163542;font:14px/1.5 system-ui,sans-serif;overflow:hidden}
+header,nav,footer,.row,.layers{display:flex;gap:10px;align-items:center}
+header{justify-content:space-between}
+h1{font-size:20px;margin:0}
+mark{background:#ffedd0;color:#824300;border-radius:6px;padding:4px 10px;font-weight:bold}
+nav,footer,aside{background:white;border:1px solid #d9e3e6;padding:10px;border-radius:12px}
+button,select{font:inherit;color:inherit;border:1px solid #bed0d5;border-radius:7px;background:white;padding:5px 10px;white-space:nowrap;min-height:35px;cursor:pointer}
+button:hover:enabled,select:hover{border-color:#097667}
+button:disabled{opacity:.4;cursor:default}
+#clip,#seek{flex:1}
+#clip{font-weight:650}
+label{white-space:nowrap;cursor:pointer;display:flex;align-items:center;gap:4px}
+input{accent-color:#087561;cursor:pointer;margin:0}
+input[type=checkbox]{width:16px;height:16px}
+.layers label:before{content:"";display:block;width:17px;border-top:3px solid var(--color);order:1}
+.layers span{order:2}
+#key:before{border-top-style:dashed}
+main{display:grid;grid-template-columns:1fr clamp(235px,24vw,390px);gap:12px}
+figure{margin:0;background:#0f2029;border-radius:12px;overflow:hidden;position:relative;color:#fff}
+canvas{position:absolute;width:100%;height:100%;display:block}
+#scene{cursor:crosshair;touch-action:none}
+figcaption,#expand{position:absolute;background:#091a26cf;color:white;line-height:1.45;padding:6px 9px;border-radius:6px;font-size:13px;pointer-events:none}
+figcaption{left:9px;bottom:9px}
+#expand{right:9px;top:9px;pointer-events:auto;border-color:#ffffff70}
+#compare{position:absolute;left:9px;top:9px;color:white;background:#091a26cf;border-color:#ffffff70}
+#compare[aria-pressed=true]{background:#985011}
+#compare:disabled{display:none}
+aside{display:grid;grid-template-rows:auto minmax(35%,1fr) auto;gap:9px}
+.row{justify-content:space-between}
+#reset{font-size:13px;padding:3px 7px;min-height:30px}
+article{overflow:auto;overflow-wrap:anywhere}
+#state{font-size:16px;color:#006854}
+p{margin:4px 0 0}
+#description{font-size:13px;color:#506773;border-top:1px solid #dce4e7;margin-top:10px;padding-top:9px}
+footer{font-variant-numeric:tabular-nums}
+#seek{height:32px}
+#jump{background:#076955;color:white;border-color:#076955}
+body.big{grid-template-rows:auto 1fr auto;padding:5px;gap:5px}
+.big header,.big aside{display:none}
+.big main{grid-template-columns:1fr}
+.big #scene{cursor:default}
+.big figcaption:before{content:"历史录像 · "}
+@media(max-width:950px){nav{flex-wrap:wrap}.layers{order:1;width:100%;justify-content:space-around}}
+@media(max-width:700px) and (orientation:portrait){
+body{gap:6px;padding:7px;font-size:13px}
+h1{font-size:16px}
+mark{padding:4px 6px;font-size:12px}
+button,select{padding:4px 7px}
+nav,footer{padding:7px;gap:6px}
+main{grid-template-columns:1fr;grid-template-rows:1.6fr 1fr;gap:6px}
+aside{grid-template-columns:40% 1fr;grid-template-rows:auto 1fr;gap:5px 8px;padding:7px}
+article{grid-column:2;grid-row:1/3}
+#reset{min-height:26px;padding:2px 5px}
+footer{flex-wrap:wrap;justify-content:space-between}
+#seek{flex:0 0 100%;order:-1;height:22px}
+.big main{grid-template-rows:1fr}
+figcaption{bottom:4px;left:4px;font-size:11px}
+}
+@media(max-height:540px) and (orientation:landscape){
+body{padding:4px;gap:4px;font-size:12px}
+h1{font-size:15px}
+nav,aside,footer{padding:4px;gap:5px}
+nav{flex-wrap:nowrap}
+button,select,#reset{min-height:27px;padding:2px 5px}
+.layers{width:auto;gap:6px}.layers label:before{display:none}
+main{grid-template-columns:1fr 215px;gap:5px}
+}
+</style>
+<header><h1>远景烟雾复核</h1><mark>历史录像 · 不触发现场告警</mark></header>
+<nav>
+<select id="clip" aria-label="录像片段"></select>
+<label>标注偏移<select id="offset"></select></label>
+<div class="layers">
+<label id="key"><input type="checkbox" checked><span>参考标注</span></label>
+<label><input type="checkbox" checked><span>初筛</span></label>
+<label><input type="checkbox" checked><span>复核</span></label>
+</div>
+</nav>
+<main>
+<figure><canvas id="scene" aria-label="原幅照片，点击可查看局部"></canvas>
+<button id="compare" aria-pressed="false"></button><figcaption id="time"></figcaption><button id="expand">放大原图</button></figure>
+<aside>
+<div class="row"><b>局部放大</b><button id="reset">重新定位</button></div>
+<figure><canvas id="lens" aria-label="局部细节"></canvas></figure>
+<article><b id="state"></b><p id="reason"></p><p id="marks"></p><p id="description"></p></article>
+</aside>
+</main>
+<footer>
+<button id="prev">上一张</button><output id="counter"></output>
+<input type="range" id="seek" aria-label="逐帧定位" min="0" step="1">
+<button id="next">下一张</button><button id="jump">下一处提示</button>
+</footer>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+'use strict';
+const el=id=>document.getElementById(id), clips=JSON.parse(el('data').textContent).clips;
+const clip=el('clip'),offset=el('offset'),seek=el('seek'),scene=el('scene'),lens=el('lens');
+const layers=[...document.querySelectorAll('.layers input')], colors=['#38bcff','#ffaf27','#11dba0'];
+let frames,f,index=0,img,focus,area,manual=false,prior,comparing=false;
+const clamp=(a,x,b)=>Math.max(a,Math.min(x,b));
+const labels=()=>f.labels[+offset.value]||[];
+function center(){
+ const box=f.checked||f.raw||labels()[0];
+ focus=box?[(box[0]+box[2])/2,(box[1]+box[3])/2]:[.5,.5];
+ manual=false;
+}
+function paint(c,detail){
+ const w=c.clientWidth,h=c.clientHeight,dpr=window.devicePixelRatio||1;
+ if(!w||!h)return;
+ c.width=Math.round(w*dpr);c.height=Math.round(h*dpr);
+ const ctx=c.getContext('2d');ctx.scale(dpr,dpr);
+ if(!img.complete||!img.naturalWidth){
+  ctx.fillStyle='#fff';ctx.textAlign='center';ctx.font='14px system-ui';
+  ctx.fillText(img.complete?'原图不可用':'正在读取原图',w/2,h/2);return;
+ }
+ const iw=img.naturalWidth,ih=img.naturalHeight;
+ const scale=detail?Math.max(w/iw,h/ih)*4:Math.min(w/iw,h/ih);
+ const W=iw*scale,H=ih*scale;
+ const x=detail?clamp(w-W,w/2-focus[0]*W,0):(w-W)/2;
+ const y=detail?clamp(h-H,h/2-focus[1]*H,0):(h-H)/2;
+ if(!detail)area={x,y,W,H};
+ ctx.drawImage(img,x,y,W,H);
+ function rectangle(b,i){
+  if(!b||!layers[i].checked)return;
+  const width=i===1&&layers[2].checked&&f.checked?6:2;
+  const r=[x+b[0]*W,y+b[1]*H,(b[2]-b[0])*W,(b[3]-b[1])*H];
+  ctx.setLineDash(i===0?[7,4]:[]);
+  ctx.strokeStyle='#08141fbd';ctx.lineWidth=width+2;ctx.strokeRect(...r);
+  ctx.strokeStyle=colors[i];ctx.lineWidth=width;ctx.strokeRect(...r);
+ }
+ if(comparing)return;
+ rectangle(f.raw,1);rectangle(f.checked,2);
+ labels().forEach(b=>rectangle(b,0));
+}
+function redraw(){paint(scene,false);paint(lens,true)}
+function update(){
+ const boxes=labels(),b=f.checked||f.raw;
+ const at=frames.find(a=>a.labels[+offset.value]?.length);
+ const time=clips[+clip.value].onset&&at?(f.t_ms-at.t_ms)/1000:null;
+ let info=boxes.length?'参考标注 '+boxes.length+' 处':'无位置标注';
+ if(b&&boxes.length){
+  const areaOf=c=>(c[2]-c[0])*(c[3]-c[1]);
+  const overlap=c=>{
+   const side=k=>Math.max(0,Math.min(b[k+2],c[k+2])-Math.max(b[k],c[k]));
+   const shared=side(0)*side(1);
+   return shared/(areaOf(b)+areaOf(c)-shared);
+  };
+  const v=Math.max(...boxes.map(overlap));
+  const inside=boxes.some(c=>[0,1].every(k=>c[k]<=(b[k]+b[k+2])/2&&(b[k]+b[k+2])/2<=c[k+2]));
+  info=(v>=.5?'位置吻合':inside?'中心在标注内，范围不符':'位置偏离')+' · 交并比 '+(100*v).toFixed(1)+'%';
+ }
+ if(time!==null)info+=' · 首次标注'+(time<0?'前':'后')+Math.abs(time).toFixed(2)+' 秒';
+ el('marks').textContent=info;
+ if(!manual)center();
+ redraw();
+}
+function show(i){
+ index=clamp(0,i,frames.length-1);seek.value=index;f=frames[index];
+ el('counter').textContent=(index+1)+' / '+frames.length;
+ prior=frames.find(a=>a.t_ms===f.prior && a.t_ms<f.t_ms);
+ el('compare').disabled=!prior;
+ el('prev').disabled=!index;el('next').disabled=index===frames.length-1;
+ el('jump').disabled=!frames.some((a,j)=>j>index&&(a.raw||a.checked));
+ manual=false;
+ loadPhoto(false);
+}
+function loadPhoto(old){
+ comparing=old;
+ const target=old?prior:f;
+ el('compare').textContent=old?'返回当前画面':prior?'查看 '+((f.t_ms-prior.t_ms)/1000).toFixed(1)+' 秒前':'';
+ el('compare').setAttribute('aria-pressed',String(old));
+ el('time').textContent=(old?'参照画面 · ':'')+target.stamp.replace('T',' ')+'　+'+(target.t_ms/1000).toFixed(2)+' 秒';
+ el('state').textContent=old?'同机位参照画面':f.checked?'复核保留位置':f.raw?'初筛位置未保留':'本帧无提示';
+ el('reason').textContent=old?'对照相同位置，观察烟羽变化。':f.reason;
+ el('marks').hidden=old;
+ img=new Image();area=null;
+ img.onload=img.onerror=redraw;
+ if(!/^[a-z]+:|^[\\/]/i.test(target.src))img.src=target.src;
+ update();
+}
+el('compare').onclick=()=>loadPhoto(!comparing);
+function change(){
+ const c=clips[+clip.value];
+ frames=c.frames;seek.max=frames.length-1;
+ el('description').textContent=c.description;
+ offset.replaceChildren();
+ for(let i=0;i<=c.delta;i++)offset.add(new Option(i+' 帧',i));
+ offset.disabled=!c.delta;
+ const first=frames.findIndex(a=>a.checked);
+ show(first<0?Math.max(0,frames.findIndex(a=>a.raw)):first);
+}
+layers.forEach((b,i)=>{
+ b.parentNode.style.setProperty('--color',colors[i]);b.onchange=redraw;
+});
+scene.onclick=e=>{
+ if(!area||document.body.classList.contains('big'))return;
+ const {x,y,W,H}=area;
+ focus=[clamp(0,(e.offsetX-x)/W,1),clamp(0,(e.offsetY-y)/H,1)];manual=true;redraw();
+};
+el('reset').onclick=()=>{center();redraw()};
+el('expand').onclick=()=>{
+ const big=document.body.classList.toggle('big');
+ el('expand').textContent=big?'还原':'放大原图';redraw();
+};
+el('jump').onclick=()=>show(frames.findIndex((a,j)=>j>index&&(a.raw||a.checked)));
+el('prev').onclick=()=>show(index-1);
+el('next').onclick=()=>show(index+1);
+seek.oninput=()=>show(+seek.value);
+clip.onchange=change;offset.onchange=update;
+document.onkeydown=e=>{
+ if(e.key==='Escape'&&document.body.classList.contains('big'))el('expand').click();
+ if(e.target.matches('select,input'))return;
+ if(e.key==='ArrowLeft')show(index-1);
+ if(e.key==='ArrowRight')show(index+1);
+};
+clips.forEach((c,i)=>clip.add(new Option(c.title,i)));
+change();
+const sizes=new ResizeObserver(redraw);
+sizes.observe(scene);sizes.observe(lens);
+</script>
+</html>
