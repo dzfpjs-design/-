@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>卫星火点复核 · 新南威尔士州</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7f8;color:#182f38;font:15px/1.5 system-ui,"PingFang SC",sans-serif}
+body>header{background:#113d42;color:#fff;padding:14px 4%;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1,h2{font-size:21px;line-height:1.3}h2{overflow-wrap:anywhere}header span{font-size:13px;color:#cef0e7}
+main,footer{width:min(1260px,96%);margin:14px auto}footer,small,.sub{font-size:13px;color:#4c666d}
+.bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.bar>*{min-width:0}label{font-size:13px}
+button,input,select{font:inherit;color:inherit;background:white;border:1px solid #c6d6d9;padding:7px 10px;border-radius:7px;max-width:100%}
+button,select{cursor:pointer}button:hover{background:#e1f1ee}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #00786b}
+button[aria-pressed=true]{background:#14635f;color:white}input{width:156px}
+#stats{margin:12px 0;display:grid;gap:8px;grid-template-columns:repeat(4,1fr)}#stats div,aside,article{background:white;border:1px solid #dbe5e7;border-radius:10px}
+#stats div{padding:9px 14px;color:#49606b;font-size:14px}b{font-variant-numeric:tabular-nums}#stats b{font-size:22px;display:block;color:#153f41}
+.layout{display:grid;grid-template-columns:minmax(235px,27%) 1fr;gap:12px}aside,article{min-width:0}aside{overflow:hidden;display:flex;flex-direction:column;max-height:680px}
+#totals{padding:11px 15px;background:#f9fbfc;font-weight:600}#list{overflow:auto;flex:1}#list button{display:block;text-align:left;border:none;border-top:1px solid #e7eff1;border-radius:0;width:100%;padding:10px 14px;overflow-wrap:anywhere}
+#list button[aria-current=true]{background:#e1f4f0;box-shadow:inset 4px 0 #17796b}#list small{display:block}
+article{padding:17px}.head{justify-content:space-between}.head h2{flex:1}#result{color:#994011;font-weight:600;margin:8px 0}
+#images{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:10px 0}figure{margin:0}figcaption{font-size:14px;font-weight:600}
+canvas,.blank{width:100%;max-width:340px;margin:5px auto;display:block;aspect-ratio:1;background:#e7edef;border-radius:6px}
+.blank{display:grid;place-content:center;text-align:center;padding:8px;font-size:14px}.blank b{display:block}
+.gradient{background:linear-gradient(90deg,#162f55,#3b78ac,#c4ded2,#f7b84e,#af2929);height:9px;flex:1;border-radius:5px}
+figure p{font-size:13px;font-variant-numeric:tabular-nums}#note{background:#f2f7f8;padding:10px 12px;margin-top:9px;border-radius:7px;font-size:14px}
+#readout{min-height:22px}#methodBar{margin-top:10px;font-size:13px}#empty{padding:40px;text-align:center}
+@media(max-width:760px){.layout{grid-template-columns:100%}aside{max-height:165px}#list{min-height:64px}body>header{gap:4px}#stats{grid-template-columns:1fr 1fr}#stats div{padding:5px 10px}#stats b{font-size:19px}article{padding:12px}#images{gap:8px}.head h2{flex:1 1 100%}main{margin:9px auto}select,input{padding:6px 7px}figcaption{font-size:13px}.blank{font-size:12px}.bar{gap:6px}}
+</style>
+<header><h1>卫星火点复核</h1><span>澳大利亚 · 新南威尔士州　历史观测</span></header>
+<main>
+<div class="bar">
+<select id="part" aria-label="火季"><option value="combined">后两个火季 · 含代班</option><option value="later">后两个火季 · 九号</option><option value="backup">代班补测 · 八号</option><option value="development">首个火季 · 九号</option></select>
+<select id="tag" aria-label="对象"><option value="wildfire">野火</option><option value="control">周边对照</option><option value="prescribed">计划烧除</option></select>
+<select id="model" aria-label="候选判据"><option value="repeat">连续两次偏热</option><option value="contrast">本次局部偏热</option><option value="rising">持续或升温</option><option value="primary">现行规则</option></select>
+<select id="light" aria-label="观测条件"><option value="">全天</option><option value="day">白天</option><option value="night">夜间</option></select>
+<select id="state" aria-label="提示结果"><option value="">全部结果</option><option value="added">新增提示</option><option value="hit">有提示</option><option value="miss">未提示</option><option value="unknown">无法评分</option></select>
+<input type="search" id="search" placeholder="名称或编号" aria-label="搜索名称或编号">
+<button id="reset">重置筛选</button>
+</div>
+<div id="stats" aria-live="polite"></div>
+<div class="layout">
+<aside><div id="totals"></div><div id="list"></div></aside>
+<article>
+<p hidden id="empty">没有符合条件的观测，请调整筛选。</p>
+<div id="panel">
+<div class="bar head"><h2 id="title"></h2><button id="peer">查看周边对照</button></div>
+<div id="place" class="sub"></div><p id="result"></p>
+<div id="methodBar" class="bar"><button data-band="0">中波红外 B07</button><button data-band="1">长波红外 B13</button><button data-band="2">双波段温差</button></div>
+<div id="images"></div>
+<div class="bar sub"><span id="low"></span><div class="gradient"></div><span id="high"></span></div>
+<div id="readout" class="sub"></div>
+<p id="note"></p>
+</div>
+</article>
+</div>
+</main>
+<footer>资料来源　NSW NPWS 火场周界、NASA FIRMS 苏奥米卫星 VIIRS 火点、JMA 葵花卫星（NOAA 存档）。时间均为 UTC。每幅 21 × 21 像元，白框标出火点或对照位置，灰色为缺值。周边对照未经现场排火，计划烧除单独统计。历史复核不触发值班告警。</footer>
+<script id="input" type="application/json">@@OBSERVATIONS@@</script>
+<script>
+'use strict'
+const $=id=>document.getElementById(id), all=JSON.parse($('input').textContent)
+const tagNames={wildfire:'野火',prescribed:'计划烧除',control:'周边对照'}
+const byKey=new Map(all.map(r=>[r.key,r]))
+const backup=new Set(all.filter(r=>r.part==='backup').map(r=>r.key.slice(4)))
+const available=(r,part)=>part==='combined'?r.part==='backup'||(r.part==='later'&&!backup.has(r.key)):r.part===part
+let focusKey='',band=0,matches=[]
+function el(name,text){const e=document.createElement(name);e.textContent=text;return e}
+const time=(v,n=8)=>v?v.slice(11,11+n):'无观测'
+const num=v=>v==null?'—':v.toFixed(2)
+const known=r=>r.eligible, hit=r=>r[$('model').value]===true, added=r=>hit(r)&&!r.primary
+function verdict(r){return !known(r)?'无法评分':added(r)?'新增提示':hit(r)?'有提示':'未提示'}
+function choose(key){
+ focusKey=key
+ for(const b of $('list').children)b.setAttribute('aria-current',String(b.dataset.key===key))
+ detail()
+}
+function draw(saved){
+ const selected=$('part').value, method=$('state').value,term=$('search').value.trim().toLowerCase()
+ const subset=all.filter(r=>available(r,selected)&&r.tag===$('tag').value&&(!$('light').value||r.light===$('light').value)&&
+ (r.name+' '+r.event).toLowerCase().includes(term))
+ const count=subset.filter(known).length
+ $('stats').replaceChildren()
+ for(const [label,value] of [['可评分 / 已选点位',count+' / '+subset.length],['现行提示',subset.filter(r=>r.primary).length],[$('model').selectedOptions[0].textContent+'提示',subset.filter(hit).length],['无法评分',subset.length-count]]){
+  const card=el('div',label);card.append(el('b',value));$('stats').append(card)
+ }
+ matches=subset.filter(r=>!method||({hit:hit(r),added:added(r),miss:known(r)&&!hit(r),unknown:!known(r)})[method])
+ const priority=r=>added(r)&&r.paired&&r.quality==='usable'?0:added(r)?1:hit(r)?2:known(r)?3:4
+ matches.sort((a,b)=>priority(a)-priority(b)||a.polar.localeCompare(b.polar))
+ $('totals').textContent='复核列表　'+matches.length+' 条'
+ $('list').replaceChildren()
+ for(const r of matches){
+  const b=el('button',r.name);b.dataset.key=r.key;b.append(el('small',r.polar.slice(0,10)+' · '+verdict(r)))
+  b.onclick=()=>choose(r.key);$('list').append(b)
+ }
+ $('list').scrollTop=0
+ const restored=typeof saved==='string'&&matches.some(r=>r.key===saved)
+ choose(restored?saved:matches[0]?.key||'')
+ if(restored){const b=$('list').querySelector('[aria-current=true]');$('list').scrollTop=b.offsetTop-$('list').firstChild.offsetTop}
+}
+const ranges=[[270,330],[255,315],[-4,26]]
+const palette=[[22,47,85],[59,120,172],[196,222,210],[247,184,78],[175,41,41]]
+function temp(v){return band===2?(v[0]-v[1])/100:v[band]/100}
+function color(v){
+ if(!v)return '#88929c'
+ const [l,h]=ranges[band],f=Math.max(0,Math.min(4,4*(temp(v)-l)/(h-l))),i=Math.min(3,Math.floor(f))
+ return 'rgb('+palette[i].map((n,c)=>Math.round(n+(palette[i+1][c]-n)*(f-i))).join(',')+')'
+}
+function chart(frame,caption){
+ const box=el('figure','')
+ box.append(el('figcaption',caption+' · '+time(band===1?frame.observed13_at:frame.observed_at)))
+ if(!frame.grid){const z=el('div',frame.quality==='missing'?'此时次缺少双波段文件':frame.error||frame.reason);z.className='blank';box.append(z);return box}
+ const c=el('canvas','');c.width=c.height=420;c.setAttribute('aria-label',caption+'热红外影像')
+ const ctx=c.getContext('2d')
+ frame.grid.forEach((v,i)=>{ctx.fillStyle=color(v);ctx.fillRect(i%21*20,Math.floor(i/21)*20,20,20)})
+ ctx.strokeStyle='#173345';ctx.lineWidth=5;ctx.strokeRect(200,200,20,20)
+ ctx.strokeStyle='white';ctx.lineWidth=3;ctx.strokeRect(200,200,20,20)
+ const center=frame.grid[220]
+ box.append(c,el('p','中心 '+(center?num(temp(center))+' K':'无数据')),el('p','中波较背景 '+num(frame.excess07_k)+' K'),el('p','温差较背景 '+num(frame.excess_delta_k)+' K'))
+ c.onpointermove=e=>{
+  const rect=c.getBoundingClientRect(),pos=(a,b)=>Math.min(20,Math.max(0,Math.floor(21*a/b)))
+  const x=pos(e.clientX-rect.left,rect.width),y=pos(e.clientY-rect.top,rect.height),v=frame.grid[21*y+x]
+  $('readout').textContent=caption+' · 第 '+(y+1)+' 行 '+(x+1)+' 列　'+(v?num(temp(v))+' K':'无数据')
+ }
+ c.onpointerleave=hint
+ return box
+}
+function hint(){$('readout').textContent=$('images').querySelector('canvas')?'前后两幅采用相同色标。移动指针查看亮温或温差。':''}
+function detail(){
+ const state=new URLSearchParams({b:band,k:focusKey,q:$('search').value})
+ for(const s of document.querySelectorAll('select'))state.set(s.id,s.value)
+ history.replaceState(null,'','#'+state)
+ const r=byKey.get(focusKey)
+ $('panel').hidden=!r;$('empty').hidden=!!r
+ if(!r)return
+ $('title').textContent=r.name+' · '+tagNames[r.tag]
+ $('place').textContent=(r.part==='backup'?'葵花八号':'葵花九号')+'　'+r.event+'　'+r.polar.slice(0,10)+'　'+Math.abs(r.lat).toFixed(4)+'°S '+r.lon.toFixed(4)+'°E'
+ const peer=all.find(v=>available(v,$('part').value)&&v.event===r.event&&v.tag!==r.tag)
+ $('peer').hidden=!peer
+ if(peer){
+  $('peer').textContent='查看'+tagNames[peer.tag]
+  $('peer').onclick=()=>{
+   $('tag').value=peer.tag;$('state').value=$('light').value='';$('search').value=peer.event;draw()
+  }
+ }
+ const light=({night:'夜间',day:'白天',twilight:'晨昏'})[r.light]||'时段未判定'
+ const timing=r.delay&&Math.max(...r.delay)>0?(Math.max(...r.delay)>=60?' · 晚于极轨观测分钟':' · 极轨观测同分钟'):''
+ $('result').textContent=light+'　'+verdict(r)+'　'+(r.paired?'前后两次可比':known(r)?'仅本次可评':'')+(r.quality==='suspect'?' · 判读存疑':'')+timing
+ for(const b of document.querySelectorAll('[data-band]'))b.setAttribute('aria-pressed',String(+b.dataset.band===band))
+ $('images').replaceChildren(chart(r.previous,'上一次'),chart(r.current,'本次'))
+ $('low').parentElement.style.display=$('images').querySelector('canvas')?'flex':'none'
+ $('low').textContent='≤ '+ranges[band][0]+' K';$('high').textContent='≥ '+ranges[band][1]+' K';hint()
+ const note=r.tag==='control'?'同一行的周边像元，配对火点时间 ':'极轨火点时间 '
+ $('note').textContent=note+time(r.polar,5)+'。'+(r.eligible?'现行规则'+(r.primary?'已提示。':'未提示。'):'')+
+ (r.tag!=='control'?(r.center_inside?'中心在登记周界内。':'中心在登记周界外。'):'')+
+ (r.eligible?(added(r)?'候选提示需另行复核。':''):r.quality==='invalid'&&r.part!=='backup'?'日食质量标记触发，未参与判读。':r.quality==='missing'?'该时次无可用档案。':r.current.error||r.current.reason)
+}
+for(const s of document.querySelectorAll('select'))s.onchange=draw
+$('search').oninput=draw
+for(const b of document.querySelectorAll('[data-band]'))b.onclick=()=>{band=+b.dataset.band;detail()}
+$('reset').onclick=()=>{for(const s of document.querySelectorAll('select'))s.selectedIndex=0;$('search').value='';band=0;draw()}
+const initial=new URLSearchParams(location.hash.slice(1))
+for(const s of document.querySelectorAll('select'))if([...s.options].some(o=>o.value===initial.get(s.id)))s.value=initial.get(s.id)
+$('search').value=(initial.get('q')||'').slice(0,120)
+if(['0','1','2'].includes(initial.get('b')))band=+initial.get('b')
+draw(initial.get('k'))
+</script>
+</html>
