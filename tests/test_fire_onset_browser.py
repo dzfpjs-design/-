@@ -18,7 +18,7 @@ import time
 def _browser():
     from playwright.sync_api import expect, sync_playwright
     site,wid,app,user,password,phase,pair=json.load(sys.stdin)
-    width=390 if phase=='resume' else 1280
+    width=390 if phase in ('resume','confirmed') else 1280
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True)
         page=browser.new_page(viewport=dict(width=width,height=800),locale='zh-CN')
@@ -76,6 +76,56 @@ def _browser():
             return
         expect(camera.locator('.iv-meta')).to_contain_text('报警前留图')
         press('画面复核与抽查')
+        if phase in ('mark','correct','confirmed'):
+            daily=page.locator('.ivr-daily')
+            if phase=='mark':
+                page.route('**/review/alarms/daily?*',lambda route:route.abort(),times=1)
+            press('按日报警核对')
+            if phase=='mark':
+                daily.get_by_role('button',name='重试').click()
+            row=daily.locator('.ivr-daily-row')
+            expect(row).to_contain_text('首报')
+            expect(row.locator('time')).to_have_count(2)
+            expect(daily).to_contain_text('首报无值班回执 0')
+            expected={'mark':'待复核','correct':'有烟','confirmed':'未见烟'}[phase]
+            expect(row).to_contain_text(expected)
+            original=daily.get_by_label('登记日期').input_value()
+            def select_bucket(title):
+                daily.get_by_role('button',name=title,exact=True).click()
+            if phase=='mark':
+                daily.get_by_label('登记日期').fill('2000-01-02')
+                expect(daily).to_contain_text('当天没有已归档报警')
+                daily.get_by_role('button',name='下个报警日').click()
+                expect(row).to_contain_text('待复核')
+                expect(daily.get_by_label('登记日期')).to_have_value(original)
+                select_bucket('首报无值班回执 0')
+                expect(daily).to_contain_text('暂无符合条件的报警')
+                select_bucket('待复核 1')
+            if phase=='confirmed':
+                select_bucket('未见烟 1')
+            expect(row).to_be_visible()
+            assert daily.evaluate('el=>el.scrollWidth<=el.clientWidth+1')
+            if folder:=os.getenv('GA_FIRE_ONSET_SCREENSHOTS'):
+                daily.screenshot(path=str(Path(folder)/f'daily-{phase}.png'))
+            row.click()
+            frame=page.locator('.ivr-frame')
+            expect(frame).to_be_visible()
+            if phase=='correct':
+                frame.locator('.ivr-vote').first.get_by_role('button',name='未见烟',exact=True).click()
+                expect(row).to_contain_text('未见烟')
+                expect(daily).to_contain_text('未见烟 1')
+            else:
+                if phase=='confirmed':
+                    expect(frame.locator('.ivr-vote').first.get_by_role(
+                        'button',name='未见烟',exact=True)).to_have_attribute('aria-pressed','true')
+                press('返回按日报警核对')
+                expect(row).to_contain_text(expected)
+            expect(daily.get_by_label('登记日期')).to_have_value(original)
+            if phase!='mark':
+                assert not errors
+                browser.close()
+                return
+            press('返回画面复核')
         press('归档事件')
         if phase=='mark':
             page.locator('.ivr-frame .ivr-vote').first.get_by_role('button',name='有烟',exact=True).click()
@@ -307,3 +357,11 @@ else:
             assert client.get(root+'/0').status_code==404 and client.get(root).status_code==404
             assert _ok(client.get(root+'/history'))==dict(res,archived=True)
             visit('expired')
+            visit('correct')
+            engine().dispose()
+            daily=_ok(client.get(path+'/alarms/daily?filter=clear'))
+            assert daily['total']==1 and daily['counts']['opening']==1 and daily['counts']['unseen']==0
+            stored,=daily['items']
+            assert stored['id']==frame['id'] and stored['assigned_at']==res['assigned_shown_at']
+            assert stored['admin_at']==res['admin_shown_at'] and stored['label']=='clear'
+            visit('confirmed')

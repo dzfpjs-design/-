@@ -4,6 +4,7 @@ import {CompareHints} from './IndustrySmokeFocus';
 import FireOnset from './IndustryFireOnset';
 import HintBoard from './IndustryHintBoard';
 import HintContext from './IndustryHintContext';
+import AlarmDaily from './IndustryAlarmDaily';
 import {cueViewport,viewport} from './industry-review-viewport.mjs';
 
 const labels={smoke:'有烟',clear:'未见烟',uncertain:'看不清'};
@@ -278,7 +279,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue,highUrl,r
   </>;
 }
 
-function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy,withdraw}){
+function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy,withdraw,focused=false}){
   const [ready,allow]=useState(false);
   const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
   const highUrl=!tile&&frame.detail_id&&(frame.hint||frame.detail)&&!frame.spot?
@@ -301,7 +302,7 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
       onErrorCapture={e=>{
         if(e.target.matches('img')&&!e.target.closest('.ia-photo > dialog'))allow(false);
       }}>
-      <Photo onUnavailable={highUrl?withdraw:undefined} url={url+(frame.detail?'/detail/':frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
+      <Photo onUnavailable={highUrl||focused?withdraw:undefined} url={url+(frame.detail?'/detail/':frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
         label={frame.detail?'高清复核画面':frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
         markThumbnail smoke={(frame.hint||frame.detail)&&!tile&&region?[{kind:'primary',box:region}]:undefined}
         renderPreview={props=><RegionPreview key={props.src+':'+highUrl} {...props}
@@ -345,11 +346,21 @@ function Sampling({data,blocked,confirm,ask,submit}){
   </section>;
 }
 
-function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,initialView,recheck,retryCheck,openTask}){
-  const [view,change]=useState(initialView), [index,position]=useState(0);
+function ReviewPanel({initialView,...props}){
+  const [daily,showDay]=useState(null);
+  const focused=daily?.item;
+  if(daily&&!focused)return <AlarmDaily {...props} initial={daily} pageSize={pageSize} labels={labels}
+    back={()=>showDay(null)} choose={(query,item)=>showDay({query,item})}/>;
+  return <Queue {...props} focused={focused}
+    initialView={focused?(focused.label==null?'pending':'reviewed'):initialView}
+    openDaily={notice=>showDay({query:daily?.query,returnId:focused?.id,notice})}/>;
+}
+
+function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,initialView,recheck,retryCheck,openTask,focused,openDaily}){
+  const [view,change]=useState(initialView), [index,position]=useState(focused?.position??0);
   const [data,replace]=useState(null), [confirm,ask]=useState(''), [error,warn]=useState('');
   const [notice,say]=useState(''), [retry,retryWith]=useState(null), [loading,wait]=useState(true);
-  const serial=useRef(0), writing=useRef(false);
+  const serial=useRef(0), writing=useRef(false), backButton=useRef(null);
   const offset=Math.floor(index/pageSize)*pageSize;
   const count=data?.[view]||0, frame=data?.frames[index-offset];
   const blocked=busy||loading||!!retry||!!error;
@@ -363,6 +374,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   async function read(tab,requested){
     const generation=++serial.current;
     wait(true);warn('');ask('');retryWith(null);
+    if(focused)replace(null);
     try{
       let next=requested;
       for(let attempts=0;attempts<3;attempts++){
@@ -370,6 +382,14 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
         const route=endpoint+'?view='+tab+(start?'&offset='+start:'');
         const reply=await requestJSON(route,{cache:'no-store'});
         if(serial.current!==generation)return;
+        if(focused){
+          // A new archive or a changed label may have moved the row between requests.
+          const item=reply.frames[requested-start];
+          if(requested!==focused.position||requested>=reply[tab]||item?.id!==focused.id||
+            (item.label??null)!==(focused.label??null)){
+            warn('画面清单已更新，请返回按日报警核对重新选择。');return;
+          }
+        }
         next=Math.max(0,Math.min(next,reply[tab]-1));
         if(next<start)continue;
         if(reply[tab]&&!reply.frames[next-start])break;
@@ -383,7 +403,8 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
     }
   }
   useEffect(()=>{
-    read(initialView,0);
+    backButton.current?.scrollIntoView({block:'nearest'});
+    read(initialView,focused?.position??0);
     return ()=>{serial.current++;};
   },[endpoint]);
   function navigate(tab,next){
@@ -404,6 +425,10 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       const response=await requestJSON(endpoint,{method:'POST',body:JSON.stringify(payload)});
       if(serial.current!==generation)return;
       if(!response?.ok)throw Error();
+      if(focused){
+        openDaily(response.restored?'已保存，已恢复原补查规则':'已保存 · '+labels[payload.label]);
+        return;
+      }
       const found=['spot_label','hint_label'].includes(payload.action)&&payload.label==='smoke';
       if(found&&view==='hints'&&frame?.hint&&payload.frame_id===frame.id)
         rememberHint({...frame,label:'smoke',region:payload.region||null});
@@ -427,8 +452,10 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   return <>
     <div className="ia-bar">
       <button className="ivr-toggle" type="button" disabled={busy} aria-expanded="true" onClick={close}>收起画面复核</button>
-      {data?.sampling&&<div className="ia-actions ivr-section">
+      {focused&&<button type="button" ref={backButton} disabled={busy||!!retry} onClick={()=>openDaily()}>返回按日报警核对</button>}
+      {!focused&&data?.sampling&&<div className="ia-actions ivr-section">
         <button disabled={blocked} aria-pressed={!spot&&!hints&&!detail} onClick={()=>navigate('pending',0)}>归档事件</button>
+        <button type="button" disabled={blocked||!!confirm} onClick={()=>openDaily()}>按日报警核对</button>
         {(hints||data.hints>0||data.examined>0)&&<button disabled={blocked} aria-pressed={hints}
           onClick={()=>navigate('hints',0)}>补查线索{data.hints?' · '+data.hints:''}</button>}
         {(detail||data.detail>0||data.detail_done>0)&&<button disabled={blocked} aria-pressed={detail}
@@ -437,7 +464,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       </div>}
     </div>
     {spot&&data?.sampling&&<Sampling {...{data,blocked,confirm,ask,submit}}/>}
-    {data&&<div className="ia-bar">
+    {data&&!focused&&<div className="ia-bar">
       <div className="ia-actions">
         {Object.entries(spot?{spot:'待抽查',checked:'已抽查',missed:'有烟'}:
           detail?{detail:'待核对',detail_done:'已核对'}:
@@ -472,14 +499,14 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       <button disabled={blocked||reading||!!confirm} className="ia-primary"
         onClick={async()=>{if(await check())say('');}}>复查当前画面</button>
     </div>}
-    {recheck}
+    {!focused&&recheck}
     {loading&&<small role="status">正在读取画面…</small>}
     {error&&<div role="alert">{error}
       {retry&&<button type="button" disabled={busy} onClick={()=>send(retry)}>重试保存</button>}
       <button type="button" disabled={busy} onClick={()=>read(view,index)}>重新读取</button></div>}
     {data&&!loading&&frame&&<>
-      <Frame key={frame.id} locked={blocked||!!confirm} url={endpoint} {...{frame,requestFile,requestJSON,Photo,submit,openTask,setBusy,withdraw}}/>
-      {count>1&&<div className="ia-bar">
+      <Frame key={frame.id} locked={blocked||!!confirm} focused={!!focused} url={endpoint} {...{frame,requestFile,requestJSON,Photo,submit,openTask,setBusy,withdraw}}/>
+      {!focused&&count>1&&<div className="ia-bar">
         <button type="button" disabled={blocked||!index} onClick={()=>navigate(view,index-1)}>上一张</button>
         <small>{index+1} / {count}</small>
         <button type="button" disabled={blocked||index+1>=count} onClick={()=>navigate(view,index+1)}>下一张</button>
@@ -489,7 +516,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
       detail:'暂无待核对的高清画面',detail_done:'暂无已核对的高清画面',
       hints:'没有待核对的补查线索',examined:'暂无已核对画面',confirmed:'暂无确认有烟的画面',
       spot:data.sampling?.until?'正在等待未报警画面':'暂无待抽查画面',checked:'暂无抽查记录',missed:'暂无确认有烟的画面'}[view]}</p>}
-    {data&&!loading&&!spot&&!hints&&!detail&&<Candidate {...{data,blocked,confirm,ask}} save={submit}/>}
+    {!focused&&data&&!loading&&!spot&&!hints&&!detail&&<Candidate {...{data,blocked,confirm,ask}} save={submit}/>}
   </>;
 }
 
@@ -503,7 +530,7 @@ export default function IndustryVideoReview({row,url,checkError,cooldown,...rest
     check={rest.check} disabled={rest.busy||rest.reading}
     Photo={rest.Photo} requestFile={rest.requestFile}/>;
   return <section className="ivr-review" aria-label="画面复核">
-    {opened?<Queue key={endpoint} endpoint={endpoint} initialView={row.pending_detail>0?'detail':row.pending_hints>0?'hints':'pending'} close={()=>toggle(false)} recheck={recheck} {...rest}/>:<>
+    {opened?<ReviewPanel key={endpoint} endpoint={endpoint} initialView={row.pending_detail>0?'detail':row.pending_hints>0?'hints':'pending'} close={()=>toggle(false)} recheck={recheck} {...rest}/>:<>
       {recheck}
       <button className="ivr-toggle" type="button" disabled={rest.busy} aria-expanded="false"
         onClick={()=>toggle(true)}>画面复核与抽查{pending>0?' · 待核对 '+pending+' 张':''}{row.pending_spot>0?' · 待抽查 '+row.pending_spot+' 张':''}</button></>}

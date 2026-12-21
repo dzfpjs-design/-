@@ -1,0 +1,33 @@
+.ivr-daily{display:grid;grid-template-columns:minmax(0,1fr);min-width:0;gap:12px;container-type:inline-size;font-variant-numeric:tabular-nums}
+.ivr-daily-toolbar,.ivr-daily-date{display:flex;align-items:center;gap:8px}
+.ivr-daily-toolbar{flex-wrap:wrap}
+.ivr-daily-toolbar strong{margin-right:auto}
+.ivr-daily-date{min-width:0}
+.ivr-daily-picker{position:relative;min-width:0;width:166px}
+.ia-desk .ivr-daily-picker input{display:block;width:100%;min-width:0;padding:6px}
+.ivr-daily-picker span{position:absolute;inset:2px;display:grid;place-items:center;pointer-events:none;background:white;border-radius:6px;font-size:14px;color:#17395c}
+.ivr-daily-picker input:focus+span{display:none}
+.ivr-daily-picker input::-webkit-calendar-picker-indicator{cursor:pointer}
+.ivr-daily-picker input:not(:focus)::-webkit-calendar-picker-indicator{position:absolute;inset:0;width:100%;height:100%;padding:0;margin:0;opacity:0}
+.ia-desk .ivr-daily-date button{font-size:20px;line-height:1;padding:5px;width:38px;flex:none}
+.ia-desk .ivr-daily .ia-filters{gap:6px}
+.ia-desk .ivr-daily .ia-filters button{font-size:14px;padding:6px 10px}
+.ivr-daily-list{min-width:0;overflow:auto;max-height:55dvh;border:1px solid #d9e5ec;border-radius:10px}
+.ivr-daily-columns,.ia-desk .ivr-daily-row{display:grid;grid-template-columns:1.1fr .8fr 1.8fr .9fr 1em;align-items:center;gap:6px;padding:9px 12px;text-align:left;font-size:14px}
+.ivr-daily-columns{position:sticky;top:0;background:#f1f6fa;color:#425e72}
+.ia-desk .ivr-daily-row{width:100%;min-height:44px;border:0;border-radius:0;border-top:1px solid #e4edf4;color:#25445f;scroll-margin-block:42px 5px}
+.ia-desk .ivr-daily-row:focus-visible{outline-offset:-3px}
+.ivr-daily-row>time,.ivr-daily-row>span:last-child{color:#135ca8;font-weight:600}
+.ivr-daily-wait{color:#97500a}
+.ivr-daily-display>span:first-child{display:none}
+@container (max-width:420px){
+  .ivr-daily-toolbar .ivr-daily-date{order:1;width:100%;justify-content:space-between}
+  .ivr-daily-picker{flex:1}
+  .ia-desk .ivr-daily .ia-bar{gap:6px}
+  .ia-desk .ivr-daily .ia-bar button,.ia-desk .ivr-daily .ia-filters button{font-size:14px;padding:5px 8px}
+  .ivr-daily-columns{display:none}
+  .ia-desk .ivr-daily .ivr-daily-row{grid-template-columns:auto 1fr auto 1em;gap:3px 7px;padding:7px 9px;scroll-margin-block:4px}
+  .ivr-daily-display{grid-row:2;grid-column:1/-1;color:#536b7f;font-size:13px}
+  .ivr-daily-display>span:first-child{display:inline}
+  .ia-desk .ivr-daily-date button{font-size:20px}
+}

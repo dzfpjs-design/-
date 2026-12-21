@@ -264,6 +264,17 @@ def spot_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
                     'X-Content-Type-Options':'nosniff'})
 
 
+@router.get('/alarms/daily')
+def daily_alarms(app_id: str, grant_id: UUID, p: P, db: DB, response: Response,
+                 day: str | None = Query(None, pattern=r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+                 category: Literal['all','opening','merged','pending','clear','unseen'] = Query('all', alias='filter'),
+                 offset: int = Query(0, ge=0)):
+    from .fire_alarm_daily import daily
+    response.headers['Cache-Control']='private, no-store'
+    grant,row,_=_access(db,p,app_id,grant_id)
+    return daily(db,p,grant,row,day,category,offset)
+
+
 @router.get('/{frame_id}')
 def image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
     grant,row,_=_access(db,p,app_id,grant_id)
