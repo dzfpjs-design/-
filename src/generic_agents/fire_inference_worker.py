@@ -204,7 +204,10 @@ def _score(detector, frames, context):
     paired=context.pop('_check_pairs',False)
     detector._history.clear()
     try:
-        rows=[detector.analyze(raw,captured_at=stamp,**context) for stamp,raw in frames]
+        if getattr(detector, '_parallel_cpu', False) is True and 2 <= len(frames) <= 5:
+            rows = detector._ordered_batch(frames, **context)
+        else:
+            rows = [detector.analyze(raw,captured_at=stamp,**context) for stamp,raw in frames]
         if paired:
             from generic_agents.smoke_fixed_view import same_background
             key = tuple(context[k] for k in ('scope_id', 'source_id', 'view_id', 'threshold'))

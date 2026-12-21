@@ -43,10 +43,12 @@ def _session(detector, path):
 def load_detector(provider='cpu'):
     import cv2
     from .smoke_detector import SmokeDetector
-    if provider not in ('cpu','coreml'):
+    if provider not in ('cpu','coreml','cpu_parallel'):
         raise ValueError('Unknown local inference backend')
     cv2.setNumThreads(1)
     detector = SmokeDetector.from_env()
+    if provider == 'cpu_parallel':
+        detector._parallel_cpu = True
     if provider == 'coreml':
         detector.primary.model = _session(detector.primary, os.environ['GA_SMOKE_PRIMARY_ONNX'])
         detector.secondary.model = _session(detector.secondary, os.environ['GA_SMOKE_SECONDARY_ONNX'])

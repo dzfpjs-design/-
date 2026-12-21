@@ -48,7 +48,7 @@ def runtime():
             or config[_PINS[0]] == config[_PINS[1]]):
         raise ValueError('missing detector')
     config['GA_SMOKE_PROVIDER']=env.get('GA_SMOKE_PROVIDER','cpu')
-    if config['GA_SMOKE_PROVIDER'] not in ('cpu','coreml'):
+    if config['GA_SMOKE_PROVIDER'] not in ('cpu','coreml','cpu_parallel'):
         raise ValueError('invalid smoke processor')
     return python, decoder, config
 

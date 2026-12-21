@@ -96,9 +96,7 @@ def _observation(result: dict, image, *, frozen: bool = False, stale: bool = Fal
     return result
 
 
-def _decode(data: bytes):
-    import cv2
-    import numpy as np
+def _dimensions(data: bytes):
     from PIL import Image
 
     if not isinstance(data, bytes) or not 0 < len(data) <= 12 * 1024 * 1024:
@@ -108,6 +106,14 @@ def _decode(data: bytes):
         if (min(w, h) < 128 or max(w, h) > 8192 or w * h > 24_000_000
                 or getattr(image, 'is_animated', False)):
             raise ValueError('Invalid smoke frame dimensions')
+    return w, h
+
+
+def _decode(data: bytes):
+    import cv2
+    import numpy as np
+
+    w, h = _dimensions(data)
     pixels = cv2.imdecode(np.frombuffer(data, np.uint8),
                           cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
     if pixels is None or pixels.shape[:2] != (h, w):
@@ -217,50 +223,82 @@ class SmokeDetector:
 
     def analyze(self, image_bytes: bytes, *, captured_at: datetime, scope_id: str, source_id: str,
                 view_id: str, threshold: float = .5) -> dict:
-        from .smoke_fixed_view import CameraView, landmarks, comparable_views
+        with self._lock:
+            observed = self._measure(image_bytes, captured_at, scope_id, source_id, view_id, threshold)
+            return self._remember(observed, threshold)
+
+    def _ordered_batch(self, frames, *, scope_id, source_id, view_id, threshold=.5):
+        """Only parallelize measurements. Publish decisions in capture order under the same lock."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if self._features is not None or not 2 <= len(frames) <= 5:
+            raise ValueError('Invalid CPU batch')
+
+        def measure(pair):
+            stamp, raw = pair
+            return self._measure(raw, stamp, scope_id, source_id, view_id, threshold)
+
+        with self._lock:
+            # Limit total decoded pixels to five full-HD frames. Larger inputs keep their
+            # original resolution and always run sequentially.
+            if sum(w*h for w,h in (_dimensions(raw) for _,raw in frames)) > 5*1920*1080:
+                return [self._remember(measure(item), threshold) for item in frames]
+            with ThreadPoolExecutor(len(frames), thread_name_prefix='camera-cpu') as pool:
+                measured = list(pool.map(measure, frames))
+            return [self._remember(item, threshold) for item in measured]
+
+    def _measure(self, image_bytes, captured_at, scope_id, source_id, view_id, threshold):
+        from .smoke_fixed_view import landmarks
 
         if not _unit(threshold) or not threshold:
             raise ValueError('Invalid smoke threshold')
         image = _decode(image_bytes)
-        with self._lock:
-            # One outstanding feature calculation at most. Only the current
-            # decoded frame is shared, and never with another request.
-            pending = self._features.submit(landmarks, image) if self._features and view_id.strip() else None
-            try:
-                hints = {}
-                score, box, secondary, second_box = self._scores(image,threshold=threshold,hints=hints)
-            finally:
-                if pending is not None and not pending.done():
-                    from concurrent.futures import wait
-                    wait([pending])
-            frame = SmokeFrame(scope_id, source_id, view_id, sha256(image_bytes).hexdigest(),
-                               captured_at, score, box, secondary, second_box)
-            if not view_id.strip():
-                return _observation(_judge(frame, (), threshold), image)
-            key = (scope_id, source_id, view_id, threshold)
-            history = self._history.setdefault(key, deque(maxlen=32))
-            self._history.move_to_end(key)
-            if len(self._history) > 32:
-                self._history.popitem(last=False)
+        pending = self._features.submit(landmarks, image) if self._features and view_id.strip() else None
+        try:
+            hints = {}
+            score, box, secondary, second_box = self._scores(image,threshold=threshold,hints=hints)
+        finally:
+            if pending is not None and not pending.done():
+                from concurrent.futures import wait
+                wait([pending])
+        frame = SmokeFrame(scope_id, source_id, view_id, sha256(image_bytes).hexdigest(),
+                           captured_at, score, box, secondary, second_box)
+        features = None
+        if view_id.strip():
             features = pending.result() if pending is not None else landmarks(image)
-            current = CameraView(frame, **features, details=())
-            # Only advance history in acquisition order. Stale frames retain
-            # their own independent primary alarm but cannot add corroboration.
-            now = captured_at.astimezone(timezone.utc)
-            if history and now <= history[-1].observation.captured_at.astimezone(timezone.utc):
-                return _observation(_judge(frame, (), threshold), image, stale=True)
-            priors = comparable_views(current, history)
-            frozen = False
-            if len(history) >= 2 and history[-1].pixels_sha256 == current.pixels_sha256:
-                for prior in reversed(history):
-                    age = (now - prior.observation.captured_at.astimezone(timezone.utc)).total_seconds()
-                    if age > 180 or prior.pixels_sha256 != current.pixels_sha256:
-                        break
-                    if age >= 2 and prior is not history[-1]:
-                        frozen = True
-                        break
-            history.append(current)
-            result = _judge(frame, tuple(prior.observation for prior in priors), threshold)
-            if not frozen and result['alarm']:
-                result.update(hints)
-            return _observation(result, image, frozen=frozen)
+        return image, frame, hints, features
+
+    def _remember(self, measured, threshold):
+        from .smoke_fixed_view import CameraView, comparable_views
+
+        image, frame, hints, features = measured
+        scope_id, source_id, view_id = frame.scope_id, frame.source_id, frame.view_id
+        captured_at = frame.captured_at
+        if not view_id.strip():
+            return _observation(_judge(frame, (), threshold), image)
+        key = (scope_id, source_id, view_id, threshold)
+        history = self._history.setdefault(key, deque(maxlen=32))
+        self._history.move_to_end(key)
+        if len(self._history) > 32:
+            self._history.popitem(last=False)
+        current = CameraView(frame, **features, details=())
+        # Only advance history in acquisition order. Stale frames retain
+        # their own independent primary alarm but cannot add corroboration.
+        now = captured_at.astimezone(timezone.utc)
+        if history and now <= history[-1].observation.captured_at.astimezone(timezone.utc):
+            return _observation(_judge(frame, (), threshold), image, stale=True)
+        priors = comparable_views(current, history)
+        frozen = False
+        if len(history) >= 2 and history[-1].pixels_sha256 == current.pixels_sha256:
+            for prior in reversed(history):
+                age = (now - prior.observation.captured_at.astimezone(timezone.utc)).total_seconds()
+                if age > 180 or prior.pixels_sha256 != current.pixels_sha256:
+                    break
+                if age >= 2 and prior is not history[-1]:
+                    frozen = True
+                    break
+        history.append(current)
+        result = _judge(frame, tuple(prior.observation for prior in priors), threshold)
+        if not frozen and result['alarm']:
+            result.update(hints)
+        return _observation(result, image, frozen=frozen)
