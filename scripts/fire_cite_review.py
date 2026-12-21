@@ -55,7 +55,7 @@ def view(entry, labels, images, rows, threshold):
                 left=human.get('L'),right=human.get('R'),frames=frames,status=status)
 
 
-def rows(root,pin):
+def rows(root,pin,*,geometry=None):
     report=verified_json(root/'comparison.json',pin)
     check(report['acceptance'] is False and report['field_evidence'] is False and report['run']==score.RUN,
           'Not this offline study')
@@ -67,13 +67,19 @@ def rows(root,pin):
           len(report['records'])==149 and index['run']==score.RUN,'Incomplete data')
     check(not (root/'frames').is_symlink(),'Unsafe image directory')
     output=[]
+    used=set()
     for entry in report['records']:
         key=entry['key']
         seq=score.packet(run,key,images[key],score.RUN,index['views'][key])
         for f in images[key]['frames']:
             path=root/'frames'/f['file']
             check(not path.is_symlink() and digest(path.read_bytes())==f['sha256'],'Image changed after replay')
-        output.append(view(entry,entries[key],images[key],seq,plan['recipe']['thresholds'][1]))
+        item=view(entry,entries[key],images[key],seq,plan['recipe']['thresholds'][1])
+        if geometry is not None and item['matched']:
+            attach(item,geometry[key])
+            used.add(key)
+        output.append(item)
+    check(geometry is None or used==geometry.keys(),'Incomplete spatial study')
     check(sum(len(x['frames']) for x in output)>0 and sum(x['retained'] for x in output)==137,
           'Review cohort mismatch')
     return output
@@ -86,10 +92,39 @@ def render(data):
     return template.replace('@@RECORDS@@',raw).encode()
 
 
-def build(root,pin):
+def spatial_evidence(folder,pin):
+    from scripts.fire_cite_spatial import SUMMARY,INDEX
+    from scripts.fire_cite_localize import LABELS
+    info=verified_json(folder/'首烟标注/localization.json',pin)
+    check(info['summary']==SUMMARY and info['prediction']==INDEX and info['annotations']==LABELS
+          and info['acceptance'] is False and info['field_evidence'] is False
+          and info['iou']==.5 and len(info['records'])==59,'Different study or thresholds')
+    return info['records']
+
+
+def attach(record,annotation):
+    check(record['matched'],'Unpaired times')
+    for side,stamp in [('L',record['left']),('R',record['right'])]:
+        frame,=[f for f in record['frames'] if f['t']==stamp]
+        data=annotation[side]
+        check(data['file']==frame['file'],'Different camera instant')
+        frame['ref']=rectangle(data['ref'])
+        for i,method in enumerate(ARMS):
+            result=data['detectors'][method]
+            box=rectangle(result['box'])
+            check(frame['flags'][i] is result['hit'] and (i==1 or frame['boxes'][i]==box),
+                  'Model output mismatch')
+            frame['boxes'][i]=box
+    record['conflict']=annotation['L']['ref'] is not None
+    record['reference']=annotation['R']['ref'] is not None
+    return record
+
+
+def build(root,pin,*,spatial=None):
     check(not root.is_symlink() and not root.stat().st_mode&0o077,'Private location required')
-    html=render(rows(root,pin))
-    path=root/'首烟逐帧复核.html'
+    geometry=spatial_evidence(root,spatial) if spatial else None
+    html=render(rows(root,pin,geometry=geometry))
+    path=root/('首烟位置复核.html' if spatial else '首烟逐帧复核.html')
     if path.exists():
         check(not path.is_symlink() and path.read_bytes()==html,'Existing review differs')
     else:
@@ -100,4 +135,5 @@ def build(root,pin):
 
 if __name__=='__main__':
     os.umask(0o077)
-    print(build(Path(sys.argv[1]),sys.argv[2]))
+    check(len(sys.argv) in (3,4),'Specify archive, score hash and optionally the localization hash')
+    print(build(Path(sys.argv[1]),sys.argv[2],spatial=sys.argv[3] if len(sys.argv)==4 else None))

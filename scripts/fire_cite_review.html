@@ -19,6 +19,8 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid 
 figcaption{font-weight:600;margin-bottom:4px}section{display:grid;place-items:center;position:relative;overflow:hidden;background:#13292d;border-radius:8px;min-height:94px}
 .stage{position:relative;max-width:100%}.stage img{display:block;max-height:48vh;max-width:100%}
 .mark{position:absolute;border:2px solid #ffda46;box-shadow:0 0 1px 1px #452e00;pointer-events:none}
+.mark.reference{border:2px dashed #35ebef;box-shadow:0 0 1px 1px #0e1d2d}
+#location{font-size:13px;color:#3a595e;background:#f1f6f7;padding:6px 9px;border-radius:6px}
 section button{position:absolute;right:6px;top:6px;padding:3px 7px;background:#143940e8;color:white;border-color:#fff8}
 section button:hover{background:#0a5e56}section p{padding:14px 8px;color:#fff}
 figure.full{position:fixed;inset:0;z-index:3;padding:12px;background:#0f393f;color:white;display:flex;flex-direction:column}
@@ -50,6 +52,7 @@ h1{font-size:18px}header{padding:9px 3%}.bar{gap:6px}#pair{gap:6px}figcaption{fo
 <article>
 <div class="bar between"><h2 id="name"></h2><span id="period"></span></div>
 <div class="bar between"><span id="status"></span><button id="overlay" aria-pressed="true">隐藏提示框</button></div>
+<p id="location" hidden></p>
 <div id="pair"></div>
 <div id="scrub"><button id="prev">上一帧</button><input aria-label="拍摄帧" type="range" min="0" id="frame"><button id="forward">下一帧</button></div>
 <div class="bar" id="shortcuts"></div>
@@ -69,6 +72,10 @@ const day=t=>new Date(t*1000).toISOString().slice(0,10)
 const identity=c=>{
  const place=c.name.slice(9,-c.camera.length-1).replaceAll('_',' ').trim()
  return day(c.frames[0].t)+' · '+(place&&place.toLowerCase()!=='fire'?place+' · ':'')+c.camera
+}
+if(all.some(c=>c.reference)){
+ for(const [value,name] of [['disagree','无烟时间已有框'],['single','仅有烟端有框'],['absent','有烟端缺少框']])
+  by('group').add(new Option(name,value))
 }
 const params=new URLSearchParams(location.hash.slice(1))
 const pick=(id,value)=>{if([...by(id).options].some(o=>o.value===value))by(id).value=value}
@@ -109,6 +116,9 @@ function selectKind(initial){
 }
 function locate(c){
  const g=by('group').value
+ if(g==='disagree')return c.matched&&c.conflict
+ if(g==='single')return c.matched&&c.reference&&!c.conflict
+ if(g==='absent')return c.matched&&!c.reference
  return g==='excluded'?!c.retained:g==='paired'?c.matched:c.retained&&((g==='negative')===(c.right===null))
 }
 function list(key,n){
@@ -179,9 +189,10 @@ function photo(frame,caption){
  im.onerror=()=>{if(!f.isConnected)return;f.classList.remove('full');stage.hidden=button.hidden=true;s.append(el('p','无法读取配套原图'));const retry=el('button','重试');retry.onclick=()=>go(j);s.append(retry)}
  const box=frame.boxes[method]
  stage.append(im)
- if(show&&box){
-  const mark=el('div','');mark.className='mark'
-  const [x,y,r,b]=box;Object.assign(mark.style,{left:x*100+'%',top:y*100+'%',width:(r-x)*100+'%',height:(b-y)*100+'%'})
+ for(const region of show?[box,frame.ref]:[]){
+  if(!region)continue
+  const mark=el('div','');mark.className=region===frame.ref?'mark reference':'mark'
+  const [x,y,r,b]=region;Object.assign(mark.style,{left:x*100+'%',top:y*100+'%',width:(r-x)*100+'%',height:(b-y)*100+'%'})
   stage.append(mark)
  }
  f.append(el('figcaption',caption+'　'+clock(frame.t)),s)
@@ -193,8 +204,13 @@ function go(n){
  j=Math.max(0,Math.min(n,c.frames.length-1))
  const f=c.frames[j],ref=c.right?c.frames.find(r=>r.t===c.left):c.frames[Math.max(0,j-1)]
  by('frame').value=String(j);by('prev').disabled=j===0;by('forward').disabled=j+1===c.frames.length
- by('overlay').hidden=!f.boxes[method]&&!ref.boxes[method]
- by('overlay').textContent=show?'隐藏提示框':'显示提示框'
+ by('location').hidden=!Object.hasOwn(c,'reference')
+ if(!by('location').hidden){
+  const reason=c.conflict?'最后无烟帧已有原标注，时间和位置记录存在分歧。':c.reference?'最后无烟帧缺少原标注，不能据此确认无烟。':'首次有烟帧缺少可核对的原标注。'
+  by('location').textContent=reason+' 青色虚线为原标注，黄色实线为模型提示。'+(method===3?' SmokeyNet 框表示粗分区域。':method===1?' 辅助检测框只在两端复现。':'')
+ }
+ by('overlay').hidden=!f.boxes[method]&&!ref.boxes[method]&&!f.ref&&!ref.ref
+ by('overlay').textContent=show?'隐藏标框':'显示标框'
  by('overlay').setAttribute('aria-pressed',String(show))
  by('pair').replaceChildren(photo(ref,c.right?'最后无烟':j?'上一帧':'首帧'),photo(f,'查看第 '+(j+1)+' 帧'))
  const cards=by('methods');cards.replaceChildren()

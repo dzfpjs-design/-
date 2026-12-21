@@ -71,3 +71,30 @@ SCORE=aae757b899de1f4b643e8bfecc09277c5f4a3967170788e825d463812b1097a2
 python -B -m scripts.fire_cite_review "$DATA" "$SCORE"
 GA_CITE_ROOT="$DATA" GA_CITE_FINAL="$DATA" GA_CITE_SCORE="$SCORE" python -B -m unittest -q tests.test_fire_cite_score tests.test_fire_cite_review
 ~~~
+
+## 首张有烟画面的位置是否相符
+
+时间复测结束后，另行读取上述 PyroNear 固定版本中的原标注。仅取 59 段的 L 和 R 两张图各自对应的同路径、同名标注，不用邻近图片替代。共有 98 个可查的标注文件，均逐个核对归档路径、CRC 和内容摘要。原推理未保存 YOLOv8s 框，对 118 张原片用冻结模型补取框，每张原图摘要和检出分数必须与首次推理完全一致。
+
+**时间记录和图像标注存在分歧。** 42 段在 L 已有原标注框，其中 29 段的 L、R 两个原框交并比至少 0.50。这些框不能证明对应时刻肉眼可辨烟雾，也不能用人工时间直接推翻原框。14 段只有 R 有框，3 段两端均无框。缺框不能解释为无烟。保留原有时间统计和分歧标识，所有数据仅作开发诊断。
+
+在 R 有框的 56 段上，采用与法国对照相同的框交并比 0.50。相机采样间隔使本批每段保守期限内只有 R 这一张已确认有烟的图片。及时且位置相符还要求 R 前未触发。
+
+| 方案 | R 帧提示 | 位置相符 | 及时且位置相符 | 仅 R 有框的 14 段中及时且位置相符 |
+|---|---:|---:|---:|---:|
+| YOLO11n | 15 | 10 | 8 | 2 |
+| YOLOv8s | 23 | 18 | 14 | 5 |
+| 时序提示含主警 | 20 | 14 | 10 | 2 |
+| SmokeyNet | 48 | 0 | 0 | 0 |
+
+SmokeyNet 输出的是粗分区域。48 个有提示的区域有 42 个覆盖原标注框中心。不能据紧框重叠为零推断没有识别到烟，同样不能据粗分区覆盖就当作完成定位。当前仅将其保留为候选。未改动任何发布门槛、训练标签或现场判读。
+
+~~~sh
+LOCATION="$DATA/首烟标注"
+python -B -m scripts.fire_cite_spatial "$DATA" "$LOCATION"
+python -B -m scripts.fire_cite_localize "$ROOT" "$DATA" "$LOCATION"
+python -B -m scripts.fire_cite_review "$DATA" "$SCORE" e5eec1f399a24c816c5ff9584e499ca6a533ba4242426586f89b0a3ed6613ac7
+GA_CITE_FINAL="$DATA" GA_CITE_SCORE="$SCORE" python -B -m unittest -q tests.test_fire_cite_spatial tests.test_fire_cite_review
+~~~
+
+页面提供「无烟时间已有框」「仅有烟端有框」「有烟端缺少框」三个分组。青色虚线为原标注，黄色实线为模型提示。只有两端补取了辅助检测框，其他帧的分数或文字提示不绘制虚构坐标。
