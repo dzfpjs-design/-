@@ -28,7 +28,7 @@ from tests.test_industry_video import _station
 from tests.test_setup_trial import _ok
 
 
-def _sampling(wid, expected):
+def _sampling(wid, expected, duration=30):
     with Session(engine()) as db:
         rows = db.execute(select(Watch, Ticket).join(Ticket, Ticket.id == Watch.data['receipt'].as_string())
                           .where(Watch.workspace_id == wid, Ticket.workspace_id == wid, Watch.enabled)).all()
@@ -42,7 +42,7 @@ def _sampling(wid, expected):
                 return None
             assert ticket.channel_id == row.channel_id and ticket.source_key == row.data['endpoint']
             assert ticket.data['reader'] == expected[row.channel_id]
-            assert ticket.data['receipt']['request']['seconds'] == 30
+            assert ticket.data['receipt']['request']['seconds'] == duration
             assert checked(ticket).created_at <= datetime.fromisoformat(info['first'])
             active[row.channel_id] = info
         return active if active.keys() == expected.keys() else None
@@ -54,8 +54,34 @@ def _delivery(wid, channels, subjects, began):
     return traces, opened
 
 
-@pytest.mark.skipif(os.getenv('GA_FIRE_RTSP_TRIAL') != 'parallel', reason='Opt in to sixteen loopback streams')
+def _long_read(wid, expected, first, folder):
+    active = _sampling(wid, expected, 900)
+    assert active and all(active[ch]['receipt'] == first[ch]['receipt'] for ch in expected)
+    with Session(engine()) as db:
+        cameras = {r.channel_id:r for r in db.scalars(select(Watch).filter_by(workspace_id=wid, enabled=True))}
+        now = clock(db).timestamp()
+        assert set(cameras) == set(expected)
+        progress = []
+        for ch in expected:
+            data = cameras[ch].data
+            info = data['capture']
+            assert info['receipt'] == first[ch]['receipt']
+            assert sum(info.get('unverified_ms',{}).values()) == sum(v[3] for v in data['coverage']['totals'].values())
+            span = (datetime.fromisoformat(info['last']) - datetime.fromisoformat(info['first'])).total_seconds()
+            assert 0 < data['stream_until'] - now <= 12
+            ticks = (info['first_pts_us'], info['last_pts_us'])
+            skew = None if None in ticks else round(span * 1000 - (ticks[1] - ticks[0]) / 1000)
+            progress.append(dict(span=span, skew_ms=skew, samples=info['samples'], missing=info['missing'], gaps=info['gaps'],
+                                 reasons=info.get('unverified_ms', {}),
+                                 resets=info['resets'], coverage=list(data['coverage']['totals'].values())))
+        (folder/'coverage.json').write_text(json.dumps(progress, allow_nan=False))
+        return min(r['span'] for r in progress) >= 90
+
+
+@pytest.mark.skipif(os.getenv('GA_FIRE_RTSP_TRIAL') not in ('parallel','persistent'), reason='Opt in to sixteen loopback streams')
 def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_path):
+    persistent = os.getenv('GA_FIRE_RTSP_TRIAL') == 'persistent'
+    duration = 900 if persistent else 30
     db_url = make_url(os.environ['GA_DATABASE_URL'])
     assert db_url.host == '127.0.0.1' and db_url.database.startswith('ga_test_') and engine().url == db_url
     clips = wire.sources((Path(os.environ['GA_FIRE_TEMPORAL']) / 'FIRESENSE').resolve(), True)
@@ -80,7 +106,7 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
             channels, lanes, senders = {}, [], []
             for i, (api, rtsp, names, pubs) in enumerate(pairs):
                 selected = wire.connect(client, url, list(subjects)[8*i:8*i+8], names, api, rtsp,
-                                        already=channels.values())
+                                        already=channels.values(), keep_open=persistent)
                 channels.update(selected)
                 lanes.append(set(selected.values()))
                 senders.extend(pubs)
@@ -92,7 +118,7 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
             with _duty_browser(client, account, station, monkeypatch, tmp_path, viewer=wire.__file__) as (_, browser):
                 with ExitStack() as readers:
                     worker = readers.enter_context(runner(wid, tmp_path, dedicated_video=True))
-                    deadline = time.monotonic() + 110
+                    deadline = time.monotonic() + (130 if persistent else 110)
                     with Session(engine()) as db:
                         began = clock(db)
                     expected, workers = {}, [browser, worker, *senders]
@@ -102,7 +128,7 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                                            [tmp_path/f'worker-{i}'], deadline)
                         expected.update(dict.fromkeys(lanes[i], next(iter(children))))
                         workers.extend(children.values())
-                    snapshot = _wait(workers, deadline, lambda: _sampling(wid, expected))
+                    snapshot = _wait(workers, deadline, lambda: _sampling(wid, expected, duration))
                     (folder/'running').write_text(str(len(snapshot)))
 
                     def two_turns():
@@ -118,13 +144,19 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                                                                       allow_nan=False))
                         return traces if min(len(t['segments']) for t in traces) >= 2 else None
 
-                    traces = _wait(workers, deadline, two_turns)
+                    if persistent:
+                        _wait(workers, deadline, lambda: _long_read(wid, expected, snapshot, folder))
+                    else:
+                        _wait(workers, deadline, two_turns)
                     with Session(engine()) as db:
                         reservations = db.scalars(select(Ticket).filter_by(workspace_id=wid)).all()
-                        assert len(reservations) >= 32
+                        if persistent:
+                            assert len(reservations) == 16
+                        else:
+                            assert len(reservations) >= 32
                         for ticket in reservations:
                             assert ticket.data['reader'] == expected[ticket.channel_id]
-                            assert checked(ticket).data['receipt']['request']['seconds'] == 30
+                            assert checked(ticket).data['receipt']['request']['seconds'] == duration
                     for ch in channels.values():
                         wire.stop(client, endpoint, ch)
                     with Session(engine()) as db:
@@ -154,6 +186,10 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
             (folder/'delivery.png').write_bytes((tmp_path/'delivery.png').read_bytes())
             assert opened and min(len(opened), 20) <= int((tmp_path/'visible').read_text()) <= len(opened)
             assert all(a['shown'] is not None and a['shown'] >= a['alarm'] for a in opened)
+            if persistent:
+                assert all(not t['issue'] and t['requests'] == 1 for t in traces)
+                assert any(a['captured'] > 60 for t in traces for a in t['alarms'])
+                continue
             assert all(not t['issue'] and len(t['segments']) >= 2 for t in traces)
             assert all(t['segments'][1]['first'] > t['segments'][0]['last'] for t in traces)
             assert all(s['last']-s['first'] > 24 for t in traces for s in t['segments'][:2])

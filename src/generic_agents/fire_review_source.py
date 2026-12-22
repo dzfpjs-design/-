@@ -16,7 +16,7 @@ def capture(db, p, watch, grant, obs, frame):
     from .industry_camera_reports import _ACTION
     from .industry_incidents import _frame_audit, _uncertain_view
     from .industry_observation import _reading, _excluded
-    from .industry_video import consent_matches, CONTINUOUS_SECONDS
+    from .industry_video import consent_matches, valid_segment_batch
     from .models import VideoReadReservation
     from .services import scoped
     from .video_read_boundary import checked
@@ -59,8 +59,7 @@ def capture(db, p, watch, grant, obs, frame):
                 or request['mode'] != 'automatic' or request['kind'] != 'clip'
                 or not consent_matches(watch, grant, receipt['authority'])
                 or not ticket.created_at <= stamp < ticket.created_at+timedelta(seconds=seconds)
-                or (continuous and (type(batch) is not int or not 1 <= batch <= 1+seconds*4//5
-                    or seconds > min(CONTINUOUS_SECONDS,watch.data['continuous_seconds'])))
+                or (continuous and not valid_segment_batch(watch, seconds, batch))
                 or (not continuous and batch is not None)):
             return None
         reading = _reading(db, p, grant, obs, checking=True)

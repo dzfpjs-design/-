@@ -26,7 +26,7 @@ from .industry_camera_reports import CameraReport, lock_photos, receive, _ACTION
 from .industry_observation import IndustryObservationGrant
 from .industry_preview import _ACTIVE
 from .industry_task_models import IndustryTask
-from .industry_video import (SECONDS, CONTINUOUS_SECONDS, IndustryVideoWatch as Watch,
+from .industry_video import (SECONDS, STANDARD_SECONDS, CONTINUOUS_SECONDS, IndustryVideoWatch as Watch,
                              _bound, consent_matches, eligible, models, permission)
 from .industry_video_inference import capture, infer
 from .industry_video_segment import read_segment
@@ -760,6 +760,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                                    and not (others or signals or requested_view or data.get('signal_outage'))) else None
     poll_area(data,scope,batch,results)
     if publish:
+        if old is None:
+            # A concurrent upload of this same frame must be visible to
+            # the duplicate check, before receive() can reject the report.
+            lock_photos(db, p, [sha])
         duplicate = sha in (old if old is not None else _reported(db, p, [sha]))
         if duplicate:
             item['duplicate'] = True
@@ -1028,10 +1032,15 @@ def _blocked(p, identity, lease, stage, exc):
         audit(db, p, 'industry.video.interrupted', row.id, dict(stage=stage, error=type(exc).__name__,
               **(dict(reason=reason) if reason else {}),
               **(dict(capture=row.data['capture']) if row.data.get('capture') and stage!='permissions' else {})))
-    logger.warning('Camera watch %s: %s (%s)', identity, stage, type(exc).__name__)
+    # Record the rejection site without logging raw gateway errors or camera URLs.
+    trace = exc.__traceback__
+    while trace and trace.tb_next:
+        trace = trace.tb_next
+    location = (trace.tb_frame.f_code.co_name, trace.tb_lineno) if trace else ('unknown', 0)
+    logger.warning('Camera watch %s: %s (%s at %s:%s)', identity, stage, type(exc).__name__, *location)
 
 
-def _duration(db,row,node=None):
+def _duration(db,row,node=None, *, persistent=False):
     if not row.data.get('continuous'):
         return SECONDS
     cap = row.data['continuous_seconds']
@@ -1049,11 +1058,62 @@ def _duration(db,row,node=None):
         return SECONDS
     if node is not None and row.id not in fleet:
         raise HTTPException(409)
+    if persistent and row.data.get('keep_open') is True and cap == CONTINUOUS_SECONDS:
+        return cap
+    cap = min(cap, STANDARD_SECONDS)
     if len(fleet)>_LONG_SEGMENT_LIMIT:
         # Only extend when all cameras fit. Leave time within a minute for
         # another reader to take over in case this process disappears.
         return min(_EXPANDED_SEGMENT_SECONDS,cap)
     return cap
+
+
+class _YieldConnection(Exception):
+    """Release the reader when the eligible fleet no longer fits."""
+
+
+class _Connection:
+    """A single immutable reservation with a short, independently enforced cut-off."""
+    def __init__(self, p, identity, lease, receipt, node, until, hard, frontier, deadline):
+        self.args = p, identity, lease, receipt, node
+        self.until, self.hard = until, hard
+        self.frontier, self.deadline = frontier, deadline
+
+    @property
+    def final(self):
+        return self.frontier == self.until or self.deadline == self.hard
+
+    def refresh(self):
+        p, identity, lease, receipt, node = self.args
+        if node and node.stopping.is_set():
+            raise _YieldConnection()
+        now_tick = time.monotonic()
+        if now_tick >= self.deadline:
+            raise TimeoutError('Camera read permit expired')
+        if self.final or self.deadline - now_tick > SECONDS / 2:
+            return self.deadline
+        # Publish the next stop time under the original write locks before
+        # telling the decoder. A rollback or a late commit cannot keep it open.
+        with Session(engine()) as db, db.begin():
+            row, _, _, _, _ = _authorized_read(db, p, identity, lease, receipt, node)
+            if row.data.get('stream_until') != self.frontier.timestamp():
+                raise HTTPException(409)
+            if _duration(db, row, node, persistent=True) != CONTINUOUS_SECONDS:
+                raise _YieldConnection()
+            tick = time.monotonic()
+            at = media_monitor.clock(db)
+            if at >= self.frontier or tick >= self.deadline:
+                raise TimeoutError('Camera read permit expired')
+            frontier = min(self.until, at + timedelta(seconds=SECONDS))
+            deadline = min(self.hard, tick + (frontier-at).total_seconds())
+            if deadline < self.deadline or frontier < self.frontier:
+                raise TimeoutError('Camera clock moved')
+            row.data = {**row.data, 'stream_until':frontier.timestamp()}
+            row.due = frontier+timedelta(seconds=30)
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError('Camera read permit expired')
+        self.deadline, self.frontier = deadline, frontier
+        return deadline
 
 
 def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture_mode=None, review_details=False):
@@ -1073,7 +1133,7 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
         with Session(engine(), expire_on_commit=False) as db, db.begin():
             row, grant, app, channel, gateway = _authorized_read(db, p, identity, lease, node=node)
             continuous = row.data.get('continuous',False)
-            seconds = _duration(db,row,node)
+            seconds = _duration(db,row,node,persistent=yield_at is not None and picture_mode is None)
             reservation = reserve(db, p, channel, gateway, 'automatic', seconds, 'watch:'+lease)
             receipt = reservation.id
             began = reservation.created_at
@@ -1084,11 +1144,18 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
             if at >= min(row.due, until):
                 raise TimeoutError('camera claim expired')
             deadline = start + min(seconds,(until-at).total_seconds())
+            connection = None
+            frontier = until
+            if seconds > STANDARD_SECONDS:
+                frontier = min(until, at+timedelta(seconds=SECONDS))
+                connection = _Connection(p, identity, lease, receipt, node, until, deadline, frontier,
+                                         min(deadline, start+(frontier-at).total_seconds()))
             if node:
                 reservation.data = {**reservation.data, 'reader':node.identity}
-            row.data = {**row.data, 'receipt': receipt, 'stream_until':until.timestamp(),
+            row.data = {**row.data, 'receipt': receipt, 'stream_until':frontier.timestamp(),
+                        'connection_seconds':seconds,
                         'segment_batch':0,'repeat_track':None,'capture':None}
-            row.due = until+timedelta(seconds=30)
+            row.due = frontier+timedelta(seconds=30)
             context = dict(scope_id=workspace, source_id=channel.id, view_id=row.data['proof'],
                            threshold=grant.data['threshold'])
             pins = row.data['models']
@@ -1161,6 +1228,8 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                     row,grant,app,_,_ = _authorized_read(db,p,identity,lease,receipt,node)
                     if row.data.get('segment_batch') != serial:
                         raise HTTPException(409)
+                    if connection and any(stamp.timestamp() >= row.data['stream_until'] for stamp, _ in batch):
+                        raise HTTPException(409)
                     supplement = _supplement(db,p,grant,row.data)
                     kwargs = {'before':before} if before is not None and isinstance(batch,Capture) and not timeline.broken else {}
                     if isinstance(batch,Capture) and not timeline.broken:
@@ -1174,7 +1243,6 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                         detail_activation = marker(row, grant)
                     _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1,**kwargs)
                     if isinstance(batch,Capture):
-                        row.data = {**row.data,'capture':dict(timeline.data,receipt=receipt)}
                         # A failed counter must never abort an alarm. The next
                         # frame starts a new pair with the missed time uncovered.
                         try:
@@ -1182,6 +1250,9 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                         except (KeyError, TypeError, ValueError, OverflowError):
                             coverage.reset()
                             logger.warning('Video coverage unavailable for this batch')
+                        if coverage.unverified_ms:
+                            timeline.data['unverified_ms'] = dict(coverage.unverified_ms)
+                        row.data = {**row.data,'capture':dict(timeline.data,receipt=receipt)}
                     else:
                         coverage.reset()
                 if (quality and context['threshold'] == .5 and isinstance(batch, Capture)
@@ -1220,14 +1291,20 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
             if picture_mode == 'same':
                 from .fire_frame_detail import Inspector
                 quality.inspector = Inspector(deadline, quality.counts)
+            yielded = False
             try:
-                read_segment(gateway,channel,deadline,permit,submit,**({'quality':quality} if quality else {}))
+                options = {'connection': connection} if connection else {'quality': quality} if quality else {}
+                read_segment(gateway,channel,deadline,permit,submit,**options)
+            except _YieldConnection:
+                if not connection:
+                    raise
+                yielded = True
             finally:
                 if quality and quality.inspector:
                     quality.inspector.close()
             with Session(engine()) as db, db.begin():
                 row,_,_,_,_ = _authorized_read(db,p,identity,lease,receipt,node)
-                if not serial:
+                if not serial and not yielded:
                     raise EOFError('Empty segment')
                 if row.data.get('capture'):
                     if quality:
@@ -1264,7 +1341,7 @@ def kick(workspace, *, once=False, node=None):
         try:
             # Drain already due work without waiting a full scheduler interval
             # per camera. Yield slots periodically for another workspace.
-            yield_at = time.monotonic() + CONTINUOUS_SECONDS - 5
+            yield_at = time.monotonic() + STANDARD_SECONDS - 5
             for i in range(1 if once else _MAX_TURNS):
                 if node and node.stopping.is_set():
                     break

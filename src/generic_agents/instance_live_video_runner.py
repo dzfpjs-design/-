@@ -108,6 +108,12 @@ def consecutive(prior, frame):
 
 
 def guard_reader(request):
+    if 'connection_fd' in request or 'stop_before' in request:
+        if __package__:
+            from .fire_connection_guard import protect
+        else:
+            from fire_connection_guard import protect
+        return protect(request)
     deadline = None
     if request.get('watch') is True:
         deadline = request['deadline']
@@ -165,9 +171,9 @@ def main():
     if request.get('watch') is True:
         # A short H.264 sampling lease cannot afford several seconds of
         # default packet probing before the first usable keyframe.
-        if mode == 'same':
+        if mode == 'same' or 'connection_fd' in request:
             # Buffered startup bursts on a slow feed can skip a whole weak plume
-            # before the 250 ms sampler opens again. Limit probing in this trial.
+            # before the 250 ms sampler opens again, and bias measured cadence.
             options.update(analyzeduration='120000', probesize='32768')
         else:
             options.update(analyzeduration='500000', probesize='262144')
@@ -176,7 +182,10 @@ def main():
             raise ValueError('unsupported codec')
         for ordinal,frame in enumerate(incoming.decode(incoming.streams.video[0]),1):
             clock = time.monotonic()
-            if clock - started > 75: break
+            if 'connection_fd' in request:
+                if clock >= request['deadline']: break
+            elif clock - started > 75:
+                break
             if adjacent or window or originals:
                 previous_frame, valid = consecutive(previous_frame, frame)
                 if not valid and originals:

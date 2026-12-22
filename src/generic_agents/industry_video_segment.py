@@ -14,7 +14,8 @@ from .industry_video_inference import runtime
 _MAX_BATCH_WAIT = 1.5
 
 
-def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=None, interval_review=False, quality=None):
+def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=None, interval_review=False,
+            quality=None, pulse=None):
     """Watch the authority even while the camera stalls. Never silently skip a batch."""
     from .instance_live_video import _read_frame
     from .fire_media_clock import Capture
@@ -63,6 +64,13 @@ def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=
                 except (TimeoutError, EOFError):
                     if time.monotonic() >= deadline:
                         break
+                    if pulse and time.monotonic() >= pulse.until:
+                        # The last committed DB slice can end conservatively
+                        # before the hard ticket limit. Only a reader EOF/timeout
+                        # here is expected. Never swallow scoring/write errors.
+                        if getattr(pulse.connection, 'final', False):
+                            break
+                        raise TimeoutError('Camera read permit expired') from None
                     raise
                 if time.monotonic() >= deadline:
                     break
@@ -93,29 +101,42 @@ def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=
                 submit(batch)
 
 
-def read_segment(gateway,channel,deadline,permit,submit,*,quality=None):
-    from .config import settings
-    from .media import stream_url
-    from .instance_live_video import _stop
+def read_segment(gateway,channel,deadline,permit,submit,*,quality=None,connection=None):
+    from .fire_connection_guard import heartbeat
+    if connection is not None and quality is not None:
+        raise ValueError('Extended camera read requires standard quality')
     _,decoder,_ = runtime()
     permit()
     deadline = min(deadline,permit.deadline)
     if time.monotonic() >= deadline:
         raise TimeoutError('No read time remaining')
+    with heartbeat(connection, deadline) as (pipe, pulse):
+        _decode(decoder, gateway, channel, deadline, permit, submit, quality, pipe, pulse)
+
+
+def _decode(decoder, gateway, channel, deadline, permit, submit, quality, pipe, pulse):
+    from .config import settings
+    from .media import stream_url
+    from .instance_live_video import _stop
     inspector = quality.inspector if quality else None
     fd = inspector.child.fileno() if inspector else None
+    inherited = pipe.fileno() if pipe else fd
+    control = dict(connection_fd=inherited, stop_before=pulse.until) if pulse else {}
     proc = subprocess.Popen([str(decoder),'-u',str(Path(__file__).with_name('instance_live_video_runner.py'))],
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,close_fds=True,
-        env={'PATH':os.defpath,'LANG':'C.UTF-8'}, **({'pass_fds':(fd,)} if inspector else {}))
+        env={'PATH':os.defpath,'LANG':'C.UTF-8'}, **({'pass_fds':(inherited,)} if inherited is not None else {}))
+    if pipe:
+        pipe.close()
     if inspector:
         inspector.child.close()
     # This independent timer also closes the network if a database check stalls.
     def close():
         if proc.poll() is None:
             proc.kill()
-    timer=threading.Timer(max(0.,deadline-time.monotonic()),close)
-    timer.daemon=True
     stopped=threading.Event()
+    timer = (threading.Thread(target=pulse.watch, args=(stopped, close)) if pulse else
+             threading.Timer(max(0.,deadline-time.monotonic()),close))
+    timer.daemon=True
     def guard():
         # Database round trips must not stall the JPEG pipe or shift the
         # capture clock. A stalled authority check gets no indefinite grace.
@@ -124,6 +145,11 @@ def read_segment(gateway,channel,deadline,permit,submit,*,quality=None):
                 return
             try:
                 permit()
+                if pulse and proc.poll() is None and not stopped.is_set():
+                    if time.monotonic() >= pulse.until:
+                        close()
+                        return
+                    pulse.refresh()
             except Exception:
                 close()
                 raise
@@ -137,7 +163,7 @@ def read_segment(gateway,channel,deadline,permit,submit,*,quality=None):
                 proc.stdin.write(json.dumps(dict(url=stream_url(gateway,channel),adjacent=adjacent,
                                               interval_review=extended,
                                               parent_pid=os.getpid(),watch=True,deadline=deadline,
-                                              segmented=True,media_clock=True,
+                                              segmented=True,media_clock=True,**control,
                                               **(dict(picture_mode=quality.mode, picture_fd=fd) if quality else {}))).encode()+b'\n')
                 if quality and quality.mode == 'adaptive':
                     proc.stdin.flush()
@@ -145,12 +171,14 @@ def read_segment(gateway,channel,deadline,permit,submit,*,quality=None):
                 else:
                     proc.stdin.close()
                 batches(proc,deadline,submit,clocked=True,adjacent=adjacent,timestamp=permit.stamp,
-                        interval_review=extended,quality=quality)
+                        interval_review=extended,quality=quality,**(dict(pulse=pulse) if pulse else {}))
             finally:
                 stopped.set()
                 guard_task.result()
     finally:
-        timer.cancel()
+        stopped.set()
+        if not pulse:
+            timer.cancel()
         try:
             if quality:
                 quality.fd = None

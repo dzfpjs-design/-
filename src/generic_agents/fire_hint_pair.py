@@ -45,7 +45,7 @@ def _verified_original(db,p,watch,grant,frame,*,still=False):
     from .fire_hints import validate
     from .industry_incidents import _frame_audit
     from .industry_observation import _reading
-    from .industry_video import consent_matches, CONTINUOUS_SECONDS
+    from .industry_video import consent_matches, valid_segment_batch
     validate(frame)
     data = frame.data
     if still and 'opening_source' in data:
@@ -82,8 +82,7 @@ def _verified_original(db,p,watch,grant,frame,*,still=False):
     if (ticket.actor_id != watch.actor_id or ticket.channel_id != watch.channel_id
             or ticket.source_key != source['endpoint'] or not ticket.request_key.startswith('watch:')
             or request['mode'] != 'automatic' or not consent_matches(watch,grant,proof)
-            or seconds > min(CONTINUOUS_SECONDS,watch.data['continuous_seconds'])
-            or not 1 <= origin['batch'] <= 1+seconds*4//5
+            or not valid_segment_batch(watch, seconds, origin['batch'])
             or not ticket.created_at <= frame.observed < ticket.created_at+timedelta(seconds=seconds)):
         return None
     obs = scoped(db,Observation,frame.signal,p)

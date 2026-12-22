@@ -58,14 +58,13 @@ def tagged(workspace, grant):
 
 def authorized_frame(watch, grant, proof, stamp, receipt, frame):
     """Inference may finish after capture. The read itself must end on time."""
-    from .industry_video import consent_matches, CONTINUOUS_SECONDS
+    from .industry_video import consent_matches, valid_segment_batch
     if not consent_matches(watch,grant,proof):
         return False
     seconds = receipt.data['receipt']['request']['seconds']
     serial = frame.get('segment_batch')
     if watch.data.get('continuous'):
-        if (type(serial) is not int or not 1 <= serial <= 1 + seconds*4//5
-                or seconds > min(CONTINUOUS_SECONDS,watch.data['continuous_seconds'])
+        if (not valid_segment_batch(watch, seconds, serial)
                 or frame.get('alarm_watch') != marker(watch,grant)):
             return False
     elif serial is not None:

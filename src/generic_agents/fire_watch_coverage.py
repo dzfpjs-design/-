@@ -78,22 +78,34 @@ def _state(result):
     return _UNCERTAIN
 
 
+def _uncertain_reason(result):
+    if result.get("comparison_failed") or result.get("observation_issue") == "auxiliary_unavailable":
+        return "analysis"
+    if result.get("observation_issue") == "stale":
+        return "stale"
+    if result.get("adjacent"):
+        return "adjacent"
+    if result.get("view_changed") or result.get("view_check") == "transition":
+        return "view_changed"
+    return "unconfirmed"
+
+
 def _interval(a, b, cut, drift):
-    start, pts, n, pixels, left = a
-    end, tick, ordinal, frame, right = b
+    start, pts, n, pixels, left, before = a
+    end, tick, ordinal, frame, right, after = b
     wall = (end - start) // timedelta(microseconds=1)
     if not 0 < wall <= MAX_INTERVAL_US:
-        return None, 0
+        return None, 0, None
     if cut or pts == UNKNOWN or tick == UNKNOWN or n >= ordinal:
-        return _UNCERTAIN, 0
+        return _UNCERTAIN, 0, "untimed" if UNKNOWN in (pts, tick) else "cut"
     media = tick - pts
     delta = wall - media
     drift += delta
     if not 0 < media <= MAX_INTERVAL_US or max(abs(delta), abs(drift)) > 500_000:
-        return _UNCERTAIN, drift
+        return _UNCERTAIN, drift, "clock"
     if pixels == frame or _FROZEN in (left, right):
-        return _FROZEN, drift
-    return max(left, right), drift
+        return _FROZEN, drift, None
+    return max(left, right), drift, after or before
 
 
 class ContinuousRead:
@@ -105,6 +117,7 @@ class ContinuousRead:
     def reset(self):
         self.last = None
         self.drift = 0
+        self.unverified_ms = {}
 
     def record(self, data, batch, results):
         old = data.get("coverage")
@@ -117,15 +130,22 @@ class ContinuousRead:
             return old
         through = old["through"]
         totals = dict(old["totals"])
+        # One primary reason per pair. Keep the breakdown with this receipt,
+        # separate from the ledger across restarts and calendar days.
+        reasons = dict(self.unverified_ms)
         for i, ((at, jpeg), (pts, ordinal), result) in enumerate(zip(batch, batch.media, results, strict=True)):
             end = _ms(at)
             if end < through:
                 self.last = None
                 self.drift = 0
                 continue
-            current = (at, pts, ordinal, sha256(jpeg).digest(), _state(result))
+            state = _state(result)
+            current = (at, pts, ordinal, sha256(jpeg).digest(), state,
+                       _uncertain_reason(result) if state == _UNCERTAIN else None)
             if self.last is not None and _ms(self.last[0]) == through:
-                kind, self.drift = _interval(self.last, current, i in batch.cuts, self.drift)
+                kind, self.drift, reason = _interval(self.last, current, i in batch.cuts, self.drift)
+                if reason:
+                    reasons[reason] = reasons.get(reason, 0) + end-through
                 if kind is not None:
                     while through < end:
                         day = _day(through)
@@ -137,6 +157,7 @@ class ContinuousRead:
             through = end
             self.last = current
         kept = {k: v for k, v in totals.items() if int(k) > _day(through) - _KEEP}
+        self.unverified_ms = reasons
         return {**old, "through": through, "totals": kept}
 
 

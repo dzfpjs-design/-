@@ -135,7 +135,7 @@ def gateway(stack, clips, directory, *, encoded=False, passthrough=False):
     return api,rtsp,names,senders
 
 
-def connect(client, app, subjects, names, api, rtsp, *, already=()):
+def connect(client, app, subjects, names, api, rtsp, *, already=(), keep_open=False):
     gateway_id = '/api/media/gateways'
     gate = _ok(client.post(gateway_id,json=dict(name='林区观测',api_origin=api,rtsp_origin=rtsp)))
     for _ in range(20):
@@ -157,7 +157,8 @@ def connect(client, app, subjects, names, api, rtsp, *, already=()):
         option, = [c for c in row['channels'] if c['id']==channel]
         command = {key:row[key] for key in ('grant_id','version','grant_version')}
         _ok(client.put(endpoint,json=dict(command,action='start',channel_id=channel,continuous=True,
-                                        monitoring_consent=option['continuous_consent'])))
+                                        keep_open=keep_open,
+                                        monitoring_consent=(option['keep_open'] if keep_open else option)['continuous_consent'])))
     active = _ok(client.get(endpoint))['rows']
     assert {r['channel_id'] for r in active if r['current'] and r['continuous']}==set(channels.values()) | set(already)
     return channels

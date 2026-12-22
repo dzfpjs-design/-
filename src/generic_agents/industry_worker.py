@@ -368,8 +368,8 @@ def cycle(workspace_id, *, daily=False, once=False, dedicated_video=False):
     satellite = receive_satellite(workspace_id)
     if once:
         from time import monotonic
-        from .industry_video import CONTINUOUS_SECONDS
-        deadline = monotonic() + CONTINUOUS_SECONDS + 30
+        from .industry_video import STANDARD_SECONDS
+        deadline = monotonic() + STANDARD_SECONDS + 30
         for thread in threads:
             thread.join(max(0., deadline - monotonic()))
             if thread.is_alive():
@@ -381,17 +381,38 @@ def cycle(workspace_id, *, daily=False, once=False, dedicated_video=False):
     return count is None or bool(count or processed or attempted or handing_over)
 
 
+def _expire_alarm_photos(workspace_id):
+    try:
+        from .fire_onset import expire
+        with Session(engine()) as db, db.begin():
+            # One small SKIP LOCKED batch. Bound the statement even on a
+            # table lock, without relaxing a tighter database timeout.
+            db.execute(text("""
+                SELECT set_config(name, LEAST(NULLIF(setting::int, 0), 120)::text, true)
+                FROM pg_settings WHERE name = 'statement_timeout'
+            """))
+            expire(db, workspace_id)
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Alarm photo cleanup: %s', type(exc).__name__)
+
+
 def run(workspace_id, *, once=False, dedicated_video=False):
     from time import monotonic, sleep
     from .workspace_observation_intake import workspace
     workspace(workspace_id)
     next_daily = 0
+    next_cleanup = 0
     while True:
         try:
             due = monotonic() >= next_daily
             busy = cycle(workspace_id, daily=due, once=once, dedicated_video=dedicated_video)
             if due:
                 next_daily = monotonic()+900
+            # In shared mode video kick already expires these images. With
+            # dedicated readers only the business worker owns this cleanup.
+            if dedicated_video and monotonic() >= next_cleanup:
+                _expire_alarm_photos(workspace_id)
+                next_cleanup = monotonic() + 30
             if once:
                 return
             sleep(0.25 if busy else 3)
