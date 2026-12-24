@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>首烟时间与位置</title>
+<style>
+*{box-sizing:border-box}
+body{background:#eef3f4;color:#123840;font:15px/1.4 system-ui,sans-serif;margin:0}
+main{max-width:1500px;margin:auto;padding:12px 16px;height:100dvh;display:flex;flex-direction:column;gap:10px}
+header,nav,footer,.modes,.seek,.row{display:flex;align-items:center;gap:8px}
+header,footer,.row{justify-content:space-between}
+h1{font-size:20px;margin:0}
+button,select{font:inherit;cursor:pointer;background:#fff;color:#175161;padding:7px 10px;border:1px solid #bfced2;border-radius:8px}
+select{max-width:100%;min-width:0;flex:1}
+button:disabled{opacity:.45;cursor:default}
+button[aria-pressed=true]{background:#12665e;color:white;border-color:#12665e}
+button:not([disabled]):hover{border-color:#06766c}
+.modes button{flex:1}
+#stage{flex:1;min-height:160px;position:relative;background:#102e36;overflow:hidden;border-radius:12px}
+#photo{position:absolute;object-fit:fill}
+canvas{position:absolute;width:100%;height:100%;pointer-events:none;top:0;left:0}
+#failure{position:absolute;inset:36% 10% auto;text-align:center;color:white}
+#failure button{margin-left:10px}
+#notice{color:#794411}
+#status{font-weight:650;color:#065a54}
+.seek input{flex:1;min-width:30px;accent-color:#087167}
+.key{position:absolute;bottom:8px;left:8px;border-radius:6px;background:#082330d9;color:#fff;padding:5px 9px;font-size:13px}
+.key span{margin:0 6px}.key i{display:inline-block;width:10px;height:10px;margin-right:4px;border:2px solid #ffbe3b}
+.key span:nth-child(2) i{border-color:#3effd2}.key span:nth-child(3) i{border:0;border-bottom:2px dashed #f8f9fe;height:6px;vertical-align:3px}
+small,footer{color:#43646a;font-size:13px}
+@media(max-width:900px){
+ main{padding:9px;gap:7px}button,select{padding:7px;font-size:14px}
+ .row{font-size:14px}nav{gap:5px}
+}
+@media(max-width:640px){
+ h1{font-size:18px}nav{flex-wrap:wrap}select{flex:1 0 100%}nav button{flex:auto}
+ .modes{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
+ .row{flex-wrap:wrap;gap:3px}#notice{width:100%;font-size:13px;min-height:18px}
+ .key{font-size:12px;left:5px;bottom:5px;padding:4px}.key span{margin:0 4px}
+ footer{font-size:11px}main{gap:6px}small{font-size:12px}
+}
+</style>
+<main>
+<header><h1>首烟时间与位置</h1><small>历史影像 · 离线复核</small></header>
+<nav>
+<select id="site" aria-label="选择日期和机位"></select>
+<button id="signal">首次提示</button><button id="marked">首张标注</button><button id="hit">首次吻合</button>
+</nav>
+<div class="modes" aria-label="复查方式">
+<button>现有提示</button><button>原片补查</button><button>弱烟补查</button><button>按天际线</button><button>连续复查</button>
+<button id="zoom">放大位置</button>
+</div>
+<div class="row" aria-live="polite"><b id="time"></b><span id="status"></span><span id="notice"></span></div>
+<section id="stage" aria-label="机位原图">
+<img id="photo" alt="林区历史原图"><canvas></canvas>
+<div class="key"><span><i></i>提示位置</span><span><i></i>档案标注</span><span id="ridge"><i></i>天际线</span></div>
+<div id="failure" hidden>原图无法读取<button id="retry">重试</button></div>
+</section>
+<div class="seek"><button id="prev">上一张</button><input type="range" min="0" id="seek" aria-label="画面序号"><output id="page"></output><button id="next">下一张</button></div>
+<footer><span id="clock"></span><span>HPWREN · 加州大学圣迭戈分校</span></footer>
+</main>
+<script>
+"use strict";
+const groups=/*ARCHIVE*/;
+const $=id=>document.getElementById(id);
+const buttons=Array.from(document.querySelectorAll('.modes button:not(#zoom)'));
+const stage=$('stage'),img=$('photo'),canvas=document.querySelector('canvas');
+for(const group of groups) $('site').add(new Option(group.name));
+let mode=4,frames=[],i=0,zoom=false,loaded=false;
+const signed=t=>t===0?'0 秒':(t>0?'＋':'−')+Math.abs(t)+' 秒';
+function area(f){
+ const rects=[f.truth,f.boxes[mode]].filter(Boolean);
+ if(!rects.length)return null;
+ return [Math.min(...rects.map(b=>b[0])),Math.min(...rects.map(b=>b[1])),
+         Math.max(...rects.map(b=>b[2])),Math.max(...rects.map(b=>b[3]))];
+}
+function paint(){
+ const f=frames[i],a=stage.clientWidth,b=stage.clientHeight,d=window.devicePixelRatio||1;
+ canvas.width=a*d;canvas.height=b*d;
+ const ctx=canvas.getContext('2d');ctx.scale(d,d);
+ if(!loaded||!img.naturalWidth)return;
+ const region=area(f),z=region&&zoom;
+ const [l,t,r,u]=z?region:[0,0,1,1],w=img.naturalWidth,h=img.naturalHeight;
+ const mag=z?Math.max(.07,Math.max(r-l,u-t)*2.3):1;
+ const scale=Math.min(a/(w*mag),b/(h*mag)),W=w*scale,H=h*scale;
+ function origin(p,size,viewport){
+   return size<=viewport?(viewport-size)/2:Math.min(0,Math.max(viewport-size,viewport/2-p*size));
+ }
+ const x=origin((l+r)/2,W,a),y=origin((t+u)/2,H,b);
+ Object.assign(img.style,{width:W+'px',height:H+'px',left:x+'px',top:y+'px'});
+ if(f.sky&&mode>=3){
+   ctx.beginPath();let last=false;
+   f.sky.forEach((v,j)=>{
+     if(v!==null)ctx[last?'lineTo':'moveTo'](x+(j+.5)*W/384,y+v*H/384);
+     last=v!==null;
+   });
+   ctx.lineWidth=1.6;ctx.strokeStyle='#fff';ctx.setLineDash([5,4]);ctx.stroke();
+ }
+ for(const [rect,color,dash] of [[f.truth,'#3effd2',[]],[f.boxes[mode],'#ffbe3b',[7,3]]]){
+   if(!rect)continue;
+   ctx.strokeStyle=color;ctx.lineWidth=2.5;ctx.setLineDash(dash);
+   ctx.strokeRect(x+W*rect[0],y+H*rect[1],W*(rect[2]-rect[0]),H*(rect[3]-rect[1]));
+ }
+}
+function jump(id,match){
+ const j=frames.findIndex(match),button=$(id);
+ button.disabled=j<0;button.title=j<0?'当前机位无记录':signed(frames[j].time);
+ button.onclick=()=>{if(j>=0)show(j)};
+}
+function show(next,force=false){
+ i=next;const f=frames[i];
+ $('time').textContent='机位起点 '+signed(f.time);
+ $('clock').textContent='多机位共同起点 '+signed(f.lag);
+ $('status').textContent=f.states[mode];
+ const filtered=f.boxes[2]&&!f.boxes[3];
+ $('notice').textContent=mode===4&&f.recovered?'相邻两帧位置重合，恢复提示':
+    mode>=3&&filtered?'位置偏高，未补充提示':f.time<0?'起点前画面':f.time<=60?'首分钟画面':'后续画面';
+ $('ridge').hidden=!(mode>=3&&f.sky);
+ $('prev').disabled=i===0;$('next').disabled=i===frames.length-1;
+ $('seek').max=frames.length-1;$('seek').value=i;
+ $('page').textContent=(i+1)+' / '+frames.length;
+ buttons.forEach((btn,j)=>btn.setAttribute('aria-pressed',String(j===mode)));
+ if(!area(f))zoom=false;
+ $('zoom').disabled=!area(f);$('zoom').textContent=zoom?'查看全图':'放大位置';
+ $('zoom').setAttribute('aria-pressed',String(zoom));
+ jump('signal',v=>v.states[mode]!=='未提示');
+ jump('marked',v=>!!v.truth);
+ jump('hit',v=>v.states[mode]==='位置吻合');
+ if(force||img.getAttribute('src')!==f.path){
+   loaded=false;img.hidden=true;$('failure').hidden=true;
+   img.onload=()=>{loaded=true;img.hidden=false;paint()};
+   img.onerror=()=>{loaded=false;img.hidden=true;$('failure').hidden=false;paint()};
+   img.src=f.path;
+ }
+ paint();
+}
+function choose(n,start){
+ $('site').selectedIndex=n;frames=groups[n].frames;zoom=false;
+ show(start??Math.max(0,frames.findIndex(f=>f.time>=0)));
+}
+buttons.forEach((btn,j)=>btn.onclick=()=>{mode=j;show(i)});
+$('site').onchange=()=>choose($('site').selectedIndex);
+$('seek').oninput=()=>show(Number($('seek').value));
+$('prev').onclick=()=>show(i-1);$('next').onclick=()=>show(i+1);
+$('retry').onclick=()=>show(i,true);
+$('zoom').onclick=()=>{zoom=!zoom;show(i)};
+new ResizeObserver(paint).observe(stage);
+const active=g=>g.frames.findIndex(f=>f.recovered&&f.states[4]==='位置吻合'&&!f.boxes[3]);
+const first=groups.findIndex(g=>active(g)>=0);
+choose(first<0?0:first,first<0?undefined:active(groups[first]));
+</script>
+</html>
