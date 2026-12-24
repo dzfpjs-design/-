@@ -3,6 +3,7 @@
 One alarm owns the original image. A referral is a task with a scoped pointer
 to that image, never an observation, a sensor vote, or a second model hit.
 """
+from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException, Response
@@ -10,6 +11,7 @@ from pydantic import Field
 from sqlalchemy import select
 
 from .contracts import Contract, digest
+from . import fire_area_reuse as reuse
 from .industry_task_models import IndustryIncident, IndustryTask, IndustryTaskRequest
 from .models import Audit
 from .observation_integrity import CHECK_ERRORS
@@ -24,6 +26,8 @@ class AreaRequest(Contract):
     frame: UUID
     number: int = Field(strict=True,ge=2,le=4)
     token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    decision: Literal['dispatch','link','unlink'] | None = None
+    match_token: str | None = Field(default=None,pattern=r'^[0-9a-f]{64}$')
 
 
 def independent_source():
@@ -109,6 +113,7 @@ def _permitted(app,p,row):
 
 def attach(db,p,app,row,result,frames,changed):
     evidence = result['incident_evidence']
+    reuse.followups(db,p,app,row,evidence)
     ref = origin(db,row)
     if ref is not None:
         if not _intact(db,row,ref):
@@ -117,6 +122,10 @@ def attach(db,p,app,row,result,frames,changed):
         area = dict(task_id=ref['task_id'],number=ref['number'],available=bool(original))
         if original:
             area.update(original[0])
+            box = area['regions'][ref['number']-1]['box']
+            if more := reuse.followup(db,p,app,row,ref,original[1],box):
+                area['frame'] = ref['frame']
+                area['followup'] = more
         evidence[_KEY] = area
         return
     eligible = [i for i in evidence['items'] if i.get('triggered') and i.get('frame') in frames
@@ -130,14 +139,28 @@ def attach(db,p,app,row,result,frames,changed):
     for item in eligible:
         key,regions = item['frame'],item['smoke_regions']
         token = _token(row,key,frames[key],regions)
+        active = allowed and not item.get('review_only') and not item.get('picture_issue')
+        choices = None
         locations = []
         for number in range(2,len(_primary(regions))+1):
             child, ref = existing.get((key,number),(None,None))
             if child and ref['token']!=token:
                 continue
-            state = _projection(app,child) if child else dict(task_id=None,status=None,step=None,owner=None)
+            if child:
+                state = _projection(app,child)
+            else:
+                event = reuse.latest(db,row,key,number)
+                state = reuse.selection(db,p,app,row,key,number,token,active,event)
+                if state is None:
+                    continue
+                if not state:
+                    state = dict(task_id=None,status=None,step=None,owner=None)
+                    if active:
+                        if choices is None:
+                            choices = reuse.suggestions(db,p,app,row,key,frames[key],regions,token)
+                        if choice := choices.get(number):
+                            state['match'] = dict(choice,token=reuse.match_token(choice,event))
             locations.append(dict(number=number,**state))
-        active = allowed and not item.get('review_only') and not item.get('picture_issue')
         if locations and (active or any(v['task_id'] for v in locations)):
             item['area_dispatch'] = dict(token=token if active else None,locations=locations)
 
@@ -214,6 +237,29 @@ def photo_response(db,p,app,child):
                     'X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'"})
 
 
+def reference_photo(db,p,app,row,frame,number,reference):
+    """Never treat access to a historical photo as an active comparison grant."""
+    from .industry_camera_reports import frame as read_original
+    from .industry_incident_evidence import attach_evidence
+    from .industry_tasks import _one
+    missing = HTTPException(404,'对照画面已不可用，请刷新任务。')
+    if not 2 <= number <= 4:
+        raise missing
+    # Recompute exactly the authorized projection, including the selected
+    # location, current authority, camera session, photo receipts and view.
+    evidence = attach_evidence(db,p,app,row,{}).get('incident_evidence',{})
+    area = evidence.get(_KEY,{})
+    if area.get('frame')==frame and area.get('number')==number:
+        choice = area.get('followup')
+    else:
+        choice = next((item.get('match') for view in evidence.get('items',[]) if view.get('frame')==frame
+                       for item in view.get('area_dispatch',{}).get('locations',[])
+                       if item['number']==number),None)
+    if not choice or choice['frame']!=reference:
+        raise missing
+    return read_original(db,p,app,_one(db,app,p,choice['source_task_id']),reference)
+
+
 def dispatch(db,p,app_id,task_id,body):
     from .industry_incident_evidence import _check
     from .industry_incidents import is_smoke
@@ -227,7 +273,7 @@ def dispatch(db,p,app_id,task_id,body):
         raise HTTPException(409,'请从原警情选择核查位置。')
     key, number = str(body.frame),body.number
     nonce = str(body.request_id)
-    signature = digest(['area-dispatch-v1',task_id,body.model_dump(mode='json')])
+    signature = digest(['area-dispatch-v1',task_id,body.model_dump(mode='json',exclude_none=True)])
     receipt = db.scalar(select(IndustryTaskRequest).filter_by(workspace_id=p.workspace_id,
                         app_id=app_id,request_id=nonce))
     existing = _children(db,parent)
@@ -235,6 +281,10 @@ def dispatch(db,p,app_id,task_id,body):
         raise HTTPException(409,'核查记录不一致，请先核对任务清单。')
     prior = existing.get((key,number))
     if receipt:
+        if body.decision in ('link','unlink'):
+            if prior:
+                raise HTTPException(409,'该位置已另派核查，请刷新任务。')
+            return reuse.replay(db,p,parent,body,signature,receipt)
         if (receipt.actor_id!=p.user_id or receipt.request_hash!=signature or
                 not prior or prior[0].id!=receipt.task_id or prior[1]['token']!=body.token):
             raise HTTPException(409,'此请求已用于其他操作，请刷新任务。')
@@ -245,15 +295,18 @@ def dispatch(db,p,app_id,task_id,body):
         raise HTTPException(409,'任务进度已更新，请重新核对。')
     _,readings,changed = _check(db,p,app,parent)
     reading = next((v for v in readings if v['observation_id']==key and v['source']=='camera'),None)
-    if changed or not reading or not _verified(db,p,app,parent,reading,number,body.token):
+    source = _verified(db,p,app,parent,reading,number,body.token) if reading and not changed else None
+    if not source:
         raise HTTPException(409,'报警画面或授权已变化，请刷新后重新核对。')
     if prior:
-        if prior[1]['token']!=body.token:
+        if prior[1]['token']!=body.token or body.decision in ('link','unlink'):
             raise HTTPException(409,'该位置已有核查记录，请刷新任务。')
         db.add(IndustryTaskRequest(workspace_id=p.workspace_id,app_id=app_id,task_id=prior[0].id,
                                    actor_id=p.user_id,request_id=nonce,request_hash=signature))
         db.commit()
         return dict(task_id=prior[0].id,number=number)
+    if reviewed := reuse.decide(db,p,app,parent,body,signature,source):
+        return reviewed
     pointer = dict(task_id=task_id,frame=key,number=number,token=body.token,
                    grant=reading['grant_id'],grant_version=reading['grant_version'])
     request = NewIndustryTask(request_id=body.request_id,release_id=parent.release_id,

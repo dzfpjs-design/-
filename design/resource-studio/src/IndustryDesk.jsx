@@ -5,7 +5,7 @@ import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} fr
 import {IncidentBell, AckStatus, CameraTimes, cameraSummary, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
 import BeforeAlarm from './IndustryBeforeAlarm';
 import IndustryCameraPair, {DispatchGroup} from './IndustryCameraPair';
-import {AreaContext,AreaOrigin,useAreaDispatch} from './IndustryAreaDispatch';
+import {AreaContext,AreaOrigin,AreaFollowups,useAreaDispatch} from './IndustryAreaDispatch';
 import IndustryNeighborViews from './IndustryNeighborViews';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import HeatReview from './IndustryHeatReview';
@@ -569,7 +569,9 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
     {!incident.stale&&!incident.error&&requestFile&&incident.evidence?.area_origin&&
       <AreaOrigin origin={incident.evidence.area_origin} regions={smokeRegions(incident.evidence.area_origin.regions)}
         {...{base,requestFile,open,locked,Photo,stamp}}/>}
-    <AreaContext.Provider value={{incident,base,locked,open,scope,uploading,deny}}>
+    {!incident.stale&&!incident.error&&
+      <AreaFollowups items={incident.evidence?.area_followups} {...{open,locked}}/>}
+    <AreaContext.Provider value={{incident,base,locked,open,scope,uploading,deny,requestFile}}>
       <CameraFrames {...{incident,base,requestFile}}/>
     </AreaContext.Provider>
     {!secondary&&!incident.stale&&!incident.error&&requestFile&&incident.evidence?.neighbor_views?.length>0&&
@@ -771,21 +773,23 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
   const [flightRead,renewFlight]=useState(0);
   const releaseGuard=useSafeLeave(onRegisterGuard,dirty||locked,
     ()=>setError('请先保存草稿或核对正在处理的请求，再离开此页。'));
-  function url(id=''){
+  const priorAlarm=window.history.state?.areaReturn;
+  function url(id='',fromAlarm){
     const q=new URLSearchParams({view:'industry',workspace:account.workspace_id,instance:appId});
     if(id)q.set('task',id);
-    history.replaceState(null,'','?'+q);
+    const route=fromAlarm?{scope,from:fromAlarm,to:id}:window.history.state?.areaReturn;
+    history.replaceState(route?.scope===scope&&route.to===id?{areaReturn:route}:null,'','?'+q);
   }
   const focus=()=>{heading.current?.focus({preventScroll:true});heading.current?.scrollIntoView?.({block:'start'});};
-  function showTask(t){
-    setTask(t);setDirty(false);setCreating(false);setAskLeave(null);setReopen('');url(t.id);focus();
+  function showTask(t,fromAlarm){
+    setTask(t);setDirty(false);setCreating(false);setAskLeave(null);setReopen('');url(t.id,fromAlarm);focus();
   }
   function dispatchChanged(id,joined){
     // A failed refresh must not leave an obsolete accept/dispatch button usable.
     setTask(null);setList(null);url(id);setReopen(id);bumpDispatch(v=>v+1);
     read(id,filter,false,joined?'已合并处置':'已恢复独立处置');
   }
-  async function read(id='',query=filter,boot=false,afterDispatch=''){
+  async function read(id='',query=filter,boot=false,afterDispatch='',fromAlarm){
     const turn=++seq.current;
     const current=()=>mounted.current&&turn===seq.current;
     setBusy(true);setError('');message('');
@@ -801,7 +805,7 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
         const row=await requestJSON(path+'/tasks/'+id,{cache:'no-store'});
         if(!current())return;
         if(row.id!==id)throw Error('任务信息已变化，请重新读取。');
-        showTask(row);
+        showTask(row,fromAlarm);
         if(afterDispatch){
           message(afterDispatch);
           requestJSON(pagePath(path,query),{cache:'no-store'}).then(page=>{
@@ -986,9 +990,13 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
       <IndustryImprovement {...{path,requestJSON}} onClose={()=>setPanel('')} open={id=>leave(()=>read(id))}/>:
       <IndustryScene {...{task,path,requestJSON,requestFile,alertRevision}} mode={panel} onClose={()=>setPanel('')}
         open={id=>{if(task?.id!==id)leave(()=>read(id));}}/>)}
+    {!creating&&task&&priorAlarm?.scope===scope&&priorAlarm.to===task.id&&uuid.test(priorAlarm.from)&&priorAlarm.from!==task.id&&
+      <button type="button" className="ia-area-return" aria-label="返回本次报警" disabled={locked} onClick={()=>leave(()=>read(priorAlarm.from))}>返回本次报警</button>}
     {app&&(creating?<StartTask {...{app,scope,locked,path,requestJSON,setDirty}} businessKey={creating.businessKey||filter.businessKey} parent={creating.parent} submit={write} onCancel={()=>leave(()=>setCreating(false))}/>:
       task?<CaseDetail key={task.id+':'+task.version+':'+flightRead} app={task.task_app||app} {...{task,scope,requestFile,requestJSON,locked,setDirty,setError,deny,recheck}}
-        refresh={()=>read(task.id)} dispatchChanged={dispatchChanged} create={start} open={id=>leave(()=>read(id))} changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
+        refresh={()=>read(task.id)} dispatchChanged={dispatchChanged} create={start}
+        open={(id,fromAlarm)=>leave(()=>read(id,filter,false,'',fromAlarm===true?task.id:undefined))}
+        changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
       list&&<>
         {account.role==='admin'&&app.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke')&&
           <HeatReview key={scope} base={path} {...{requestJSON,locked}}/>}

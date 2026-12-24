@@ -13,7 +13,7 @@ from .industry_alert_display import DisplayReceipt, offer_displays, record_displ
 from .industry_camera_reports import CameraReport, frame, receive
 from .fire_neighbor_review import NeighborReview, access as neighbor_access
 from .fire_camera_pairs import CameraComparison, compare
-from .fire_area_dispatch import AreaRequest, dispatch as dispatch_area, photo_response
+from .fire_area_dispatch import AreaRequest, dispatch as dispatch_area, photo_response, reference_photo
 from . import fire_joint_dispatch as joint
 from .industry_incidents import (alert_details, alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
@@ -531,6 +531,12 @@ def dispatch_location(app_id: str, task_id: UUID, body: AreaRequest, p: P, db: D
 def area_photo(app_id: str, task_id: UUID, p: P, db: DB):
     app = load_task_app(db,p,app_id,str(task_id))
     return photo_response(db,p,app,_one(db,app,p,str(task_id)))
+
+
+@router.get('/{app_id}/tasks/{task_id}/area-reference/{frame_id}/{number}/{reference_id}')
+def area_reference(app_id: str, task_id: UUID, frame_id: UUID, number: int, reference_id: UUID, p: P, db: DB):
+    app = load_task_app(db,p,app_id,str(task_id))
+    return reference_photo(db,p,app,_one(db,app,p,str(task_id)),str(frame_id),number,str(reference_id))
 
 
 @router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}')
