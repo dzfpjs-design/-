@@ -52,6 +52,23 @@ def _blank_footer(image):
     return bool(patch.mean()>=.985 and np.all(patch.mean(axis=1)>.95))
 
 
+def _exposure(center, cells):
+    """Horizon edges and isolated lights can outlive the visible terrain."""
+    import numpy as np
+
+    # Require a broad loss of texture below the horizon. A bright sky or
+    # a dark but textured night/IR picture alone is insufficient.
+    ground = center[80:]
+    dark = (ground < 24).mean()
+    if dark < .55 or np.median(cells[5:]) >= 1.0:
+        return None
+    if (center[40:88] >= 245).mean() >= .12:
+        return 'glare'
+    if dark >= .80 and (center < 32).mean() >= .60:
+        return 'dark'
+    return None
+
+
 def _quality(raw):
     import cv2
     import numpy as np
@@ -61,7 +78,7 @@ def _quality(raw):
     image = cv2.imdecode(np.frombuffer(raw, np.uint8),
                          cv2.IMREAD_REDUCED_GRAYSCALE_4 | cv2.IMREAD_IGNORE_ORIENTATION)
     if image is None or min(image.shape) < 16:
-        return None, False, False
+        return None, False, False, None
     center = cv2.resize(image, (256, 160), interpolation=cv2.INTER_AREA)[16:144, 32:224]
     residual = cv2.absdiff(center, cv2.GaussianBlur(center, (7, 7), 1.4))
     cells = residual.reshape(8, 16, 12, 16).mean(axis=(1, 3))
@@ -71,11 +88,14 @@ def _quality(raw):
     detailed = cells > 1.5
     count = int(detailed.sum())
     # Near lights or the edge of a building can supply all the sharp features.
-    # Treat sparse detail concentrated in the bottom three rows separately
-    # from a lost signal. Allow one stray edge among ten detailed tiles.
-    lower_only = (not missing and 5 <= count <= cells.size // 6
-                  and 10 * int(detailed[:5].sum()) <= count)
-    return count < 5 or missing or _blank_footer(image), missing, lower_only
+    # A busy foreground alone cannot make a featureless upper view usable.
+    # For sparse detail, tolerate a stray edge among ten detailed tiles.
+    upper = int(detailed[:5].sum())
+    lower_only = (not missing and count >= 5
+                  and (upper == 0 or (count <= cells.size // 6 and 10 * upper <= count)))
+    limited = count < 5 or missing or _blank_footer(image)
+    exposure = None if limited or lower_only else _exposure(center, cells)
+    return limited, missing, lower_only, exposure
 
 
 def low_structure(raw):
@@ -86,8 +106,9 @@ def inspect_frames(rows, frames):
     for row, (_, raw) in zip(rows, frames, strict=True):
         row.pop("signal_missing", None)
         row.pop("lower_detail_only", None)
+        row.pop("exposure_issue", None)
         try:
-            limited, missing, lower_only = _quality(raw)
+            limited, missing, lower_only, exposure = _quality(raw)
             if missing:
                 row["signal_missing"] = True
         except Exception:
@@ -95,8 +116,10 @@ def inspect_frames(rows, frames):
             limited = None
         if limited is None:
             row["visibility"] = "unknown"
-        elif limited or lower_only or row.get("observation_issue") == "low_detail":
+        elif limited or lower_only or exposure or row.get("observation_issue") == "low_detail":
             row["visibility"] = "limited"
+            if exposure:
+                row["exposure_issue"] = exposure
             if lower_only:
                 row["lower_detail_only"] = True
         else:
@@ -105,6 +128,7 @@ def inspect_frames(rows, frames):
 
 
 ISSUE_TEXT = {'frozen':'画面冻结', 'stale':'画面时间异常', 'limited':'画面细节不足',
+              'dark':'画面过暗，地面难以辨认', 'glare':'强光下地面难以辨认',
               'unknown':'画面质量待核实', 'lower':'清晰细节集中在画面下部',
               'unconfirmed':'监测区域待核实'}
 
@@ -128,6 +152,8 @@ def picture_issue(result):
         return issue
     if result.get('lower_detail_only'):
         return 'lower'
+    if result.get('exposure_issue') in ('dark','glare'):
+        return result['exposure_issue']
     if issue == 'low_detail' or result.get('visibility') == 'limited':
         return 'limited'
     if result.get('visibility') == 'unknown':

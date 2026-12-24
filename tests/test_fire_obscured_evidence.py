@@ -38,6 +38,43 @@ def quiet(**flags):
                 category='insufficient', reason='未达告警线', visibility='detail', **flags)
 
 
+@pytest.mark.parametrize('bad_first', [True,False])
+def test_glare_belongs_to_one_frame_not_the_entire_poll(client, station, monkeypatch, bad_first):
+    wid, url, current, _, _ = station
+    alarm = dict(worker.infer()[0],visibility='detail')
+    results = [alarm,quiet()]
+    results[0 if bad_first else 1].update(visibility='limited',exposure_issue='glare')
+    monkeypatch.setattr(worker,'capture',lambda *a:[(now(),picture(n)) for n in (37,79)])
+    monkeypatch.setattr(worker,'infer',lambda *a:results)
+    assert worker.watch_once(wid)
+    process(wid)
+    engine().dispose()
+    row = current()
+    latest = row['latest']
+    assert latest['alarm'] and latest['visibility']=='partial'
+    assert latest.get('selected_picture_issue')==('glare' if bad_first else None)
+    assert latest['last_picture_issue']==(None if bad_first else 'glare')
+    signal = latest['signal']
+    with Session(engine()) as db:
+        alarm = db.scalar(select(IndustryAlarm).filter_by(workspace_id=wid, signal_id=signal))
+        assert alarm
+        frame = db.scalar(select(FireFrame).filter_by(workspace_id=wid, signal=signal))
+        assert frame and frame.data.get('picture_issue')==latest.get('selected_picture_issue')
+    assert client.get(url+'/video-watch/'+row['grant_id']+'/frame/'+signal).content==picture(37)
+
+    def feed():
+        return next(v for v in _ok(client.get(url+'/operations'))['feeds'] if v['source']=='camera')
+
+    actual = feed()
+    if bad_first:
+        assert actual['state']=='picture_review' and 'picture_issue' not in actual
+    else:
+        assert actual['state']=='picture_limited' and '强光' in actual['picture_issue']
+        # An expired warning does not restore the older, clear observation.
+        monkeypatch.setattr('generic_agents.industry_operations.now',lambda:now()+timedelta(seconds=62))
+        assert feed()['state']=='missing' and 'picture_issue' not in feed()
+
+
 @pytest.mark.parametrize('alarm_affected', [False, True])
 def test_evidence_tracks_the_published_photo_not_the_batch(client, station, monkeypatch, alarm_affected):
     wid, url, current, _, _ = station

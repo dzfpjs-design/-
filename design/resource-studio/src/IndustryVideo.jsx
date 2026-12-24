@@ -7,6 +7,8 @@ const time=s=>new Date(s).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',h
 const receivedTime=s=>new Date(s).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',
   day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 const pct=n=>Math.round(n*1000)/10+'%';
+const pictureProblem={dark:'画面过暗，地面难以辨认',glare:'强光下地面难以辨认',
+  lower:'清晰细节集中在画面下部',limited:'画面细节不足',unknown:'画面质量待核实'};
 
 function saveProblem(action,error){
   const task={check:'复查',start:'开启值守',stop:'停止值守'}[action];
@@ -168,16 +170,19 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   useEffect(()=>{if(active||!dutyBefore)share(null);},[active,dutyBefore]);
   const missing=!!row.signal_lost_since||latest?.signal_status==='missing';
   const currentImage=!missing&&!row.issue&&!stale&&!row.overdue&&frame&&latest?.signal&&frame.signal===latest.signal;
-  const frameLabel=frame&&(currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图');
-  const limited=latest?.visibility==='limited';
-  const unclear=latest?.visibility==='unknown';
+  const selectedProblem=pictureProblem[latest?.selected_picture_issue];
+  const lastProblem=pictureProblem[latest?.last_picture_issue];
+  const earlierAlarm=currentImage&&latest.alarm&&latest.at!==row.last_received&&(selectedProblem||lastProblem);
+  const frameLabel=frame&&(earlierAlarm?'报警画面':currentImage?'值守画面':frame.alarm?'上次报警画面':'上次留图');
+  const limited=latest?.visibility==='limited'||(!!lastProblem&&latest.last_picture_issue!=='unknown');
+  const unclear=latest?.last_picture_issue==='unknown'||(!lastProblem&&latest?.visibility==='unknown');
   const returning=!missing&&latest?.signal_status==='returning';
   const changed=latest?.view_changed;
   const stillChanged=changed&&latest.last_view_changed;
   const lostAt=row.signal_lost_since||latest?.signal_since;
   const since=lostAt&&new Date(lostAt).toLocaleString('zh-CN',
     {timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
-  const lower=latest?.lower_detail_only&&!missing&&!returning&&!changed;
+  const lower=latest?.lower_detail_only&&latest.last_picture_issue===undefined&&!missing&&!returning&&!changed;
   const fault=latest?.camera_fault;
   const viewCheck=latest?.view_check;
   const uncertain=['unconfirmed','transition','failed'].includes(viewCheck);
@@ -188,8 +193,12 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   const areaDetail=!active||!current||stale?'':row.area_check==='reconnecting'?
     '请将镜头转回原监测区域，或调看其他机位。':row.area_check==='reset'?
     '无法比对原视野。请核对镜头方向，停止值守后重新开启。':'';
+  const pictureTime=row.overdue||row.issue||stale?'上次':earlierAlarm?'最新':'';
+  const pictureAction=latest?.alarm&&latest.reason?.includes('调看其他机位')?'。':'，请调看其他机位。';
   const viewDetail=stillChanged?'视野变化，请调看其他机位。':
     changed?'部分画面无法确认原监测区域，请核对现场。':
+    lastProblem?pictureTime+lastProblem+pictureAction:
+    selectedProblem?(latest.alarm?'报警时':'留图时')+selectedProblem+'，请复核。':
     lower?'清晰细节集中在画面下部，请调看其他机位。':
     limited?'画面细节不足，请调看其他机位。':unclear?'画面质量检查失败，请复查。':
     latest?.visibility==='partial'?'部分画面细节不足。':
@@ -271,7 +280,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
       {frame&&Photo&&(currentImage||priorAreaAlarm||(!detail&&(!latest.alarm||frame.alarm)))&&<div className={changed||uncertain||areaDetail?'iv-area-check':undefined}><Photo key={frame.signal}
         url={url+'/'+row.grant_id+'/frame/'+frame.signal}
         renderPreview={props=><WatchFocus key={props.src} {...props} box={frame.focus} caption={frameLabel+' '+receivedTime(frame.at)}/>}
-        requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/>{(!changed||!currentImage)&&
+        requestFile={requestFile} label={earlierAlarm?'报警画面':currentImage?'值守画面':'上次留图'}/>{(!changed||!currentImage)&&
           <small>{frameLabel} {time(frame.at)}</small>}</div>}
       <div><strong className={latest.alarm?'iv-alarm':''}>
         {((row.overdue||stale||row.issue||missing)&&(!missing||latest.alarm))&&'上次结果 · '}{latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':
@@ -280,6 +289,8 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
           uncertain?'请复核当前画面':viewCheck==='checking'?'已收到画面':'未达告警线 · '+pct(latest.score)}</strong>
         {(!missing||latest.alarm)&&<small>{time(latest.at)} · {latest.count} 帧</small>}
         {detail&&<p className="ia-warn">{detail}</p>}
+        {earlierAlarm&&selectedProblem&&lastProblem&&selectedProblem!==lastProblem&&
+          <small>报警时{selectedProblem}</small>}
         {latest.reason!==detail&&(!areaDetail||latest.reason!==viewDetail)&&!changed&&!lower&&(latest.alarm||(!missing&&!returning&&!uncertain&&
           ((!limited&&!viewCheck)||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}
         {latest.processor_issue&&<small>{latest.processor_issue}</small>}

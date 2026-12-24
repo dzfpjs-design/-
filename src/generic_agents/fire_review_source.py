@@ -7,7 +7,13 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 from .contracts import digest
+from .fire_visibility import picture_issue
 from .observation_integrity import CHECK_ERRORS
+
+
+def learning_issue(result):
+    """Respect archived issue codes and live visibility flags. Older records may have neither."""
+    return result.get('picture_issue') or picture_issue(result)
 
 
 def capture(db, p, watch, grant, obs, frame):
@@ -39,7 +45,8 @@ def capture(db, p, watch, grant, obs, frame):
                 or source['models'] != features['models'] or source['secondary'] != features['secondary_score']
                 or source['review_features'] != digest(features)
                 or source.get('signal_missing') or _uncertain_view(source)
-                or source.get('picture_issue') in ('stale','frozen')
+                or any(learning_issue(item) for item in
+                       (source, frame.data, features, frame.data.get('viewing', {})))
                 or _excluded(source) or _excluded(photo) or photo.get('gateway_upload')
                 or photo['app'] != grant.app_id or photo['release'] != grant.release_id
                 or photo['image'] != frame.data['photo'] or photo['sha'] != frame.data['sha']

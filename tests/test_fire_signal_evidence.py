@@ -49,6 +49,8 @@ def test_loss_preserves_alarm_but_not_a_vote_or_shared_dispatch(client, station,
         tasks = {r.signal_id: r.task_id for r in db.scalars(
             select(IndustryAlarm).filter_by(workspace_id=wid))}
     assert tasks[other] != tasks[identity]
+    camera, = [feed for feed in _ok(client.get(url+'/operations'))['feeds'] if feed['source']=='camera']
+    assert camera['state']=='picture_limited' and camera['picture_issue']=='信号中断'
     path = url + '/tasks/' + tasks[identity]
     task = _ok(client.get(path))
     _ok(client.post(path + '/place', json=dict(version=task['version'], revision=0,

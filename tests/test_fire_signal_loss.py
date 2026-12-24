@@ -60,11 +60,38 @@ class SignalLoss(TestCase):
         for n in range(7):
             cv2.rectangle(lights, (80+24*n, 105+n), (87+24*n, 124+n), 255, -1)
         row = dict(alarm=True, signal_missing=True)
-        for frame, quality in [(jpeg(lights), 'detail'), (jpeg(lights*0), 'limited'),
-                               (b'', 'unknown')]:
+        # The lights are real, but the dark terrain underneath is unreadable.
+        # Neither this condition nor a bad thumbnail is a lost signal.
+        for frame, detail in [(jpeg(lights), dict(visibility='limited', exposure_issue='dark')),
+                              (jpeg(lights*0), dict(visibility='limited')),
+                              (b'', dict(visibility='unknown'))]:
             row['signal_missing'] = True
             visibility.inspect_frames([row], [(1, frame)])
-            self.assertEqual(row, dict(alarm=True, visibility=quality))
+            self.assertEqual(row, dict(alarm=True, **detail))
+
+    def test_strong_backlight_and_busy_foreground_do_not_replace_terrain(self):
+        rng = np.random.default_rng(14)
+        image = np.full((640,1024),193,np.uint8)
+        row = dict(alarm=True, smoke_probability=.91)
+
+        def check(frame, expected):
+            visibility.inspect_frames([row], [(None,jpeg(frame))])
+            self.assertEqual(visibility.picture_issue(row),expected)
+            self.assertEqual(row['visibility'],'limited' if expected else 'detail')
+            self.assertTrue(row['alarm'])
+            self.assertEqual(row['smoke_probability'],.91)
+            self.assertNotIn('signal_missing',row)
+
+        for width in (256,320,768):
+            image[416:576,128:128+width] = rng.integers(0,256,(160,width),dtype=np.uint8)
+            check(image,'lower')
+        image.fill(10)
+        image[:348] = 253
+        check(image,'glare')
+        self.assertEqual(visibility.picture_issue(dict(row,observation_issue='frozen')), 'frozen')
+        image[348:] = rng.integers(0,256,image[348:].shape,dtype=np.uint8)
+        check(image,None)
+        self.assertNotIn('exposure_issue',row)
 
     def test_sky_above_dark_ridge_is_not_a_notice(self):
         picture = np.full((240, 320), 245, np.uint8)
@@ -112,17 +139,48 @@ def read_checked(file, digest):
     return raw
 
 
-def baseline(raw):
-    # Visibility check from 81758ca, before adding status-card classification.
+def earlier_detail(raw):
+    # Keep both historical checks for independent comparisons on pinned images.
     grey = cv2.imdecode(np.frombuffer(raw, np.uint8),
                         cv2.IMREAD_REDUCED_GRAYSCALE_4 | cv2.IMREAD_IGNORE_ORIENTATION)
     center = cv2.resize(grey, (256, 160), interpolation=cv2.INTER_AREA)[16:144, 32:224]
     diff = cv2.absdiff(center, cv2.GaussianBlur(center, (7, 7), 1.4))
-    return int((diff.reshape(8, 16, 12, 16).mean(axis=(1, 3)) > 1.5).sum()) < 5
+    cells = diff.reshape(8, 16, 12, 16).mean(axis=(1, 3)) > 1.5
+    n = int(cells.sum())
+    return n < 5, 5 <= n <= 16 and 10 * int(cells[:5].sum()) <= n
+
+
+def baseline(raw):
+    return earlier_detail(raw)[0]
 
 
 @skipUnless(VISION and os.getenv('GA_FIRE_SIGNAL_LOSS_ROOT'), 'Requires the private offline archive')
 class SignalLossArchive(TestCase):
+    @skipUnless(os.getenv('GA_FIRE_TWO_DAYS'), 'Requires two verified development days')
+    def test_two_sunsets(self):
+        from collections import Counter
+        from scripts.fire_watchday import DAY, INPUTS, verify
+        folder = Path(os.environ['GA_FIRE_TWO_DAYS'])
+        cv2.setNumThreads(1)
+        for day, pin in INPUTS.items():
+            base = folder if day == DAY else folder/day
+            verify(base,day)
+            issues = []
+            for frame in json.loads(read_checked(base/'inputs.json',pin)):
+                raw = read_checked(base/frame['file'],frame['digest'])
+                row, = visibility.inspect_frames([dict(alarm=True)], [(None,raw)])
+                self.assertTrue(row['alarm'])
+                self.assertNotIn('signal_missing',row)
+                issues.append(visibility.picture_issue(row) or 'detail')
+            self.assertEqual(len(issues),1440)
+            if day == DAY:
+                self.assertEqual(Counter(issues),dict(dark=137,lower=18,limited=1282,detail=3))
+            else:
+                self.assertEqual(Counter(issues),dict(dark=451,lower=27,glare=62,limited=431,detail=469))
+                self.assertEqual(issues[660:900],['detail']*240)
+                self.assertEqual(issues[990:1050].count('glare'),52)
+                self.assertEqual(issues[1080:],['dark']*360)
+
     def test_mp4_and_known_views(self):
         from scripts.fire_feature_maps import FILES, manifest
         cv2.setNumThreads(1)
@@ -152,14 +210,19 @@ class SignalLossArchive(TestCase):
             print(part, len(rows), 'distinct encodings', len(seen))
 
         def compare(name, images, count):
+            from collections import Counter
+            extra = Counter()
             total = prior = concentrated = 0
             for raw in images:
-                expected = baseline(raw)
+                expected, lower = earlier_detail(raw)
                 row = visibility.inspect_frames([{}], [(None, raw)])[0]
                 self.assertNotIn('signal_missing', row)
-                lower = visibility.picture_issue(row) == 'lower'
-                self.assertFalse(expected and lower)
-                self.assertEqual(row['visibility'], 'limited' if expected or lower else 'detail')
+                reason = visibility.picture_issue(row)
+                if expected or lower:
+                    self.assertEqual(reason, 'limited' if expected else 'lower')
+                elif reason:
+                    extra[reason] += 1
+                self.assertEqual(row['visibility'], 'limited' if reason else 'detail')
                 concentrated += int(lower)
                 prior += int(expected)
                 total += 1
@@ -167,6 +230,7 @@ class SignalLossArchive(TestCase):
             self.assertEqual(total, count)
             self.assertEqual(concentrated, 404 if name == 'video' else 0)
             self.assertEqual(prior, 814 if name == 'video' else 0)
+            self.assertEqual(extra, dict(lower=7, dark=114, glare=117) if name == 'video' else {})
 
         records = sorted(source.glob('*/frames.json'))
         ledger = [(p.parent.name, sha256(p.read_bytes()).hexdigest()) for p in records]

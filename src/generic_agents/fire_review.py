@@ -16,6 +16,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .contracts import Contract, digest
 from . import fire_sampling as samples, fire_hints as hints
 from . import fire_review_partition as partition, fire_detail_review as details
+from .fire_review_source import learning_issue
 from .industry_automation import IndustryAlarm, settings_for
 from .industry_camera_reports import _photo
 from .industry_observation import _grants
@@ -106,6 +107,8 @@ def register(db, row, grant, signal, stamp, photo, result, extra, *, temporal=No
         data=dict(photo=photo.id,sha=photo.sha256,features=_features(result,row,grant),
                   reason=result['reason'], learned=bool(result.get('learned')),
                   model_revision=result.get('model_revision')))
+    if issue := learning_issue(result):
+        frame.data['picture_issue'] = issue
     if temporal:
         frame.data['temporal']=temporal
     hints.mark(frame,row,result,extra,grant=grant)
@@ -140,7 +143,8 @@ def boost(db, row, grant, results):
     checked=False
     from .fire_learning import predict
     for entry in results:
-        if entry.get('alarm') or entry.get('follow_up') or entry.get('secondary_score') is None:
+        if (entry.get('alarm') or entry.get('follow_up') or entry.get('secondary_score') is None
+                or learning_issue(entry)):
             continue
         try:
             extra=predict(active['model'],_features(entry,row,grant))
@@ -388,7 +392,7 @@ def _evaluate(db,p,grant,row,revision,verify=False,*,pending=None,active=None):
         if example.get('secondary_score') is not None:
             challenges.append(example)
         captures.append((frame.data.get('label_revision',0),origin,(task.id,day,example)))
-    note=f'有 {omitted} 张画面无法核实采集来源，已排除。' if omitted else ''
+    note=f'有 {omitted} 张画面因画质受限或采集来源无法核实，已排除。' if omitted else ''
     supported=False
     try:
         pairs=partition.links(db,p.workspace_id,grant)

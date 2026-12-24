@@ -922,6 +922,13 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         needs = True
     if visibility:
         item['visibility'] = visibility
+        # An alarm can be the first picture in a burst. Keep its evidence
+        # separate from the last picture, including a clear last picture.
+        last_issue = picture_issue(results[-1])
+        if issue in ('limited','lower','dark','glare','unknown'):
+            item['selected_picture_issue'] = issue
+        item['last_picture_issue'] = last_issue if last_issue in (
+            'limited','lower','dark','glare','unknown') else None
         if issue == 'lower':
             item['lower_detail_only'] = True
         needs = True
