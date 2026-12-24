@@ -297,6 +297,11 @@ def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(
     if disputed:
         label = '未见异常' if landing == 'clear' else '无法判明'
         assert '无人机飞行中曾报告异常，降落时回报'+label in current['fusion']['reasons']
+        drone, = [x for x in current['fusion']['channels'] if x['name']=='无人机']
+        assert drone['label']=='飞行中曾报警'
+        earlier, later = drone['reports']
+        assert earlier['at'] and earlier['at'] < later['at']
+        assert current['fire']['title']=='请再次核查'
     assert 'flight_images' not in current
     assert current['fusion']['conflict'] and current['conflict']
     if landing is not None:

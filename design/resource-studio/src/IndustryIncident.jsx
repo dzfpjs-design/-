@@ -354,18 +354,20 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
 
 // Only update event metadata. Never let a poll replace a draft, its signed
 // evidence, or the step/version used by an in-flight action.
-export function useIncident({task,base,requestJSON,locked,deny,recheck}){
+export function useIncident({task,base,requestJSON,locked,deny,recheck,dirty,refreshTask}){
+  const frameViewer=useRef(null);
+  const [moved,setMoved]=useState(false),[askReload,ask]=useState(false);
   const [snapshot,setSnapshot]=useState(task);
   const [stale,flag]=useState(false),[error,warn]=useState('');
   const [revision,refresh]=useState(0),[busy,wait]=useState(false);
   const [checked,check]=useState(null),[updated,markUpdated]=useState(false);
   useEffect(()=>{
-    setSnapshot(task);check(null);flag(false);warn('');
+    setSnapshot(task);check(null);flag(false);warn('');setMoved(false);ask(false);
   },[task]);
   const active=!!(task.alert||task.incident_evidence||task.aircraft_review)&&task.status!=='completed';
   const wanted=useRef(false),confirmed=useRef(recheck);
   useEffect(()=>{
-    if(!active||locked)return;
+    if(!active||locked||moved)return;
     const control=new AbortController();
     let timer;
     const explicit=wanted.current;
@@ -378,7 +380,8 @@ export function useIncident({task,base,requestJSON,locked,deny,recheck}){
         const fresh=await requestJSON(base,{signal:control.signal,cache:'no-store'});
         if(control.signal.aborted)return;
         if(fresh?.id!==task.id||fresh.version!==task.version||fresh.current_step_id!==task.current_step_id){
-          warn('办理进度已变化，请刷新任务。');
+          setMoved(true);check(null);wait(false);wanted.current=false;
+          warn('办理进度已变化，请重新读取任务。');
           return;
         }
         warn('');
@@ -409,8 +412,15 @@ export function useIncident({task,base,requestJSON,locked,deny,recheck}){
     if(explicit)update(true);
     else timer=window.setTimeout(()=>update(false),10000);
     return ()=>{control.abort();window.clearTimeout(timer);};
-  },[task,active,locked,requestJSON,base,recheck,revision,deny,snapshot.incident_evidence?.token]);
-  const reload=()=>{wanted.current=true;wait(true);refresh(v=>v+1);};
+  },[task,active,locked,requestJSON,base,recheck,revision,deny,snapshot.incident_evidence?.token,moved]);
+  const reload=()=>{
+    if(moved){
+      if(dirty)ask(true);
+      else refreshTask();
+      return;
+    }
+    wanted.current=true;wait(true);refresh(v=>v+1);
+  };
   const evidence=snapshot.incident_evidence;
   const reviewing=task.coordination?.stage==='field'&&!!evidence?.fire;
   const deciding=task.coordination?.stage==='decide'||reviewing;
@@ -418,16 +428,63 @@ export function useIncident({task,base,requestJSON,locked,deny,recheck}){
     (updated||(reviewing?evidence.fire.revised:evidence.conflict||evidence.changed));
   const reviewed=!!evidence?.token&&checked===evidence.token;
   return {alert:snapshot.alert,dispatchGroup:snapshot.dispatch_group,coordination:snapshot.coordination,aircraft:snapshot.aircraft_review,evidence,needsReview,reviewed,
-    confirm:value=>check(value?evidence.token:null),stale,reload,busy,error,
+    confirm:value=>check(value?evidence.token:null),stale,reload,busy,error,frameViewer,
+    moved,askReload,keepDraft:()=>ask(false),reread:()=>{ask(false);refreshTask();},
     requestJSON,taskId:task.id,taskVersion:task.version,
-    block:deciding&&(stale||needsReview&&!reviewed||busy||(!reviewing&&snapshot.aircraft_review?.pending)),
+    block:moved||deciding&&(stale||!!error||needsReview&&!reviewed||busy||(!reviewing&&snapshot.aircraft_review?.pending)),
     token:deciding?evidence?.token:null};
 }
 
+function SourceReview({channels,entries,rows,frameViewer}){
+  const [active,select]=useState(null);
+  const selected=channels.find(c=>c.name===active);
+  function find(index){
+    const frame=entries[index]?.frame;
+    if(frame&&frameViewer?.current?.(frame))return;
+    const item=rows.current[index];
+    if(!item)return;
+    item.closest('details').open=true;
+    item.focus({preventScroll:true});
+    item.scrollIntoView({block:'center'});
+  }
+  return <>
+    <div className="ia-source-list" role="group" aria-label="按来源核对">
+      {channels.map(channel=><button type="button" key={channel.name} data-tone={channel.tone}
+        aria-expanded={channel===selected} onClick={()=>select(channel===selected?null:channel.name)}>
+        <b>{channel.name}</b>
+        <span>{channel.label}</span>
+      </button>)}
+    </div>
+    {selected&&<section className="ia-source-detail" aria-label={selected.name+'依据'}>
+      <div><b>{selected.name} · {selected.label}</b>
+        <button type="button" onClick={()=>select(null)}>收起</button>
+      </div>
+      {selected.reports.map((report,i)=><div key={i}>
+        <span>{report.text}</span>
+        {report.at&&Number.isFinite(Date.parse(report.at))&&
+          <time dateTime={report.at}>{cameraClock.format(new Date(report.at))}</time>}
+      </div>)}
+      {selected.items.map(i=>{
+        const item=entries[i];
+        return item&&<button key={i} type="button" onClick={()=>find(i)}>
+          <span>{item.camera_name&&<b>{item.camera_name} · </b>}{item.frame?cameraSummary(item.summary):item.summary}
+            {item.basis&&<small>{item.basis}</small>}</span>
+          <time dateTime={item.observed_at}>{cameraClock.format(new Date(item.observed_at))} ›</time>
+        </button>;
+      })}
+      <p>{selected.guide}</p>
+    </section>}
+  </>;
+}
+
 export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
+  const rows=useRef([]);
+  const keep=useRef(null);
+  useEffect(()=>{if(incident.askReload)keep.current?.focus();},[incident.askReload]);
   const {alert,evidence,stale,busy,error,reload,needsReview,reviewed,confirm,requestJSON,taskId,taskVersion}=incident;
   const reports=alert?.reports||[];
   const entries=evidence?.items||[];
+  const highlights=evidence?.fusion?.highlights??evidence?.fusion?.reasons;
   const pair=evidence?.flight_images;
   const showPair=!stale&&!error&&Photo&&requestFile&&pair?.id&&
     [pair.visible_at,pair.thermal_at].every(at=>Number.isFinite(Date.parse(at)));
@@ -435,18 +492,28 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
   return <section className="ia-incident-evidence" aria-label="核查依据">
     <div className="ia-bar"><b>核查依据</b>
       {alert?.stage!=='archived'&&<button disabled={busy||locked} type="button" onClick={reload}>
-        {busy?'正在核对…':'刷新材料'}</button>}
+        {busy?'正在核对…':incident.moved?'重新读取任务':'刷新材料'}</button>}
     </div>
-    {stale&&<p role="alert">观测已更新，请刷新材料后重新核对。</p>}
+    {stale&&!incident.moved&&<p role="alert">观测已更新，请刷新材料后重新核对。</p>}
     {error&&<p role="alert">{error}</p>}
+    {incident.askReload&&<div className="ia-warn" role="alert">
+      重新读取会放弃本页未保存的修改。
+      <div className="ia-actions">
+        <button type="button" disabled={locked} ref={keep} onClick={incident.keepDraft}>保留修改</button>
+        <button type="button" disabled={locked} onClick={incident.reread}>放弃修改并重新读取</button>
+      </div>
+    </div>}
     {!stale&&!error&&evidence?.fusion&&<div className={evidence.fusion.conflict?'ia-fusion is-conflict':'ia-fusion'}>
       <strong>{evidence.fusion.title}</strong>
-      {evidence.fusion.sources.length>0&&<small>异常来源　{evidence.fusion.sources.join('、')}</small>}
-      {evidence.fusion.reasons.length>0&&<span>{evidence.fusion.reasons.join('。')}</span>}
+      {evidence.fusion.channels?.length>0&&<SourceReview key={taskId+'/'+evidence.token}
+        channels={evidence.fusion.channels} entries={entries} rows={rows} frameViewer={incident.frameViewer}/>}
+      {!evidence.fusion.channels?.length&&evidence.fusion.sources.length>0&&
+        <small>异常来源　{evidence.fusion.sources.join('、')}</small>}
+      {highlights?.length>0&&<span>{highlights.join('。')}</span>}
     </div>}
     {!stale&&!error&&!entries.length&&!reports.length&&!showPair&&!evidence?.message&&!evidence?.fusion&&<small>暂无可核对的观测</small>}
-    {!stale&&evidence?.message&&<p className={evidence.conflict||evidence.changed?'ia-incident-conflict':''}>{evidence.message}</p>}
-    {!stale&&evidence?.conflict&&!evidence.message&&<p className="ia-incident-conflict">观测结果有分歧，需核对原始记录。</p>}
+    {!stale&&!error&&evidence?.message&&<p className={evidence.conflict||evidence.changed?'ia-incident-conflict':''}>{evidence.message}</p>}
+    {!stale&&!error&&evidence?.conflict&&!evidence.message&&<p className="ia-incident-conflict">观测结果有分歧，需核对原始记录。</p>}
     {showPair&&<section className="ia-flight-pair" aria-label="无人机回传" key={pair.id}>
       <div className="ia-bar"><b>无人机回传</b><small>北京时间</small></div>
       {[['visible','可见光',pair.visible_at],['thermal','热红外',pair.thermal_at]].map(([channel,label,at])=>
@@ -467,11 +534,11 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
           url={base+'/reports/'+entry.hint_frame+'/photo'}/>}
       </div>)}
     </details>}
-    {entries.length>0&&<details open={entries.length<=3||needsReview}>
+    {!stale&&!error&&entries.length>0&&<details open={entries.length<=3||needsReview}>
       <summary>多源观测 · {evidence.total??entries.length} 条</summary>
       <div className="ia-observations">
-        {entries.map((entry,i)=><div className="ia-report" key={i}>
-          <b>{entry.satellite_received_at?'葵花九号 · 热红外':sourceLabels[entry.source]||entry.source}</b>
+        {entries.map((entry,i)=><div className="ia-report" key={i} tabIndex={-1} ref={el=>{rows.current[i]=el;}}>
+          <b>{entry.satellite_received_at?'葵花九号 · 热红外':entry.camera_name||sourceLabels[entry.source]||entry.source}</b>
           {entry.camera_received_at?<small><CameraTimes entry={entry}/></small>:
             <time>{entry.satellite_received_at?'观测 ':''}{displayTime(entry.observed_at)}</time>}
           <span>{entry.frame?cameraSummary(entry.summary):entry.summary}</span>
@@ -487,7 +554,7 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
       </div>
     </details>}
     {needsReview&&<label className="ia-inline ia-option">
-      <input type="checkbox" checked={reviewed} disabled={stale||busy||locked} onChange={e=>confirm(e.target.checked)}/>
+      <input type="checkbox" checked={reviewed} disabled={stale||!!error||busy||locked} onChange={e=>confirm(e.target.checked)}/>
       已核对{evidence.conflict?'有分歧的观测':'最新材料'}
     </label>}
   </section>;

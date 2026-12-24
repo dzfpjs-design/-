@@ -137,7 +137,7 @@ def test_fusion_counts_aligned_modalities_once_and_keeps_unaligned_reports_for_r
     thermal = _read('thermal_anomaly', _hotspot(stamp), stamp, stamp)
     camera = dict(verdict='alarm', source='camera', coverage='inside')
     sensor = dict(verdict='alarm', source='sensor')
-    flight = dict(verdict='alarm', aligned=True)
+    flight = dict(verdict='alarm', aligned=True, period='intake')
     readings = [thermal, sensor, camera, camera]
     result = combine(readings, [], flight, has_location=True)
     assert result['sources'] == sorted(['摄像头', '烟雾传感器', '卫星热异常', '无人机'])

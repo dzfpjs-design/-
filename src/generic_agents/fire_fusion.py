@@ -90,9 +90,11 @@ def relate(item, point, task, *, followup=False, native_pixel=None):
     stamp=datetime.fromisoformat(item['observed_at'])
     within=abs((stamp-task.created_at).total_seconds())<=900
     if not within and not followup:
+        item['context_scope']='earlier'
         label='与接警相隔超过 15 分钟，仅供回顾'
     elif kind=='thermal' or facts.get('fixed_review') or (followup and 'lat' in facts):
         if not point:
+            item['context_scope']='unlocated'
             label+='，待确认现场位置'
         else:
             distance=_distance(point, facts['lat'], facts['lon'])
@@ -100,11 +102,14 @@ def relate(item, point, task, *, followup=False, native_pixel=None):
             # A circumscribing radius includes corners of other AHI cells.
             # Preserve the lead for human review without giving it a site vote.
             if native_pixel is not None and event_cell(native_pixel,point) != CENTER:
+                item['context_scope']='other_cell'
                 prefix = '监测点疑有热异常，' if facts.get('anomaly') or facts.get('fixed_review') else '监测点'
                 label = prefix+'与事件位置不在同一像元，需另行核查'
             elif distance>facts['radius']:
+                item['context_scope']='outside'
                 label='热红外像元未覆盖已确认位置'
             else:
+                item['context_scope']='inside'
                 label+=f"。距像元中心约 {distance:.0f} 米，足迹半径约 {facts['radius']:.0f} 米"
                 if facts.get('fixed_review'):
                     item['context_alert']=True
@@ -130,6 +135,40 @@ def relate(item, point, task, *, followup=False, native_pixel=None):
     item['summary']=('气象' if kind=='weather' else '卫星')+'：'+label
 
 
+def _receipt_time(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp if stamp.tzinfo else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _flight_clock(value, receipts, opened):
+    """Separate route alignment, report timing and an earlier in-flight alarm."""
+    from .industry_incidents import MERGE_WINDOW
+    at = _receipt_time(value.get('at'))
+    period = ('unverified' if not at or at < opened else
+              'followup' if at >= opened + MERGE_WINDOW else 'intake')
+    result = dict(period=period)
+    if value.get('prior_alarm'):
+        result['prior_alarm'] = True
+        prior = _receipt_time(value.get('prior_at'))
+        if (at and prior and opened <= prior <= at and value.get('prior_receipt') and value['prior_receipt'] in receipts
+                and value['prior_receipt'] != value['receipt']):
+            result['prior_at'] = value['prior_at']
+    return result
+
+
+def alarm_report_time(flight):
+    """A later landing report is not the time of the alarm it refers to."""
+    if not flight or flight.get('superseded') or flight.get('period')=='unverified':
+        return None
+    if flight['verdict']=='alarm':
+        return _receipt_time(flight.get('at'))
+    if flight.get('prior_alarm'):
+        return _receipt_time(flight.get('prior_at'))
+
+
 def aircraft(db, p, app, row):
     from .industry_aircraft_gateway import _allowed, _link, _options, _orders
     link=_link(db,p,app)
@@ -153,19 +192,31 @@ def aircraft(db, p, app, row):
     aligned=bool(point and order.data.get('manifest') and
                  digest([point,order.data['manifest']])==value['route'])
     flight = dict(verdict=value['finding'], at=value['at'], aligned=aligned,
-                  pin=digest([value,aligned]))
-    if value.get('prior_alarm'):
-        flight['prior_alarm'] = True
+                  pin=digest([value,aligned]), **_flight_clock(value,order.data['receipts'],row.created_at))
     if aligned and value.get('images') and service.paired_images and row.status != 'completed':
         from .fire_aircraft_pair import summary
         flight['images'] = summary(value)
     return flight
 
 
-def combine(readings, records, flight, *, has_location):
+def disagreement(readings, records, flight, renewed=False):
+    """One conflict rule for the operator, the agent and the decision transaction."""
+    from .industry_reasoning import _summary
+    values, stats = _summary(dict(observations=readings,records=records))
+    aerial = flight and not flight.get('superseded') and (
+        flight['verdict']=='alarm' or flight.get('prior_alarm'))
+    context = any(r.get('context_alert') for r in readings) or aerial
+    # A negative camera or sensor report can also disagree with a heat
+    # lead or an aircraft alarm. Neither one cancels the other.
+    return bool(stats['conflict'] or renewed or (context and 'clear' in values.values()))
+
+
+def combine(readings, records, flight, *, has_location, renewed=False):
     """Group by modality, screen spatial conflicts, never count weather as fire."""
     reasons=[]
-    sources=set()
+    # A remote-sensing flag and a persistent hot pixel can both come
+    # from one satellite. Count by modality, not by display label.
+    votes = {}
     weak=False
     missing=False
     changed=False
@@ -173,7 +224,6 @@ def combine(readings, records, flight, *, has_location):
     weather=False
     visibility_limited=False
     satellite=False
-    earlier_heat=False
     fixed_review=False
     current_followup=False
     updates=[]
@@ -194,7 +244,6 @@ def combine(readings, records, flight, *, has_location):
             continue
         if item.get('context'):
             if item.get('thermal_rechecked') and item.get('context_alert'):
-                earlier_heat=True
                 if item.get('scan_gap'):
                     update = item['scan_gap']['reason'] + '，请补充其他观测'
                     if update not in updates:
@@ -211,7 +260,7 @@ def combine(readings, records, flight, *, has_location):
             elif item.get('context_alert'):
                 satellite=True
                 if item.get('persistent'):
-                    sources.add('卫星热异常')
+                    votes['satellite'] = '卫星热异常'
             elif 'exposure' in item:
                 # Only relate() supplies exposure within the incident window.
                 # Independent stations can report different hazards at once.
@@ -224,7 +273,7 @@ def combine(readings, records, flight, *, has_location):
         if source=='camera' and item.get('coverage')!='inside':
             weak=True
         elif source in _NAMES:
-            sources.add(_NAMES[source])
+            votes.setdefault(source, _NAMES[source])
     if limited:
         reasons.append('部分画面无法判明，请补充其他机位或现场核查')
     if missing:
@@ -240,16 +289,19 @@ def combine(readings, records, flight, *, has_location):
     reasons.extend(updates)
     if fixed_review:
         reasons.append('固定热源附近出现额外升温，请核查周边是否有新火点')
+    highlights = list(reasons)
     if weather:
         reasons.append('同期有低湿或较强风记录')
     if visibility_limited:
         reasons.append('同期有低能见度记录，请核对烟感或热红外观测')
+        highlights.append(reasons[-1])
     if flight and flight.get('superseded'):
         reasons.append('无人机授权配置已变化，请重新核查')
+        highlights.append(reasons[-1])
     elif flight:
         advisory=flight['verdict']=='alarm' or bool(flight.get('prior_alarm'))
-        if flight['aligned'] and flight['verdict']=='alarm':
-            sources.add('无人机')
+        if flight['aligned'] and flight['verdict']=='alarm' and flight.get('period')=='intake':
+            votes['aircraft'] = '无人机'
         label={'alarm':'发现异常','clear':'未见异常，仍需地面核实','unknown':'画面无法判明'}[flight['verdict']]
         if flight.get('prior_alarm'):
             landing = '未见异常' if flight['verdict']=='clear' else '无法判明'
@@ -258,27 +310,41 @@ def combine(readings, records, flight, *, has_location):
             report = '无人机回报' + label
         if not flight['aligned']:
             report += '，航线与当前位置尚未核对'
+        if flight.get('period')=='followup':
+            report += '，收到回报时距接警已满 15 分钟'
+        elif flight.get('period')!='intake':
+            report += '，回报时间待核对'
         reasons.append(report)
+        if flight.get('prior_alarm') or not flight['aligned'] or flight.get('period')!='intake':
+            highlights.append(report)
     field=next((r['findings']['field'] for r in reversed(records) if r.get('findings',{}).get('field')),None)
     if field:
         reasons.append('现场反馈'+{'alarm':'发现异常','clear':'未见异常','unknown':'暂无法判断'}[field])
-    if not (readings or flight or field):
+    manual = {k for r in records for k in r.get('findings',{}) if k in _NAMES}
+    if not (readings or flight or field or manual or renewed):
         return None
-    conflict=bool(field=='clear' and (sources or satellite or current_followup or earlier_heat or fixed_review or advisory or weak))
-    if conflict:
+    conflict=disagreement(readings,records,flight,renewed)
+    if conflict and field=='clear':
         title='现场反馈与异常线索不一致，请复核'
     elif field=='alarm':
         title='现场报告异常，请核对应急处置'
+    elif conflict and field=='unknown' and any(
+            r.get('findings',{}).get('field')=='clear' for r in records):
+        title='现场暂无法判明，请复核先前的分歧'
+    elif conflict:
+        title='观测结果有分歧，请核对各处记录'
     elif not has_location:
         title='请确认位置，再核对各路观测范围'
-    elif len(sources)>=2:
+    elif len(votes)>=2:
         title='多类观测提示异常，请优先核查'
     elif current_followup:
         title='核查期间出现新的热源线索，请复核'
     elif updates:
         title='先前的热源线索仍需核查'
-    elif satellite or fixed_review or advisory or sources or weak:
+    elif satellite or fixed_review or advisory or votes or weak or any(
+            r.get('findings',{}).get(k)=='alarm' for r in records for k in manual):
         title='异常线索待核实，请补充独立观测'
     else:
         title='现有观测不足以排除火情'
-    return dict(title=title, sources=sorted(sources), reasons=reasons, conflict=conflict)
+    return dict(title=title, sources=sorted(votes.values()), reasons=reasons, conflict=conflict,
+                highlights=highlights)

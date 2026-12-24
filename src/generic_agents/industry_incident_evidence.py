@@ -7,7 +7,6 @@ from .contracts import digest
 from .industry_automation import IndustryAlarm, IndustryWork
 from .industry_incidents import explicit_roots, is_smoke, reports_for
 from .industry_observation import _KINDS, incident_readings
-from .industry_reasoning import _summary
 from .industry_task_models import IndustryIncident, IndustryTask
 from .models import Audit, Event
 from .observation_integrity import CHECK_ERRORS
@@ -158,12 +157,9 @@ def _check(db, p, app, row):
     return current, views, changed
 
 
-def _conflict(db, row, readings, basis):
-    _, stats = _summary({'observations': readings, 'records': reasoning_records(db, row)})
-    flight = basis.get('links', {}).get('aircraft', {})
-    context_alarm = (any(item.get('context_alert') for item in readings) or
-                     flight.get('verdict') == 'alarm' or bool(flight.get('prior_alarm')))
-    return stats['conflict'] or bool(basis['renewed']) or (context_alarm and stats['field']=='clear')
+def _conflict(readings, records, basis):
+    from .fire_fusion import disagreement
+    return disagreement(readings, records, basis['links'].get('aircraft'), basis['renewed'])
 
 
 def verify_decision(db, p, app, row, body):
@@ -171,7 +167,7 @@ def verify_decision(db, p, app, row, body):
             app['coordination'][row.business_key].get(row.current_step_id) != 'decide'):
         return
     current, readings, changed = _check(db, p, app, row)
-    conflict = _conflict(db, row, readings, current)
+    conflict = _conflict(readings, reasoning_records(db, row), current)
     # Never substitute a new digest on retry, even for a legacy client.
     if body.evidence_token != current['token']:
         if changed or body.evidence_token:
@@ -179,7 +175,7 @@ def verify_decision(db, p, app, row, body):
         if conflict:
             raise HTTPException(409, '核查结果有分歧，请核对观测和现场反馈后再提交。')
     from .industry_fire import instruction
-    plan = instruction(db, p, app, row, readings, conflict, changed, current['token'])
+    plan = instruction(db, p, app, row, readings, conflict, changed, current)
     if plan and body.evidence_token != current['token']:
         raise HTTPException(409, '请刷新并核对最新警情。')
     action = 'industry.fire.followup' if body.fire_action in ('recheck','respond') else _DECISION
@@ -297,7 +293,8 @@ def attach_evidence(db, p, app, row, result):
         _mark_camera_pair(items, readings, frames, alarm_ids, origin)
         from .fire_before_alarm import attach
         attach(db, p, app, row, items, readings, frames, alarm_ids)
-    conflict = _conflict(db, row, readings, basis)
+    records = reasoning_records(db, row)
+    conflict = _conflict(readings, records, basis)
     messages = []
     if basis['renewed']:
         messages.append('同一地点再次报警，已另行接警，请一并核对。')
@@ -348,15 +345,20 @@ def attach_evidence(db, p, app, row, result):
                      if allowed[v['observation_id']].get('signal_missing') else '请立即重新核查现场。'))
             for v in delayed if v['observation_id'] in allowed]
     from .fire_fusion import combine
+    from .fire_source_review import channels
     if row.status != 'completed' and (images := basis['links'].get('aircraft', {}).get('images')):
         result['incident_evidence']['flight_images'] = images
-    if not closed and (fusion := combine(readings,reasoning_records(db,row),basis['links'].get('aircraft'),
-                                         has_location=bool(basis['links'].get('location')))):
-        result['incident_evidence']['fusion'] = fusion
+    if not closed:
+        flight = basis['links'].get('aircraft')
+        fusion = combine(readings,records,flight,has_location=bool(basis['links'].get('location')),
+                         renewed=basis['renewed'])
+        if fusion:
+            fusion['channels'] = channels(readings,records,flight,fusion['sources'])
+            result['incident_evidence']['fusion'] = fusion
     from .industry_fire import instruction
     from .fire_area_dispatch import attach as attach_locations
     attach_locations(db,p,app,row,result,frames,changed)
-    if plan := instruction(db, p, app, row, readings, conflict, changed, basis['token']):
+    if plan := instruction(db, p, app, row, readings, conflict, changed, basis):
         result['incident_evidence']['fire'] = plan
         if result.get('coordination') and result['coordination']['stage'] == 'decide':
             result['coordination']['advice'] = plan['title'] + '。' + plan['reason']

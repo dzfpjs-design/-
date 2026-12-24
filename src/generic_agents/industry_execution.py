@@ -206,7 +206,8 @@ def execute(db, p, app, row, work):
     basis = evidence_basis(db, p, app, row, views) if smoke and stage == 'assess' else None
     if basis and (basis['links'].get('aircraft') or any(v.get('context') for v in views)):
         from .fire_fusion import combine
-        fusion = combine(views,records,basis['links'].get('aircraft'),has_location='location' in basis['links'])
+        fusion = combine(views,records,basis['links'].get('aircraft'),has_location='location' in basis['links'],
+                         renewed=basis['renewed'])
         if fusion:
             text = '。'.join([fusion['title'], *fusion['reasons']])
             if fusion['conflict'] or any(v.get('context_alert') for v in views):

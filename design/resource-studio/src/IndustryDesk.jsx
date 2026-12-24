@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState} from 'react';
 import {safePerson, roleName} from './industry-display.mjs';
 import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
@@ -232,14 +232,15 @@ function SmokePreview({src,label,regions,neighbor,primaryLabel='报警位置',in
   </>;
 }
 
-function CameraObservation({current,base,requestFile,requestJSON,peer=false,endpoint,children}){
+function CameraObservation({current,base,requestFile,requestJSON,peer=false,endpoint,children,frameRef}){
   const url=base+'/frames/'+current.frame;
   const regions=smokeRegions(current.smoke_regions);
   const area=useAreaDispatch(current,regions);
   const label=endpoint||(current.supplement?'补拍画面':peer?'对照画面':'摄像头画面');
   const title=endpoint||(current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':
     current.supplement?(current.triggered?'补拍画面 · 关联告警':'补拍画面'):current.triggered?'报警画面':'摄像头画面');
-  return <div className="ia-camera-frame" data-view={current.origin?'origin':current.supplement?'supplement':'other'}>
+  return <div className="ia-camera-frame" data-view={current.origin?'origin':current.supplement?'supplement':'other'}
+    ref={frameRef} tabIndex={-1} data-review-frame={current.frame}>
     <Photo key={url} url={url} requestFile={requestFile} label={label}
       smoke={regions} markThumbnail areaAction={area.action}/>
     <div>
@@ -267,7 +268,7 @@ function frameGap(origin,other){
   return '拍摄相隔 '+(seconds>=60?Math.floor(seconds/60)+' 分 ':'')+(seconds%60?seconds%60+' 秒':'');
 }
 
-function SameCameraViews({first,latest,sequence,current,base,requestFile,requestJSON,controls}){
+function SameCameraViews({first,latest,sequence,current,base,requestFile,requestJSON,controls,frameRef}){
   const [compared,compare]=useState('');
   // A new arrival must not replace the image currently under inspection.
   const index=sequence.findIndex(item=>item.frame===compared);
@@ -281,7 +282,7 @@ function SameCameraViews({first,latest,sequence,current,base,requestFile,request
     restoreFocus.current=true;
     compare(comparing?'':latest.frame);
   }}>{comparing?'返回逐张查看':'首末对照'}</button>;
-  if(!comparing)return <CameraObservation {...{current,base,requestFile,requestJSON}}>
+  if(!comparing)return <CameraObservation {...{current,base,requestFile,requestJSON,frameRef}}>
     <div className="ia-camera-browse">{controls}{toggle}</div>
   </CameraObservation>;
   const selected=sequence[index],last=selected===latest;
@@ -307,7 +308,6 @@ function SameCameraViews({first,latest,sequence,current,base,requestFile,request
 }
 
 function CameraFrames({incident,base,requestFile,requestJSON}){
-  const [target,select]=useState('');
   if(!requestFile||incident.stale||incident.error)return null;
   const evidence=incident.evidence;
   const waiting=evidence?.supplement_waiting;
@@ -334,11 +334,32 @@ function CameraFrames({incident,base,requestFile,requestJSON}){
       return true;
     });
   if(!frames.length)return status;
+  return <CameraBrowser {...{frames,status,base,requestFile,requestJSON}} viewer={incident.frameViewer}/>;
+}
+
+function CameraBrowser({frames,status,base,requestFile,requestJSON,viewer}){
+  const [target,select]=useState('');
+  const [request,seek]=useState(null);
+  const frameRef=useRef(null), originRef=useRef(null);
   const origin=!frames[0].historical&&frames[0].origin&&frames.some(item=>item.supplement&&!item.origin)?frames[0]:null;
+  // Resolve against the authorized gallery, never an arbitrary incoming URL.
+  useImperativeHandle(viewer,()=>frame=>{
+    if(!frames.some(item=>item.frame===frame))return false;
+    if(origin?.frame!==frame)select(frame);
+    seek(last=>({frame,serial:(last?.serial||0)+1}));
+    return true;
+  });
+  useLayoutEffect(()=>{
+    if(!request)return;
+    const node=[originRef.current,frameRef.current].find(el=>el?.dataset.reviewFrame===request.frame);
+    node?.focus({preventScroll:true});
+    node?.scrollIntoView({block:'center'});
+  },[request]);
+  const earlier=frames.some(item=>item.historical);
   const choices=origin?frames.slice(1):frames;
   const selected=choices.findIndex(r=>r.frame===target);
-  const newest=earlier.length?choices.findIndex(r=>!r.historical&&r.same_camera_pair&&!r.origin):-1;
-  const fallback=earlier.length?choices.findIndex(r=>!r.historical):0;
+  const newest=earlier?choices.findIndex(r=>!r.historical&&r.same_camera_pair&&!r.origin):-1;
+  const fallback=earlier?choices.findIndex(r=>!r.historical):0;
   const index=selected>=0?selected:newest>=0?newest:Math.max(0,fallback);
   const current=choices[index];
   const controls=choices.length>1&&<div className="ia-actions">
@@ -358,8 +379,9 @@ function CameraFrames({incident,base,requestFile,requestJSON}){
       &&sequence.every((item,i)=>item.same_camera_order===i+1&&item.triggered&&!item.delayed)
       &&!frames.some(item=>item.supplement);
     return <>
-      {pair?<SameCameraViews key={base+'/'+first.frame} {...{first,latest,sequence,current,base,requestFile,requestJSON,controls}}/>:
-        <CameraObservation {...{current,base,requestFile,requestJSON}}>{controls}</CameraObservation>}
+      {pair?<SameCameraViews key={base+'/'+first.frame+'/'+(request?.serial||0)}
+        {...{first,latest,sequence,current,base,requestFile,requestJSON,controls,frameRef}}/>:
+        <CameraObservation {...{current,base,requestFile,requestJSON,frameRef}}>{controls}</CameraObservation>}
       {status}
     </>;
   }
@@ -370,8 +392,8 @@ function CameraFrames({incident,base,requestFile,requestJSON}){
       {controls}
     </div>
     <div className="ia-camera-columns">
-      <CameraObservation current={origin} {...{base,requestFile,requestJSON}}/>
-      <CameraObservation {...{current,base,requestFile}} peer/>
+      <CameraObservation current={origin} frameRef={originRef} {...{base,requestFile,requestJSON}}/>
+      <CameraObservation {...{current,base,requestFile,frameRef}} peer/>
     </div>
     {status}
   </section>;
@@ -513,7 +535,6 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   const currentOrigin=task.object_record?.origin_token||null;
   const initial={...emptyDraft(task),...(task.draft_basis||(
     currentOrigin?{origin_token:currentOrigin}:{}))};
-  const incident=useIncident({task,base,requestJSON,locked,deny,recheck});
   const [continuing,setContinue]=useState(false);
   const parallel=app.execution==='agents'&&task.coordination?.stage==='dispatch'&&!task.automation;
   const field=parallel&&biz.steps.find(s=>app.coordination?.[biz.key]?.[s.id]==='field');
@@ -527,6 +548,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   }
   const changedOrigin=(draft.origin_token||null)!==currentOrigin;
   const dirty=!!local.photo||JSON.stringify(initial)!==JSON.stringify(draft);
+  const incident=useIncident({task,base,requestJSON,locked,deny,recheck,dirty,refreshTask:refresh});
   useEffect(()=>{setDirty(dirty);},[dirty,setDirty]);
   const act=(action,body=draft)=>send({step_id:step.id,version:task.version,action,
     ...(action==='accept'?{}:body),
@@ -640,7 +662,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
           {task.incident_evidence?.location_notice&&['intake','dispatch'].includes(task.coordination?.stage)&&
             <div className="ia-warn">{task.incident_evidence.location_notice}</div>}
           {step.purpose&&step.purpose!==step.name&&<p>{step.purpose}</p>}
-          {fire&&<div className="ia-fire-note">
+          {fire&&!incident.stale&&!incident.error&&<div className="ia-fire-note">
             <div><b>{fire.title}</b><p>{fire.reason}</p></div>
             {fire.response_id&&<button type="button" disabled={locked} onClick={()=>open(fire.response_id)}>查看应急处置</button>}
           </div>}
@@ -708,9 +730,12 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
               <div className="ia-route">{dest?'下一步 · '+dest.name+'　交给 '+owner(app,dest):'提交后归档'}</div>)}
             <div className="ia-actions">
               <small>{dirty?'草稿未保存':task.note||task.attachment_ids.length||Object.keys(task.answers||{}).length?'草稿已保存':''}</small>
-              <button disabled={!dirty||locked||!!local.photo} onClick={()=>act('save')}>保存草稿</button>
+              <button disabled={!dirty||locked||!!local.photo||incident.moved} onClick={()=>act('save')}>保存草稿</button>
               {sendBack&&<button disabled={locked||!!local.photo} className="ia-return-button" onClick={()=>setReturning(true)}>退回补证</button>}
-              {deciding?fire.choices.map((choice,i)=>
+              {deciding&&(incident.stale||incident.error)?
+                <button type="button" disabled={locked||incident.busy} onClick={incident.reload}>
+                  {incident.moved?'读取最新进度':'刷新核查依据'}</button>:
+                deciding?fire.choices.map((choice,i)=>
                 <button key={choice} disabled={locked||!!local.photo||changedOrigin||incident.block||
                   (step.photo_required&&!draft.attachment_ids.length)||!draft.note.trim()}
                   className={i===0?'ia-primary':''}
@@ -724,7 +749,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
       </section>
       <div>
         {finished&&<>{cameras}<IncidentEvidence {...{incident,locked,base,requestFile,Photo}}/></>}
-        <Coordination task={{...task,coordination:deciding?{...incident.coordination,advice:null}:incident.coordination}} {...{locked,dirty,patch,draft,base,requestJSON,hold}}
+        <Coordination task={{...task,coordination:deciding||incident.stale||incident.error?{...incident.coordination,advice:null}:incident.coordination}} {...{locked,dirty,patch,draft,base,requestJSON,hold}}
         run={(action,routeToken)=>send({version:task.version,step_id:step.id,action,...(routeToken?{route_token:routeToken}:{})},key,null,true)}/>
         {app.execution==='agents'&&['patrol','harvest'].includes(biz.sheet?.code)&&
           <IndustryPermits {...{task,base,requestJSON,locked,open}} basis={draft.answers?.basis}

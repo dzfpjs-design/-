@@ -41,7 +41,17 @@ def _restart():
 
 def _browser():
     from playwright.sync_api import sync_playwright, expect
-    site,wid,instance,cookies,folder = json.load(sys.stdin)
+    site,wid,instance,cookies,folder,targets = json.load(sys.stdin)
+
+    def photo_pin(img):
+        expect(img).to_be_visible()
+        return img.evaluate("""async img => {
+            await img.decode();
+            const bytes = await (await fetch(img.currentSrc)).arrayBuffer();
+            const digest = await crypto.subtle.digest('SHA-256',bytes);
+            return Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
+        }""")
+
     with sync_playwright() as driver:
         browser = driver.chromium.launch(headless=True)
         for width in (1330,390):
@@ -67,17 +77,21 @@ def _browser():
                 expect(section).to_contain_text('相隔 30 秒')
                 photos = section.locator('.ia-thumb img')
                 expect(photos).to_have_count(2)
-                actual = photos.evaluate_all("""async imgs => Promise.all(imgs.map(async img => {
-                    await img.decode();
-                    const bytes = await (await fetch(img.currentSrc)).arrayBuffer();
-                    const digest = await crypto.subtle.digest('SHA-256',bytes);
-                    return Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
-                }))""")
-                assert actual==[pin for _,pin in PINS]
+                assert [photo_pin(photos.nth(i)) for i in range(2)]==[pin for _,pin in PINS]
                 assert section.evaluate('e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1')
                 if check_reload:
                     break
                 section.screenshot(path=str(Path(folder)/f'camera-{width}.png'))
+                camera = page.get_by_role('group',name='按来源核对').locator('button').filter(has_text='摄像头')
+                # Follow the supplement first, then return to the original alarm.
+                for i in (1,0):
+                    position,frame = targets[i]
+                    if camera.get_attribute('aria-expanded')!='true':
+                        camera.click()
+                    page.locator('.ia-source-detail > button').nth(position).click()
+                    target = f'[data-review-frame="{frame}"]'
+                    expect(section.locator(target+':focus, '+target+' .ia-camera-observation:focus')).to_have_count(1)
+                    assert photo_pin(section.locator(target+' .ia-thumb img'))==PINS[i][1]
                 for kind in ('摄像头画面','补拍画面'):
                     section.get_by_role('button',name='放大查看'+kind).click()
                     dialog = page.get_by_role('dialog',name=kind+'大图')
@@ -132,11 +146,14 @@ else:
             process(wid)
             case = _ok(client.get(task))
             duty = client if case['can_handle'] else current.staff
-            items = _ok(duty.get(task))['incident_evidence']['items']
+            evidence = _ok(duty.get(task))['incident_evidence']
+            items = evidence['items']
             first, = [r for r in items if r.get('origin')]
             second, = [r for r in items if r.get('supplement')]
             assert not second['triggered'] and second['coverage']=='inside'
             urls = [task+'/frames/'+entry['frame'] for entry in (first,second)]
+            camera, = [c for c in evidence['fusion']['channels'] if c['name']=='摄像头']
+            targets = [(camera['items'].index(items.index(entry)),entry['frame']) for entry in (first,second)]
             server = uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',port=0,log_level='warning',
                                                    lifespan='off',access_log=False))
             thread = threading.Thread(target=server.run,daemon=True)
@@ -149,7 +166,7 @@ else:
                 assert server.started
                 site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
                 monkeypatch.setattr(settings(),'allowed_origins',site)
-                payload = [site,wid,url.rsplit('/',1)[1],dict(duty.cookies),str(folder)]
+                payload = [site,wid,url.rsplit('/',1)[1],dict(duty.cookies),str(folder),targets]
                 subprocess.run([os.getenv('GA_PLAYWRIGHT_PYTHON',sys.executable),__file__],
                                input=json.dumps(payload),text=True,check=True,timeout=95)
             finally:

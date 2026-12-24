@@ -71,11 +71,12 @@ def revisions(db, p, app, row):
     return basis
 
 
-def instruction(db, p, app, row, readings, conflict, changed, token):
+def instruction(db, p, app, row, readings, conflict, changed, basis):
     """Choices are regenerated inside the command transaction and never trusted from the client."""
     from .industry_sheets import submitted
     if not integrated(app, row):
         return None
+    token = basis['token']
     stage = app['coordination'][row.business_key].get(row.current_step_id)
     if stage not in ('field', 'decide'):
         return None
@@ -94,10 +95,12 @@ def instruction(db, p, app, row, readings, conflict, changed, token):
     signed = datetime.fromisoformat(current['completed_at']) if current else None
     newer = any(r['verdict'] == 'alarm' and
                 (not signed or datetime.fromisoformat(r['observed_at']) > signed) for r in readings)
-    from .fire_fusion import aircraft
-    flight = aircraft(db,p,app,row)
-    later_flight = flight and (flight['verdict']=='alarm' or flight.get('prior_alarm')) and (
-        not signed or datetime.fromisoformat(flight['at'])>signed)
+    from .fire_fusion import alarm_report_time
+    # Use the same authorization and receipt snapshot as the decision token.
+    flight = basis['links'].get('aircraft')
+    reported = alarm_report_time(flight)
+    later_flight = reported and (not signed or reported>signed)
+    unknown_flight = flight and (flight['verdict']=='alarm' or flight.get('prior_alarm')) and not reported
     later_hotspot = any(r.get('context_alert') and
         (not signed or datetime.fromisoformat(r['observed_at'])>signed) for r in readings)
     actions = ['recheck']
@@ -110,6 +113,8 @@ def instruction(db, p, app, row, readings, conflict, changed, token):
         title, reason = '复查后依据有变化', '请根据最新依据核实现场情况。'
     elif later_flight or later_hotspot:
         title, reason = '收到新的异常线索', '无人机回报或卫星热异常尚待现场核对，请再次核查。'
+    elif unknown_flight:
+        title, reason = '无人机异常时间待核实', '请核对飞行记录和现场核查时间。'
     elif newer:
         title, reason = '现场反馈后又有报警', '核对新报警，重新安排现场核查。'
     elif latest:

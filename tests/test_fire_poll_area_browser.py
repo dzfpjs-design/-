@@ -97,6 +97,21 @@ def journey():
             expect(images).to_have_count(2)
             check_photo(images.first, photos[0])
             check_photo(images.last, photos[-1])
+            # Jump out of a comparison of two earlier photos to the most
+            # recent authorized source, even if it was already selected.
+            recent = views.locator(".ia-camera-frame").last
+            at = recent.locator("time").first.get_attribute("datetime")
+            frame = recent.get_attribute("data-review-frame")
+            assert at and frame
+            views.get_by_role("button", name="上一张", exact=True).click()
+            expect(views).to_contain_text("第 2 张报警画面")
+            check_photo(recent.locator(".ia-thumb img"), photos[1])
+            page.locator(".ia-source-list button").filter(has_text="摄像头").click()
+            page.locator(f'.ia-source-detail > button time[datetime="{at}"]').click()
+            expect(views).to_have_count(0)
+            expect(images).to_have_count(1)
+            expect(page.locator(f'[data-review-frame="{frame}"]:focus')).to_have_count(1)
+            check_photo(images.first, photos[-1])
             expect(sign).to_be_hidden()
             assert not errors
         except Exception:
