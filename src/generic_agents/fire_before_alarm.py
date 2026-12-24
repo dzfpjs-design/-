@@ -33,6 +33,7 @@ class Impression(Contract):
     version: int = Field(strict=True, ge=0)
     index: int = Field(strict=True, ge=0, lt=LIMIT)
     note: Literal['smoke', 'cloud', 'landmark', 'uncertain'] | None
+    place: str | None = Field(default=None, strict=True, pattern=r'^[0-9a-f]{64}$')
 
 
 def _allowed(p, app, task):
@@ -148,13 +149,13 @@ def _verified(db, p, app, task, signal, *, lock=False):
                 except _INVALID:
                     break
                 if entry.expires_at > now():
-                    return entry, parts
+                    return entry, parts, reading, photos[signal]
     raise HTTPException(404, '没有可查看的报警前画面。')
 
 
 def original(db, p, app, task, signal, index):
     if 0 <= index < LIMIT:
-        _, parts = _verified(db,p,app,task,signal)
+        _, parts, _, _ = _verified(db,p,app,task,signal)
         if index < len(parts):
             return Response(parts[index], media_type='image/jpeg', headers={
                 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
@@ -163,11 +164,19 @@ def original(db, p, app, task, signal, index):
 
 
 def impressions(db, p, app, task, signal, body=None):
+    from .fire_alarm_areas import display
+
     # The task and window locks serialize writes with reassignment, expiry and corrections.
     # A note is never a training label, an incident finding or a dispatch decision.
-    entry, parts = _verified(db, p, app, task, signal, lock=body is not None)
+    entry, parts, reading, photo = _verified(db, p, app, task, signal, lock=body is not None)
     info = entry.data['info']
     binding = digest([task.id, task.release_id, entry.id, entry.scope, signal, info])
+    # Only the authenticated alarm can supply a location. A change in any box or
+    # ordering invalidates the selection, even when its ordinal is unchanged.
+    regions = display(db, p, app, reading, photo).get('smoke_regions', [])
+    places = {digest([binding, regions, j]): r for j, r in enumerate(regions)} if len(regions) > 1 else {}
+    if body and body.place is not None and body.place not in places:
+        raise HTTPException(409, '报警位置已变化，请重新打开画面。')
     records = select(Audit).filter_by(workspace_id=p.workspace_id, action=_NOTE, object_id=entry.id)
     last = db.scalar(records.order_by(Audit.data['version'].as_integer().desc()).limit(1))
     version, values = 0, {}
@@ -176,11 +185,15 @@ def impressions(db, p, app, task, signal, body=None):
         values = last.data['values']
         if last.data['proof'] != digest([binding,version,values]):
             raise HTTPException(409,'原画面或初判记录已变化，请重新核对。')
+        if any(':' in k and k.split(':', 1)[1] not in places for k in values):
+            raise HTTPException(409, '报警位置已变化，请重新打开画面。')
     if body is not None:
         if body.index >= len(parts):
             raise HTTPException(422,'请选择报警前的画面。')
         key = str(body.request_id)
-        signature = digest([binding,p.user_id,body.model_dump(mode='json')])
+        # Preserve idempotency for existing whole-frame requests, including undo.
+        payload = body.model_dump(mode='json', exclude={'place'} if body.place is None else set())
+        signature = digest([binding,p.user_id,payload])
         previous = db.scalar(records.where(Audit.data['request'].as_string()==key))
         if previous:
             if previous.actor_id != p.user_id or previous.data['signature'] != signature:
@@ -189,20 +202,31 @@ def impressions(db, p, app, task, signal, body=None):
             if body.version != version:
                 raise HTTPException(409,'已有新初判，请先查看。')
             values = dict(values)
+            position = str(body.index) if body.place is None else f'{body.index}:{body.place}'
             if body.note is None:
-                values.pop(str(body.index),None)
+                values.pop(position,None)
             else:
-                values[str(body.index)] = dict(note=body.note,actor=p.user_id)
+                values[position] = dict(note=body.note,actor=p.user_id)
             version += 1
             audit(db,p,_NOTE,entry.id,dict(task=task.id,signal=signal,request=key,signature=signature,
-                version=version,position=body.index,values=values,proof=digest([binding,version,values])))
+                version=version,position=body.index,values=values,proof=digest([binding,version,values]),
+                **({'place': body.place, 'region': places[body.place]} if body.place else {})))
+
+    def visible(mark):
+        return dict(note=mark and mark['note'],
+                    by=('me' if mark['actor']==p.user_id else 'other') if mark else None)
+
     result = []
     for i,frame in enumerate(info['frames']):
-        mark = values.get(str(i))
-        result.append(dict(index=i,at=frame['at'],note=mark and mark['note'],
-                           by=('me' if mark['actor']==p.user_id else 'other') if mark else None))
+        row = dict(index=i, at=frame['at'], **visible(values.get(str(i))))
+        if places:
+            row['marks'] = [visible(values.get(f'{i}:{place}')) for place in places]
+        result.append(row)
     if entry.expires_at <= now():
         raise HTTPException(404,'没有可查看的报警前画面。')
     if body is not None:
         db.commit()
-    return dict(version=version,frames=result)
+    response = dict(version=version,frames=result)
+    if places:
+        response['places'] = [dict(key=key, region=value) for key, value in places.items()]
+    return response

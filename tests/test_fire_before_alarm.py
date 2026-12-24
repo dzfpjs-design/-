@@ -131,6 +131,67 @@ def test_duty_impressions_are_versioned_independently_of_the_alarm_and_training(
     assert all(f['label'] is None for f in _ok(client.get(root))['frames'])
 
 
+def test_two_places_in_one_before_frame_survive_takeover_without_relabelling_the_frame(
+        client, station, monkeypatch):
+    from tests.test_fire_alarm_areas import reading, MARKS
+    from generic_agents import fire_alarm_areas
+
+    wid, url, current, _, _ = station
+    _enable(client, station)
+    _replay(monkeypatch)
+    original = video.worker.infer
+
+    def detect(batch, *args):
+        rows = original(batch, *args)
+        rows[-1] = reading(view_stable=True)
+        return rows
+
+    monkeypatch.setattr(video.worker, 'infer', detect)
+    assert video.worker.watch_once(wid)
+    video.process(wid)
+    route = url + '/tasks/' + _first(client, url)['task_id']
+    signal = current()['frame']['signal']
+    duty = _ok(client.get(route))
+    assert _origin(duty)['smoke_regions'] == MARKS
+    endpoint = route + '/frames/' + signal + '/before-notes'
+    start = _ok(client.get(endpoint))
+    assert [p['region'] for p in start['places']] == MARKS
+    a, b = (p['key'] for p in start['places'])
+    assert a != b
+    first = dict(_note(0, 0, 'landmark'), place=a)
+    assert client.post(endpoint, json=dict(first, place='1')).status_code == 422
+    assert client.post(endpoint, json=dict(first, place='0'*64)).status_code == 409
+    assert _ok(client.post(endpoint, json=first))['version'] == 1
+    assert client.post(endpoint, json=dict(first, place=b)).status_code == 409
+    staff = current.staff
+    assert staff.post(endpoint, json=dict(_note(0, 0, 'smoke'), place=b)).status_code == 409
+    second = dict(_note(1, 0, 'smoke'), place=b)
+    result = _ok(staff.post(endpoint, json=second))
+    assert result['frames'][0]['marks'] == [
+        dict(note='landmark', by='other'), dict(note='smoke', by='me')]
+    assert result['frames'][0]['note'] is None
+    assert all(mark['note'] is None for mark in result['frames'][1]['marks'])
+    engine().dispose()
+    assert _ok(staff.get(endpoint)) == _ok(staff.post(endpoint, json=second)) == result
+    assert _ok(client.post(endpoint, json=first))['version'] == 2
+    body = _note(2, 0, 'uncertain')
+    assert _ok(staff.post(endpoint, json=body))['frames'][0]['marks'] == result['frames'][0]['marks']
+    undo = dict(_note(3, 0, None), place=a)
+    restored = _ok(staff.post(endpoint, json=undo))
+    frame = restored['frames'][0]
+    assert frame['note'] == 'uncertain' and frame['marks'] == [
+        dict(note=None, by=None), dict(note='smoke', by='me')]
+    assert _ok(client.get(route))['incident_evidence']['token'] == duty['incident_evidence']['token']
+    with Session(engine()) as db:
+        assert db.scalar(select(FireFrame).filter_by(signal=signal)).label is None
+    # No silent relocation, even on a retry, if the authenticated set of boxes changes.
+    with monkeypatch.context() as patch:
+        patch.setattr(fire_alarm_areas, 'display', lambda *_: dict(smoke_regions=MARKS[::-1]))
+        assert staff.get(endpoint).status_code == 409
+        assert staff.post(endpoint, json=undo).status_code == 409
+    assert _ok(staff.get(endpoint)) == restored
+
+
 def test_two_people_cannot_silently_overwrite_the_same_initial_view(client, station, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier

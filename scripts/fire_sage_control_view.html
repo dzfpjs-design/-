@@ -1,0 +1,130 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>烟羽位置对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf3f6;color:#133540;font:15px/1.45 system-ui,sans-serif}
+main{max-width:1370px;margin:auto;padding:12px 20px}
+header,nav,.tools,.info,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.info{justify-content:space-between;margin-bottom:10px}
+h1{font-size:21px;margin:0}small,footer{color:#506b7a;font-size:13px}
+select,button{background:white;border:1px solid #c4d3da;border-radius:8px;color:#17475a;padding:7px 11px;font:inherit;cursor:pointer}
+button[aria-pressed=true]{background:#07665c;color:white;border-color:#07665c}
+button:enabled:hover,select:hover{border-color:#07665c}
+button:disabled{opacity:.55;cursor:default}button:focus-visible,select:focus-visible{outline:3px solid #dc8408}
+article{background:white;border:1px solid #d8e4e9;padding:14px;border-radius:14px}
+nav{margin-bottom:12px}nav input{min-width:64px;flex:auto;accent-color:#087365}
+#loc{flex:1;font-size:14px;overflow-wrap:anywhere}#result{font-size:14px;color:#06665e}
+#image{position:relative;width:min(100%,calc((100dvh - 278px)*var(--ratio,1.5)));min-width:min(500px,100%);margin:10px auto;background:#112936}
+#image{overflow:hidden;cursor:zoom-in}
+#image[data-zoom=true]{cursor:zoom-out}
+#inner{position:relative;transform-origin:0 0}
+img{display:block;width:100%}
+i{position:absolute;border:2px solid #ffc857;background:#ffc8570d;box-shadow:0 0 0 1px #0007;pointer-events:none}
+i.truth{border-color:#18efe0;border-width:3px;background:transparent}i.baseline{border-color:#ff6181}
+#image[data-zoom=true] i{border-width:1px;box-shadow:none}
+#image[data-hidden=true] i{display:none}
+#image[data-before=true] i{opacity:.85;border-style:dashed}
+#image[data-bad=true] i{display:none}#image[data-bad=true]{min-height:120px;color:white}
+#exposure{font-weight:600}#toggle{margin-left:auto}#tip{font-size:14px;flex:1}
+.palette{display:flex;flex-wrap:wrap;gap:12px;font-size:13px}
+.palette span{border-left:6px solid #f2ad2f;padding-left:6px}.palette span:nth-child(2){border-color:#06b7ac}.palette span:nth-child(3){border-color:#ff6181}
+footer{margin-top:10px}a{color:#215970}
+@media(max-width:740px){main{padding:8px}article{padding:10px}nav{gap:5px}nav select{width:100%}select,button{font-size:13px;padding:7px}
+.info{align-items:start;gap:4px;flex-direction:column}#loc{width:100%}#tip{flex-basis:100%}.palette{gap:7px}
+#image{width:100%}header small{font-size:12px}#toggle{margin:0}}
+</style>
+<main>
+<header><h1>烟羽位置对照</h1><small>历史影像 · 研发复核</small></header>
+<article>
+<nav><select id="section" aria-label="影像分组"></select><button id="prev">上一张</button>
+<input type="range" min="0" id="seek" aria-label="选择画面"><output id="count"></output><button id="next">下一张</button></nav>
+<div class="info"><span id="loc"></span><b id="result" aria-live="polite"></b></div>
+<div class="tools" id="modes">
+<button id="actual">真实前后帧</button><button id="still">重复当前帧</button><button id="new">比上次新增</button>
+<button id="toggle">隐藏标记</button><button id="zoom">放大位置</button></div>
+<div id="image"><div id="inner"></div></div>
+<div class="tools"><button id="switch">对照前一张</button><span id="exposure"></span><span id="tip"></span>
+<div class="palette"><span>本次分区</span><span>人工标注</span><span>原时序提示</span></div></div>
+</article>
+<footer>黄色格表示 SmokeyNet 响应范围。档案零点用于对齐画面，不能据此确定起火时刻。前一张上的虚线仅对齐位置。
+<div>Data courtesy of HPWREN, University of California San Diego
+<a href="https://www.hpwren.ucsd.edu/cc.html">CC BY-NC 4.0</a> ·
+<a href="https://doi.org/10.3390/rs14041007">FIgLib / SmokeyNet</a> ·
+<a href="https://huggingface.co/datasets/pyronear">Pyronear</a> · 仅叠加研究标记，未改动原片。</div></footer>
+</main>
+<script type="application/json" id="data">__FIRE_DATA__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const {frames,tiles}=JSON.parse($('data').textContent);
+const names=['首分钟','起烟前','首分钟后','未标注','法国','格林峰南向','69 Bravo 东向','威尔逊山南向','新增复看'];
+const labels=['加州 · 人工标注首分钟','加州 · 起烟前','加州 · 首分钟后','加州 · 待核','法国 · 有标注','格林峰南向','69 Bravo 东向','威尔逊山南向','连续两天 · 新增复看'];
+const modes=['actual','still','new'];
+let rows=[],mode='actual',prior=false,hidden=false,center=null;
+const choices=names.map(n=>frames.filter(f=>f.section===n));
+if(choices.flat().length!==frames.length)throw Error('分组不完整');
+names.forEach((_,i)=>$('section').add(new Option(labels[i]+'（'+choices[i].length+'）',i)));
+function draw(box,kind){
+ const [x,y,r,b]=box,mark=document.createElement('i');
+ mark.className=kind;Object.assign(mark.style,{left:x*100+'%',top:y*100+'%',width:(r-x)*100+'%',height:(b-y)*100+'%'});
+ $('inner').append(mark);
+}
+function magnify(point){
+ center=point;
+ $('image').dataset.zoom=String(!!center);
+ $('zoom').textContent=center?'恢复全图':'放大位置';
+ const shift=n=>Math.max(-300,Math.min(0,50-400*n));
+ $('inner').style.transform=center?'translate('+shift(center[0])+'%,'+shift(center[1])+'%) scale(4)':'';
+}
+function render(){
+ const i=Number($('seek').value),r=rows[i],t=r.at-(prior?r.gap:0);
+ const daily=r.section==='新增复看',which=r[mode];
+ const time=new Date((t-(daily?28800:0))*1000).toISOString().slice(0,19).replace('T',' ');
+ $('loc').textContent=r.title+' · '+time+(daily?' 当地时间':' UTC');
+ $('still').disabled=r.still===null;
+ $('count').textContent=(i+1)+' / '+rows.length;
+ $('prev').disabled=i===0;$('next').disabled=i===rows.length-1;
+ $('switch').textContent=prior?'返回当前帧':'对照前一张';
+ $('exposure').textContent=prior?'早 '+r.gap+' 秒':r.offset==null?'当前帧':r.offset===0?'档案零点':(r.offset<0?'零点前 ':'零点后 ')+Math.abs(r.offset)+' 秒';
+ $('toggle').textContent=hidden?'显示标记':'隐藏标记';
+ for(const m of modes)$(m).setAttribute('aria-pressed',String(m===mode));
+ const stage=$('image'),img=new Image();
+ stage.dataset.hidden=String(hidden);stage.dataset.before=String(prior);stage.dataset.bad='false';
+ const inner=$('inner');
+ inner.replaceChildren(img);img.alt='正在加载画面';
+ img.onload=()=>{if(inner.firstChild===img){stage.style.setProperty('--ratio',String(img.naturalWidth/img.naturalHeight));img.alt=r.title+' '+time}};
+ img.onerror=()=>{if(inner.firstChild===img){stage.dataset.bad='true';magnify(null);img.alt='原图读取失败，请检查本地资料';$('result').textContent='原图不可用'}};
+ img.src=prior?r.previous:r.current;
+ if(which)for(const index of which)draw(tiles[index],'grid');
+ if(r.baseline)draw(r.baseline,'baseline');
+ if(r.truth)draw(r.truth,'truth');
+ $('zoom').onclick=()=>{
+  const [a,b,c,d]=r.truth||r.baseline||[0,0,1,1];
+  magnify(center?null:[(a+c)/2,(b+d)/2]);
+ };
+ let label=which?which.length+' 格提示':'缺少上一次配对结果';
+ if(which&&r.truth){
+   const [l,t,rgt,b]=r.truth,x=(l+rgt)/2,y=(t+b)/2;
+   const found=which.some(k=>{const [x0,y0,x1,y1]=tiles[k];return x0<=x&&x<=x1&&y0<=y&&y<=y1});
+   label+=found?' · 覆盖标注中心':' · 未覆盖标注中心';
+ }else if(which)label+=' · 无位置标注';
+ $('result').textContent=prior?'虚线对应当前帧的位置':label;
+ $('tip').textContent=prior?'仅供对照':mode==='still'?'两次输入相同':mode==='new'?'只看上次未提示的格':('前后相隔 '+r.gap+' 秒');
+ if(!prior)$('tip').textContent+=' · '+(!r.hasBaseline?'无时序对照':r.baseline?'时序有提示':'时序未提示');
+}
+function seek(i){$('seek').value=String(i);prior=false;magnify(null);render()}
+function load(){rows=choices[Number($('section').value)];$('seek').max=rows.length-1;mode=rows[0].section==='新增复看'?'new':'actual';hidden=false;seek(0)}
+$('section').onchange=load;
+$('seek').oninput=()=>seek(Number($('seek').value));
+$('prev').onclick=()=>seek(Number($('seek').value)-1);
+$('next').onclick=()=>seek(Number($('seek').value)+1);
+$('switch').onclick=()=>{prior=!prior;render()};
+$('toggle').onclick=()=>{hidden=!hidden;render()};
+$('image').onclick=e=>{
+ const rect=$('image').getBoundingClientRect();
+ magnify(center?null:[(e.clientX-rect.left)/rect.width,(e.clientY-rect.top)/rect.height]);
+};
+for(const m of modes)$(m).onclick=()=>{mode=m;hidden=false;prior=false;render()};
+load();
+</script></html>
