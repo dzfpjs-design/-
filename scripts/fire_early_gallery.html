@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>早期烟羽复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f6f4;color:#15332c;font:14px/1.5 system-ui,"PingFang SC",sans-serif;display:flex;flex-direction:column;height:100dvh}
+header,nav,section,footer,.bar,.tools{display:flex;align-items:center;gap:10px}header,footer{justify-content:space-between;padding:12px 18px;background:white}
+h1{font-size:19px;margin:0;letter-spacing:1px}h1:before{content:"";display:inline-block;background:#19765e;width:5px;height:17px;margin-right:9px;vertical-align:-2px;border-radius:4px}
+button,select{border:1px solid #cadbd5;border-radius:7px;padding:7px 12px;background:#fff;color:inherit;font:inherit;cursor:pointer;white-space:nowrap}
+button:hover:not(:disabled){border-color:#146a55;background:#ebf6f0}button:disabled{color:#99aaa5;cursor:default}button[aria-pressed=true],button[aria-pressed=true]:hover{background:#12654f;color:white;border-color:#12654f}
+main{display:grid;grid-template-columns:210px minmax(0,1fr);flex:1;min-height:0;padding:12px;gap:12px}aside,article{background:white;border:1px solid #d9e4df;border-radius:10px;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+aside>div{display:grid;gap:8px;padding:12px}#list{min-height:0;overflow:auto;display:block;margin:0;padding:0 8px 8px}
+#list button{width:100%;display:flex;align-items:center;gap:7px;text-align:left;padding:9px 6px;font-size:13px;border:1px solid transparent}
+#list i{font-style:normal;color:#658079;font-variant-numeric:tabular-nums}
+#list em{margin-left:auto;font-size:12px;font-style:normal;color:#8f5827}#list .ok em{color:#137354}
+#list button.active{background:#e7f5ef;border-color:#93cdba}section{justify-content:space-between;flex-wrap:wrap;padding:10px 12px}
+#stage{position:relative;flex:1;min-height:120px;overflow:hidden;background:#14211f}
+canvas{display:block;width:100%;height:100%;position:absolute;inset:0;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+.tools{position:absolute;bottom:10px;right:10px;gap:4px}.tools button{background:#132522db;color:white;border-color:#ffffff4a;padding:6px 10px}.tools button:hover:not(:disabled){background:#233835}
+#imageError{position:absolute;inset:37% 0 auto;color:white;text-align:center}
+.bar{gap:6px;flex-wrap:wrap}#status{font-size:13px;color:#8a4d0f}#status.ok{color:#086043}label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}input{accent-color:#10644d}
+label:before{content:"";width:10px;height:10px;border:2px solid #028dc6;border-radius:2px}label+label:before{border-color:#db8906}
+footer{color:#566e67;font-size:12px;padding:6px 16px}#mobile{display:none}
+@media(max-width:920px){main{grid-template-columns:186px minmax(0,1fr);gap:8px;padding:8px}section{padding:8px;gap:6px}button,select{padding:6px 8px}header{padding:9px 12px}aside>div{padding:9px}#list button{gap:5px;padding:8px 3px}}
+@media(max-width:700px){body{font-size:13px}h1{font-size:16px}main{display:flex;flex-direction:column;padding:6px;gap:6px}aside{flex-shrink:0}aside>div{display:flex;justify-content:space-between;align-items:center;padding:6px}#list{display:none}#mobile{display:block}article{flex:1}header{padding:8px}footer{font-size:10px;gap:4px;padding:5px 8px}#caption{font-size:14px}.bar button{padding:5px 7px}#status{width:100%}#toggler{margin-left:auto}#paging{margin-left:auto}}
+</style></head><body>
+<header><h1>早期烟羽复核</h1>
+<select id="method" aria-label="对照方案"><option value="joint">双模型与跨尺度核对</option><option value="strong">严格双模型</option><option value="near">放宽双模型门槛</option><option value="supplement">全图与局部补充</option><option value="primary">原有主模型</option></select></header>
+<main><aside><div><b id="total"></b><select id="filter" aria-label="筛选画面组"><option value="all">全部</option><option value="miss">未命中</option><option value="hit">已命中</option></select>
+<select id="mobile" aria-label="选择画面组"></select></div><nav id="list" aria-label="历史画面组"></nav></aside>
+<article><section><b id="caption"></b><div class="bar" id="clock"></div></section>
+<div id="stage"><canvas aria-label="历史原始照片，蓝色为档案标注，橙色为模型提示"></canvas><div id="imageError" hidden>照片读取失败，请重新打开</div>
+<div class="tools"><button id="fit">全景</button><button id="focus">看烟羽</button><button id="showBox" hidden>看提示</button><button id="minus" aria-label="缩小">−</button><button id="plus" aria-label="放大">＋</button></div></div>
+<section><strong id="status" aria-live="polite"></strong><div id="toggler" class="bar">
+<label>档案标注<input id="truth" type="checkbox" checked></label>
+<label>模型提示<input id="pred" type="checkbox" checked></label>
+</div><div id="paging" class="bar"><button id="back">上一组</button><button id="next">下一组</button></div></section></article></main>
+<footer><span>档案起点后 0–60 秒 · 49 张照片</span><span>HPWREN · UC San Diego</span></footer>
+<script>
+const data=/*ARCHIVE*/;
+const el=id=>document.getElementById(id), sel=el("method"), filter=el("filter"), canvas=document.querySelector("canvas"),ctx=canvas.getContext("2d");
+const state=new URLSearchParams(location.hash.slice(1));
+if([...sel.options].some(o=>o.value===state.get("m")))sel.value=state.get("m");
+if([...filter.options].some(o=>o.value===state.get("f")))filter.value=state.get("f");
+let n=Number(state.get("g")), t=Number(state.get("t")), groupIds=[], photo, output, img, scale=1,cx=.5,cy=.5,drag;
+const matched=i=>data[i].photos.some(p=>p.methods[sel.value].matched.length);
+const title=i=>String(i+1).padStart(2,"0")+" · "+data[i].day;
+function button(text,fn){const b=document.createElement("button");b.textContent=text;b.onclick=fn;return b}
+function choose(i){n=i;t=0;render()}
+function render(){
+ const all=data.map((g,i)=>i);
+ groupIds=all.filter(i=>filter.value==="all"||matched(i)===(filter.value==="hit"));
+ if(!groupIds.length){filter.value="all";groupIds=all}
+ if(!groupIds.includes(n))n=groupIds[0];
+ const idx=groupIds.indexOf(n), g=data[n]; if(!g.photos[t])t=0;
+ el("total").textContent="命中 "+all.filter(matched).length+" / "+data.length+" 组";
+ filter.options[2].disabled=!all.some(matched);filter.options[1].disabled=all.every(matched);
+ const list=el("list"),mobile=el("mobile");list.replaceChildren();mobile.replaceChildren();
+ for(const i of groupIds){
+   const b=button("",()=>choose(i)), ok=matched(i);
+   b.className=(i===n?"active ":"")+(ok?"ok":"");b.setAttribute("aria-current",i===n?"true":"false");
+   const index=document.createElement("i"), result=document.createElement("em");
+   index.textContent=String(i+1).padStart(2,"0");result.textContent=ok?"命中":"未命中";
+   b.append(index,data[i].day,result);list.append(b);mobile.add(new Option(title(i),i))
+ }
+ mobile.value=String(n);list.querySelector(".active").scrollIntoView({block:"nearest"});
+ el("back").disabled=!idx;el("next").disabled=idx===groupIds.length-1;
+ photo=g.photos[t];output=photo.methods[sel.value];el("caption").textContent=title(n);
+ el("clock").replaceChildren(...g.photos.map((p,j)=>{
+   const b=button("第 "+p.second+" 秒"+(p.methods[sel.value].matched.length?" ✓":""),()=>{t=j;render()});b.setAttribute("aria-pressed",j===t);return b
+ }));
+ const status=el("status");status.className=output.matched.length?"ok":"";
+ status.textContent=!output.boxes.length?"此帧未提示":output.matched.length?"命中 "+output.matched.length+" / "+photo.truth.length+" 处":"提示与标注未匹配";
+ location.replace("#"+new URLSearchParams({g:n,t,m:sel.value,f:filter.value}));
+ el("showBox").hidden=!output.boxes.length;
+ el("imageError").hidden=true;ctx.clearRect(0,0,canvas.width,canvas.height);
+ const picture=img=new Image();picture.onload=()=>{if(picture===img)focusPlume()};picture.onerror=()=>{if(picture===img)el("imageError").hidden=false};picture.src="data:image/jpeg;base64,"+photo.image
+}
+function base(){return Math.min(canvas.clientWidth/img.width,canvas.clientHeight/img.height)}
+function draw(){
+ if(!img?.naturalWidth)return;
+ const w=canvas.clientWidth,h=canvas.clientHeight, dpr=Math.min(2,devicePixelRatio||1);
+ canvas.width=w*dpr;canvas.height=h*dpr;ctx.scale(dpr,dpr);
+ const W=img.width*base()*scale,H=img.height*base()*scale;
+ const bound=(x,m)=>Math.max(m,Math.min(x,1-m));
+ cx=bound(cx,Math.min(.5,w/(2*W)));cy=bound(cy,Math.min(.5,h/(2*H)));
+ const x=w/2-cx*W, y=h/2-cy*H;ctx.drawImage(img,x,y,W,H);
+ function boxes(items,color,dash){
+   for(const [l,t,r,b]of items){
+     const rect=[x+l*W,y+t*H,(r-l)*W,(b-t)*H];ctx.setLineDash(dash);
+     ctx.lineWidth=4;ctx.strokeStyle="#091f2888";ctx.strokeRect(...rect);
+     ctx.lineWidth=2.5;ctx.strokeStyle=color;ctx.strokeRect(...rect)
+   }
+ }
+ if(el("truth").checked)boxes(photo.truth,"#3adbff",[]);
+ if(el("pred").checked)boxes(output.boxes,"#ffb23e",[9,4]);
+ el("minus").disabled=scale<=1;el("plus").disabled=scale>=24
+}
+function focusPlume(zone=photo.truth){
+ if(!img?.naturalWidth)return;
+ const l=Math.min(...zone.map(r=>r[0])),r=Math.max(...zone.map(r=>r[2])),t=Math.min(...zone.map(r=>r[1])),b=Math.max(...zone.map(r=>r[3]));
+ cx=(l+r)/2;cy=(t+b)/2;scale=Math.max(1,Math.min(16,.42*canvas.clientWidth/(base()*img.width*(r-l)),.42*canvas.clientHeight/(base()*img.height*(b-t))));draw()
+}
+function zoom(mult){scale=Math.max(1,Math.min(24,scale*mult));draw()}
+canvas.onpointerdown=e=>{if(!img.naturalWidth)return;canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,cx,cy]};
+canvas.onpointermove=e=>{if(!drag)return;cx=drag[2]-(e.clientX-drag[0])/(base()*scale*img.width);cy=drag[3]-(e.clientY-drag[1])/(base()*scale*img.height);draw()};
+canvas.onlostpointercapture=()=>drag=null;canvas.onwheel=e=>{e.preventDefault();zoom(e.deltaY>0?.8:1.25)};
+el("plus").onclick=()=>zoom(1.5);el("minus").onclick=()=>zoom(1/1.5);el("fit").onclick=()=>{scale=1;draw()};el("focus").onclick=()=>focusPlume();
+el("showBox").onclick=()=>{el("pred").checked=true;focusPlume(output.boxes)};
+el("back").onclick=()=>choose(groupIds[groupIds.indexOf(n)-1]);el("next").onclick=()=>choose(groupIds[groupIds.indexOf(n)+1]);
+el("mobile").onchange=e=>choose(Number(e.target.value));sel.onchange=render;filter.onchange=render;el("truth").onchange=el("pred").onchange=draw;
+new ResizeObserver(draw).observe(el("stage"));render();
+</script></body></html>
