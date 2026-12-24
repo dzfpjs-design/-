@@ -31,19 +31,26 @@
   .ia-desk .ivr-frame .ia-photo .ivr-region-head[data-cue=true] button {padding-inline:3px;min-width:30px}
 }
 .ivr-zoom button[aria-pressed=true],.ivr-zoom button:focus-visible {position:relative;z-index:1}
-.ivr-quality {position:absolute;top:12px;left:102px;display:flex;align-items:center;gap:4px;min-height:38px}
+.ivr-quality {display:flex;align-items:center;gap:4px;min-height:38px;white-space:nowrap}
 .ia-desk .ivr-frame .ia-photo .ivr-quality button {min-width:51px;padding:0 4px}
 .ivr-quality [role=alert] {color:#963c1c;font-size:13px;white-space:nowrap}
-.ivr-frame .ia-photo dialog:has(.ivr-quality) {min-width:min(660px,96vw);width:fit-content}
+.ivr-frame .ia-photo dialog[open]:has(>.ivr-quality) {
+  display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:center;
+  column-gap:12px;min-width:min(660px,96vw);width:fit-content
+}
+.ivr-frame .ia-photo dialog>.ivr-quality+.ivr-region-head {position:static;gap:6px}
+.ivr-frame .ia-photo dialog:has(>.ivr-quality)>:is(.ivr-viewport,.ivr-vote,[role=alert]) {grid-column:1/-1}
+.ivr-frame .ia-photo dialog:has(>.ivr-quality)>.ivr-vote {width:100%}
 @media(min-width:700px){
   .ivr-frame .ia-photo dialog:has(.ivr-quality) .ivr-canvas img {width:min(76vw,880px,calc((96dvh - 140px)*var(--ivr-ratio,1)));height:auto}
 }
-.ivr-quality+.ivr-region-head {left:225px}
-.ivr-quality:has([role=alert])+.ivr-region-head {left:302px}
-@media(max-width:630px){
-  .ivr-frame .ia-photo dialog:has(.ivr-quality) {min-width:min(340px,96vw)}
-  .ivr-quality {left:auto;right:12px}
-  .ivr-quality+.ivr-region-head {position:static;margin-top:6px}
+@media(max-width:699px){
+  .ivr-frame .ia-photo dialog[open]:has(>.ivr-quality) {
+    grid-template-columns:auto minmax(0,1fr);column-gap:6px;min-width:min(360px,96vw)
+  }
+  .ivr-frame .ia-photo dialog[open]:has(>.ivr-quality)>button:first-child {padding-inline:5px}
+  .ivr-quality {justify-self:end}
+  .ivr-quality+.ivr-region-head {grid-column:1/-1;margin-top:6px}
   .ivr-frame .ia-photo dialog:has(.ivr-quality) .ivr-canvas img {max-height:calc(96dvh - 184px)}
 }
 .ivr-viewport {width:max-content;overflow:clip;margin:10px auto 0}

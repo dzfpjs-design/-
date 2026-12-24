@@ -21,9 +21,20 @@ from tests.test_industry_video import process
 from tests.test_setup_trial import _ok
 
 station = test_industry_video.station
+FORMATS = [False, pytest.param(True, marks=pytest.mark.skipif(
+    not (os.getenv('GA_DETAIL_PAIR') and os.getenv('GA_DETAIL_RGB_FRAME')),
+    reason='Requires the verified FIRESENSE exposure'))]
 
 
-def seed_detail(client, station, monkeypatch, *, real=False, linked=False, reject=None):
+@pytest.fixture
+def pair_station(client, account, request, lossless):
+    if lossless:
+        yield from test_industry_video._station(client, account)
+    else:
+        yield request.getfixturevalue('station')
+
+
+def seed_detail(client, station, monkeypatch, *, real=False, linked=False, reject=None, lossless=False):
     wid, current, _ = start(client, station)
     endpoint = _endpoint(station[1], current)
     if real:
@@ -33,6 +44,23 @@ def seed_detail(client, station, monkeypatch, *, real=False, linked=False, rejec
         high = (Path(os.environ['GA_WIRE_DETAIL'])/'pos03'/'relay90'/'000172.jpg').read_bytes()
         assert sha256(standard).hexdigest() == '9184b1d180aaadb3467061f99543d4b6bad958503f45e81411a9177c0d083eda'
         assert sha256(high).hexdigest() == '1de96bed9ac6df37f57e5829885862cc6e09b3d84a3bfeefce4283369c953437'
+        if lossless:
+            from uuid import UUID
+            from generic_agents.config import settings
+            monkeypatch.setattr(settings(), 'video_watch_detail_workspace', UUID(str(wid)))
+            monkeypatch.setattr(settings(), 'video_watch_detail_lossless', True)
+            high = Path(os.environ['GA_DETAIL_RGB_FRAME']).read_bytes()
+            assert sha256(high).hexdigest() == '8e8c0e09643f96fc190ad19eb2f408588702216a25a92399edf3300b37abf9b4'
+            # zlib versions need not produce identical PNG bytes. Pin the decoder
+            # fixture, then compute the exact container produced by this test worker.
+            from PIL import Image
+            from io import BytesIO
+            with Image.open(BytesIO(high)) as rgb:
+                encoded = BytesIO()
+                rgb.save(encoded, format="PNG", compress_level=6)
+                high = encoded.getvalue()
+                with Image.open(BytesIO(high)) as decoded:
+                    assert decoded.tobytes() == rgb.tobytes()
     else:
         earlier, standard, high = (picture(c)[0][1] for c in ('blue','red','pink'))
 
@@ -87,6 +115,18 @@ def seed_detail(client, station, monkeypatch, *, real=False, linked=False, rejec
             submit(one(earlier))
         batch = one(standard)
         batch.media = [(266667, 5)]
+        if lossless:
+            from io import BytesIO
+            import time
+            from PIL import Image
+            assert quality.inspector.lossless
+            holder = decoder.start_child(quality.inspector.child.dup().detach(), d)
+            with Image.open(BytesIO(high)) as image:
+                # Source RGB came from the H.264 relay, before JPEG compression.
+                check = BytesIO()
+                image.save(check, format="JPEG", quality=72, optimize=False)
+                assert check.getvalue() == standard
+                holder.put(time.monotonic(), decoder.key(266667, 5, standard), image.copy())
         submit(batch)
         assert len(offered) == 1
         offered[0].result(timeout=20)
@@ -96,13 +136,19 @@ def seed_detail(client, station, monkeypatch, *, real=False, linked=False, rejec
         elif errors:
             raise errors[0]
         assert quality.counts.get('reviewed_pairs',0) == int(not reject), quality.counts
+        if lossless:
+            assert quality.counts['lossless'] == 1 and not quality.counts['lossless_fallback']
 
     monkeypatch.setattr(worker, 'read_segment', read)
     monkeypatch.setattr(worker, '_blocked', fail)
     monkeypatch.setattr(detail, 'prepare', prepare)
-    monkeypatch.setattr(decoder, 'fetch', fetch)
+    if not lossless:
+        monkeypatch.setattr(decoder, 'fetch', fetch)
     monkeypatch.setattr(decoder.Inspector, 'offer', offer)
-    assert worker.watch_once(wid, picture_mode='same', review_details=True)
+    if lossless:
+        assert worker.watch_once(str(wid))
+    else:
+        assert worker.watch_once(wid, picture_mode='same', review_details=True)
     process(wid)
     engine().dispose()
     assert _ok(client.get(station[1]+'/alerts'))['total'] == 0
@@ -123,18 +169,25 @@ def test_protected_exposure_and_bad_image_do_not_enter_review(client, station, m
 
 
 @pytest.mark.parametrize('linked', [False, True])
-def test_verified_pair_uses_original_queue_only_for_exact_exposure(client, station, monkeypatch, linked):
-    _, current, endpoint, standard, high = seed_detail(client, station, monkeypatch, linked=linked)
+@pytest.mark.parametrize('lossless', FORMATS)
+def test_verified_pair_uses_original_queue_only_for_exact_exposure(client, pair_station, monkeypatch,
+                                                                  linked, lossless):
+    station = pair_station
+    _, current, endpoint, standard, high = seed_detail(
+        client, station, monkeypatch, linked=linked, real=lossless, lossless=lossless)
     assert current()['pending_detail'] == int(not linked)
     state = _ok(client.get(endpoint+'?view=hints'))
     hint, = state['frames']
     assert ('detail_id' in hint) == linked
     item = hint if linked else _ok(client.get(endpoint+'?view=detail'))['frames'][0]
+    assert item.get('detail_lossless', False) is lossless
     assert 'region' not in item and item.get('review_cue')
     path = endpoint+'/detail/'+item['detail_id']
     for suffix, raw in [('',standard),('/high',high)]:
         assert current.staff.get(path+suffix).status_code == 403
         response = client.get(path+suffix)
+        assert response.headers['content-type'] == ('image/png' if suffix and lossless else 'image/jpeg')
+        assert response.headers['x-content-type-options'] == 'nosniff'
         assert response.content == raw and 'no-store' in response.headers['cache-control']
     if linked:
         assert client.post(endpoint,json=dict(action='detail_label',frame_id=item['detail_id'],
@@ -145,6 +198,7 @@ def test_verified_pair_uses_original_queue_only_for_exact_exposure(client, stati
     reviewed, = _ok(client.get(endpoint+'?view='+('examined' if linked else 'detail_done')))['frames']
     assert reviewed['label']=='smoke' and reviewed['region']==[.3,.4,.6,.7]
     assert reviewed['detail_id']==item['detail_id'] and 'review_cue' not in reviewed
+    assert reviewed.get('detail_lossless', False) is lossless
     assert current()['pending_detail']==0 and client.get(path+'/high').content==high
     with Session(engine()) as db:
         assert db.scalar(select(FireFrame)).label == ('smoke' if linked else None)
@@ -152,6 +206,21 @@ def test_verified_pair_uses_original_queue_only_for_exact_exposure(client, stati
             assert not db.scalar(select(FireBook))
     _ok(station[3]('stop'))
     assert client.get(path+'/high').status_code == 409
+
+def test_unexpected_metadata_after_pixels_is_rejected():
+    from io import BytesIO
+    from struct import pack
+    from zlib import crc32
+    from PIL import Image
+    output = BytesIO()
+    Image.new("RGB", (32, 16)).save(output, format="PNG")
+    plain = output.getvalue()
+    assert detail._size(plain, lossless=True) == (32, 16)
+    chunk = b"tEXtcomment\0unwanted"
+    amended = plain[:-12] + pack(">I", len(chunk)-4) + chunk + pack(">I", crc32(chunk)) + plain[-12:]
+    with pytest.raises(ValueError):
+        detail._size(amended, lossless=True)
+
 
 def test_correct_decision_after_sampling_does_not_lose_or_reuse_a_photo(client, station, monkeypatch):
     from generic_agents.fire_sampling import collect, SpotFrame
@@ -183,12 +252,15 @@ def test_correct_decision_after_sampling_does_not_lose_or_reuse_a_photo(client, 
     assert client.get(path).status_code==409
 
 
-def test_damaged_pair_blocks_decision_and_can_be_recovered(client, station, monkeypatch):
-    _, current, endpoint, standard, high = seed_detail(client, station, monkeypatch)
+@pytest.mark.parametrize('lossless', FORMATS)
+def test_damaged_pair_blocks_decision_and_can_be_recovered(client, pair_station, monkeypatch, lossless):
+    station = pair_station
+    _, current, endpoint, standard, high = seed_detail(
+        client, station, monkeypatch, real=lossless, lossless=lossless)
     frame, = _ok(client.get(endpoint+'?view=detail'))['frames']
     path = endpoint+'/detail/'+frame['id']
     with Session(engine()) as db, db.begin():
-        db.get(detail.Detail,frame['id']).high = standard
+        db.get(detail.Detail,frame['id']).high = high[:-1] if lossless else standard
     assert client.get(path).status_code==409
     assert client.get(path+'/high').status_code==409
     assert client.post(endpoint,json=dict(action='detail_label',frame_id=frame['id'],label='smoke',

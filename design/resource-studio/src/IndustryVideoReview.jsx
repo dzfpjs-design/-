@@ -121,7 +121,7 @@ function regionStyle([x1,y1,x2,y2],scale){
     transformOrigin:'top left',transform:'scale('+1/scale+')'};
 }
 
-function useDetail(highUrl,requestFile,withdraw,image){
+function useDetail(highUrl,requestFile,withdraw,image,lossless){
   const [high,display]=useState(''),[pending,wait]=useState(false),[failed,fail]=useState(false);
   const current=useRef(null);
   function release(){
@@ -143,8 +143,10 @@ function useDetail(highUrl,requestFile,withdraw,image){
     wait(true);fail(false);
     try{
       const res=await requestFile(highUrl,{signal:task.ctrl.signal,cache:'no-store'});
+      if(!res.ok)throw Object.assign(Error(),{status:res.status});
       const blob=await res.blob();
       if(current.current!==task)return;
+      if(blob.type.split(';')[0]!== (lossless?'image/png':'image/jpeg'))return original(true);
       // Swap only once decoded, keeping the original view and any hand-drawn box intact.
       const next=new Image();
       next.src=task.url=URL.createObjectURL(blob);
@@ -162,8 +164,9 @@ function useDetail(highUrl,requestFile,withdraw,image){
   return {high,pending,failed,original,showHigh};
 }
 
-function RegionPreview({src,label,close,region,votes,locked,choose,cue,highUrl,requestFile,withdraw}){
-  const image=useRef(null),detail=useDetail(highUrl,requestFile,withdraw,image);
+function RegionPreview({src,label,close,region,votes,locked,choose,cue,highUrl,requestFile,withdraw,lossless}){
+  const image=useRef(null),detail=useDetail(highUrl,requestFile,withdraw,image,lossless);
+  const detailLabel=lossless?'无损截图':'高清';
   const [loaded,load]=useState(false),[failed,fail]=useState(false);
   const [editing,edit]=useState(false),[draft,draw]=useState(null),[dragging,drag]=useState(false);
   const [view,show]=useState(()=>viewport(1,0,0)),[moving,pan]=useState(false);
@@ -237,10 +240,11 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue,highUrl,r
   }
   return <>
     {loaded&&highUrl&&<div className="ivr-quality" role="group" aria-label="画质" aria-busy={detail.pending}>
-      <button type="button" disabled={dragging} aria-pressed={!detail.high} onClick={()=>detail.original()}>原图</button>
+      <button type="button" disabled={dragging} aria-pressed={!detail.high} onClick={()=>detail.original()}>{lossless?'常规截图':'原图'}</button>
+      {detail.failed&&<span role="alert">读取失败</span>}
       <button type="button" disabled={dragging||detail.pending} aria-pressed={!!detail.high}
-        onClick={detail.showHigh}>{detail.pending?'读取中':'高清'}</button>
-      {detail.failed&&<span role="alert">点击高清重试</span>}
+        aria-label={detail.failed?'重试'+detailLabel:undefined}
+        onClick={detail.showHigh}>{detail.pending?'读取中':detail.failed?'重试':detailLabel}</button>
     </div>}
     {loaded&&<div className="ivr-region-head" data-cue={!!cue&&!editing}>
       <div className="ivr-zoom" role="group" aria-label="画面倍率">
@@ -305,7 +309,8 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
       <Photo onUnavailable={highUrl||focused?withdraw:undefined} url={url+(frame.detail?'/detail/':frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
         label={frame.detail?'高清复核画面':frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
         markThumbnail smoke={(frame.hint||frame.detail)&&!tile&&region?[{kind:'primary',box:region}]:undefined}
-        renderPreview={props=><RegionPreview key={props.src+':'+highUrl} {...props}
+        renderPreview={props=><RegionPreview key={props.src+':'+highUrl+':'+!!frame.detail_lossless}
+          lossless={!!frame.detail_lossless} {...props}
           {...{region,votes,locked,choose,cue,highUrl,requestFile,withdraw}}/>}/>
     </div>
     {tile?(saved||votes(null)):<div className="ivr-verdict">

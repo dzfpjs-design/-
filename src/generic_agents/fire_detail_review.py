@@ -11,7 +11,7 @@ from sqlalchemy.orm import Mapped, mapped_column, Session
 
 from .contracts import digest
 from .db import engine
-from .fire_frame_detail import MAX_BYTES
+from .fire_frame_detail import MAX_BYTES, PNG
 from .fire_notice import marker
 from .fire_sampling import hide_suggestions, SpotFrame
 from .fire_video_quality import supported
@@ -64,13 +64,18 @@ def _compact(primary, detail):
         (x2-x1)*(y2-y1) < .15 for x1,y1,x2,y2 in (primary['box'], detail['box']))
 
 
-def _size(raw):
+def _size(raw, *, lossless=False):
     if not raw or len(raw) > MAX_BYTES:
         raise ValueError('Invalid photo size')
     with Image.open(BytesIO(raw)) as image:
-        if image.format != 'JPEG' or image.width > 1280 or image.height > 720:
+        if (image.format != ('PNG' if lossless else 'JPEG')
+                or image.width > 1280 or image.height > 720
+                or (lossless and (image.mode != 'RGB' or image.info or image.n_frames != 1))):
             raise ValueError('Invalid photo format')
         image.load()
+        # PNG text chunks can also occur after the pixel data.
+        if lossless and image.info:
+            raise ValueError('Invalid photo format')
         return image.size
 
 
@@ -133,11 +138,16 @@ def prepare(p, identity, lease, receipt, node, activation, serial, deadline, ins
     def save(stamp, media, original, primary, high, candidate):
         from .industry_video_worker import _authorized_read, recheck
         pts, ordinal = media
+        lossless = bool(high and high.startswith(PNG))
+        requested = getattr(inspector, 'lossless', False) is True
         if (type(pts) is not int or type(ordinal) is not int or ordinal <= 0
-                or not _compact(primary, candidate) or original == high or _size(original) != _size(high)):
+                or (lossless and not requested) or not _compact(primary, candidate)
+                or original == high or _size(original) != _size(high, lossless=lossless)):
             return False
         capture = dict(watch=activation, receipt=receipt, batch=serial, clock=dict(pts_us=pts, ordinal=ordinal),
                        primary=primary, detail=candidate, high_sha=sha256(high).hexdigest())
+        if requested:
+            capture['detail_format'] = 'png' if lossless else 'jpeg_fallback'
         pair = Detail(workspace_id=p.workspace_id, activation=activation, observed=stamp,
                       sha=sha256(original).hexdigest(), original=original, high=high, data={'capture':capture})
         with Session(engine()) as db:
@@ -187,6 +197,8 @@ def read(db, p, row, grant, identity):
         if not _linked(pair, frame):
             raise HTTPException(409, '补查原图已变化，请重新核对。')
     if (not raw or sha256(raw).hexdigest() != pair.sha or not pair.high
+            or source.get('detail_format') not in (None, 'png', 'jpeg_fallback')
+            or (source.get('detail_format') == 'png') != pair.high.startswith(PNG)
             or sha256(pair.high).hexdigest() != source['high_sha']):
         raise HTTPException(409, '无法核对原图，请恢复原画面。')
     return pair, raw
@@ -231,6 +243,8 @@ def listing(db, p, row, grant, view, offset, extra):
             except HTTPException:
                 continue
             item['label'] = pair.label
+            if source.get('detail_format') == 'png':
+                item['detail_lossless'] = True
             if waiting:
                 item['review_cue'] = source['detail']['box']
             elif pair.data.get('region'):
@@ -245,5 +259,7 @@ def listing(db, p, row, grant, view, offset, extra):
                 continue
             if item['at'] == pair.observed:
                 item['detail_id'] = pair.id
+                if source.get('detail_format') == 'png':
+                    item['detail_lossless'] = True
                 if view == 'hints':
                     item.setdefault('review_cue', source['detail']['box'])

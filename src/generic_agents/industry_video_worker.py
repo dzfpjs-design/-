@@ -1387,7 +1387,9 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                     score_section(section)
             if picture_mode == 'same':
                 from .fire_frame_detail import Inspector
-                quality.inspector = Inspector(deadline, quality.counts)
+                use_rgb = bool(review_details and trial and str(trial) == str(workspace)
+                               and settings().video_watch_detail_lossless)
+                quality.inspector = Inspector(deadline, quality.counts, lossless=use_rgb)
             yielded = False
             try:
                 options = {'connection': connection} if connection else {'quality': quality} if quality else {}

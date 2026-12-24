@@ -17,7 +17,7 @@ def _reopen():
     db = make_url(os.environ['GA_DATABASE_URL'])
     assert db.host == '127.0.0.1' and re.fullmatch('ga_test_[0-9a-f]{12}', db.database)
     from generic_agents.api import app
-    (user, password, wid), path, identity, box, hashes, reviewed = json.load(sys.stdin)
+    (user, password, wid), path, identity, box, hashes, reviewed, lossless = json.load(sys.stdin)
     with TestClient(app) as client:
         assert client.post('/api/login', json={'username': user, 'password': password}).status_code == 200
         client.headers.update({'X-Workspace-ID': wid})
@@ -30,17 +30,20 @@ def _reopen():
         assert frame['detail'] and frame['detail_id'] == frame['id'] == identity
         assert 'region' not in frame and frame.get('review_cue') == (None if reviewed else box)
         assert frame['label'] == ('uncertain' if reviewed else None)
+        assert bool(frame.get('detail_lossless')) == lossless
         for suffix, expected in zip(('', '/high'), hashes, strict=True):
             response = client.get(f'{path}/detail/{identity}{suffix}')
             assert response.status_code == 200 and 'no-store' in response.headers['cache-control']
+            assert response.headers['content-type'] == ('image/png' if lossless and suffix else 'image/jpeg')
             assert sha256(response.content).hexdigest() == expected
 
 
 def _browser():
     from playwright.sync_api import expect, sync_playwright
-    desk, user, password, identity, box, hashes, *live = json.load(sys.stdin)
-    wire = live[0] if live else None
+    desk, user, password, identity, box, hashes, wire, lossless = json.load(sys.stdin)
     folder = os.getenv('GA_DETAIL_OUTPUT')
+    if lossless and folder:
+        folder = str(Path(folder) / "lossless")
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page(viewport=dict(width=1280, height=800), locale='zh-CN')
@@ -55,6 +58,8 @@ def _browser():
         cue = dialog.locator('.ivr-cue')
 
         def button(name, scope=dialog):
+            if lossless:
+                name = {'高清': '无损截图', '原图': '常规截图'}.get(name, name)
             return scope.get_by_role('button', name=name, exact=True)
 
         def verify_photo(high):
@@ -98,6 +103,14 @@ def _browser():
                 return b.left>=0 && b.right<=innerWidth && b.top>=0 && b.bottom<=innerHeight
                   && button.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));
             })"""), width
+            assert dialog.evaluate("""d => {
+              const controls = [...d.querySelectorAll('button,[role=alert]')]
+                .map(el=>el.getBoundingClientRect()).filter(r=>r.width && r.height);
+              return d.scrollWidth<=d.clientWidth+1 && d.scrollHeight<=d.clientHeight+1 &&
+                controls.every((a,i)=>controls.slice(i+1).every(b=>
+                  Math.min(a.right,b.right)-Math.max(a.left,b.left)<=1 ||
+                  Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)<=1));
+            }"""), width
 
         page.goto(desk)
         page.locator('input[autocomplete=username]').fill(user)
@@ -129,17 +142,20 @@ def _browser():
             return
         # A failed second image must not replace the standard shot or lose the current focus.
         high_url = '**/review/detail/'+identity+'/high'
-        page.route(high_url, lambda route: route.fulfill(status=503), times=1)
-        for width in (1280, 320, 390):
+        for width in (1280, 700, 640, 320, 390):
             page.set_viewport_size(dict(width=width, height=800))
             button('放大疑点').click()
             verify_focus(width)
             position = image.bounding_box()
-            if width == 1280:
+            if width in (1280, 700, 320):
+                page.route(high_url, lambda route: route.fulfill(status=503), times=1)
                 button('高清').click()
                 expect(dialog.locator('.ivr-quality [role=alert]')).to_be_visible()
+                verify_focus(width)
                 verify_photo(False)
-            button('高清').click()
+                button('重试无损截图' if lossless else '重试高清').click()
+            else:
+                button('高清').click()
             verify_photo(True)
             verify_focus(width)
             assert all(abs(image.bounding_box()[k]-v) < 1 for k, v in position.items())
@@ -214,10 +230,13 @@ else:
     from tests.test_setup_trial import _ok
 
     @pytest.mark.skipif(not os.getenv('GA_DETAIL_PAIR'), reason='Requires the opened same-exposure photo pair')
-    def test_same_exposure_operator_review_reopens_without_a_training_label(client, account, monkeypatch):
+    @pytest.mark.parametrize('lossless', [False, pytest.param(True, marks=pytest.mark.skipif(
+        not os.getenv('GA_DETAIL_RGB_FRAME'), reason='Requires the verified pre-JPEG image'))])
+    def test_same_exposure_operator_review_reopens_without_a_training_label(client, account, monkeypatch, lossless):
         from tests.test_fire_detail_review import seed_detail
         for station in _station(client, account):
-            wid, current, endpoint, standard, high = seed_detail(client, station, monkeypatch, real=True)
+            wid, current, endpoint, standard, high = seed_detail(
+                client, station, monkeypatch, real=True, lossless=lossless)
             hashes = [sha256(shot).hexdigest() for shot in (standard, high)]
             assert hashes[0] != hashes[1]
             url = station[1]
@@ -231,17 +250,17 @@ else:
                 engine().dispose()
                 subprocess.run([sys.executable, '-m', 'tests.test_fire_detail_browser', '--reopen'],
                                env={**os.environ, 'GA_STORAGE_DIR': str(settings().storage_dir)},
-                               input=json.dumps([account, endpoint, identity, box, hashes, reviewed]),
+                               input=json.dumps([account, endpoint, identity, box, hashes, reviewed, lossless]),
                                text=True, check=True, timeout=45)
 
             reopen(False)
-            visit(monkeypatch, url, wid, account, identity, box, hashes)
+            visit(monkeypatch, url, wid, account, identity, box, hashes, lossless=lossless)
             reopen(True)
             assert not _ok(client.get(url+'/tasks'))['items']
             assert not _ok(client.get(url+'/alerts'))['total']
 
 
-    def visit(monkeypatch, url, wid, account, identity, box, hashes, wire=None):
+    def visit(monkeypatch, url, wid, account, identity, box, hashes, wire=None, *, lossless=False):
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
                                                lifespan='off', access_log=False))
         thread = threading.Thread(target=server.run, daemon=True)
@@ -255,7 +274,7 @@ else:
             site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
             monkeypatch.setattr(settings(), 'allowed_origins', site)
             desk = f"{site}/setup/?view=industry&instance={url.split('/')[-1]}&workspace={wid}"
-            args = [desk, account[0], account[1], identity, box, hashes, wire]
+            args = [desk, account[0], account[1], identity, box, hashes, wire, lossless]
             subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__],
                            input=json.dumps(args), text=True, check=True, timeout=85)
         finally:

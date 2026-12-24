@@ -116,6 +116,7 @@ def verify(wid, sources, channels, clips, traces):
 @pytest.mark.parametrize("mode", ["adaptive", "high", "standard", "same"])
 def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mode):
     retain = mode == 'same' and os.getenv('GA_DETAIL_RTSP') == '1'
+    lossless = retain and os.getenv('GA_DETAIL_RTSP_RGB') == '1'
     repeat = retain and os.getenv('GA_DETAIL_REPEAT') == '1'
     selection = ('pos03', 'pos04', 'neg04') if mode == 'same' else CLIPS
     expected, pairs = references(selection)
@@ -129,6 +130,19 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
         primary = captured[(channel, stamp)]
         detail = sha256(raw).hexdigest()
         value = original(stamp, raw, context, *args)
+        if lossless:
+            from io import BytesIO
+            from PIL import Image
+            # These small FIRESENSE images all fit. Reject another exposure or
+            # fallback JPEG even if the classifier returned the same score.
+            with Image.open(BytesIO(raw)) as image:
+                assert image.format == 'PNG' and image.mode == 'RGB'
+                standard = BytesIO()
+                image.save(standard, format='JPEG', quality=72, optimize=False)
+                assert sha256(standard.getvalue()).hexdigest() == primary
+                if primary == '9184b1d180aaadb3467061f99543d4b6bad958503f45e81411a9177c0d083eda':
+                    assert sha256(image.tobytes()).hexdigest() == '926fdf26a87335e52ad2692685839d9275624b2fd03860d0f97ac75b600e12b4'
+            pairs[clips[channel], primary].add(detail)
         reviews.append(dict(clip=clips[channel], standard=primary, high=detail, primary=value['primary']))
         return value
     infer = worker.infer
@@ -162,6 +176,7 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
             if retain:
                 from uuid import UUID
                 monkeypatch.setattr(settings(), 'video_watch_detail_workspace', UUID(wid))
+                monkeypatch.setattr(settings(), 'video_watch_detail_lossless', lossless)
             if repeat:
                 movies = slow_repeat(movies, tmp_path, int(os.environ.get('GA_REPEAT_RATE',5)))
             api, rtsp, names, senders = gateway(stack, movies, tmp_path, encoded=not repeat, passthrough=repeat)
@@ -210,7 +225,10 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
                         pair = db.get(Detail, item['detail_id'])
                         path = endpoint+'/detail/'+pair.id
                         raw = client.get(path).content
-                        high = client.get(path+'/high').content
+                        reply = client.get(path+'/high')
+                        assert reply.headers['content-type'] == ('image/png' if lossless else 'image/jpeg')
+                        assert item.get('detail_lossless', False) is lossless
+                        high = reply.content
                         assert sha256(raw).hexdigest() == pair.sha
                         assert sha256(high).hexdigest() in pairs[name, pair.sha]
                         assert pair.data['capture']['receipt'] == watch.data['capture']['receipt']
@@ -236,7 +254,8 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
                 wire = dict(grant=grant_id, linked=bool(frame.get('hint')), folder=str(out.parent))
                 before = sorted(t['id'] for t in _ok(client.get(url+'/tasks'))['items'])
                 assert before
-                visit(monkeypatch, url, wid, account, frame['id'], frame['review_cue'], hashes, wire)
+                visit(monkeypatch, url, wid, account, frame['id'], frame['review_cue'], hashes, wire,
+                      lossless=lossless)
                 engine().dispose()
                 target = 'examined' if wire['linked'] else 'detail_done'
                 base = url+'/video-watch/'+grant_id+'/review'
@@ -260,6 +279,9 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
             assert not status["dropped"] and not status["fallback"]
             if mode == 'same':
                 assert not high and status['supported'] <= status['examined']
+                if lossless:
+                    assert status['lossless'] == status['examined'] and not status['lossless_fallback']
+                    assert not status['unavailable']
                 assert status['requested'] == status['examined']+status['expired']+status['unavailable']
                 if name == 'neg04':
                     assert not status['supported']

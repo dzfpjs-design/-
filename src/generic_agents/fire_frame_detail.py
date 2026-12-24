@@ -1,4 +1,4 @@
-"""Same-exposure JPEG check in an isolated reader. No file, network endpoint or alert."""
+"""Same-exposure check in an isolated reader. No file, network endpoint or alert."""
 from collections import deque
 from hashlib import sha256
 from io import BytesIO
@@ -9,6 +9,10 @@ import time
 
 _KEY = Struct(">qI32s")
 _SIZE = Struct(">I")
+# Ordinals start at one. This optional request includes the entire original
+# identity after the format selector. Old JPEG requests have no selector.
+_RGB_REQUEST = _KEY.pack(0, 0, b"same-frame-rgb-v1")
+PNG = b"\x89PNG\r\n\x1a\n"
 MAX_BYTES = 1024*1024
 AGE = 2.5
 
@@ -44,18 +48,26 @@ class Originals:
         with self.lock:
             self.frames.clear()
 
-    def get(self, identity):
+    def get(self, identity, *, lossless=False):
         now = time.monotonic()
         with self.lock:
             found = next(((t, frame) for t, k, frame in self.frames if k == identity), None)
         if not found or not 0 <= now-found[0] <= AGE or now >= self.deadline:
             return b""
         raw = BytesIO()
-        found[1].save(raw, format="JPEG", quality=90, optimize=False)
+        if lossless:
+            # Serialize only the existing, orientation-corrected 720p preview.
+            # The camera's metadata and the native-resolution image stay out.
+            image = found[1].copy()
+            image.info.clear()
+            image.save(raw, format="PNG", compress_level=6)
+        if not lossless or raw.tell() > MAX_BYTES:
+            raw = BytesIO()
+            found[1].save(raw, format="JPEG", quality=90, optimize=False)
         if raw.tell() > MAX_BYTES or time.monotonic() >= min(self.deadline, found[0]+AGE):
             return b""
         with self.lock:
-            if not any(k == identity for _, k, _ in self.frames):
+            if not any(k == identity and t == found[0] and im is found[1] for t, k, im in self.frames):
                 return b""
         return raw.getvalue()
 
@@ -64,10 +76,12 @@ class Originals:
             try:
                 while time.monotonic() < self.deadline:
                     stream.settimeout(max(.01, self.deadline-time.monotonic()))
-                    identity = _read(stream, _KEY.size)
-                    data = self.get(identity)
+                    request = _read(stream, _KEY.size)
+                    lossless = request == _RGB_REQUEST
+                    identity = _read(stream, _KEY.size) if lossless else request
+                    data = self.get(identity, lossless=lossless)
                     stream.settimeout(.25)
-                    stream.sendall(identity+_SIZE.pack(len(data))+data)
+                    stream.sendall((_RGB_REQUEST if lossless else b"")+identity+_SIZE.pack(len(data))+data)
             except (OSError, EOFError, ValueError):
                 return
 
@@ -79,9 +93,12 @@ def start_child(descriptor, deadline):
     return originals
 
 
-def fetch(stream, identity):
-    stream.sendall(identity)
-    if _read(stream, _KEY.size) != identity:
+def fetch(stream, identity, *, lossless=False):
+    if len(identity) != _KEY.size or identity == _RGB_REQUEST:
+        raise ValueError("Invalid exposure")
+    request = (_RGB_REQUEST if lossless else b"") + identity
+    stream.sendall(request)
+    if _read(stream, len(request)) != request:
         raise ValueError("Exposure mismatch")
     size, = _SIZE.unpack(_read(stream, _SIZE.size))
     if size > MAX_BYTES:
@@ -92,9 +109,12 @@ def fetch(stream, identity):
 class Inspector:
     """One optional job, no pending jobs, never wait in the primary scoring path."""
 
-    def __init__(self, deadline, counts):
+    def __init__(self, deadline, counts, *, lossless=False):
         from concurrent.futures import ThreadPoolExecutor
         self.deadline, self.counts = deadline, counts
+        self.lossless = lossless
+        if lossless:
+            counts.update(lossless=0, lossless_fallback=0)
         self.stream, self.child = socket.socketpair()
         self.stream.settimeout(.6)
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="same-exposure")
@@ -140,7 +160,8 @@ class Inspector:
             if self.closed or time.monotonic() >= self.deadline:
                 return
             try:
-                raw = fetch(self.stream, identity)
+                raw = (fetch(self.stream, identity, lossless=True) if self.lossless
+                       else fetch(self.stream, identity))
             except (OSError, EOFError, ValueError):
                 # A broken reply cannot share a stream with another transaction.
                 self.stream.close()
@@ -148,6 +169,11 @@ class Inspector:
             size = len(raw)
             if not raw or self.closed or time.monotonic() >= self.deadline:
                 return
+            if self.lossless:
+                if not raw.startswith((PNG, b"\xff\xd8")):
+                    raise ValueError("Unexpected detail format")
+                with self.lock:
+                    self.counts["lossless" if raw.startswith(PNG) else "lossless_fallback"] += 1
             validate()
             candidate = evaluate(stamp, raw)
             validate()

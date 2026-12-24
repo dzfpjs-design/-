@@ -196,7 +196,8 @@ def test_unknown_first_pts_keeps_alarm_without_credit_for_the_opening(client, st
         if batch.media[0][0] == UNKNOWN:
             return [dict(smoke_probability=.83, secondary_score=.84, box=BOX, secondary_box=BOX,
                          alarm=True, follow_up=True, category="broad", reason="烟雾核查", visibility="detail")]
-        return [signal(None)[0] for _ in batch]
+        # The second interval has both a clock and a confirmed stable viewpoint.
+        return [dict(signal(None)[0], view_stable=True) for _ in batch]
 
     monkeypatch.setattr(worker, "read_segment", read)
     monkeypatch.setattr(worker, "infer", result)
@@ -210,6 +211,7 @@ def test_unknown_first_pts_keeps_alarm_without_credit_for_the_opening(client, st
         row = db.scalar(select(Watch).filter_by(workspace_id=wid))
         capture = row.data["capture"]
         assert capture["missing"] == 1 and capture["first_pts_us"] is None
+        assert capture["unverified_ms"] == {"untimed": stamps[1]-stamps[0]}
         ledger = list(row.data["coverage"]["totals"].values())
         assert sum(d[3] for d in ledger) == stamps[1]-stamps[0]
         assert sum(d[0] for d in ledger) == stamps[2]-stamps[1]

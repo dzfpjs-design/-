@@ -255,8 +255,10 @@ def hint_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
 def detail_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB,request: Request):
     grant,row,_=_access(db,p,app_id,grant_id)
     pair,raw=details.read(db,p,row,grant,frame_id)
-    return Response(pair.high if request.url.path.endswith('/high') else raw,
-                    media_type='image/jpeg',headers={'Cache-Control':'private, no-store',
+    detail = request.url.path.endswith('/high')
+    lossless = detail and pair.data['capture'].get('detail_format') == 'png'
+    return Response(pair.high if detail else raw,
+                    media_type='image/png' if lossless else 'image/jpeg',headers={'Cache-Control':'private, no-store',
                     'X-Content-Type-Options':'nosniff'})
 
 
