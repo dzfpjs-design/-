@@ -1183,14 +1183,16 @@ def _review_skipped(batch, results, context, pins, validate, interval):
         stats = fire_adjacent.recover(batch, results, context, pins, validate, infer)
     except fire_adjacent.ReviewBusy:
         if plan:
-            interval.spent = False
+            interval.release(plan)
         return {'busy': 1}
     if not plan or any(r['alarm'] for r in results):
+        if plan:
+            interval.release(plan)
         return stats
 
     extra = fire_interval.recover(plan, batch, results, context, pins, validate, infer)
     if extra.get('busy') and not extra.get('interval_checked'):
-        interval.spent = False
+        interval.release(plan)
     return {**(stats or {}), **extra}
 
 

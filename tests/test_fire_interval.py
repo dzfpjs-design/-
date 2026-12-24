@@ -268,3 +268,78 @@ def test_wire_budget_and_legacy_mode_are_independent():
         read_gap([100000,200000],False)
     with pytest.raises(ValueError):
         read_gap(range(40000,250000,50000),True)
+
+
+def later_pair():
+    first,second=split_opening()
+    first.media=[(0,101)]
+    second.media=[(1700000,109)]
+    second.interval={109:[(*second.interval[3][0][:3],102)]}
+    return first,second
+
+
+def test_midstream_successor_uses_one_stable_pair_even_after_a_tail_check():
+    first,second=later_pair()
+    review=gap.Review()
+    assert review.plan(*group(),.5)[1]=='end'
+    assert review.plan(first,[row(.43,view_stable=True)],.5) is None
+    rows=[row(.1,view_stable=True)]
+    plan=review.plan(second,rows,.5)
+    assert plan[1]=='start' and len(plan[2])==1
+    assert review.spent and review.followed and review.previous is None
+    assert review.plan(*group(),.5) is None
+    def rescore(pair,*args):
+        assert pair==[first[0],second.interval[109][0][:2]]
+        return [row(.43,pair_aligned=True),row(.61)]
+    gap.recover(plan,second,rows,dict(threshold=.5),[],lambda:None,rescore)
+    assert second.media==[(100000,102),(1700000,109)]
+    assert rows[0]['adjacent']['trigger_ordinal']==101
+    assert rows[0]['alarm'] and not rows[1]['alarm']
+
+
+@pytest.mark.parametrize('bad',['checking','transition','hidden','failed','last changed',
+                                'moved','duplicate','gap','late','revoked','discontinuity'])
+def test_midstream_follow_does_not_inherit_trust(bad):
+    first,second=later_pair()
+    start,stop=row(.45,view_stable=True),row(.1,view_stable=True)
+    at,raw,pts,n=second.interval[109][0]
+    if bad=='checking':
+        start.pop('view_stable')
+    if bad in ('transition','failed'):
+        start['view_check']=bad
+    if bad=='last changed':
+        stop['view_changed']=True
+    if bad=='hidden':
+        stop['view_unverified']=True
+    if bad=='moved':
+        stop['view_stable']=False
+    if bad=='duplicate':
+        raw=first[0][1]
+    if bad=='gap':
+        n+=1
+    if bad=='late':
+        pts=250001
+    second.interval[109]=[(at,raw,pts,n)]
+    review=gap.Review()
+    review.plan(first,[start],.5)
+    if bad=='discontinuity':
+        review.previous=None
+    rows=[stop]
+    plan=review.plan(second,rows,.5)
+    if bad=='revoked':
+        def deny(*args):
+            raise HTTPException(403)
+        with pytest.raises(HTTPException):
+            gap.recover(plan,second,rows,dict(threshold=.5),[],deny,lambda *_:pytest.fail())
+        assert len(rows)==len(second)==1
+    else:
+        assert plan is None and not review.followed
+
+
+def test_interval_confirmation_rejects_recomputed_transition():
+    batch,rows=group(initial=True)
+    plan=gap.Review().plan(batch,rows,.5)
+    def infer(*args):
+        return [row(.41,pair_aligned=True),row(.61,view_check='transition')]
+    stats=gap.recover(plan,batch,rows,dict(threshold=.5),[],lambda:None,infer)
+    assert not stats['interval_confirmed'] and len(rows)==2

@@ -72,7 +72,8 @@ def test_unconfirmed_frame_never_changes_the_result(proposal):
 
 
 @pytest.mark.parametrize('row',[score(.399),score(.5),score(.45,view_changed=True),
-                                score(.41,signal_missing=True),score(.43,None)])
+                                score(.41,signal_missing=True),score(.43,None),
+                                score(.44,view_check='transition'),score(.45,view_unverified=True)])
 def test_regular_alarm_and_unsafe_anchors_do_not_trigger_another_call(row):
     def never(*args):
         pytest.fail('unexpected lookback')
@@ -95,6 +96,17 @@ def test_limit_extra_work_and_never_feed_supplemental_results_back_to_history():
     stats = recover(batch,rows,dict(threshold=.5),[],lambda:None,check)
     assert stats == dict(checked=2,confirmed=2)
     assert len(batch)==6 and batch.media[3][1]==7 and rows[3]['smoke_probability']==.65
+
+
+def test_only_regular_inference_can_advance_the_window(monkeypatch):
+    from generic_agents import fire_inference_worker as child, industry_video_inference as inference
+    pins=['a','b']
+    monkeypatch.setattr(inference,'runtime',lambda:('py','av',dict(zip(inference._PINS,pins,strict=True))))
+    monkeypatch.setattr(child,'analyze',lambda *_:[dict(_next_window={'batch':3})])
+    window={'history':{'batch':2}}
+    for optional in (True,True,False):
+        result=inference._infer([],dict(_segment=window,_check_pairs=optional),pins,lambda:None)
+        assert result==[{}] and window['history']=={'batch':2 if optional else 3}
 
 
 def test_no_neighbor_through_hidden_clock_reset_or_resize():

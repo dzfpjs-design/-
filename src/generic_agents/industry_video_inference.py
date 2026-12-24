@@ -138,7 +138,9 @@ def _infer(batch, context, pins, validate):
     rows = analyze(python, config, batch, context, validate)
     window = context.get('_segment')
     if window and rows:
-        window['history'] = rows[-1].pop('_next_window',{})
+        following = rows[-1].pop('_next_window',{})
+        if not context.get('_check_pairs'):
+            window['history'] = following
     return rows
 
 

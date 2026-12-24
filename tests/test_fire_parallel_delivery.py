@@ -294,9 +294,16 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                     with Session(engine()) as db:
                         began = clock(db)
                     expected, workers = {}, [browser, worker, *senders]
-                    if os.getenv('GA_FIRE_WATCH_COST') == '1':
+                    tracing = os.getenv('GA_FIRE_WIRE_TRACE') == '1'
+                    if tracing:
+                        assert encoded and not os.getenv('GA_FIRE_WATCH_COST')
+                        args[args.index('generic_agents.industry_video_node')] = 'tests.fire_wire_capture'
+                        (folder/'lanes.json').write_text(json.dumps(labels))
+                    elif os.getenv('GA_FIRE_WATCH_COST') == '1':
                         args[args.index('generic_agents.industry_video_node')] = 'tests.fire_watch_cost'
                     for i, (api, rtsp, _, _) in enumerate(pairs):
+                        if tracing:
+                            env['GA_FIRE_TRACE_FILE'] = str(folder/f'committed-{i+1}.jsonl')
                         children = _launch(readers, [*args, '--volume', pin],
                                            dict(env, GA_MEDIA_ALLOWED_ORIGINS=api+','+rtsp),
                                            [tmp_path/f'worker-{i}'], deadline)
@@ -345,6 +352,16 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                     assert not db.scalar(select(Watch.id).filter_by(workspace_id=wid, enabled=True))
                     assert not db.scalar(select(Audit.id).filter_by(workspace_id=wid,
                                                                   action='industry.video.interrupted'))
+                    if tracing:
+                        created = {a.data['signal_id'] for a in db.scalars(select(Audit).filter_by(
+                            workspace_id=wid, action='industry.alert.created'))}
+                        alarms = {a.signal_id for a in db.scalars(select(wire.IndustryAlarm).filter_by(workspace_id=wid))}
+                        events = [dict(receipt=a.data['receipt'], sequence=a.data['segment_batch'],
+                                       clock=a.data['media_clock'], alarm=a.object_id in alarms,
+                                       new=a.object_id in created, adjacent=a.data.get('adjacent'))
+                                  for a in db.scalars(select(Audit).filter_by(
+                                      workspace_id=wid, action='industry.video.frame'))]
+                        (folder/'events.json').write_text(json.dumps(events, allow_nan=False))
                     for model in (Observation, Ticket):
                         assert not db.scalar(select(model.id).filter_by(workspace_id=wid).where(model.created_at > cutoff))
                 end = time.monotonic()+30
@@ -359,6 +376,10 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                     displayed=sum(a['shown'] is not None for a in opened)), allow_nan=False))
                 (tmp_path/'total').write_text(str(len(opened)))
                 (tmp_path/'total').rename(tmp_path/'stop')
+                if tracing:
+                    from tests.fire_wire_trace import verify_parallel
+                    matched = verify_parallel(folder,Path(os.environ['GA_FIRE_ENCODED_ARCHIVE']))
+                    (folder/'matched.json').write_text(json.dumps(matched))
             (folder/'delivery.png').write_bytes((tmp_path/'delivery.png').read_bytes())
             assert opened and min(len(opened), 20) <= int((tmp_path/'visible').read_text()) <= len(opened)
             assert all(a['shown'] is not None and a['shown'] >= a['alarm'] for a in opened)

@@ -5,6 +5,7 @@ import os
 from struct import Struct
 
 from .fire_media_clock import HEADER, UNKNOWN
+from .fire_visibility import breaks_view
 from .smoke_sequence import _aligned
 
 
@@ -118,8 +119,7 @@ def recover(batch, results, context, pins, validate, infer):
         return None
     choices = []
     for i, (r, (_, number)) in enumerate(zip(results, batch.media, strict=True)):
-        if (number in batch.adjacent and not r.get('signal_missing') and not r.get('view_changed')
-                and not r.get('comparison_failed') and r.get('box')
+        if (number in batch.adjacent and not r.get('signal_missing') and not breaks_view(r) and r.get('box')
                 and max(.4, threshold-.1) <= r['smoke_probability'] < threshold):
             choices.append(i)
     if not choices:
@@ -138,8 +138,7 @@ def recover(batch, results, context, pins, validate, infer):
     for i, frame, check, anchor in zip(choices, candidates, checks[::2], checks[1::2], strict=True):
         if (check['alarm'] and check['smoke_probability'] >= threshold and check.get('box')
                 and check.get('pair_aligned') is True and not anchor['alarm']
-                and all(not v.get('signal_missing') and not v.get('view_changed')
-                        and not v.get('comparison_failed') for v in (check,anchor))
+                and all(not v.get('signal_missing') and not breaks_view(v) for v in (check,anchor))
                 and _aligned(check['box'], results[i]['box'], .30)):
             supported.append((i,frame,check))
     stats = dict(checked=len(choices), confirmed=len(supported))

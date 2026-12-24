@@ -137,3 +137,19 @@ def test_compare_all_22_clips_and_34k_exposures():
         assert saved['rates']==assess(rows,clock,entry['time_base'],{v['frame']:v for v in extra})
         assert neighbor_phases(rows,entry['time_base'],continuous=True)==result['clips'][key]['continuous']
     assert total==34304
+
+
+def test_paired_trace_never_borrows_a_trigger_across_a_read_or_camera():
+    anchor = dict(ordinal=101,pts=4000000,jpeg='a',p=.44,s=.01,alarm=False,
+                  stable=True,changed=False,failed=False)
+    before = dict(channel='north',receipt='first',sequence=3,frames=[anchor])
+    hint = dict(side='start',trigger_ordinal=101,trigger_pts_us=4000000,
+                trigger_sha='a',trigger_probability=.44)
+    found = dict(ordinal=102,pts=4100000,jpeg='b',p=.6,s=.01,alarm=True,at='photo',adjacent=hint)
+    batch = dict(channel='north',receipt='first',sequence=4,frames=[found],selected='photo')
+    index = dict(b=dict(frame=7,primary=.6,secondary=.01))
+    assert match(batch,index,before)['frame']==7
+    for override in (dict(receipt='second'),dict(channel='south'),dict(sequence=2),
+                     dict(frames=[dict(anchor,stable=False)])):
+        with pytest.raises(AssertionError):
+            match(batch,index,dict(before,**override))

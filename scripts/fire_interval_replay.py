@@ -57,7 +57,9 @@ def simulate(folder,rows,scale):
                     batch.media.append((ticks[i],ordinal))
                     if last is not None and ticks[i]-ticks[last]<=2_000_000:
                         skipped=list(range(max(last+1,i-3),i))
-                        if last==phase and i>last+1 and last+1 not in skipped:
+                        # Match the packet budget. The ledger has no live view
+                        # lock, so it cannot claim a stable mid-stream recovery.
+                        if i>last+1 and last+1 not in skipped:
                             skipped.insert(0,last+1)
                         batch.interval[ordinal]=[(base+timedelta(microseconds=ticks[j]),j,ticks[j],j-phase+1)
                                                   for j in skipped]

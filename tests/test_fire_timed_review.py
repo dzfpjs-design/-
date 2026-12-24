@@ -200,3 +200,44 @@ class Temporal(TestCase):
             finally:
                 reader.release()
         self.assertEqual((seen,hits),(2865,6))
+
+
+@skipUnless(os.getenv('GA_FIRE_WIRE_ARCHIVE') and os.getenv('GA_SMOKE_PRIMARY_ONNX')
+            and importlib.util.find_spec('cv2'), 'Requires local H.264 archive and vision runtime')
+class InterruptedView(TestCase):
+    def test_unsettled_pan_cannot_be_recertified_by_a_similar_neighbor(self):
+        from scripts.fire_alert_video import checked
+        from scripts.fire_bench import PRIMARY, SECONDARY, SmokeDetector
+        from generic_agents.fire_interval import Review
+        from generic_agents.fire_media_clock import Capture
+        from generic_agents.fire_visibility import breaks_view
+
+        folder=Path(os.environ['GA_FIRE_WIRE_ARCHIVE'])/'pos11/relay'
+        rows=json.loads(checked(folder/'result.json',
+            'e798198fc01dc10fdf65d3a30a8b89e0ece720f01b37c34e7c66feb97351beeb'))['rows']
+        model=SmokeDetector(os.environ['GA_SMOKE_PRIMARY_ONNX'],os.environ['GA_SMOKE_SECONDARY_ONNX'],
+                            primary_sha256=PRIMARY,secondary_sha256=SECONDARY)
+        start=datetime(2026,1,1,tzinfo=timezone.utc)
+        def sample(i):
+            tick=(i-20)*40000
+            jpeg=checked(folder/f'{i:06d}.jpg',rows[i]['jpeg'])
+            return start+timedelta(microseconds=tick),jpeg,tick,i-19
+        window=dict(segment='one',batch=1)
+        context=dict(scope_id='test',source_id='fixed',view_id='one',threshold=.5,_segment=window)
+        first,second=Capture(),Capture()
+        for batch,ids in ((first,[20,27,34,41,48]),(second,[55])):
+            for i in ids:
+                packet=sample(i)
+                batch.append(packet[:2])
+                batch.media.append(packet[2:])
+        second.interval[36]=[sample(i) for i in (49,52,53,54)]
+        ordinary=_score(model,first,context)
+        self.assertTrue(breaks_view(ordinary[-1]))
+        window.update(batch=2,history=ordinary[-1].pop('_next_window'))
+        current=_score(model,second,context)
+        check=_score(model,[first[-1],sample(49)[:2]],dict(context,_check_pairs=True))
+        self.assertTrue(check[0]['pair_aligned'] and check[1]['alarm'])
+        review=Review()
+        self.assertIsNone(review.plan(first,ordinary,.5))
+        self.assertIsNone(review.plan(second,current,.5))
+        self.assertFalse(review.followed)

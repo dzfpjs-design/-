@@ -82,7 +82,8 @@ def preceding(skipped, current, clock, last, pts, through, *, opening=False, det
         return None
     frame, tick, epoch = skipped
     prior = media_time(frame)
-    distance = prior-through if opening else pts-prior
+    # The head may also be one of the last three skipped exposures.
+    distance = min(prior-through, pts-prior) if opening else pts-prior
     if (through == -(1<<63) or not through < prior < pts or distance > 250000
             or pts-through > 2000000 or not last < tick < clock
             or not (shape := _geometry(frame)) or shape != _geometry(current)):
@@ -197,7 +198,9 @@ def main():
                 if adjacent and unbroken:
                     record = ordinal, (frame, clock, round(clock*1_000_000)), detail
                     skipped.append(record)
-                    if extended and ordinal == 2:
+                    # Preserve just the first skipped exposure as well as the
+                    # three most recent. A plume can start well after login.
+                    if extended and opening is None:
                         opening = record
                 continue
             if originals:
@@ -215,7 +218,8 @@ def main():
                             items.insert(0,opening)
                         for number,record,prior_detail in items:
                             item = preceding(record,frame,clock,previous,pts,through,
-                                             opening=extended and number==2,detail=prior_detail)
+                                             opening=bool(opening and number==opening[0]),
+                                             detail=prior_detail)
                             if item:
                                 prior, epoch, raw, prior_flag = item
                                 # The parent maps this monotonic tick to database time.

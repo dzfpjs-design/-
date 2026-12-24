@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from generic_agents.db import engine
+from generic_agents.fire_media_clock import UNKNOWN
 from generic_agents.industry_automation import IndustryAlarm
 from generic_agents.industry_camera_reports import _ACTION
 from generic_agents.industry_task_models import IndustryTask
@@ -22,7 +23,7 @@ LOCKS = {
 }
 
 
-def match(batch,index):
+def match(batch,index,previous=None):
     shots=batch['frames']
     picked,=[v for v in shots if v['at']==batch['selected']]
     assert picked['alarm']==any(v['alarm'] for v in shots)
@@ -32,9 +33,15 @@ def match(batch,index):
             side = hint.get('side')
             assert side in (None,'start','end') and v is picked and v['alarm']
             if side=='start':
-                assert i==1 and v['ordinal']==2
-                trigger = shots[i-1]
-                assert trigger['ordinal']==1 and 0 < v['pts']-trigger['pts'] <= 250000
+                if i:
+                    trigger = shots[i-1]
+                else:
+                    assert previous and previous['channel']==batch['channel']
+                    assert previous['receipt']==batch['receipt'] and previous['sequence']+1==batch['sequence']
+                    trigger = previous['frames'][-1]
+                assert trigger['ordinal']+1==v['ordinal'] and 0 < v['pts']-trigger['pts'] <= 250000
+                if trigger['ordinal']>1:
+                    assert trigger['stable'] and not trigger['changed'] and not trigger['failed']
             else:
                 assert i+1 < len(shots)
                 trigger = shots[i+1]
@@ -124,10 +131,12 @@ def verify(wid,channels,clips,tmp_path,folder,payload):
         assert len(index)==len(r['rows'])
         counts=Counter()
         records=[]
+        previous=None
         for batch in logs:
             if batch['channel']!=channel:
                 continue
-            picked=match(batch,index)
+            picked=match(batch,index,previous)
+            previous=batch
             counts['frames']+=len(batch['frames'])
             counts['hits']+=sum(v['alarm'] for v in batch['frames'])
             counts['recovered']+=sum(v['recovered'] for v in batch['frames'])
@@ -151,3 +160,60 @@ def verify(wid,channels,clips,tmp_path,folder,payload):
         assert counts['linked']+counts['opened']==len(trace['alarms'])
         summary[name]=dict(counts=counts,batches=records)
     save(folder/'matched.json',summary)
+
+def verify_parallel(folder, root):
+    """Reconcile every committed inference and published frame in a paired RTSP test."""
+    def read(name):
+        return json.loads((folder/name).read_bytes())
+
+    labels = read('lanes.json')
+    report = read('delivery.json')
+    assert report['preencoded'] and len(labels) == len(report['traces']) == 16
+    pins = {k:v for path,key in LOCKS.items() for k,v in json.loads(checked(root/path,key)).items()}
+    frames, previous, counts, indices = {}, {}, {}, {}
+    for gateway in (1,2):
+        with (folder/f'committed-{gateway}.jsonl').open() as stream:
+            for batch in map(json.loads, stream):
+                channel, ticket = batch['channel'], batch['receipt']
+                lane = labels[channel]
+                assert gateway == lane['gateway']
+                key = lane['clip'][4:9]+'/relay'
+                if key not in indices:
+                    rows = json.loads(checked(root/key/'result.json',pins[key]))['rows']
+                    indices[key] = {r['jpeg']:r for r in rows}
+                    assert len(indices[key]) == len(rows)
+                match(batch,indices[key],previous.get(channel))
+                previous[channel] = batch
+                entry = counts.setdefault(channel, dict(**lane, sampled=0, above=0, alarms=0,
+                                                         opened=0, recovered=[]))
+                for frame in batch['frames']:
+                    identity = ticket,batch['sequence'],frame['ordinal']
+                    assert identity not in frames
+                    frames[identity] = channel,frame
+                    entry['sampled'] += 1
+                    entry['above'] += int(frame['alarm'])
+    used = set()
+    for event in read('events.json'):
+        clock = event['clock']
+        identity = event['receipt'],event['sequence'],clock['ordinal']
+        assert identity not in used
+        used.add(identity)
+        channel,frame = frames[identity]
+        assert clock['pts_us']==(None if frame['pts']==UNKNOWN else frame['pts'])
+        assert event['adjacent']==frame.get('adjacent')
+        if event['adjacent']:
+            assert frame['pts']!=UNKNOWN
+        assert not event['new'] or event['alarm']
+        assert not event['alarm'] or frame['alarm']
+        entry = counts[channel]
+        entry['alarms'] += int(event['alarm'])
+        entry['opened'] += int(event['new'])
+        if event['adjacent'] and event['alarm']:
+            entry['recovered'].append(frame['frame'])
+    assert counts.keys()==labels.keys()
+    for channel,trace in zip(labels,report['traces'],strict=True):
+        assert all(trace[k]==v for k,v in labels[channel].items())
+        assert counts[channel]['alarms']==len(trace['alarms'])
+        assert counts[channel]['opened']==sum(a['new'] for a in trace['alarms'])
+    assert sum(v['opened'] for v in counts.values())==report['opened']==report['displayed']
+    return list(counts.values())

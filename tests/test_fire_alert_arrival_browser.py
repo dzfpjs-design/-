@@ -173,20 +173,32 @@ else:
 
     @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_TEMPORAL','GA_PLAYWRIGHT_PYTHON')),
                         reason='Requires pinned public video frames, smoke runtime and browser')
-    def test_camera_opening_straddles_batches(client,account,monkeypatch,tmp_path):
-        """Replay the pos13 relay phase that loses frame 3 when frame 2 ends a batch."""
+    @pytest.mark.parametrize('name,ledger,period,groups,trigger,recovered',[
+        ('pos13','ff9cfc4e2ef9789066b2cce03c50e530500b77dc09e4d3d3b4a9f750cd946d8e',
+         '100/2997', ((2,), (10,)), 2, 3),
+        ('pos07','08be03a2c35ec389e80e19a2df9ae3d4671c40d290484a38421ef2effa6c386c',
+         '1/10', ((420,423,426,429,432), (435,438,441,444,447)), 447, 446),
+        # A deliberately longer 500 ms sample gap. The last three skipped
+        # pictures do not include the genuine first successor, frame 446.
+        ('pos07','08be03a2c35ec389e80e19a2df9ae3d4671c40d290484a38421ef2effa6c386c',
+         '1/10', ((433,436,439,442,445), (450,)), 445, 446),
+    ],ids=['opening','previous','later'])
+    def test_camera_opening_straddles_batches(client,account,monkeypatch,tmp_path,
+                                             name,ledger,period,groups,trigger,recovered):
+        """Replay pinned short peaks with a controlled sample phase and real inference."""
         from fractions import Fraction
         from generic_agents.evidence import evidence_bytes
         from generic_agents.industry_camera_reports import _ACTION
         from generic_agents.models import Audit, Observation
         from scripts.fire_alert_video import checked
 
-        folder = Path(os.environ['GA_FIRE_TEMPORAL'])/'网关逐帧复核/pos13/relay'
-        ledger = 'ff9cfc4e2ef9789066b2cce03c50e530500b77dc09e4d3d3b4a9f750cd946d8e'
+        folder = Path(os.environ['GA_FIRE_TEMPORAL'])/'网关逐帧复核'/name/'relay'
         rows = json.loads(checked(folder/'result.json', ledger))['rows']
-        frames = {i:checked(folder/f'{i:06d}.jpg',rows[i]['jpeg']) for i in (2,3,7,8,9,10)}
-        assert .40 <= rows[2]['primary'] < .50 <= rows[3]['primary'] and rows[10]['primary'] < .5
-        monkeypatch.setenv('GA_EXPECT_ALARM_PHOTO', rows[3]['jpeg'])
+        first = groups[0][0]
+        frames = {i:checked(folder/f'{i:06d}.jpg',rows[i]['jpeg']) for i in range(first,groups[-1][-1]+1)}
+        assert .40 <= rows[trigger]['primary'] < .50 <= rows[recovered]['primary']
+        assert all(rows[i]['primary'] < .5 for group in groups for i in group)
+        monkeypatch.setenv('GA_EXPECT_ALARM_PHOTO', rows[recovered]['jpeg'])
         monkeypatch.setattr(settings(),'video_watch_adjacent',True)
         monkeypatch.setattr(settings(),'video_watch_interval_review',True)
         for station in _station(client,account):
@@ -196,17 +208,21 @@ else:
                 began = now()
 
                 def sample(i):
-                    pts = round(Fraction(100_000_000,2997)*(rows[i]['pts']-rows[2]['pts']))
-                    return began+timedelta(microseconds=pts),frames[i],pts,i-1
+                    pts = round(Fraction(period)*1_000_000*(rows[i]['pts']-rows[first]['pts']))
+                    return began+timedelta(microseconds=pts),frames[i],pts,i-first+1
 
-                for i in (2,10):
-                    stamp,raw,pts,ordinal = sample(i)
+                previous = None
+                for group in groups:
                     batch = Capture()
-                    batch.append((stamp,raw))
-                    batch.media.append((pts,ordinal))
-                    if i==10:
-                        batch.interval[ordinal] = [sample(j) for j in (3,7,8,9)]
-                        batch.adjacent[ordinal] = sample(9)
+                    for i in group:
+                        stamp,raw,pts,ordinal = sample(i)
+                        batch.append((stamp,raw))
+                        batch.media.append((pts,ordinal))
+                        if previous is not None:
+                            skipped = list(range(previous+1,i))
+                            batch.interval[ordinal] = [sample(j) for j in sorted(set(skipped[:1]+skipped[-3:]))]
+                            batch.adjacent[ordinal] = sample(i-1)
+                        previous = i
                     time.sleep(max(0,(stamp-now()).total_seconds()))
                     validate()
                     submit(batch)
@@ -222,7 +238,7 @@ else:
                         if db.scalar(select(IndustryAlarm).filter_by(workspace_id=wid)):
                             break
                 else:
-                    pytest.fail('No alarm for the recovered opening frame')
+                    pytest.fail('No alarm for the recovered frame')
             engine().dispose()
             with Session(engine()) as db:
                 event, = db.scalars(select(IndustryAlarm).filter_by(workspace_id=wid))
@@ -232,13 +248,17 @@ else:
                     workspace_id=wid,object_id=event.signal_id))}
                 photo,meta = records[_ACTION],records['industry.video.frame']
                 hint = meta['adjacent']
-                assert hint['side']=='start' and hint['trigger_ordinal']==1
-                assert hint['trigger_sha']==rows[2]['jpeg'] and meta['media_clock']['ordinal']==2
-                assert abs(hint['trigger_probability']-rows[2]['primary']) < .0001
+                if trigger>first and recovered>trigger:
+                    # The pair alone cannot certify the view after a batch cut.
+                    assert 'alarm_areas' not in meta and 'review_cue' not in meta
+                assert hint.get('side')==('start' if recovered>trigger else None)
+                assert hint['trigger_ordinal']==trigger-first+1
+                assert hint['trigger_sha']==rows[trigger]['jpeg'] and meta['media_clock']['ordinal']==recovered-first+1
+                assert abs(hint['trigger_probability']-rows[trigger]['primary']) < .0001
                 observed = db.get(Observation,event.signal_id)
-                assert abs(observed.data['attributes']['smoke_probability']-rows[3]['primary']) < .0001
+                assert abs(observed.data['attributes']['smoke_probability']-rows[recovered]['primary']) < .0001
                 _,raw = evidence_bytes(db, Principal(actor,wid,'operator',''), photo['image'])
-                assert raw==frames[3] and photo['sha']==rows[3]['jpeg']
+                assert raw==frames[recovered] and photo['sha']==rows[recovered]['jpeg']
                 receipt, = db.scalars(select(Audit).filter_by(workspace_id=wid,object_id=task.id,
                     action='industry.alert.shown'))
                 assert receipt.data['viewer']=='assigned' and receipt.created_at<=task.accepted_at

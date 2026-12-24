@@ -97,3 +97,14 @@ def test_revocation_is_not_downgraded_to_busy(monkeypatch):
     with pytest.raises(HTTPException):
         video._review_skipped(batch, rows, {'threshold': .5}, [], lambda: None, None)
     assert inference._lanes.acquire(blocking=False) and len(batch) == 2
+
+
+def test_busy_midstream_successor_restores_only_its_own_slot():
+    batch,_=group()
+    rows=[row(.43,view_stable=True),row(.1,view_stable=True)]
+    decision=fire_interval.Review()
+    decision.spent=True
+    inference._lanes.acquire()
+    assert video._review_skipped(batch,rows,{'threshold':.5},[],lambda:None,decision)=={'busy':1}
+    assert decision.spent and not decision.followed
+    assert len(batch)==len(rows)==2

@@ -5,6 +5,7 @@ from hashlib import sha256
 
 from .fire_adjacent import ReviewBusy
 from .fire_media_clock import UNKNOWN
+from .fire_visibility import breaks_view
 from .smoke_sequence import _aligned, _box
 
 MAX_UNSAMPLED = 3
@@ -13,7 +14,7 @@ _Sample = namedtuple('_Sample', 'stamp pts ordinal result raw')
 
 
 def usable(value):
-    return (not any(value.get(field) for field in ('signal_missing','view_changed','comparison_failed'))
+    return (not value.get('signal_missing') and not breaks_view(value)
             and not value.get('alarm') and _box(value.get('box')) is not None)
 
 
@@ -43,24 +44,35 @@ def confirms(candidate, anchor, threshold):
 
 
 class Review:
-    """One opening or repeated-plume check per read, always subordinate to a primary alarm."""
+    """Per read, one opening/tail scan and at most one later stable-view pair."""
     def __init__(self):
         self.previous = None
         self.spent = False
+        self.followed = False
+
+    def release(self, plan):
+        """An unstarted review must not consume a slot for this read."""
+        _,side,_,anchor = plan
+        if side == 'start' and anchor.ordinal != 1:
+            self.followed = False
+        else:
+            self.spent = False
 
     def plan(self, batch, results, threshold):
         previous, self.previous = self.previous, None
-        if self.spent:
+        if self.spent and self.followed:
             return None
-        # Only the first sample can anchor a check in a later batch. Keep its
-        # JPEG with the clock state so a timeline reset also drops the image.
+        # Keep at most one JPEG across batches. Clearing the clock also
+        # releases the previous image. Never take a candidate across a read.
         last_pts, last_n = batch.media[-1]
         if last_pts != UNKNOWN and usable(results[-1]):
-            keep = last_n == 1 and _opening_score(results[-1]['smoke_probability'],threshold)
+            keep = (last_n == 1 or not self.followed and results[-1].get('view_stable') is True)
+            keep = keep and _opening_score(results[-1]['smoke_probability'],threshold)
             self.previous = _Sample(batch[-1][0], last_pts, last_n, results[-1],
                                     batch[-1][1] if keep else None)
         if any(r['alarm'] for r in results):
             return None
+        later = None
         for i,((stamp,image),(pts,n),result) in enumerate(zip(batch,batch.media,results,strict=True)):
             prior = previous
             previous = _Sample(stamp,pts,n,result,image)
@@ -78,20 +90,33 @@ class Review:
                 at,_,clock,num=frame
                 if not (start < at < stamp and then < clock < pts and index < num < n):
                     continue
-                if (index==1 and prior.raw is not None and num==index+1 and clock-then<=MAX_GAP_US
+                if (prior.raw is not None and num==index+1 and clock-then<=MAX_GAP_US
+                        and frame[1] != prior.raw and frame[1] != image
                         and at-start<=timedelta(milliseconds=500)):
                     head.append(frame)
                 if (n-num<=MAX_UNSAMPLED and pts-clock<=MAX_GAP_US
                         and stamp-at<=timedelta(milliseconds=500)):
                     tail.append(frame)
-            side = request(old,result,threshold,bool(head))
+            if (not self.followed and index>1 and head and old.get('view_stable') is True
+                    and result.get('view_stable') is True and request(old,result,threshold,True)=='start'
+                    and (later is None or old['smoke_probability'] > later[3].result['smoke_probability'])):
+                later = i,'start',head[:1],prior
+            side = None if self.spent else request(old,result,threshold,index==1 and bool(head))
             if not side:
                 continue
             choices,anchor = (head,prior) if side=='start' else (tail,previous)
             if choices:
                 self.spent=True
-                self.previous=None
+                if self.previous and self.previous.raw is None:
+                    self.previous=None
                 return i,side,choices[:MAX_UNSAMPLED],anchor
+        if later:
+            self.followed=True
+            if self.spent:
+                self.previous=None
+            elif self.previous:
+                self.previous=self.previous._replace(raw=None)
+            return later
         return None
 
 
@@ -121,7 +146,7 @@ def recover(plan, batch, results, context, pins, validate, infer):
         candidate,again = rows[::-1] if side=='start' else rows
         if (usable(again) and confirms(candidate,anchor.result,threshold)
                 and confirms(candidate,again,threshold)
-                and not any(candidate.get(k) for k in ('signal_missing','view_changed','comparison_failed'))):
+                and not candidate.get('signal_missing') and not breaks_view(candidate)):
             found.append((frame,candidate))
     if found:
         (at,raw,pts,n), best = max(found,key=lambda r:r[1]['smoke_probability'])
