@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 
+from .fire_adjacent import ReviewBusy
 from .fire_inference_worker import _MAX_CHILDREN
 
 # The decoder may be waiting on network or permission checks. Reserve scarce
@@ -89,8 +90,24 @@ def _acquire_lane(validate):
         raise
 
 
+def _try_idle():
+    if not _order.acquire(blocking=False):
+        return False
+    try:
+        return not _waiting and _lanes.acquire(blocking=False)
+    finally:
+        _order.release()
+
+
 def infer(batch, context, pins, validate=None):
-    waited = _acquire_lane(validate)
+    if isinstance(context, dict) and context.get('_check_pairs') is True:
+        # The adjacent and interval checks both run on the scoring thread.
+        # Never join the primary FIFO or spend its timeout on optional work.
+        if not _try_idle():
+            raise ReviewBusy
+        waited = False
+    else:
+        waited = _acquire_lane(validate)
     try:
         if waited and validate:
             validate()
@@ -102,9 +119,8 @@ def infer(batch, context, pins, validate=None):
 
 def inspect_detail(stamp, data, context, pins, validate):
     """Use only an available inference slot. No waiting or main sequence history."""
-    with _order:
-        if _waiting or not _lanes.acquire(blocking=False):
-            raise TimeoutError("No optional inference slot")
+    if not _try_idle():
+        raise TimeoutError("No optional inference slot")
     try:
         independent = {k: context[k] for k in ('scope_id', 'source_id', 'view_id', 'threshold')}
         result, = _infer([(stamp, data)], independent, pins, validate)

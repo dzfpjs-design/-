@@ -83,7 +83,7 @@ def sources(root, extended=False):
     return [clips[i] for i in (0,3,1,4,2,5)] + clips[6:]
 
 
-def gateway(stack, clips, directory, *, encoded=False, passthrough=False):
+def gateway(stack, clips, directory, *, encoded=False, passthrough=False, verified_inputs=None):
     media = list(clips)
     if encoded:
         from scripts.fire_wire_probe import encode
@@ -102,6 +102,8 @@ def gateway(stack, clips, directory, *, encoded=False, passthrough=False):
             return subprocess.check_output([*exe,'-i',str(path),'-an','-f','hash','-'],timeout=25)
         assert digest(dest)==digest(src)
         media[i] = dest
+        if verified_inputs is not None:
+            verified_inputs[dest] = src
     with socket.socket() as first, socket.socket() as second:
         for sock in (first,second):
             sock.bind(('127.0.0.1',0))

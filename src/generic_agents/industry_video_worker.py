@@ -1116,6 +1116,25 @@ class _Connection:
         return deadline
 
 
+def _review_skipped(batch, results, context, pins, validate, interval):
+    """Count a busy section once, without counting skipped pairs as negatives."""
+    from . import fire_adjacent, fire_interval
+    plan = interval.plan(batch, results, context['threshold']) if interval else None
+    try:
+        stats = fire_adjacent.recover(batch, results, context, pins, validate, infer)
+    except fire_adjacent.ReviewBusy:
+        if plan:
+            interval.spent = False
+        return {'busy': 1}
+    if not plan or any(r['alarm'] for r in results):
+        return stats
+
+    extra = fire_interval.recover(plan, batch, results, context, pins, validate, infer)
+    if extra.get('busy') and not extra.get('interval_checked'):
+        interval.spent = False
+    return {**(stats or {}), **extra}
+
+
 def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture_mode=None, review_details=False):
     trial = settings().video_watch_detail_workspace
     if picture_mode is None and trial and workspace == str(trial):
@@ -1206,13 +1225,8 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                     if interval and timeline.broken:
                         interval.previous = None
                     if alternate:
-                        from .fire_adjacent import recover
                         try:
-                            plan = interval.plan(batch,results,context['threshold']) if interval else None
-                            stats = recover(batch, results, alternate, pins, validate, infer)
-                            if plan and not any(r['alarm'] for r in results):
-                                checked = fire_interval.recover(plan,batch,results,alternate,pins,validate,infer)
-                                stats = {**(stats or {}),**checked}
+                            stats = _review_skipped(batch, results, alternate, pins, validate, interval)
                         except HTTPException:
                             raise
                         except Exception as exc:

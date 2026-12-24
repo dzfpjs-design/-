@@ -3,6 +3,7 @@ from collections import namedtuple
 from datetime import timedelta
 from hashlib import sha256
 
+from .fire_adjacent import ReviewBusy
 from .fire_media_clock import UNKNOWN
 from .smoke_sequence import _aligned, _box
 
@@ -102,13 +103,19 @@ def recover(plan, batch, results, context, pins, validate, infer):
     # Each pair needs its own background and timestamps. Do not reuse a
     # descriptor or a visibility decision from an unrelated frame.
     found=[]
+    checked = 0
     for frame in choices:
         pair = [frame[:2],(anchor.stamp,anchor.raw)]
         if side=='start':
             pair.reverse()
         validate()
-        rows = infer(pair,check,pins,validate)
+        try:
+            rows = infer(pair,check,pins,validate)
+        except ReviewBusy:
+            # Preserve already verified pairs, but yield the remaining slots.
+            break
         validate()
+        checked += 1
         if len(rows)!=2 or rows[0].get('pair_aligned') is not True:
             continue
         candidate,again = rows[::-1] if side=='start' else rows
@@ -126,4 +133,7 @@ def recover(plan, batch, results, context, pins, validate, infer):
         batch.insert(i,(at,raw))
         batch.media.insert(i,(pts,n))
         results.insert(i,best)
-    return dict(interval_checked=len(choices),interval_confirmed=len(found))
+    stats = dict(interval_checked=checked, interval_confirmed=len(found)) if checked else {}
+    if checked < len(choices):
+        stats['busy'] = 1
+    return stats

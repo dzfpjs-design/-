@@ -16,9 +16,10 @@ from sqlalchemy.orm import Session
 
 from generic_agents.config import settings
 from generic_agents.db import engine
+from generic_agents.industry_observation import IndustryObservationGrant as Grant
 from generic_agents.industry_video import IndustryVideoWatch as Watch
 from generic_agents.media_monitor import clock
-from generic_agents.models import Audit, Observation, VideoReadReservation as Ticket
+from generic_agents.models import Audit, MediaChannel, MediaGateway, Observation, VideoReadReservation as Ticket
 from generic_agents.video_read_boundary import checked
 from tests import test_fire_rtsp_duty as wire
 from tests.test_fire_alert_arrival_browser import _duty_browser
@@ -28,8 +29,22 @@ from tests.test_industry_video import _station
 from tests.test_setup_trial import _ok
 
 
-def _sampling(wid, expected, duration=30):
+def _sampling(wid, expected, duration=30, *, labels=None, folder=None):
     with Session(engine()) as db:
+        if labels is not None:
+            # Per-receipt causes and the whole watch ledger have different
+            # scopes after a reconnect. Record the original break immediately.
+            stops = db.execute(select(Watch.channel_id, Audit.data)
+                               .join(Audit, Audit.object_id == Watch.id)
+                               .where(Watch.workspace_id == wid, Audit.workspace_id == wid,
+                                      Audit.action == 'industry.video.interrupted',
+                                      Watch.channel_id.in_(tuple(labels)))).all()
+            if stops:
+                failures = [dict(**labels[channel], stage=info['stage'], error=info['error'],
+                                 reason=info.get('reason'), samples=(info.get('capture') or {}).get('samples'))
+                            for channel, info in stops]
+                (folder/'interrupted.json').write_text(json.dumps(failures, allow_nan=False))
+                pytest.fail('Continuous read interrupted, see interrupted.json')
         rows = db.execute(select(Watch, Ticket).join(Ticket, Ticket.id == Watch.data['receipt'].as_string())
                           .where(Watch.workspace_id == wid, Ticket.workspace_id == wid, Watch.enabled)).all()
         now = clock(db)
@@ -48,14 +63,115 @@ def _sampling(wid, expected, duration=30):
         return active if active.keys() == expected.keys() else None
 
 
-def _delivery(wid, channels, subjects, began):
+def _stream_labels(clips, pairs, channels, subjects, bindings, verified_inputs=None):
+    # Source order is fixed before any reader starts. Never infer a camera from
+    # a set, the DB result order or which reader happened to capture first.
+    assert tuple(channels) == tuple(subjects)
+    assert len(channels) == len(set(channels.values())) == len(bindings) == len(pairs)*len(clips)
+    assert len({s['source_id'] for s in subjects.values()}) == len(channels)
+    labels = {}
+    for lane, (subject, ch) in enumerate(channels.items(), 1):
+        gateway, index = divmod(lane-1, len(clips))
+        _, rtsp, names, publishers = pairs[gateway]
+        args = publishers[index].args
+        actual = Path(args[args.index('-i')+1])
+        assert (verified_inputs or {}).get(actual, actual) == clips[index]
+        assert args[-1] == rtsp+'/'+names[index]
+        source = subjects[subject]
+        assert bindings[ch] == (source['source_id'], source['entity_id'], rtsp, names[index])
+        labels[ch] = dict(lane=lane, gateway=gateway+1, clip=clips[index].name)
+    return labels
+
+
+def _bindings(wid):
+    with Session(engine()) as db:
+        rows = db.execute(select(Watch.channel_id, Grant.source_id, Grant.entity_id,
+                                 MediaGateway.data['rtsp_origin'].as_string(), MediaChannel.path)
+                          .select_from(Watch).join(Grant, Watch.grant_id == Grant.id)
+                          .join(MediaChannel, Watch.channel_id == MediaChannel.id)
+                          .join(MediaGateway, MediaChannel.gateway_id == MediaGateway.id)
+                          .where(Watch.enabled, Watch.workspace_id == wid, Grant.workspace_id == wid,
+                                 MediaChannel.workspace_id == wid, MediaGateway.workspace_id == wid)).all()
+        bindings = {row[0]:tuple(row[1:]) for row in rows}
+        assert len(bindings) == len(rows)
+        return bindings
+
+
+def _delivery(wid, channels, subjects, began, labels):
     traces = wire.records(wid, channels, subjects, began)
+    for trace, ch in zip(traces, channels.values(), strict=True):
+        trace.update(labels[ch])
+        for alarm in trace['alarms']:
+            alarm.update(labels[ch])
     opened = [a for t in traces for a in t['alarms'] if a['new']]
     return traces, opened
 
 
-def _long_read(wid, expected, first, folder):
-    active = _sampling(wid, expected, 900)
+def test_parallel_source_mapping_rejects_crossed_paths_and_reordered_reads(monkeypatch):
+    from types import SimpleNamespace
+
+    clips = [Path('smoke.avi'), Path('clear.avi')]
+    pairs, subjects, channels, bindings = [], {}, {}, {}
+    for gateway in ('first', 'second'):
+        names, publishers = [], []
+        for index, clip in enumerate(clips):
+            path = f'camera-{index}'
+            subject = gateway + path
+            channel = 'channel-' + subject
+            names.append(path)
+            publishers.append(SimpleNamespace(args=['-i', str(clip), gateway+'/'+path]))
+            subjects[subject] = dict(source_id=subject, entity_id=path)
+            channels[subject] = channel
+            bindings[channel] = (subject, path, gateway, path)
+        pairs.append((None, gateway, names, publishers))
+    shuffled = dict(reversed(list(bindings.items())))
+    labels = _stream_labels(clips, pairs, channels, subjects, shuffled)
+    with monkeypatch.context() as temporary:
+        temporary.setattr(pairs[0][3][1], 'args', ['-i', 'clocked.mkv', 'first/camera-1'])
+        with pytest.raises(AssertionError):
+            _stream_labels(clips, pairs, channels, subjects, shuffled)
+        remux = {Path('clocked.mkv'): clips[1]}
+        assert _stream_labels(clips, pairs, channels, subjects, shuffled, remux) == labels
+    assert tuple(labels) == tuple(channels.values())
+    assert list(labels.values())[2] == dict(lane=3, gateway=2, clip='smoke.avi')
+    monkeypatch.setattr(wire, 'records', lambda *_: [dict(alarms=[dict(new=True)]) for _ in labels])
+    traces, alarms = _delivery(None, channels, subjects, None, labels)
+    for trace, alarm, label in zip(traces, alarms, labels.values(), strict=True):
+        assert all(trace[k] == alarm[k] == v for k, v in label.items())
+    with pytest.raises(AssertionError):
+        _long_read(None, shuffled, None, None, labels)
+    with pytest.raises(AssertionError):
+        _stream_labels(clips[::-1], pairs, channels, subjects, bindings)
+    with pytest.raises(AssertionError):
+        _stream_labels(clips, pairs, channels, subjects, dict(zip(bindings, shuffled.values(), strict=True)))
+
+
+def test_interruption_report_is_scoped_and_precedes_coverage(client, account, monkeypatch, tmp_path):
+    from generic_agents import industry_video as video
+    from generic_agents import industry_video_worker as worker
+
+    def backlog(*args):
+        raise TimeoutError('Processing queue full')
+
+    monkeypatch.setattr(video, 'models', lambda: ['a'*64, 'b'*64])
+    monkeypatch.setattr(worker, 'models', video.models)
+    monkeypatch.setattr(worker, 'capture', backlog)
+    for wid, _, current, _, _ in _station(client, account):
+        channel = current()['channels'][0]['id']
+        label = dict(lane=3, gateway=2, clip='road.avi')
+        labels = {channel: label}
+        assert _sampling(wid, labels, labels=labels, folder=tmp_path) is None
+        assert worker.watch_once(wid)
+        with pytest.raises(pytest.fail.Exception, match='Continuous read interrupted'):
+            _sampling(wid, labels, labels=labels, folder=tmp_path)
+        failure, = json.loads((tmp_path/'interrupted.json').read_text())
+        assert failure == dict(label, stage='capture', error='TimeoutError',
+                               reason='capture_backlog', samples=None)
+
+
+def _long_read(wid, expected, first, folder, labels):
+    assert tuple(expected) == tuple(labels)
+    active = _sampling(wid, expected, 900, labels=labels, folder=folder)
     assert active and all(active[ch]['receipt'] == first[ch]['receipt'] for ch in expected)
     with Session(engine()) as db:
         cameras = {r.channel_id:r for r in db.scalars(select(Watch).filter_by(workspace_id=wid, enabled=True))}
@@ -71,8 +187,8 @@ def _long_read(wid, expected, first, folder):
             assert 0 < data['stream_until'] - now <= 12
             ticks = (info['first_pts_us'], info['last_pts_us'])
             skew = None if None in ticks else round(span * 1000 - (ticks[1] - ticks[0]) / 1000)
-            progress.append(dict(span=span, skew_ms=skew, samples=info['samples'], missing=info['missing'], gaps=info['gaps'],
-                                 reasons=info.get('unverified_ms', {}),
+            progress.append(dict(**labels[ch], span=span, skew_ms=skew, samples=info['samples'], missing=info['missing'], gaps=info['gaps'],
+                                 reasons=info.get('unverified_ms', {}), adjacent=info.get('adjacent', {}),
                                  resets=info['resets'], coverage=list(data['coverage']['totals'].values())))
         (folder/'coverage.json').write_text(json.dumps(progress, allow_nan=False))
         return min(r['span'] for r in progress) >= 90
@@ -95,11 +211,11 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
         subjects = dict(devices(client, url, count=16))
         assert len(subjects) == 16
         with ExitStack() as media:
-            pairs = []
+            pairs, verified_inputs = [], {}
             for i in range(2):
                 path = tmp_path / f'gateway-{i}'
                 path.mkdir()
-                pairs.append(wire.gateway(media, clips, path))
+                pairs.append(wire.gateway(media, clips, path, verified_inputs=verified_inputs))
             origins = ','.join(origin for pair in pairs for origin in pair[:2])
             monkeypatch.setenv('GA_MEDIA_ALLOWED_ORIGINS', origins)
             monkeypatch.setattr(settings(), 'media_allowed_origins', origins)
@@ -108,9 +224,10 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                 selected = wire.connect(client, url, list(subjects)[8*i:8*i+8], names, api, rtsp,
                                         already=channels.values(), keep_open=persistent)
                 channels.update(selected)
-                lanes.append(set(selected.values()))
+                lanes.append(tuple(selected.values()))
                 senders.extend(pubs)
             assert len(set(channels.values())) == 16
+            labels = _stream_labels(clips, pairs, channels, subjects, _bindings(wid), verified_inputs)
             env = dict(os.environ, GA_VIDEO_WATCH_READERS='8', GA_STORAGE_DIR=str(settings().storage_dir))
             args = [sys.executable, '-u', '-m', 'generic_agents.industry_video_node', '--workspace', wid, '--local']
             pin = subprocess.check_output([*args, '--prepare'], env=env, timeout=15, text=True).strip()
@@ -128,11 +245,13 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                                            [tmp_path/f'worker-{i}'], deadline)
                         expected.update(dict.fromkeys(lanes[i], next(iter(children))))
                         workers.extend(children.values())
-                    snapshot = _wait(workers, deadline, lambda: _sampling(wid, expected, duration))
+                    assert tuple(expected) == tuple(channels.values())
+                    snapshot = _wait(workers, deadline, lambda: _sampling(
+                        wid, expected, duration, labels=labels if persistent else None, folder=folder))
                     (folder/'running').write_text(str(len(snapshot)))
 
                     def two_turns():
-                        traces, _ = _delivery(wid, channels, subjects, began)
+                        traces, _ = _delivery(wid, channels, subjects, began, labels)
                         with Session(engine()) as db:
                             problems = db.scalars(select(Audit).filter_by(workspace_id=wid,
                                                   action='industry.video.interrupted')).all()
@@ -145,7 +264,7 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                         return traces if min(len(t['segments']) for t in traces) >= 2 else None
 
                     if persistent:
-                        _wait(workers, deadline, lambda: _long_read(wid, expected, snapshot, folder))
+                        _wait(workers, deadline, lambda: _long_read(wid, expected, snapshot, folder, labels))
                     else:
                         _wait(workers, deadline, two_turns)
                     with Session(engine()) as db:
@@ -173,7 +292,7 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                         assert not db.scalar(select(model.id).filter_by(workspace_id=wid).where(model.created_at > cutoff))
                 end = time.monotonic()+30
                 while True:
-                    traces, opened = _delivery(wid, channels, subjects, began)
+                    traces, opened = _delivery(wid, channels, subjects, began, labels)
                     if (opened and all(a['shown'] is not None for a in opened)) or time.monotonic() >= end:
                         break
                     time.sleep(.5)
@@ -187,6 +306,9 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
             assert opened and min(len(opened), 20) <= int((tmp_path/'visible').read_text()) <= len(opened)
             assert all(a['shown'] is not None and a['shown'] >= a['alarm'] for a in opened)
             if persistent:
+                coverage = json.loads((folder/'coverage.json').read_text())
+                for report, trace, label in zip(coverage, traces, labels.values(), strict=True):
+                    assert all(report[key] == trace[key] == value for key, value in label.items())
                 assert all(not t['issue'] and t['requests'] == 1 for t in traces)
                 assert any(a['captured'] > 60 for t in traces for a in t['alarms'])
                 continue

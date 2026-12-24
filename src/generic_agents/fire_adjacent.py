@@ -13,6 +13,10 @@ _SKIPPED = Struct('>qI')
 _FLAG = 1 << 31
 
 
+class ReviewBusy(Exception):
+    """A supplemental pair had no immediate capacity. No score was produced."""
+
+
 class CameraPipe:
     """Consume one bounded chunk per readiness signal so partial frames cannot block a flush."""
     def __init__(self, adjacent=False, timestamp=None, *, interval_review=False, quality=None):

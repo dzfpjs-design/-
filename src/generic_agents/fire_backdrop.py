@@ -1,12 +1,14 @@
 """Loss of a fixed background inside one authorized camera segment.
 
-Use the ORB features already computed for smoke triage. A warning means the
+Prefer the ORB features already computed for smoke triage. A warning means the
 previous view cannot be verified, not that smoke, a pan or a fault is proven.
 The reference is never updated to learn an obstruction as a new clear view.
 """
 from base64 import b64decode, b64encode
 from datetime import datetime
 from hashlib import sha256
+
+from . import fire_fixed_edges
 
 
 def _unpack(text):
@@ -109,8 +111,20 @@ def _step(state, view, row, now, jpeg):
         # Retain the uncertainty and require a new run of distinct images.
         if 'transition' in state:
             state['transition'] = [now.isoformat(), 0]
+        state.pop('candidate', None)
+        if 'locked' in state:
+            row['view_check'] = 'unconfirmed'
         return state
     state['last'] = view.pixels_sha256.hex()
+    if 'locked' in state:
+        same = fire_fixed_edges.compare(state, jpeg)
+        if same is None:
+            if 'transition' in state:
+                state['transition'] = [now.isoformat(), 0]
+            row['view_check'] = 'unconfirmed'
+            return state
+        switching = (detailed and same) if state.get('lost') else not (detailed and same)
+        return _transition(state, now, switching)
     points, desc = _unpack(state['features'])
     good = _matches(points, desc, view)
     if not state.get('ready'):
@@ -123,6 +137,7 @@ def _step(state, view, row, now, jpeg):
         age = (now - datetime.fromisoformat(state['since'])).total_seconds()
         if state['count'] >= 3 and age >= .5:
             state['ready'] = True
+            state.pop('candidate', None)
         return state
 
     lost = state.get('lost', False)
@@ -133,13 +148,17 @@ def _step(state, view, row, now, jpeg):
     else:
         switching = (len(good) <= min(16, .12 * len(points))
                      and not (detailed and _structure_remains(state['edges'], jpeg)))
+    return _transition(state, now, switching)
+
+
+def _transition(state, now, switching):
     if switching:
         run = state.setdefault('transition', [now.isoformat(), 0])
         if not run[1]:
             run[0] = now.isoformat()
         run[1] += 1
         if run[1] >= 3 and (now - datetime.fromisoformat(run[0])).total_seconds() >= .5:
-            state['lost'] = not lost
+            state['lost'] = not state.get('lost', False)
             del state['transition']
     else:
         state.pop('transition', None)
@@ -161,7 +180,25 @@ def assess(frames, rows, incoming, prior, max_gap):
             state = None
             waiting = None
         last = now
-        state = _step(state, incoming.get((sha256(jpeg).hexdigest(), now)), row, now, jpeg)
+        view = incoming.get((sha256(jpeg).hexdigest(), now))
+        # A moving foreground can leave abundant keypoints yet no repeated
+        # matches. Only try another witness while still waiting for first lock.
+        warm = (waiting and (now-waiting).total_seconds() >= 2
+                and state and not state.get('ready') and view
+                and state['shape'] == list(view.shape) and state['last'] != view.pixels_sha256.hex()
+                and row.get('visibility') == 'detail' and not row.get('observation_issue'))
+        candidate = state.get('candidate') if warm else None
+        state = _step(state, view, row, now, jpeg)
+        if warm and state and not state.get('ready'):
+            grid = fire_fixed_edges.seed(candidate, now, jpeg)
+            if grid and 'locked' in grid:
+                state = dict(grid, ready=True, shape=state['shape'], last=state['last'])
+            elif grid:
+                state['candidate'] = grid
+            else:
+                state.pop('candidate', None)
+        elif state:
+            state.pop('candidate', None)
         # An unconfirmed pan cannot supply evidence of when smoke first appeared.
         if state and state.get('ready'):
             waiting = None
@@ -171,7 +208,7 @@ def assess(frames, rows, incoming, prior, max_gap):
                 # A possible departure is already unsafe for a location-specific
                 # request. Keep the sustained loss rule for raising a view change.
                 row['view_check'] = 'transition'
-            else:
+            elif not row.get('view_check'):
                 row['view_stable'] = True
         elif (row.get('visibility') == 'detail' and not row.get('signal_missing')
               and row.get('observation_issue') not in ('stale', 'frozen')):
