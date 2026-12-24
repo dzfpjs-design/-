@@ -65,7 +65,7 @@ def _monitoring(db, p, app, enabled, revision):
         targets = [b['name'] for b in app['businesses'] if b['key'] in keys]
         state = ('invalid' if not available else 'unassigned' if not targets else 'paused' if not enabled else
                  'view_changed' if grant.id in shifted or (reading and reading.get('view_changed')) else
-                 'view_unverified' if grant.id in unverified else
+                 'view_unverified' if grant.id in unverified or (reading and reading.get('view_unverified')) else
                  'missing' if not reading else 'current' if reading['metric_ok'] else 'invalid_metric')
         result.append(dict(state=state, source=grant.data['source'], businesses=targets,
                            subject=grant.data['subject'] if available else None,

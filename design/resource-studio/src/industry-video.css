@@ -52,6 +52,13 @@
 @container (min-width:420px) {.iv-coverage dl {grid-template-columns:repeat(3,minmax(0,1fr))}}
 @container (min-width:850px) {.iv-coverage dl {grid-template-columns:repeat(6,minmax(0,1fr))}}
 .iv-coverage dd {font-weight:600;margin:3px 0 0}
+.iv-coverage-reasons {margin:12px 0 4px;border-radius:8px;background:#f1f6f9}
+.iv-coverage-reasons summary {padding:10px 12px;color:#195876;cursor:pointer;font-weight:600}
+.iv-coverage-reasons summary span {margin-left:.8em;color:#53697b;font-weight:400;display:inline-block}
+.iv-coverage-reasons[open] summary span {display:none}
+.iv-coverage-reasons ul {list-style:none;margin:0;padding:0 12px 6px}
+.iv-coverage-reasons li {display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-top:1px solid #dce6ed}
+.iv-coverage-reasons strong {color:#193e5c;white-space:nowrap}
 .iv-coverage p button {margin-left:8px}
 .iv-coverage-list {display:grid;gap:3px;max-height:188px;overflow:auto;margin-top:12px;padding:3px}
 .ia-desk .iv-coverage-list button {display:grid;align-items:center;grid-template-columns:auto minmax(0,1fr) 5em;gap:10px;width:100%;min-height:40px;border:1px solid transparent;padding:7px 8px;color:#395975}

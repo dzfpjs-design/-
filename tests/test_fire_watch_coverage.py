@@ -124,7 +124,7 @@ def test_no_credit_before_instrumentation_after_change_or_from_invalid_history()
         assert coverage.summary(updated, end) is None
 
 
-def sample_stream(client, station, monkeypatch, *, failure=False):  # noqa: F811
+def sample_stream(client, station, monkeypatch, *, failure=False, pan=False):  # noqa: F811
     wid, current, change = start(client, station)
     endpoint = station[1] + "/video-watch"
     def read(gateway, channel, deadline, permit, submit):
@@ -138,9 +138,11 @@ def sample_stream(client, station, monkeypatch, *, failure=False):  # noqa: F811
         submit(chunk(began, [225, 300], photos=images[3:]))
 
     def scores(batch, *args):
+        flags = {226:dict(view_check='transition'),301:dict(view_changed=True)} if pan else {}
         return [dict(smoke_probability=.08, secondary_score=.05, follow_up=False,
                      category="insufficient", reason="画面正常", alarm=False,
-                     visibility="limited" if n == 101 else "detail", view_stable=True) for _, n in batch.media]
+                     visibility="limited" if n == 101 else "detail",
+                     **flags.get(n,dict(view_stable=True))) for _, n in batch.media]
 
     monkeypatch.setattr(worker, "read_segment", read)
     monkeypatch.setattr(worker, "infer", scores)
@@ -175,3 +177,38 @@ def test_durable_authorized_overview_after_capture_and_stop(client, station, mon
         assert sum(day["limited_ms"] for day in closed["days"]) == 200
     _ok(change("start"))
     assert current()["coverage"] is None
+
+
+def test_view_transition_is_separate_from_a_lost_view_and_spans_midnight():
+    read = coverage.ContinuousRead()
+    events = [DETAIL,dict(view_check='transition'),dict(view_changed=True),
+              dict(view_check='transition'),dict(view_check='unconfirmed'),DETAIL]
+    data = add(opened(),chunk(EPOCH,[0,200,400,600,800,1000]),events,read=read)
+    assert read.unverified_ms==dict(transition=200,view_changed=400,unconfirmed=400)
+    end = EPOCH+timedelta(seconds=1)
+    assert 'reasons' not in coverage.summary(data,end)['today']
+    today,yesterday = coverage.summary(data,end,history=True)['days']
+    assert yesterday['reasons']==dict(transition=200,view_changed=300)
+    assert today['reasons']==dict(view_changed=100,unconfirmed=400)
+    assert sum(today['reasons'].values())==today['unverified_ms']==500
+    assert sum(yesterday['reasons'].values())==yesterday['unverified_ms']==500
+    assert not today['clear_ms'] and not yesterday['clear_ms']
+    assert add(data,chunk(EPOCH,[0,200,400]),events[:3])==data
+
+
+@pytest.mark.parametrize('missing',[None,{'analysis':1},{'unexpected':300},{'cut':-5,'clock':305},
+                                    {'checking':True,'unconfirmed':299},'invalid'])
+def test_unavailable_breakdown_preserves_totals_and_does_not_invent_old_reasons(missing):
+    data = add(opened(),chunk(EPOCH,[0,300]),[DETAIL,dict(view_changed=True)])
+    day, = data['coverage']['totals']
+    if missing is None:
+        data['coverage'].pop('reasons')
+    else:
+        data['coverage']['reasons'][day]=missing
+    end = EPOCH+timedelta(milliseconds=480)
+    today = coverage.summary(data,end,history=True)['today']
+    assert 'reasons' not in today and today['unverified_ms']==300
+    data = add(data,chunk(EPOCH,[350,480]),[DETAIL,dict(view_check='transition')])
+    current = coverage.summary(data,end,history=True)['today']
+    assert current['reasons']==dict(legacy=300,transition=130)
+    assert current['gap_ms']==50 and current['unverified_ms']==430

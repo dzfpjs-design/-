@@ -167,6 +167,7 @@ def test_stop_restart_durable_and_scoped(client, station, monkeypatch):  # noqa:
     def periods():
         return _ok(client.get(query))['rows'][0]['coverage']
     result = periods()
+    assert not result['previous_incomplete']
     previous, = result['previous']
     assert sum(d['limited_ms'] for d in previous['days']) == 200
     assert sum(d['limited_ms'] for d in result['days']) == 0
@@ -181,3 +182,39 @@ def test_stop_restart_durable_and_scoped(client, station, monkeypatch):  # noqa:
         audit.data = {**audit.data, 'coverage_scope':'changed'}
         db.commit()
     assert periods()['previous_incomplete'] and not periods()['previous']
+
+
+def test_cause_totals_across_upgrade_are_scoped_and_exclude_stopped_time():
+    from tests.test_fire_watch_coverage import add, chunk, DETAIL
+    db = Archive()
+    start = EPOCH+timedelta(seconds=1)
+    earlier = _open(start)
+    earlier.data = add(earlier.data,chunk(start,[0,400]),[DETAIL,dict(view_changed=True)])
+    earlier.data['coverage'].pop('reasons')  # Original stop report predates the breakdown.
+    _close(db,earlier,start+timedelta(seconds=1))
+    next_start = start+timedelta(seconds=3)
+    current = _open(next_start,earlier)
+    current.data = add(current.data,chunk(next_start,[0,300]),[DETAIL,dict(view_check='transition')])
+    report = _read(db,current,next_start+timedelta(seconds=1))
+    assert not report['previous_incomplete']
+    assert 'reasons' not in report['previous'][0]['days'][0]
+    day, = report['daily']
+    assert day['pause_ms']==2000 and day['unverified_ms']==700
+    assert day['reasons']==dict(legacy=400,transition=300) and day['gap_ms']==1300
+
+
+def test_polling_before_first_watch_does_not_claim_missing_records():
+    db = Archive()
+    prior = SimpleNamespace(data=dict(activation=1,continuous=False))
+    next_poll = _open(EPOCH,prior,continuous=False)
+    next_poll.data.pop('coverage')
+    first = _open(EPOCH+timedelta(seconds=1),next_poll)
+    assert not _read(db,first,EPOCH+timedelta(seconds=2))['previous_incomplete']
+    _close(db,first,EPOCH+timedelta(seconds=3))
+    second = _open(EPOCH+timedelta(seconds=4),first)
+    assert not _read(db,second,EPOCH+timedelta(seconds=5))['previous_incomplete']
+    # Switching back to a poll after a continuous watch must not hide an older gap.
+    resumed = _open(EPOCH+timedelta(seconds=6),first,continuous=False)
+    resumed.data.pop('coverage')
+    third = _open(EPOCH+timedelta(seconds=7),resumed)
+    assert _read(db,third,EPOCH+timedelta(seconds=8))['previous_incomplete']

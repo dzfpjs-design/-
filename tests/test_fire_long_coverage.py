@@ -128,7 +128,7 @@ def test_unverified_time_has_one_cause_per_interval_not_one_per_frame():
                               ticks=[0,250000,500000,UNKNOWN,1000000,1250000,2200000]),
                [DETAIL,dict(visibility='detail',view_check='checking'),DETAIL,DETAIL,DETAIL,
                 dict(DETAIL,comparison_failed=True),dict(DETAIL,comparison_failed=True)], read=read)
-    assert read.unverified_ms == dict(unconfirmed=500,untimed=500,analysis=250,clock=250)
+    assert read.unverified_ms == dict(checking=500,untimed=500,analysis=250,clock=250)
     assert sum(read.unverified_ms.values()) == sum(bucket[3] for bucket in data['coverage']['totals'].values())
     read.reset()
     assert read.unverified_ms == {}

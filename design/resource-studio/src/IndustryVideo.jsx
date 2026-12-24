@@ -46,6 +46,25 @@ function duration(ms){
 const spans=[['elapsed_ms','值守时长'],['clear_ms','可分析'],['limited_ms','视野受限'],
   ['frozen_ms','画面停滞'],['unverified_ms','未核实'],['gap_ms','未覆盖']];
 
+const coverageReasons={
+  view_changed:'原视野丢失',transition:'视野变化待确认',checking:'正在比对画面',unconfirmed:'缺少稳定参照',
+  analysis:'画面分析中断',stale:'画面时间异常',adjacent:'补查画面',untimed:'缺少视频时间',
+  cut:'视频不连续',clock:'视频时间偏差过大',legacy:'无历史明细'
+};
+
+function CoverageReasons({day}){
+  if(!day.unverified_ms)return null;
+  const items=Object.entries(day.reasons||{}).filter(([key,value])=>coverageReasons[key]&&value>0)
+    .sort((a,b)=>b[1]-a[1]);
+  if(!items.length)return <small>未核实时段暂无明细</small>;
+  return <details className="iv-coverage-reasons">
+    <summary>未核实原因<span>{coverageReasons[items[0][0]]}</span></summary>
+    <ul>{items.map(([key,value])=><li key={key}>
+      <span>{coverageReasons[key]}</span><strong>{duration(value)}</strong>
+    </li>)}</ul>
+  </details>;
+}
+
 function CoverageDays({days,asOf,closed,combined}){
   const [date,pick]=useState('');
   const selected=days.find(day=>day.date===date)||days[0];
@@ -54,6 +73,7 @@ function CoverageDays({days,asOf,closed,combined}){
       <span>{combined?'共 '+selected.periods+' 段 · 北京时间':closed?'过往值守 · 北京时间':'北京时间 · 更新于 '+time(asOf)}</span></div>
     {combined&&<div className="iv-period-pause"><span>两次值守之间停用</span><strong>{duration(selected.pause_ms)}</strong></div>}
     <dl>{spans.map(([key,name])=><div key={key}><dt>{name}</dt><dd>{duration(selected[key])}</dd></div>)}</dl>
+    <CoverageReasons key={selected.date} day={selected}/>
     {days.length>1&&<div className="iv-coverage-list" role="group" aria-label="按日查看画面覆盖">
       {days.map(day=><button type="button" key={day.date} aria-pressed={day===selected} onClick={()=>pick(day.date)}>
         <span>{day.date}</span>

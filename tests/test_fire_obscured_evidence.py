@@ -251,3 +251,43 @@ def test_ongoing_view_change_does_not_confirm_signal_recovery():
     assert not report(2) and not report(5,view_changed=True)
     assert not report(6) and report(9)[0][0]=='restored'
     assert not data.get('signal_outage')
+
+
+def test_pending_after_a_pan_survives_a_new_batch_and_watch_restart(client, station, monkeypatch):
+    wid, url, current, change, _ = station
+    alarm = dict(worker.infer()[0], visibility='detail')
+
+    def capture(shade, result):
+        with Session(engine()) as db, db.begin():
+            watch = db.scalar(select(worker.Watch).filter_by(workspace_id=wid))
+            watch.due = now()
+        monkeypatch.setattr(worker, 'capture', lambda *a: [(now(), picture(shade))])
+        monkeypatch.setattr(worker, 'infer', lambda *a: [result])
+        assert worker.watch_once(wid)
+        engine().dispose()
+        return current()['latest']
+
+    def feed():
+        return next(v for v in _ok(client.get(url+'/operations'))['feeds'] if v['source']=='camera')['state']
+
+    assert capture(60,quiet(view_changed=True))['last_view_changed']
+    latest = capture(125,dict(alarm,view_check='checking'))
+    assert latest['alarm'] and latest.get('view_check')=='unconfirmed'
+    process(wid)
+    signal = latest['signal']
+    with Session(engine()) as db:
+        meta = db.scalar(select(Audit).filter_by(workspace_id=wid,object_id=signal,
+                                                action='industry.video.frame'))
+        assert meta.data['view_unverified'] and not meta.data.get('alarm_areas')
+        assert db.scalar(select(FireFrame.id).filter_by(workspace_id=wid,signal=signal)) is None
+        assert db.scalar(select(IndustryAlarm.task_id).filter_by(workspace_id=wid,signal_id=signal))
+    assert feed()=='view_unverified'
+    _ok(change('stop'))
+    engine().dispose()
+    assert feed()=='view_unverified'
+    _ok(change('start'))
+    assert feed()=='view_unverified'
+    latest = capture(180,dict(alarm,view_stable=True))
+    assert latest.get('signal')!=signal and not latest.get('view_check')
+    process(wid)
+    assert feed()=='current'

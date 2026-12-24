@@ -12,12 +12,19 @@ from urllib.parse import parse_qs, urlsplit
 def check_restart(page, card, details, open_card, folder):
     from playwright.sync_api import expect
 
+    def verify_reasons():
+        causes = details.locator('.iv-coverage-reasons')
+        causes.locator('summary').click()
+        expect(causes.locator('li span')).to_have_text(['原视野丢失','视野变化待确认'])
+        expect(causes.locator('li strong')).to_have_text(['不足 1 秒','不足 1 秒'])
+
     picker = details.get_by_role("combobox", name="值守时段")
     counters = details.locator("dd")
     refresh = page.get_by_role("button", name="刷新状态", exact=True)
     open_card()
     expect(counters.nth(2)).to_have_text("不足 1 秒")
     expect(picker).to_have_count(0)
+    verify_reasons()
     card.get_by_role("button", name="停止值守", exact=True).click()
     card.get_by_role("button", name="确认停止", exact=True).click()
     expect(card.locator(".iv-setup")).to_be_visible()
@@ -30,6 +37,8 @@ def check_restart(page, card, details, open_card, folder):
     expect(toggle).to_have_attribute("aria-expanded", "false")
     toggle.click()
     expect(picker.locator("option")).to_have_count(3)
+    expect(details.locator('.iv-period-note')).to_have_count(0)
+    expect(details.locator('.iv-coverage-reasons')).to_have_count(0)
     expect(counters.nth(2)).to_have_text("0 秒")
     picker.select_option(index=1)
     since = picker.input_value()
@@ -40,6 +49,7 @@ def check_restart(page, card, details, open_card, folder):
     with page.expect_response(lambda r: "coverage_for=" in r.url and r.ok):
         refresh.click()
     expect(picker).to_have_value(since)
+    verify_reasons()
     expect(counters.nth(2)).to_have_text("不足 1 秒")
     card.locator(".iv-coverage").screenshot(path=folder/"reopened.png")
     page.set_viewport_size(dict(width=390, height=740))
@@ -48,10 +58,12 @@ def check_restart(page, card, details, open_card, folder):
     expect(picker).to_have_value("")
     expect(counters.nth(2)).to_have_text("0 秒")
     picker.select_option(value=since)
+    verify_reasons()
     expect(counters.nth(2)).to_have_text("不足 1 秒")
     assert card.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
     card.locator(".iv-coverage").screenshot(path=folder/"reopened-narrow.png")
     picker.select_option(value="daily")
+    verify_reasons()
     expect(details.locator(".iv-coverage-head")).to_contain_text("共 2 段")
     expect(counters.nth(2)).to_have_text("不足 1 秒")
     expect(details.locator(".iv-period-pause")).to_contain_text("两次值守之间停用")
@@ -118,8 +130,13 @@ def browser():
                     page.reload()
                 open_card()
                 expect(details).to_contain_text(day)
+                expect(details.locator('.iv-period-note')).to_have_count(0)
                 expect(details.locator("dd").nth(1)).to_have_text("0 秒" if pending else "4 秒")
                 expect(details.locator("dd").nth(4)).to_have_text("2 秒" if pending else "4 秒")
+                causes = details.locator('.iv-coverage-reasons')
+                causes.locator('summary').click()
+                expect(causes.locator('li span')).to_have_text(['缺少稳定参照'])
+                expect(causes.locator('li strong')).to_have_text(['2 秒' if pending else '4 秒'])
                 if pending:
                     expect(card.get_by_text("视野待核", exact=True)).to_be_visible()
                     expect(card).to_contain_text("请调看其他机位")
@@ -269,7 +286,7 @@ else:
         from sqlalchemy.orm import Session
         from generic_agents.models import MediaChannel
 
-        query, current, _ = sample_stream(client, station, monkeypatch)
+        query, current, _ = sample_stream(client, station, monkeypatch, pan=True)
         row = current()
         with _workbench(station, monkeypatch) as link, ThreadPoolExecutor(max_workers=1) as executor:
             payload = [link, *account[:2], str(tmp_path), row["grant_id"], None, "restart"]
@@ -287,6 +304,8 @@ else:
             assert timedelta() <= start - datetime.fromisoformat(row["coverage"]["since"]) < timedelta(milliseconds=1)
             assert previous["pause_after_ms"] >= 0
             assert sum(d["limited_ms"] for d in previous["days"]) == 200
+            assert previous['days'][0]['reasons']==coverage['daily'][0]['reasons']==dict(
+                view_changed=75,transition=25)
             assert all(d["limited_ms"] == 0 for d in coverage["days"])
             with Session(engine()) as db, db.begin():
                 channel = db.get(MediaChannel, row["channel_id"])

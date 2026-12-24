@@ -38,6 +38,11 @@ def _links(row):
 def carry(row, previous):
     """Only a continuous start immediately following a matching stop can carry references."""
     links = previous.get('coverage_links') if previous else None
+    # A poll never creates continuous exposure. Follow only an unbroken
+    # sequence of polls from the first activation, never a lost receipt.
+    if (previous and previous.get('continuous') is False and not links and not previous.get('coverage')
+            and (previous.get('activation') == 1 or previous.get('no_earlier_coverage') is True)):
+        row.data = {**row.data, 'no_earlier_coverage': True}
     if (isinstance(links,dict) and row.data.get('continuous') and previous.get('continuous')
             and links.get('scope') == _scope(row)):
         row.data = {**row.data, 'coverage_links': links}
@@ -48,6 +53,8 @@ def close(db, p, row, details):
     scope = _scope(row)
     receipt = dict(details, coverage_scope=scope, activation=row.data.get('activation'),
                    started_at=row.data['started_at'])
+    if row.data.get('no_earlier_coverage') is True:
+        receipt['no_earlier_coverage'] = True
     key = str(uuid4())
     db.add(Audit(id=key, workspace_id=p.workspace_id, actor_id=p.user_id,
                  action=_STOP, object_id=row.id, data=receipt))
@@ -71,7 +78,10 @@ def _period(receipt, next_start, cutoff):
         raise ValueError("Invalid day count")
     for item in days:
         day = datetime.fromisoformat(item['date']).replace(tzinfo=clock._ZONE)
-        ledger['totals'][str(clock._day(clock._ms(day)))] = [item[k] for k in clock._FIELDS]
+        key = str(clock._day(clock._ms(day)))
+        ledger['totals'][key] = [item[k] for k in clock._FIELDS]
+        if 'reasons' in item:
+            ledger.setdefault('reasons', {})[key] = item['reasons']
     data['coverage'] = ledger
     rebuilt = clock.summary(data, end, history=True)
     if not rebuilt or digest(rebuilt) != digest(closed):
@@ -92,7 +102,7 @@ def _read(db, row, report):
         return False
     links = _links(row)
     if not links:
-        return expected == 1
+        return expected == 1 or row.data.get('no_earlier_coverage') is True
     keys = [str(UUID(key)) for key, signature in links]
     if len(set(keys)) != len(keys):
         return False
@@ -115,7 +125,7 @@ def _read(db, row, report):
         if next_start < cutoff:
             return False
         expected = receipt['activation']
-    return expected == 1
+    return expected == 1 or receipt.get('no_earlier_coverage') is True
 
 
 def _daily(report):
@@ -131,6 +141,10 @@ def _daily(report):
             current = day(entry['date'])
             for field in fields:
                 current[field] += entry[field]
+            if entry['unverified_ms']:
+                causes = current.setdefault('reasons', {})
+                for kind, value in entry.get('reasons', {'legacy': entry['unverified_ms']}).items():
+                    causes[kind] = causes.get(kind, 0) + value
             current['periods'] += int(entry['elapsed_ms'] > 0)
         if period is report:
             continue

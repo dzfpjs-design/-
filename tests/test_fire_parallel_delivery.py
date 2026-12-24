@@ -1,4 +1,5 @@
 """Two real RTSP readers and an idle duty screen, confined to an ephemeral workspace."""
+from collections import Counter
 from contextlib import ExitStack
 from datetime import datetime
 import json
@@ -215,6 +216,10 @@ def _long_read(wid, expected, first, folder, labels):
             info = data['capture']
             assert info['receipt'] == first[ch]['receipt']
             assert sum(info.get('unverified_ms',{}).values()) == sum(v[3] for v in data['coverage']['totals'].values())
+            by_day = data['coverage'].get('reasons', {})
+            assert sum((Counter(day) for day in by_day.values()),Counter()) == info.get('unverified_ms',{})
+            for day, amounts in data['coverage']['totals'].items():
+                assert sum(by_day.get(day,{}).values())==amounts[3]
             span = (datetime.fromisoformat(info['last']) - datetime.fromisoformat(info['first'])).total_seconds()
             assert 0 < data['stream_until'] - now <= 12
             ticks = (info['first_pts_us'], info['last_pts_us'])

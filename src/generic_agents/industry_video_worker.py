@@ -563,7 +563,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     cuts = arrival_breaks(row.data,batch) if sequence is not None else set()
     # On re-entry the same view status must govern the original, its
     # downstream evidence and the screen. Initial cold start remains checking.
-    pending = unconfirmed(row.data.get('latest') or {})
+    latest = row.data.get('latest') or {}
+    # The selected alarm may precede a pan in the same batch. The next
+    # startup comparison cannot restore the original location by itself.
+    pending = latest.get('last_view_changed') or unconfirmed(latest)
     for i, result in enumerate(results):
         if i in cuts or i in (getattr(batch,'cuts',None) or ()):
             pending = True

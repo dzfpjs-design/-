@@ -16,6 +16,8 @@ _OFFSET = 8 * 3_600_000
 _KEEP = 31
 _FIELDS = ("clear_ms", "limited_ms", "frozen_ms", "unverified_ms")
 _CLEAR, _LIMITED, _FROZEN, _UNCERTAIN = range(4)
+_REASONS = frozenset(("untimed", "cut", "clock", "analysis", "stale", "adjacent",
+                      "view_changed", "transition", "unconfirmed", "checking", "legacy"))
 
 
 def _ms(at):
@@ -78,6 +80,15 @@ def _state(result):
     return _UNCERTAIN
 
 
+def _breakdown(values, key, total):
+    """Read only complete, recognized breakdowns. Old counters stay authoritative."""
+    day = values.get(key) if isinstance(values, dict) else None
+    if (not isinstance(day, dict) or not day or not day.keys() <= _REASONS
+            or any(type(v) is not int or v <= 0 for v in day.values()) or sum(day.values()) != total):
+        return {}
+    return day.copy()
+
+
 def _uncertain_reason(result):
     if result.get("comparison_failed") or result.get("observation_issue") == "auxiliary_unavailable":
         return "analysis"
@@ -85,8 +96,10 @@ def _uncertain_reason(result):
         return "stale"
     if result.get("adjacent"):
         return "adjacent"
-    if result.get("view_changed") or result.get("view_check") == "transition":
+    if result.get("view_changed"):
         return "view_changed"
+    if result.get("view_check") in ("transition", "checking"):
+        return result["view_check"]
     return "unconfirmed"
 
 
@@ -105,6 +118,10 @@ def _interval(a, b, cut, drift):
         return _UNCERTAIN, drift, "clock"
     if pixels == frame or _FROZEN in (left, right):
         return _FROZEN, drift, None
+    # The first uncertain comparison after losing a view is not a recovery.
+    # Assign the interval once, prioritizing a confirmed loss at either end.
+    if "view_changed" in (before, after):
+        return _UNCERTAIN, drift, "view_changed"
     return max(left, right), drift, after or before
 
 
@@ -130,8 +147,10 @@ class ContinuousRead:
             return old
         through = old["through"]
         totals = dict(old["totals"])
-        # One primary reason per pair. Keep the breakdown with this receipt,
-        # separate from the ledger across restarts and calendar days.
+        # Receipt counters cover one read. The dated copy survives a handoff
+        # and splits the same interval at midnight like the four totals.
+        daily = old.get("reasons")
+        daily = dict(daily) if isinstance(daily, dict) else {}
         reasons = dict(self.unverified_ms)
         for i, ((at, jpeg), (pts, ordinal), result) in enumerate(zip(batch, batch.media, results, strict=True)):
             end = _ms(at)
@@ -150,15 +169,24 @@ class ContinuousRead:
                     while through < end:
                         day = _day(through)
                         stop = min(end, _midnight(day + 1))
-                        amounts = list(totals.get(str(day), [0] * len(_FIELDS)))
+                        key = str(day)
+                        amounts = list(totals.get(key, [0] * len(_FIELDS)))
+                        if reason and stop > through:
+                            prior = amounts[_UNCERTAIN]
+                            causes = _breakdown(daily, key, prior)
+                            if prior and not causes:
+                                causes["legacy"] = prior
+                            causes[reason] = causes.get(reason, 0) + stop - through
+                            daily[key] = causes
                         amounts[kind] += stop - through
-                        totals[str(day)] = amounts
+                        totals[key] = amounts
                         through = stop
             through = end
             self.last = current
         kept = {k: v for k, v in totals.items() if int(k) > _day(through) - _KEEP}
         self.unverified_ms = reasons
-        return {**old, "through": through, "totals": kept}
+        return {**old, "through": through, "totals": kept,
+                "reasons": {key:daily[key] for key in kept if key in daily}}
 
 
 def summary(data, at, *, history=False):
@@ -177,6 +205,8 @@ def summary(data, at, *, history=False):
         date = (_EPOCH + timedelta(days=day)).date().isoformat()
         days.append(dict(date=date, elapsed_ms=elapsed, gap_ms=elapsed - sum(amounts),
                          **dict(zip(_FIELDS, amounts, strict=True))))
+        if history and (causes := _breakdown(ledger.get("reasons"), str(day), amounts[_UNCERTAIN])):
+            days[-1]["reasons"] = causes
     since = (_EPOCH + timedelta(milliseconds=first)).astimezone(_ZONE)
     report = dict(since=since.isoformat(), as_of=at.astimezone(_ZONE).isoformat(), today=days[0])
     if history:
