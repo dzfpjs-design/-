@@ -54,12 +54,34 @@ def expire(db,workspace,*,stop=None):
                    FireWindow.id.in_(ids)).values(images=None,expires_at=None))
 
 
+class ContextMark(Contract):
+    kind: Literal['cloud', 'landmark', 'plume']
+    region: list[float]
+
+    @field_validator('region', mode='before')
+    @classmethod
+    def check_region(cls, value):
+        from .fire_learning import _box
+        if not _box(value):
+            raise ValueError('请标出附加位置。')
+        return value
+
+
+def _overlap(a, b):
+    """Reject a second interpretation of the same place, including IoU exactly 0.5."""
+    width = max(0., min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0., min(a[3], b[3]) - max(a[1], b[1]))
+    total = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1])
+    return 3 * width * height >= total * (1 - 1e-12)
+
+
 class Mark(Contract):
     version: int = Field(strict=True,ge=1)
     request_id: UUID
     index: int = Field(strict=True,ge=0,lt=LIMIT)
-    label: Literal['clear','smoke','other','uncertain'] | None
+    label: Literal['clear','smoke','other','uncertain'] | None = None
     region: list[float] | None = None
+    context: list[ContextMark] | None = Field(default=None, max_length=4)
 
     @field_validator('region', mode='before')
     @classmethod
@@ -70,6 +92,12 @@ class Mark(Contract):
 
     @model_validator(mode='after')
     def check_label(self):
+        if 'context' in self.model_fields_set:
+            if self.context is None or self.model_fields_set & {'label', 'region'}:
+                raise ValueError('请分开提交见烟判读和附加位置。')
+            return self
+        if 'label' not in self.model_fields_set:
+            raise ValueError('请选择判读结果。')
         if self.region is not None and self.label not in ('smoke','other'):
             raise ValueError('仅见烟画面可标记烟羽位置。')
         if self.label == 'other' and self.region is None:
@@ -239,7 +267,10 @@ def _verify_images(window):
 
 
 def _review_proof(entry):
-    return digest([entry.id,entry.signal,entry.version,entry.data['marks'],entry.data['locations']])
+    fields = [entry.id,entry.signal,entry.version,entry.data['marks'],entry.data['locations']]
+    if 'contexts' in entry.data:
+        fields.append(entry.data['contexts'])
+    return digest(fields)
 
 
 def _check_review(db,entry,frame):
@@ -250,7 +281,7 @@ def _check_review(db,entry,frame):
     proof = db.scalar(receipts.order_by(Audit.data['version'].as_integer().desc(),
                                         Audit.created_at.desc()).limit(1))
     if proof is None:
-        _check('locations' not in entry.data and 'review_receipt' not in entry.data)
+        _check(not {'contexts', 'locations', 'review_receipt'}.intersection(entry.data))
     else:
         _check(proof.data['review_proof']==_review_proof(entry)
                and proof.data['version']==entry.version and proof.object_id==entry.data['review_receipt'])
@@ -309,7 +340,15 @@ def _load(db,p,app_id,grant_id,frame_id,write=False,*,history=False):
         parts = [] if history else _verify_images(entry)
     except (KeyError,TypeError,ValueError,AttributeError,OverflowError,OSError) as exc:
         raise HTTPException(409,'画面或来源记录不完整，请核对后重试。') from exc
+    if not history and (not entry.expires_at or entry.expires_at <= now()):
+        raise HTTPException(404,'没有可核对的报警前画面。')
     return entry,frame,alarm,parts
+
+
+def _conflicts(detail, target, items):
+    # An old box awaiting a new target does not veto a fresh, independent review.
+    return bool(detail and detail['region'] and detail['target'] == target and
+                any(_overlap(detail['region'], item['region']) for item in items))
 
 
 def _summary(db,entry,frame,alarm,app_id):
@@ -334,6 +373,14 @@ def _summary(db,entry,frame,alarm,app_id):
             row.update(label=None,previous_label=label,needs_review=True)
         if detail and detail['region']:
             row['region'] = detail['region']
+        context = entry.data.get('contexts', {}).get(key)
+        if context:
+            row['context'] = context['items']
+            conflict = _conflicts(detail, target, context['items'])
+            if conflict or context['target'] != target or context['anchor_version'] != frame.version:
+                row['context_needs_review'] = True
+            if conflict:
+                row['context_conflict'] = True
         rows.append(row)
     first = next((r['index'] for r in rows if r['label']=='smoke'),len(rows))
     last = next((r['at'] for r in reversed(rows[:first]) if r['label']=='clear'),None)
@@ -373,9 +420,9 @@ def mark(app_id:str,grant_id:UUID,frame_id:UUID,body:Mark,p:P,db:DB,response:Res
     if body.index>=len(parts):
         raise HTTPException(422,'请选择报警前的画面。')
     key = str(body.request_id)
-    fields = body.model_dump(mode='json')
+    fields = body.model_dump(mode='json', exclude_unset=True)
     if body.region is None:
-        fields.pop('region')
+        fields.pop('region', None)
     signature = digest([entry.id,frame.id,p.user_id,fields])
     repeated = db.scalar(select(Audit).filter_by(workspace_id=p.workspace_id,action=EVENT,object_id=key))
     if repeated:
@@ -387,22 +434,45 @@ def mark(app_id:str,grant_id:UUID,frame_id:UUID,body:Mark,p:P,db:DB,response:Res
     marks = dict(entry.data['marks'])
     locations = dict(entry.data.get('locations',{}))
     position = str(body.index)
-    before = marks.pop(position,None)
-    previous_location = locations.pop(position,None)
-    if body.label is not None:
-        marks[position] = body.label
-    if body.label in ('smoke','other'):
-        locations[position] = dict(region=body.region,target=frame.data.get('region'))
-    changed = before!=body.label or previous_location!=locations.get(position)
+    before = marks.get(position)
+    previous_location = locations.get(position)
+    extra, log = {}, {}
+    if body.context is not None:
+        # These are independent archive decisions. Do not read duty impressions,
+        # modify the primary label, or classify a whole frame as a training negative.
+        items = fields['context']
+        if any(_overlap(item['region'], prior['region'])
+               for i, item in enumerate(items) for prior in items[:i]):
+            raise HTTPException(422,'附加位置之间有重叠，请调整范围。')
+        target = frame.data.get('region')
+        if _conflicts(previous_location, target, items):
+            raise HTTPException(422,'附加位置与当前判读位置重叠，请调整范围。')
+        contexts = dict(entry.data.get('contexts', {}))
+        previous = contexts.pop(position, None)
+        if items:
+            contexts[position] = dict(items=items, target=target, anchor_version=frame.version)
+        changed = previous != contexts.get(position)
+        extra = dict(contexts=contexts)
+        log = dict(previous_context=previous, context=contexts.get(position))
+    else:
+        marks.pop(position, None)
+        locations.pop(position, None)
+        if body.label is not None:
+            marks[position] = body.label
+        if body.label in ('smoke','other'):
+            locations[position] = dict(region=body.region,target=frame.data.get('region'))
+        changed = before!=body.label or previous_location!=locations.get(position)
     if changed:
-        entry.data = {**entry.data,'marks':marks,'locations':locations,'review_receipt':key}
+        entry.data = {**entry.data,'marks':marks,'locations':locations,'review_receipt':key,**extra}
         entry.version += 1
     audit(db,p,EVENT,key,dict(signature=signature,frame=frame.id,task=alarm.task_id,
         position=body.index,sha=entry.data['info']['frames'][body.index]['sha'],
-        previous=before,label=body.label,version=entry.version,anchor_version=frame.version,
+        previous=before,label=marks.get(position),version=entry.version,anchor_version=frame.version,
         previous_location=previous_location,location=locations.get(position),
-        review_proof=_review_proof(entry) if changed else None))
+        review_proof=_review_proof(entry) if changed else None, **log))
     db.flush()
     result = _summary(db,entry,frame,alarm,app_id)
+    if entry.expires_at <= now():
+        raise HTTPException(404,'没有可核对的报警前画面。')
     db.commit()
     return result

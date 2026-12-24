@@ -272,6 +272,7 @@ def _browser():
             expect(dlg.locator('.ifo-history')).to_contain_text('原图已到期')
             expect(dlg.locator('.ifo-history')).to_contain_text('仅别处有烟')
             expect(dlg.locator('.ifo-history')).to_contain_text('已标位置')
+            expect(dlg.locator('.ifo-history')).to_contain_text('固定地物')
             assert len(onset_requests)==1 and onset_requests[0].endswith('/history')
             expect(delay).to_have_count(0)
             assert dlg.locator('img').count()==0 and dlg.locator('button').count()==1
@@ -336,6 +337,15 @@ def _browser():
             page.mouse.up()
             expect(rail.first).to_be_disabled()
             expect(dlg.get_by_role('button',name='关闭')).to_be_disabled()
+        def scene_box(x,y):
+            area=dlg.locator('.ifo-port').first.bounding_box()
+            page.mouse.move(area['x']+area['width']*x,area['y']+area['height']*y)
+            page.mouse.down()
+            page.mouse.move(area['x']+area['width']*(x+.13),area['y']+area['height']*(y+.12),steps=5)
+            page.mouse.up()
+            expect(dlg.get_by_role('button',name='关闭')).to_be_disabled()
+        def action(name):
+            return dlg.get_by_role('button',name=name,exact=True)
         if phase=='mark':
             expect(delay).to_have_count(0)
             expect(dlg.locator('[data-confirmed=false]')).to_contain_text('尚未确认')
@@ -366,7 +376,26 @@ def _browser():
             vote('smoke')
             expect(last).to_have_attribute('data-label','smoke')
             check_delay(False)
+            before=dlg.locator('.ifo-summary').inner_text()
+            action('同图标注').click()
+            scene_box(.45,.42)
+            expect(action('固定地物')).to_be_disabled()
+            expect(dlg.locator('.ifo-tools b')).to_contain_text('重叠')
+            scene_box(.12,.63)
+            page.route('**/onset',lose_reply,times=1)
+            action('固定地物').click()
+            expect(action('重试保存')).to_be_visible()
+            action('重试保存').click()
+            expect(action('同图标注 1')).to_be_enabled()
+            expect(dlg.locator('.ifo-scene')).to_have_count(1)
+            action('同图标注 1').click()
+            scene_box(.69,.16)
+            action('云雾').click()
+            expect(action('同图标注 2')).to_be_visible()
+            expect(dlg.locator('.ifo-scene')).to_have_count(2)
+            assert dlg.locator('.ifo-summary').inner_text()==before
             rail.first.click()
+            expect(dlg.locator('.ifo-scene')).to_have_count(0)
             vote('clear')
             expect(rail.first).to_have_attribute('data-label','clear')
             check_delay()
@@ -374,11 +403,34 @@ def _browser():
             expect(last).to_have_attribute('data-label','smoke')
             expect(rail.first).to_have_attribute('data-label','clear')
             check_delay()
-            assert dlg.evaluate('el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1')
+            expect(dlg.locator('.ifo-scene')).to_have_count(2)
             box=dlg.locator('.ifo-box')
             expect(box).to_have_count(1)
             coords=box.evaluate('el=>[el.style.left,el.style.top,el.style.width,el.style.height].map(parseFloat)')
             assert len(coords)==4 and all(abs(x-y)<1 for x,y in zip(coords,[45,42.5,12.5,10])),coords
+            # Correcting the main location must not silently relabel another spot.
+            action('修改位置').click()
+            scene_box(.69,.16)
+            action('这处可见烟').click()
+            expect(last).to_contain_text('同图待核')
+            action('同图待核').click()
+            expect(dlg.get_by_role('alert')).to_contain_text('请先调整重叠位置')
+            expect(action('1 · 固定地物')).to_be_visible()
+            action('2 · 云雾').click()
+            expect(action('云雾')).to_have_attribute('aria-pressed','true')
+            assert dlg.evaluate('el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1')
+            if folder:=os.getenv('GA_FIRE_ONSET_SCREENSHOTS'):
+                page.screenshot(path=str(Path(folder)/'places-resume.png'))
+            action('移除位置').click()
+            expect(action('关闭')).to_be_disabled()
+            page.keyboard.press('Escape')
+            action('确认保存 1 处').click()
+            expect(action('同图标注 1')).to_be_enabled()
+            expect(dlg.locator('.ifo-scene')).to_have_count(1)
+            action('全图').click()
+            check_delay()
+            assert dlg.evaluate('el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1')
+            expect(box).to_have_count(1)
             dlg.get_by_role('button',name='定位烟羽').click()
             expect(dlg.get_by_role('button',name='4×')).to_have_attribute('aria-pressed','true')
             dlg.get_by_role('button',name='全图',exact=True).click()
@@ -517,7 +569,10 @@ else:
             assert res['smoke_at']==res['alarm_at']
             from generic_agents.fire_onset import expire
             with Session(engine()) as db, db.begin():
-                assert len(list(db.scalars(select(Audit.id).filter_by(workspace_id=wid,action=EVENT))))==7
+                receipts=list(db.scalars(select(Audit).filter_by(workspace_id=wid,action=EVENT)))
+                assert len([a for a in receipts if 'context' not in a.data])==8
+                assert len([a for a in receipts if 'context' in a.data])==3
+                assert [c['kind'] for c in res['frames'][-1]['context']]==['landmark']
                 item=db.scalars(select(FireWindow).filter_by(workspace_id=wid)).one()
                 item.expires_at=now()-timedelta(seconds=1)
                 db.flush()

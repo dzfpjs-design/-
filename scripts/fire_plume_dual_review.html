@@ -1,0 +1,119 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>首分钟位置复核</title>
+<style>
+*{box-sizing:border-box}body{background:#eef3f6;margin:0;color:#143547;font:15px/1.45 system-ui,sans-serif}
+main{margin:auto;max-width:1500px;padding:12px 18px}h1{font-size:21px;margin:0}small,footer{color:#527080}
+header,nav,.line,.tabs{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.line{justify-content:space-between;margin:7px 0 11px}article{padding:14px;background:white;border:1px solid #d5e3eb;border-radius:12px}
+select,button{font:inherit;border:1px solid #b6cbd6;border-radius:8px;color:#235066;background:white;padding:7px 12px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}button[aria-pressed=true]{background:#096657;color:white;border-color:#096657}
+button:hover,select:hover{border-color:#077266}input{flex:auto;accent-color:#077266;min-width:72px}
+#result{color:#076055;font-weight:650}#reason{color:#86511d}
+#photos{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+figure{margin:0;display:flex;flex-direction:column;min-width:0}figcaption{font-size:14px;margin-bottom:5px}
+.viewer{background:#142c3c;display:grid;place-items:center;flex:1;min-height:60px;overflow:hidden;color:white}
+.image{width:100%;overflow:hidden;cursor:zoom-in;position:relative}.plane{position:relative;transform-origin:0 0}
+#photos[data-zoom=true] .image{cursor:zoom-out}img{display:block;width:100%}
+svg{width:100%;height:100%;position:absolute;inset:0;pointer-events:none}
+rect{fill:none;stroke-width:2px;vector-effect:non-scaling-stroke;filter:drop-shadow(0 0 1px #162332)}
+#photos[data-zoom=true] rect{stroke-width:.6px;filter:none}
+#photos[data-zoom=true] rect[stroke-dasharray]{stroke-dasharray:1.6 1.1}
+#photos[data-hidden=true] svg{visibility:hidden}
+footer{font-size:13px;margin-top:10px}a{color:#135d74}
+.key{display:flex;gap:12px;flex-wrap:wrap;font-size:13px}.key span{padding-left:6px;border-left:5px solid #079e93}
+.key span:nth-child(2){border-color:#ed566a}.key span:nth-child(3){border-color:#edb543}
+#zoom{margin-left:auto}#time{font-size:14px}.tabs button{font-size:14px}
+@media(max-width:760px){main{padding:7px}article{padding:9px}nav select{width:100%}
+ .tabs button,button,select{padding:7px 9px;font-size:13px}#photos{grid-template-columns:1fr;gap:6px}
+ .line{gap:5px;font-size:13px}#zoom{margin-left:0}.tabs{gap:5px}figcaption{font-size:12px}.key{gap:6px}
+ .image{max-width:min(100%,calc(clamp(105px,50dvh - 199px,32dvh) * var(--ratio,1.5)))}
+ .tabs button{flex:auto}.tabs button:nth-child(-n+4){padding:7px 5px}
+ .line{margin:6px 0}#photos{margin-top:7px}}
+</style>
+<main>
+<header><h1>首分钟位置复核</h1><small>历史画面 · 离线研究</small></header>
+<article>
+<nav><select id="group" aria-label="场景"></select><button id="prev">上一张</button>
+<input id="seek" aria-label="画面序号" type="range" min="0"><output id="count"></output><button id="next">下一张</button></nav>
+<div class="line"><b id="time"></b><span id="reason"></span></div>
+<div class="tabs"><button id="original">原时序</button><button id="new-near">新增格近景</button>
+<button id="all-both">全部格双尺度</button><button id="new-both">新增格双尺度</button>
+<button id="zoom">放大对照</button><button id="hide">隐藏标记</button></div>
+<div id="photos"></div>
+<div class="line"><output id="result"></output>
+<div class="key"><span>人工标注</span><span>选中方案</span><span>候选所在格</span></div></div>
+<small>左图或上图的虚线仅对齐当前帧位置。精确定位要求预测框与人工框交并比达到 0.50。点击图片同步放大。</small>
+</article>
+<footer>Data courtesy of HPWREN, University of California San Diego
+<a href="https://www.hpwren.ucsd.edu/cc.html">CC BY-NC 4.0</a> ·
+<a href="https://doi.org/10.3390/rs14041007">FIgLib / SmokeyNet</a> ·
+<a href="https://huggingface.co/datasets/pyronear">Pyronear</a> · 图上叠加研究标记。无独立标注的照片只用于对照。</footer></main>
+<script type="application/json" id="data">__CROPS__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),data=JSON.parse($('data').textContent);
+let items=[],arm='new-both',point=null,hidden=false;
+const arms=['original','new-near','all-both','new-both'];
+const groups=['火场补查','首分钟','起烟前提示','法国同帧','连续两天新增','后续补查'];
+for(const name of groups)if(data[name]?.length)$('group').add(new Option(name+'（'+data[name].length+'）',name));
+const el=(tag,cls,text)=>{const node=document.createElement(tag);node.className=cls;if(text)node.textContent=text;return node};
+const area=b=>(b[2]-b[0])*(b[3]-b[1]);
+function iou(a,b){
+ const i=[0,1].reduce((v,j)=>v*Math.max(0,Math.min(a[j+2],b[j+2])-Math.max(a[j],b[j])),1);
+ return i/(area(a)+area(b)-i);
+}
+function zoom(center){
+ point=center;$('zoom').textContent=point?'恢复全图':'放大对照';$('photos').dataset.zoom=String(!!point);
+ const shift=x=>Math.max(-300,Math.min(0,50-400*x));
+ for(const node of document.querySelectorAll('.plane'))node.style.transform=point?
+  'translate('+shift(point[0])+'%,'+shift(point[1])+'%) scale(4)':'';
+}
+function show(){
+ const index=Number($('seek').value),f=items[index],result=f.arms[arm],r=result?.region;
+ $('count').textContent=(index+1)+' / '+items.length;
+ $('prev').disabled=index===0;$('next').disabled=index===items.length-1;
+ const time=t=>new Date(t*1000).toISOString().slice(11,19);
+ $('time').textContent=f.camera+' · '+new Date(f.at*1000).toISOString().slice(0,10)+' UTC';
+ $('reason').textContent=f.french?'仅比较同帧定位，缺少上次配对':f.reason?'新增格双尺度 · '+f.reason:
+   (!f.arms['new-both']&&f.arms['all-both']?'仅看新增格会漏掉此提示':'');
+ for(const k of arms){$(k).setAttribute('aria-pressed',String(k===arm));$(k).disabled=f.french&&k==='original'}
+ $('photos').replaceChildren();
+ const box=f.boxes[arm];
+ const target=f.truth||r||f.arms['all-both']?.region||f.arms['new-near']?.region||[0,0,1,1];
+ $('zoom').onclick=()=>zoom(point?null:[(target[0]+target[2])/2,(target[1]+target[3])/2]);
+ $('result').textContent=!r?'当前方案未提示':f.truth?'位置交并比 '+iou(r,f.truth).toFixed(3)+
+  (iou(r,f.truth)>=.5?' · 定位吻合':' · 定位未达标'):'有提示 · 缺少独立位置标注';
+ for(const before of [true,false]){
+  const source=before?f.previous:f.current,figure=el('figure',''),area=el('div','viewer');
+  const title=before?'前一张'+(source?' · '+time(f.prev_at):''):'当前帧 · '+time(f.at)+
+   (f.offset==null?'':f.offset===0?' · 档案零点':' · 零点'+(f.offset>0?'后 ':'前 ')+Math.abs(f.offset)+' 秒');
+  figure.append(el('figcaption','',title),area);$('photos').append(figure);
+  if(!source){area.textContent='缺少配对画面';continue}
+  const holder=el('div','image'),plane=el('div','plane'),img=new Image();
+  area.append(holder);holder.append(plane);plane.append(img);img.alt=title;
+  img.onload=()=>holder.style.setProperty('--ratio',String(img.naturalWidth/img.naturalHeight));
+  img.onerror=()=>{if(area.isConnected){area.textContent='原图不可用';$('result').textContent='请核对本地原图'}};
+  img.src=source;
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  for(const [b,color] of [[box,'#ffc445'],[f.truth,'#24efcf'],[r,'#ff586f']]){
+   if(!b)continue;
+   const rect=document.createElementNS(svg.namespaceURI,'rect');
+   for(const [k,v] of Object.entries({x:b[0],y:b[1],width:b[2]-b[0],height:b[3]-b[1]}))rect.setAttribute(k,v*100+'%');
+   rect.setAttribute('stroke',color);if(before)rect.setAttribute('stroke-dasharray','5 4');svg.append(rect);
+  }
+  plane.append(svg);
+  holder.onclick=e=>{const d=holder.getBoundingClientRect();zoom(point?null:[(e.clientX-d.left)/d.width,(e.clientY-d.top)/d.height])};
+ }
+ zoom(point);
+}
+function seek(n){$('seek').value=String(n);point=null;show()}
+function load(){items=data[$('group').value];$('seek').max=items.length-1;
+ arm=items[0].french||$('group').value==='火场补查'?'all-both':'new-both';seek(0)}
+$('group').onchange=load;$('seek').oninput=()=>seek(Number($('seek').value));
+$('prev').onclick=()=>seek(Number($('seek').value)-1);$('next').onclick=()=>seek(Number($('seek').value)+1);
+$('hide').onclick=()=>{hidden=!hidden;$('photos').dataset.hidden=String(hidden);$('hide').textContent=hidden?'显示标记':'隐藏标记'};
+for(const k of arms)$(k).onclick=()=>{arm=k;show()};
+load();
+</script></html>

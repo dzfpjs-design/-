@@ -1,4 +1,5 @@
 """Alarm-relative plume marks on controlled images, including pre-location records."""
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -9,7 +10,7 @@ from generic_agents import fire_onset as onset, industry_video_worker as worker
 from generic_agents.contracts import digest
 from generic_agents.db import engine
 from generic_agents.fire_review import FireFrame
-from generic_agents.models import Audit
+from generic_agents.models import Audit, now
 from tests.test_fire_alarm_window import _book, _replay, _start
 from tests.test_fire_alert_display import _first
 from tests.test_fire_review import _change
@@ -44,6 +45,134 @@ def _save(client, root, state, index, label, **extra):
 
 def _record(db, wid):
     return db.scalars(select(onset.FireWindow).filter_by(workspace_id=wid)).one()
+
+
+def _context(state, index, *items):
+    return dict(version=state['version'], request_id=str(uuid4()), index=index, context=list(items))
+
+
+def test_context_survives_reload_retry_and_primary_corrections_without_changing_training(
+        client, window, station):  # noqa: F811
+    wid, _, frame, root, _ = window
+    with Session(engine()) as db:
+        anchor = db.get(FireFrame, frame)
+        before = (anchor.version, anchor.label, anchor.data)
+    state = _save(client, root, _ok(client.get(root)), 0, 'clear')
+    state = _save(client, root, state, 2, 'smoke', region=RIGHT)
+    marks = [dict(kind='landmark', region=LEFT), dict(kind='cloud', region=[.4,.2,.5,.3]),
+             dict(kind='plume', region=[.4,.5,.55,.7]), dict(kind='cloud', region=[.72,.7,.85,.8])]
+    request = _context(state, 2, *marks)
+    assert station[2].staff.post(root, json=request).status_code == 403
+    saved = _ok(client.post(root, json=request))
+    assert saved['version'] == state['version']+1
+    assert saved['frames'][2] == dict(state['frames'][2], context=marks)
+    assert saved['frames'][:2] == state['frames'][:2]
+    assert _ok(client.post(root, json=request)) == saved
+    assert client.post(root, json=dict(request, context=[])).status_code == 409
+    assert client.post(root, json=_context(state, 2)).status_code == 409
+    assert client.post(root, json=_request(state, 2, None)).status_code == 409
+    other = _ok(client.post(root, json=_context(saved, 1, marks[2])))
+    assert other['smoke_at'] == state['smoke_at'] and other['clear_at'] == state['clear_at']
+    assert other['frames'][1]['label'] is None
+    engine().dispose()
+    assert _ok(client.get(root)) == _ok(client.post(root, json=request)) == other
+    revised = _save(client, root, other, 2, 'smoke', region=LEFT)
+    assert revised['frames'][2]['context_conflict'] and revised['frames'][2]['context_needs_review']
+    assert revised['frames'][2]['context'] == marks and revised['frames'][2]['region'] == LEFT
+    assert client.post(root, json=_context(revised, 2, *marks)).status_code == 422
+    corrected = _ok(client.post(root, json=_context(revised, 2, *marks[1:])))
+    assert 'context_needs_review' not in corrected['frames'][2]
+    assert corrected['frames'][2]['context'] == marks[1:]
+    removed = _ok(client.post(root, json=_context(corrected, 2)))
+    assert removed['frames'][2] == dict(state['frames'][2], region=LEFT)
+    assert removed['frames'][1] == other['frames'][1]
+    assert _ok(client.post(root, json=_context(removed, 2))) == removed
+    assert _ok(client.post(root, json=request)) == removed
+    with Session(engine()) as db:
+        anchor = db.get(FireFrame, frame)
+        assert (anchor.version, anchor.label, anchor.data) == before
+        record = _record(db, wid)
+        receipt = db.scalars(select(Audit).filter_by(workspace_id=wid, action=onset.EVENT,
+                                                    object_id=record.data['review_receipt'])).one()
+        assert receipt.data['sha'] == record.data['info']['frames'][2]['sha']
+        assert receipt.data['context'] is None and receipt.data['previous_context']['items'] == marks[1:]
+    _ok(station[3]('stop'))
+    assert client.post(root, json=request).status_code == 409
+    assert client.get(root + '/history').status_code == 409
+
+
+def test_context_rejects_invalid_or_ambiguous_places_and_mixed_requests(client, window):
+    _, _, _, root, _ = window
+    state = _ok(client.get(root))
+    item = dict(kind='landmark', region=[0,0,.5,.5])
+    valid = _context(state, 1, item)
+    for changes in (dict(context=None), dict(label=None), dict(region=None), dict(label='other',region=LEFT),
+                    dict(index=True), dict(context=[item]*5), dict(context=[dict(item, kind='smoke')]),
+                    dict(context=[dict(item, extra=True)]), dict(context=[dict(kind='cloud')])):
+        assert client.post(root, json=dict(valid, **changes)).status_code == 422
+    assert client.post(root, json={k:v for k,v in valid.items() if k!='context'}).status_code == 422
+    for invalid in (None, [], [.3, .4, .2, .5], [-.1, 0, .5, .5], [0, 0, .1, 1.1],
+                    [False, 0, .1, .5], [0, 0, '0.4', .7]):
+        assert client.post(root, json=_context(state, 1, dict(item, region=invalid))).status_code == 422
+    for region in (item['region'], [0,0,.25,.5]):
+        assert client.post(root, json=_context(state, 1, item, dict(kind='plume',region=region))).status_code == 422
+    assert _ok(client.get(root)) == state
+    state = _save(client, root, state, 1, 'smoke', region=[0,0,.25,.5])
+    assert client.post(root, json=_context(state, 1, item)).status_code == 422
+    saved = _ok(client.post(root, json=_context(state, 1, dict(item, region=[.25,0,.5,.5]))))
+    assert saved['frames'][1]['label'] == 'smoke' and saved['frames'][1]['context']
+
+
+def test_context_needs_its_own_reconfirmation_after_target_change_and_expires(client, window):
+    wid, path, frame, root, _ = window
+    state = _save(client, root, _ok(client.get(root)), 1, 'smoke', region=LEFT)
+    item = dict(kind='cloud', region=RIGHT)
+    req = _context(state, 1, item)
+    _ok(client.post(root, json=req))
+    _change(client, path, 'label', frame_id=frame, label='smoke', region=LEFT)
+    moved = _ok(client.post(root, json=req))
+    assert moved['frames'][1]['needs_review'] and moved['frames'][1]['context_needs_review']
+    regular = _save(client, root, moved, 1, 'smoke', region=LEFT)
+    assert regular['frames'][1]['context_needs_review']
+    assert 'context_conflict' not in regular['frames'][1]
+    request = _context(regular, 1, item)
+    updated = _ok(client.post(root, json=request))
+    assert updated['frames'][1]['context'] == [item] and 'context_needs_review' not in updated['frames'][1]
+    assert updated['smoke_at'] == regular['smoke_at']
+    with Session(engine()) as db, db.begin():
+        _record(db, wid).expires_at = now() - timedelta(seconds=1)
+    assert client.post(root, json=request).status_code == 404
+    assert client.get(root + '/1').status_code == 404
+    assert _ok(client.get(root + '/history')) == dict(updated, archived=True)
+
+
+def test_context_cannot_be_injected_removed_or_replayed_from_an_older_receipt(client, window):
+    wid, _, _, root, _ = window
+    state = _ok(client.get(root))
+    with Session(engine()) as db, db.begin():
+        record = _record(db, wid)
+        original = record.data
+        record.data = dict(original, contexts={})
+    assert client.get(root).status_code == 409
+    with Session(engine()) as db, db.begin():
+        _record(db, wid).data = original
+    state = _ok(client.post(root, json=_context(state, 0, dict(kind='cloud', region=LEFT))))
+    with Session(engine()) as db:
+        older = _record(db, wid).data
+    request = _context(state, 0, dict(kind='landmark', region=RIGHT))
+    _ok(client.post(root, json=request))
+    with Session(engine()) as db:
+        valid = _record(db, wid).data
+    for snapshot in (dict(valid, contexts=older['contexts']),
+                     {k:v for k,v in valid.items() if k!='contexts'}, older):
+        with Session(engine()) as db, db.begin():
+            record = _record(db, wid)
+            record.data = snapshot
+            if snapshot is older:
+                record.version -= 1
+        assert client.get(root).status_code == 409
+        assert client.get(root+'/0').status_code == 409
+        assert client.post(root, json=request).status_code == 409
 
 
 def test_edit_remove_and_retract_box_with_retry_and_revocation(client, window, station):  # noqa: F811

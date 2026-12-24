@@ -4,9 +4,24 @@ import {delayLabel,delayRange,dutyDisplay,micros,onsetDelay,reviewedOnset} from 
 import './industry-fire-onset.css';
 
 const labels={clear:'未见烟',smoke:'可见烟',uncertain:'看不清',other:'仅别处有烟'};
+const sceneKinds={cloud:'云雾',landmark:'固定地物',plume:'其他烟羽'};
 const validBox=box=>Array.isArray(box)&&box.length===4&&box.every(x=>Number.isFinite(x)&&x>=0&&x<=1)
   &&box[0]<box[2]&&box[1]<box[3];
 const equalBox=(a,b)=>a==null?b==null:validBox(b)&&a.every((x,i)=>x===b[i]);
+function validContext(frame){
+  const group=frame.context;
+  if(group===undefined)return !frame.context_needs_review&&!frame.context_conflict;
+  return Array.isArray(group)&&group.length>0&&group.length<=4&&
+    group.every(s=>typeof s?.kind==='string'&&Object.hasOwn(sceneKinds,s.kind)&&validBox(s.region))&&
+    [frame.context_needs_review,frame.context_conflict].every(f=>f===undefined||typeof f==='boolean')&&
+    (!frame.context_conflict||frame.context_needs_review);
+}
+function overlaps(a,b){
+  if(!a||!b)return false;
+  const area=r=>(r[2]-r[0])*(r[3]-r[1]);
+  const common=[0,1].reduce((v,i)=>v*Math.max(0,Math.min(a[i+2],b[i+2])-Math.max(a[i],b[i])),1);
+  return 3*common>=(area(a)+area(b))*(1-1e-12);
+}
 const clock=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',hourCycle:'h23',
   hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3});
 const day=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
@@ -24,7 +39,7 @@ function checked(data,at){
     ||(at&&Date.parse(at)!==Date.parse(data.alarm_at))||!valid(data.smoke_at)
     ||[data.clear_at,data.posted_at,data.shown_at,data.assigned_shown_at,data.admin_shown_at].some(t=>t!=null&&!valid(t))
     ||(data.alarm_region!=null&&!validBox(data.alarm_region))
-    ||data.frames.some(f=>!Number.isSafeInteger(f.index)||f.index<0||!valid(f.at)
+    ||data.frames.some(f=>!Number.isSafeInteger(f.index)||f.index<0||!valid(f.at)||!validContext(f)
       ||(f.region!=null&&(!validBox(f.region)||!['smoke','other'].includes(f.needs_review?f.previous_label:f.label)))
       ||(f.needs_review&&(f.label!==null||!['smoke','other'].includes(f.previous_label)))
       ||((f.label==='other'||f.previous_label==='other')&&!f.region)
@@ -90,7 +105,7 @@ function viewport(k,x=.5,y=.5){
   return {k,x:clamp(x),y:clamp(y)};
 }
 
-function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide,jump}){
+function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide,jump,scene=[],active}){
   const drag=useRef(null);
   const [outline,preview]=useState(null);
   const {k,x,y}=view;
@@ -141,6 +156,8 @@ function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide,jum
     move(viewport(k,x+delta[0]/(5*k),y+delta[1]/(5*k)));
   }
   const box=outline||region;
+  const styleFor=b=>({left:(.5+k*(b[0]-x))*100+'%',top:(.5+k*(b[1]-y))*100+'%',
+    width:k*(b[2]-b[0])*100+'%',height:k*(b[3]-b[1])*100+'%'});
   return <figure>
     <figcaption><b>{title}</b>{jump}<Time at={at} alarm={alarm}/></figcaption>
     <div className="ifo-viewer">
@@ -154,9 +171,11 @@ function Photo({title,photo,at,alarm,view,move,ready,region,draw,other,guide,jum
             <img alt={title} src={photo.src} draggable={false}
               onLoad={e=>photo.loaded(e.currentTarget)} onError={e=>photo.loaded(e.currentTarget,true)}
               style={{transform:'translate('+((.5-k*x)*100)+'%,'+((.5-k*y)*100)+'%) scale('+k+')'}}/>
+            {scene.map((item,i)=><span key={i} className="ifo-scene" role="img"
+              aria-label={'位置 '+(i+1)+' · '+sceneKinds[item.kind]} data-active={active===i}
+              style={styleFor(item.region)}><b>{i+1}</b></span>)}
             {box&&<span className="ifo-box" role="img" aria-label={guide||title+'烟羽位置'} data-other={!!other}
-              style={{left:(.5+k*(box[0]-x))*100+'%',top:(.5+k*(box[1]-y))*100+'%',
-                width:k*(box[2]-box[0])*100+'%',height:k*(box[3]-box[1])*100+'%'}}/>}
+              style={styleFor(box)}/>}
           </div>}
         </>}
     </div>
@@ -189,7 +208,8 @@ function Timeline({frames,selected,select,alarm,disabled,describe}){
     <div className="ifo-rail" role="group" aria-label="报警前画面" ref={rail}>
       {frames.map(f=><button type="button" key={f.index} data-index={f.index} data-label={f.label||'none'}
         disabled={disabled} aria-pressed={f===selected} onClick={()=>select(f.index)}>
-        <Time at={f.at} alarm={alarm}/><span>{describe?describe(f):f.needs_review?'位置待核':labels[f.label]||'待判断'}{f.region&&' ▣'}</span>
+        <Time at={f.at} alarm={alarm}/><span>{describe?describe(f):f.needs_review?'位置待核':labels[f.label]||'待判断'}{f.region&&' ▣'}
+          {f.context_needs_review?' · 同图待核':f.context?' · '+f.context.length+' 处':''}</span>
       </button>)}
     </div>
     <button type="button" aria-label="下一张报警前画面" disabled={disabled||pos===frames.length-1}
@@ -244,7 +264,15 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
   const [saving,busy]=useState(false),[retry,remember]=useState(null);
   const [error,warn]=useState(''),[status,tell]=useState('');
   const [editing,edit]=useState(false),[draft,draw]=useState(null);
+  const [place,pick]=useState(null);
+  const [pendingScene,stage]=useState(null);
   const selected=data?.frames.find(f=>f.index===index);
+  const scene=pendingScene||selected?.context||[];
+  const sceneMode=editing==='scene';
+  const focused=scene[place];
+  const chosen=draft||focused?.region;
+  const main=selected?.needs_review?null:selected?.region;
+  const conflict=sceneMode&&chosen&&(overlaps(chosen,main)||scene.some((s,i)=>i!==place&&overlaps(s.region,chosen)));
   const left=usePhoto(selected&&!archived?path+'/'+index:null,requestFile);
   const right=usePhoto(selected&&!archived?original:null,requestFile);
   const mismatch=!!(left.ratio&&right.ratio&&Math.abs(left.ratio-right.ratio)>.001);
@@ -254,6 +282,16 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
   const target=selected?.region||data?.alarm_region;
   function editingMode(active){
     edit(active);draw(null);tell('');
+    pick(null);stage(null);
+    if(active==='scene')move(viewport(1));
+  }
+  function focusPlace(i){
+    if(saving||retry||draft)return;
+    tell('');pick(i);
+    const region=scene[i]?.region;
+    if(!region){move(viewport(1));return;}
+    const [l,t,r,b]=region;
+    move(viewport([4,2].find(k=>Math.max(r-l,b-t)*k<=.8)||1,(l+r)/2,(t+b)/2));
   }
 
   async function read(message=''){
@@ -294,12 +332,17 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
         method:'POST',body:JSON.stringify(body),signal})),frame.at);
       if(ctrl.signal.aborted)return;
       const saved=reply.frames.find(f=>f.index===body.index);
-      if(!saved||saved.at!==selected.at||reply.version<body.version||saved.needs_review||
-        saved.label!==body.label||!equalBox(body.region,saved.region)||!equalBox(reply.alarm_region,data.alarm_region)){
+      const matches=body.context?
+        !saved?.context_needs_review&&body.context.length===(saved?.context||[]).length
+        &&body.context.every((s,i)=>saved.context[i].kind===s.kind&&equalBox(s.region,saved.context[i].region))
+        &&saved?.label===selected.label&&equalBox(selected.region,saved?.region):
+        saved&&!saved.needs_review&&saved.label===body.label&&equalBox(body.region,saved.region);
+      if(!saved||saved.at!==selected.at||reply.version<body.version||!matches||
+        !equalBox(reply.alarm_region,data.alarm_region)){
         request.current=null;await read('记录已更新，请重新核对。');return;
       }
       replace(reply);remember(null);editingMode(false);
-      tell(body.label?'已保存 · '+labels[body.label]:'已撤销标记');
+      tell(body.context?'同图标注已保存':body.label?'已保存 · '+labels[body.label]:'已撤销标记');
     }catch(e){
       if(ctrl.signal.aborted)return;
       if([401,403,404,409,422].includes(e?.status)){
@@ -315,12 +358,25 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
   }
   const vote=(label,box=null)=>save({version:data.version,request_id:crypto.randomUUID(),index,label,
     ...(box?{region:box}:{})});
+  function updateScene(kind){
+    if(blocked||retry||!sceneMode||(!kind&&!focused))return;
+    const next=scene.slice();
+    if(kind){
+      if(!chosen||conflict||(!focused&&scene.length>=4))return;
+      next[place??next.length]={kind,region:chosen};
+    }else next.splice(place,1);
+    if(selected.context_needs_review){
+      stage(next);pick(null);draw(null);move(viewport(1));tell('');
+      return;
+    }
+    save({version:data.version,request_id:crypto.randomUUID(),index,context:next});
+  }
   const choose=next=>{
     if(comparison==='alarm')compare('before');
     select(next);tell('');
   };
   const caption=archived?'见烟复核记录':'核对见烟时间';
-  const preventExit=saving||!!retry||!!draft;
+  const preventExit=saving||!!retry||!!draft||!!pendingScene;
   return createPortal(<dialog ref={dialog} className="ifo-dialog" data-loaded={!!selected&&!archived} aria-label={caption}
     onCancel={e=>{e.stopPropagation();if(preventExit)e.preventDefault();}}
     onClose={e=>{if(!e.currentTarget.open)close();}}>
@@ -338,11 +394,13 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
           <span data-label={f.label}>{f.needs_review?'原判'+labels[f.previous_label]+' · 报警位置已变':
             labels[f.label]||'未判断'}</span>
           {f.region&&<span>已标位置</span>}
+          {f.context&&<span>{f.context_needs_review?'同图标注待核':'同图标注'} · {f.context.map(s=>sceneKinds[s.kind]).join('、')}</span>}
         </li>)}</ol>
       </section>:<>
         <Summary data={data}/>
         <div className="ifo-tools">
-          <b aria-live="polite">{editing?'拖框标出烟羽':selected.needs_review?'报警位置已变，请重新核对':
+          <b aria-live="polite">{sceneMode?(conflict?'位置重叠，请调整':draft?'选择位置类型':focused?'拖框可调整位置':
+            scene.length===4?'选择已有位置':'拖框标出另一处'):editing?'拖框标出烟羽':selected.needs_review?'报警位置已变，请重新核对':
             '相差 '+delayLabel((micros(data.alarm_at)-micros(selected.at))/1000000)}　{data.frames.indexOf(selected)+1}/{data.frames.length}</b>
           <ComparisonMode mode={visible} change={compare} disabled={!ready||saving||!!retry||editing}/>
           <div role="group" aria-label="两图同步缩放">
@@ -358,13 +416,33 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
           <Photo key={index} title="报警前画面" photo={left} at={selected.at} alarm={data.alarm_at}
             jump={<JumpReference frames={data.frames} selected={selected} select={choose} disabled={editing||saving||!!retry}/>}
             region={draft||selected.region} other={!draft&&(selected.label==='other'||selected.needs_review)}
-            draw={editing&&!blocked&&!retry?draw:null} {...{view,move,ready}}/>
+            scene={scene} active={sceneMode?place:null} guide={draft&&sceneMode?'同图选区':undefined}
+            draw={editing&&!blocked&&!retry&&(!sceneMode||focused||scene.length<4)?draw:null}
+            {...{view,move,ready}}/>
           <Photo title="报警原图" photo={right} at={data.alarm_at} alarm={data.alarm_at}
             region={data.alarm_region} {...{view,move,ready}}/>
         </div>
-        <Timeline frames={data.frames} selected={selected} select={choose} alarm={data.alarm_at} disabled={editing||saving||!!retry}/>
+        {sceneMode?<div className="ifo-places" role="group" aria-label="同图位置">
+          {scene.map((s,i)=><button type="button" key={i} disabled={saving||!!retry||!!draft}
+            aria-pressed={place===i} onClick={()=>focusPlace(i)}>{i+1} · {sceneKinds[s.kind]}</button>)}
+          {scene.length<4&&<button type="button" aria-pressed={place===null} disabled={saving||!!retry||!!draft}
+            onClick={()=>focusPlace(null)}>＋ 新位置</button>}
+          {selected.context_needs_review&&!draft&&(scene.some(s=>overlaps(s.region,main))?
+            <span role="alert">请先调整重叠位置</span>:
+            <button type="button" disabled={blocked||!!retry} onClick={()=>save({
+              version:data.version,request_id:crypto.randomUUID(),index,context:scene})}>
+              {scene.length?'确认保存 '+scene.length+' 处':'确认清空同图标注'}</button>)}
+        </div>:<Timeline frames={data.frames} selected={selected} select={choose} alarm={data.alarm_at}
+          disabled={editing||saving||!!retry}/>}
         <footer>
-          {editing?<div className="ifo-votes" role="group" aria-label="烟羽位置判定">
+          {sceneMode?<div className="ifo-votes" role="group" aria-label="同图位置标注">
+            {Object.entries(sceneKinds).map(([key,label])=><button type="button" key={key}
+              disabled={blocked||!!retry||!chosen||!!conflict||(!draft&&focused?.kind===key)}
+              aria-pressed={!draft&&focused?.kind===key} onClick={()=>updateScene(key)}>{label}</button>)}
+            {focused&&!draft&&<button type="button" disabled={blocked||!!retry} onClick={()=>updateScene(null)}>移除位置</button>}
+            <button type="button" disabled={saving||!!retry} onClick={()=>editingMode(false)}>
+              {pendingScene?'放弃修改':draft?'取消':'返回'}</button>
+          </div>:editing?<div className="ifo-votes" role="group" aria-label="烟羽位置判定">
             <button type="button" disabled={blocked||!!retry||!draft}
               data-label="smoke" onClick={()=>vote('smoke',draft)}>这处可见烟</button>
             <button type="button" disabled={blocked||!!retry||!draft}
@@ -378,6 +456,8 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
               onClick={()=>vote(key,key==='smoke'?selected.region:null)}>{labels[key]}</button>)}
             <button type="button" disabled={blocked||!!retry} onClick={()=>editingMode(true)}>
               {selected.region?'修改位置':'标记烟羽'}</button>
+            <button type="button" disabled={blocked||!!retry} onClick={()=>editingMode('scene')}>
+              {selected.context_needs_review?'同图待核':scene.length?'同图标注 '+scene.length:'同图标注'}</button>
             <button type="button" disabled={blocked||!!retry||(!selected.label&&!selected.needs_review)} onClick={()=>vote(null)}>撤销标记</button>
           </div>}
           {mismatch?<span role="alert">两张画面比例不一致，无法标记。</span>:

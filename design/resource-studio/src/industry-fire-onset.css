@@ -108,7 +108,14 @@
 .ifo-rail button span {color:var(--ink,var(--muted))}
 .ifo-dialog footer {flex-wrap:wrap}
 .ifo-dialog footer [role=status]:empty {display:none}
-.ifo-votes button {padding:8px 17px}
+.ifo-votes {flex-wrap:wrap}
+.ifo-votes button {padding:8px 13px}
+.ifo-places {display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.ifo-places button {font-size:13px;padding:6px 10px}
+.ifo-scene {position:absolute;pointer-events:none;border:2px dashed #c9e1ff;box-shadow:0 0 0 1px #102341aa}
+.ifo-scene[data-active=true] {border-style:solid;border-color:#fff}
+.ifo-scene b {position:absolute;left:-2px;top:-2px;border-radius:3px;background:#174587;color:white;
+  font:600 11px/16px system-ui;text-align:center;min-width:16px}
 .ifo-votes button[data-label] {color:var(--ink); background:var(--paper); border-color:transparent}
 .ifo-votes button[data-label][aria-pressed=true] {background:var(--ink); color:white; box-shadow:none; border-color:var(--ink)}
 .ifo-retry {font-size:13px; flex-wrap:wrap}
@@ -136,6 +143,8 @@
   .ifo-dialog header>button {flex:none; padding:7px 10px}
   .ifo-tools button {padding:6px 8px}
   .ifo-votes {width:100%}
+  .ifo-votes,.ifo-places {gap:4px}
+  .ifo-dialog .ifo-votes button,.ifo-dialog .ifo-places button {font-size:12px;padding:8px 4px}
   .ifo-votes button {flex:auto; padding:9px 3px}
   .ifo-pair {gap:5px}
   .ifo-timeline {gap:3px}
