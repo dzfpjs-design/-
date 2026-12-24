@@ -46,6 +46,93 @@ class Background(TestCase):
         self.assertTrue(ref['ready'])
         return ref['features']
 
+    def translate(self, pixels):
+        import numpy as np
+        self.scenes.append(np.roll(self.scenes[0], pixels, axis=1))
+        return len(self.scenes)-1
+
+    def test_motion_during_first_lock_preserves_alarm_and_requires_original_return(self):
+        from generic_agents.fire_visibility import breaks_view
+        self.batch(0, 0, 1)
+        start = self.window['history']['backdrop']['origin']['features']
+        departing = self.batch(self.translate(8), 2) + self.batch(self.translate(12), 3)
+        self.assertEqual([r.get('view_check') for r in departing], ['transition']*2)
+        self.assertFalse(self.window['history']['views'])
+        changed = self.batch(self.translate(16), 4, 5, 6, 7, 8)
+        self.assertEqual(self.window['history']['backdrop']['features'], start)
+        # A, B, A is a repeated image, not three independent returns.
+        returning = self.batch(0, 9, 10) + self.batch(0, 11, frozen_at=9)
+        returning += self.batch(0, 12, 13)
+        for row in departing + changed + returning:
+            self.assertTrue(row['alarm'] and breaks_view(row))
+            self.assertFalse(row.get('view_stable') or row.get('comparison_failed'))
+        self.assertTrue(all(r.get('view_changed') for r in changed + returning))
+        self.assertTrue(self.batch(0, 14)[0]['view_stable'])
+        self.assertNotIn('guarded', self.window['history']['backdrop'])
+
+    def test_replayed_or_reversing_pan_cannot_confirm_or_seed_fallback(self):
+        self.batch(0, 0)
+        east, west = self.translate(12), self.translate(-12)
+        rows = self.batch(east, 1, 2) + self.batch(east, 3, frozen_at=1)
+        rows += self.batch(east, 4, 5, 6, 7, 8, frozen_at=1)
+        rows += self.batch(east, 9) + self.batch(west, 10) + self.batch(east, 11, 12)
+        self.assertTrue(all(r.get('view_check') == 'transition' and not r.get('view_changed')
+                            and not r.get('view_stable') and r['alarm'] for r in rows))
+        self.assertNotIn('candidate', self.window['history']['backdrop'])
+        self.assertTrue(self.batch(east, 13)[0]['view_changed'])
+
+    def test_transient_shift_and_clock_or_lease_boundary(self):
+        other = self.translate(12)
+        for reset in ('return', 'segment', 'gap', 'view', 'shape'):
+            with self.subTest(reset):
+                self.window = dict(segment='first', batch=0)
+                self.batch(0, 0)
+                self.assertEqual(self.batch(other, 1)[0].get('view_check'), 'transition')
+                if reset == 'segment':
+                    self.window['segment'] = 'second'
+                if reset == 'view':
+                    self.context['view_id'] = 'second'
+                if reset == 'shape':
+                    self.scenes[other] = self.scenes[other][:200]
+                tick = 12 if reset == 'gap' else 2
+                rows = self.batch(0 if reset == 'return' else other, tick, tick+1, tick+2)
+                self.assertFalse(any(r.get('view_changed') for r in rows))
+                self.assertTrue(rows[-1]['view_stable'])
+                self.assertNotIn('guarded', self.window['history']['backdrop'])
+
+    def test_local_motion_keeps_stable_background(self):
+        import numpy as np
+        self.batch(0, 0)
+        moving = self.scenes[0].copy()
+        moving[65:167, 100:202] = np.roll(moving[65:167,100:202], 12, axis=1)
+        self.scenes.append(moving)
+        rows = self.batch(2, 1, 2, 3)
+        self.assertTrue(rows[-1]['view_stable'])
+        self.assertFalse(any(r.get('view_changed') or r.get('view_check') == 'transition' for r in rows))
+
+    def test_corrupt_origin_fails_closed_and_new_frames_can_restart(self):
+        from generic_agents.fire_visibility import breaks_view
+        self.batch(0, 0, 1)
+        self.window['history']['backdrop']['origin']['features'] = '!'
+        rows = self.batch(self.translate(12), 2, 3)
+        self.assertTrue(all(r['alarm'] and r.get('comparison_failed') and breaks_view(r) for r in rows))
+        self.assertFalse(self.window['history'])
+        self.assertTrue(self.batch(0, 4, 5, 6)[-1]['view_stable'])
+
+    def test_common_landmarks_required_over_full_recovery(self):
+        from unittest.mock import patch
+        from generic_agents.fire_backdrop import _unpack
+        self.batch(0, 0)
+        shifted = self.batch(self.translate(12), 1, 2, 3)
+        self.assertTrue(shifted[-1]['view_changed'])
+        points, _ = _unpack(self.window['history']['backdrop']['features'])
+        half = len(points)//2
+        first, second = list(range(half)), list(range(half,len(points)))
+        with patch('generic_agents.fire_backdrop._matches', side_effect=[first,second,first]):
+            rows = self.batch(0, 4, 5, 6)
+        self.assertTrue(all(r.get('view_changed') and not r.get('view_stable') for r in rows))
+        self.assertTrue(self.batch(0, 7, 8, 9)[-1]['view_stable'])
+
     def test_loss_and_recovery_keep_the_original_landmarks_and_alarm(self):
         from generic_agents.fire_watch_coverage import _state, _UNCERTAIN, _CLEAR
         from generic_agents.fire_visibility import picture_issue

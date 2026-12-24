@@ -44,7 +44,8 @@ def verified(folder):
 
 def result(slot, **changes):
     return dict(dict(slot=slot,wave=1,clip='clip',ready=5.,started=6.,done=7.,
-                     changed=0,alerts=1,differences=0,recovered=0),**changes)
+                     changed=0,alerts=1,differences=0,recovered=0,
+                     decisions='a'*64,alarm_times=[4.]*changes.get('alerts',1)),**changes)
 
 
 class TestPartitions(unittest.TestCase):
@@ -75,7 +76,7 @@ class TestPartitions(unittest.TestCase):
         checked(ref[::-1],ref,range(2))
         for patch_row in [dict(slot=1),dict(wave=0),dict(clip='wrong'),dict(ready=4.),
                           dict(done=5.),dict(done=float('nan')),dict(started=1.),dict(changed=1),
-                          dict(recovered=1),dict(differences=1)]:
+                          dict(recovered=1),dict(differences=1),dict(decisions='b'*64),dict(alarm_times=[3.])]:
             with self.subTest(patch_row=patch_row), self.assertRaises(ValueError):
                 checked([dict(ref[0],**patch_row),ref[1]],ref,range(2))
         for bad in [ref[:1],ref*2,[result(0,alerts=0),result(1)]]:

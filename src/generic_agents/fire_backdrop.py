@@ -41,19 +41,84 @@ def _distributed(points):
             and len({y for _,y in cells}) >= 2)
 
 
-def _matches(points, descriptors, view):
+def _pairs(descriptors, view):
     import cv2
 
     if view.descriptors is None:
         return []
-    matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(descriptors, view.descriptors)
+    return cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(descriptors, view.descriptors)
+
+
+def _matches(points, descriptors, view, pairs=None):
     retained = []
-    for m in matches:
+    for m in (_pairs(descriptors, view) if pairs is None else pairs):
         if m.distance <= 40:
             delta = points[m.queryIdx] - view.points[m.trainIdx]
             if delta @ delta <= 25:
                 retained.append(m.queryIdx)
     return retained
+
+
+def _shift(points, matches, view):
+    """A coherent translation across the frame, not a single moving patch."""
+    import numpy as np
+
+    pairs = [(m.queryIdx, m.trainIdx) for m in matches if m.distance <= 50]
+    if len(pairs) < 18:
+        return None
+    src, dst = zip(*pairs)
+    xy = points[list(src)]
+    delta = view.points[list(dst)] - xy
+    vector = np.median(delta, axis=0)
+    length = np.linalg.norm(vector)
+    if length < 10 or (np.linalg.norm(delta, axis=1) <= 5).sum() >= 8:
+        return None
+    aligned = xy[np.linalg.norm(delta - vector, axis=1) <= 3.5]
+    if len(aligned) < max(18, .65 * len(pairs)):
+        return None
+    cells = {(int(x)//100, int(y)//78) for x,y in aligned}
+    width, height = np.ptp(aligned, axis=0)
+    if len(cells) < 4 or (width < 200 and height < 155):
+        return None
+    broad = len(cells) >= 5 and width >= 200 and height >= 75
+    return (vector / length).tolist(), bool(broad)
+
+
+def _guard(state, points, desc, good, motion, now):
+    """Until the initial framing returns, neither a new lock nor a fallback is safe."""
+    run = state.pop('run', {})
+    digest = state['last']
+    if digest in run.get('images', ()):
+        return state
+    if motion and not state.get('lost'):
+        direction, broad = motion
+        if 'direction' not in run or sum(a*b for a,b in zip(direction,run['direction'])) < .85:
+            run = dict(direction=direction, broad=0)
+        run['broad'] += int(broad)
+    elif len(good) >= .25 * len(points) and _distributed(points[good]):
+        if 'anchors' not in run:
+            run = dict(anchors=good)
+        else:
+            common = sorted(set(run['anchors']).intersection(good))
+            if len(common) < .25 * len(points) or not _distributed(points[common]):
+                run = dict(anchors=good)
+            else:
+                run['anchors'] = common
+    else:
+        return state
+    run['images'] = (run.get('images', []) + [digest])[-32:]
+    since = datetime.fromisoformat(run.setdefault('since', now.isoformat()))
+    if len(run['images']) >= 3 and (now-since).total_seconds() >= .5:
+        if 'anchors' in run:
+            keep = run['anchors']
+            state.update(features=_pack(points[keep], desc[keep]), ready=True, lost=False)
+            del state['guarded']
+            return state
+        if run['broad'] >= 2:
+            state.update(ready=True, lost=True)
+            return state
+    state['run'] = run
+    return state
 
 
 def _edges(jpeg):
@@ -100,7 +165,7 @@ def _start(view, now, jpeg):
                     last=view.pixels_sha256.hex(), count=1, since=now.isoformat())
 
 
-def _step(state, view, row, now, jpeg):
+def _step(state, view, row, now, jpeg, starting):
     if not view or row.get('signal_missing') or row.get('observation_issue') == 'stale':
         return None
     detailed = row.get('visibility') == 'detail'
@@ -111,6 +176,7 @@ def _step(state, view, row, now, jpeg):
         # Retain the uncertainty and require a new run of distinct images.
         if 'transition' in state:
             state['transition'] = [now.isoformat(), 0]
+        state.pop('run', None)
         state.pop('candidate', None)
         if 'locked' in state:
             row['view_check'] = 'unconfirmed'
@@ -126,18 +192,43 @@ def _step(state, view, row, now, jpeg):
         switching = (detailed and same) if state.get('lost') else not (detailed and same)
         return _transition(state, now, switching)
     points, desc = _unpack(state['features'])
-    good = _matches(points, desc, view)
+    matches = _pairs(desc, view)
+    good = _matches(points, desc, view, matches)
+    if state.get('guarded'):
+        motion = _shift(points, matches, view) if detailed and not state.get('lost') else None
+        return _guard(state, points, desc, good if detailed else [], motion, now)
     if not state.get('ready'):
         if not detailed:
             return None
+        # Keep one unpruned origin during startup. A new lock attempt may be
+        # in a different direction even when its own landmarks look stationary.
+        origin = state.pop('origin', None)
+        if starting:
+            if origin:
+                base, original = _unpack(origin['features'])
+                pairs = _pairs(original, view)
+            else:
+                origin = {k:state[k] for k in ('features','edges','since')}
+                base, original, pairs = points, desc, matches
+            motion = _shift(base, pairs, view)
+            if motion and motion[1]:
+                guard = dict(origin, shape=state['shape'], last=state['last'], guarded=True)
+                return _guard(guard, base, original, [], motion, now)
+        else:
+            origin = None
         if not _distributed(points[good]):
-            return _start(view, now, jpeg)
+            retry = _start(view, now, jpeg)
+            if retry and origin:
+                retry['origin'] = origin
+            return retry
         state['features'] = _pack(points[good], desc[good])
         state['count'] += 1
         age = (now - datetime.fromisoformat(state['since'])).total_seconds()
         if state['count'] >= 3 and age >= .5:
             state['ready'] = True
             state.pop('candidate', None)
+        elif origin:
+            state['origin'] = origin
         return state
 
     lost = state.get('lost', False)
@@ -170,6 +261,8 @@ def assess(frames, rows, incoming, prior, max_gap):
     state = dict(prior['backdrop']) if prior.get('backdrop') else None
     if state and 'transition' in state:
         state['transition'] = list(state['transition'])
+    if state and 'run' in state:
+        state['run'] = dict(state['run'])
     last = datetime.fromisoformat(prior['at']) if prior else None
     waiting = datetime.fromisoformat(prior['checking_since']) if prior.get('checking_since') else None
     if waiting and (not last or waiting > last):
@@ -183,13 +276,14 @@ def assess(frames, rows, incoming, prior, max_gap):
         view = incoming.get((sha256(jpeg).hexdigest(), now))
         # A moving foreground can leave abundant keypoints yet no repeated
         # matches. Only try another witness while still waiting for first lock.
-        warm = (waiting and (now-waiting).total_seconds() >= 2
+        starting = waiting is not None and (now-waiting).total_seconds() < 2
+        warm = (waiting and not starting
                 and state and not state.get('ready') and view
                 and state['shape'] == list(view.shape) and state['last'] != view.pixels_sha256.hex()
                 and row.get('visibility') == 'detail' and not row.get('observation_issue'))
         candidate = state.get('candidate') if warm else None
-        state = _step(state, view, row, now, jpeg)
-        if warm and state and not state.get('ready'):
+        state = _step(state, view, row, now, jpeg, starting)
+        if warm and state and not state.get('ready') and not state.get('guarded'):
             grid = fire_fixed_edges.seed(candidate, now, jpeg)
             if grid and 'locked' in grid:
                 state = dict(grid, ready=True, shape=state['shape'], last=state['last'])
@@ -210,6 +304,8 @@ def assess(frames, rows, incoming, prior, max_gap):
                 row['view_check'] = 'transition'
             elif not row.get('view_check'):
                 row['view_stable'] = True
+        elif state and state.get('guarded'):
+            row['view_check'] = 'transition'
         elif (row.get('visibility') == 'detail' and not row.get('signal_missing')
               and row.get('observation_issue') not in ('stale', 'frozen')):
             # A smooth hillside may never provide enough distributed landmarks.

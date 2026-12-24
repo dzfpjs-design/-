@@ -1,4 +1,5 @@
 """Replay original, pinned video and media timestamps through the local inference worker."""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -54,9 +55,9 @@ def frames(clip):
         reader.release()
 
 
-def process(root, pin, clip):
+def process(root, pin, clip, output):
     checked(clip['path'],clip['sha'])
-    dest = root/DIRECTORY/pin/(clip['sha']+'.json')
+    dest = output/pin/(clip['sha']+'.json')
     if dest.exists():
         lock = read(dest)
         require(lock['plan']==pin and lock['source']==clip['sha'] and lock['data'], 'Unexpected checkpoint')
@@ -77,7 +78,9 @@ def process(root, pin, clip):
             require(not row.get('comparison_failed') and row['secondary_score'] is not None and
                     row['alarm']==(row['smoke_probability']>=.5),'Incomplete analysis')
             data.append(dict(frame=n-1,at=pts/1e6,sha=fingerprint(raw),visibility=row['visibility'],
-                             alarm=row['alarm'],follow=row['follow_up'],changed=row.get('view_changed',False)))
+                             alarm=row['alarm'],follow=row['follow_up'],changed=row.get('view_changed',False),
+                             check=row.get('view_check'),stable=row.get('view_stable',False),
+                             review=bool(row.get('temporal_review'))))
 
     batch = Capture()
     for i,sec,photo in frames(clip):
@@ -100,28 +103,36 @@ def process(root, pin, clip):
     return item
 
 
-def run(root):
+def run(root, output=None):
+    from generic_agents import fire_fixed_edges, fire_visibility, smoke_fixed_view, smoke_detector
+    output = output or root/DIRECTORY
     archive = list(clips(root))
     require(len({s['sha'] for s in archive})==len(archive)==12,'Missing or repeated clip')
-    pin=seal(root/DIRECTORY/'plan.json',dict(inputs=[INPUTS,INDEPENDENT],models=[PRIMARY,SECONDARY],
+    pin=seal(output/'plan.json',dict(inputs=[INPUTS,INDEPENDENT],models=[PRIMARY,SECONDARY],
+        features=[fingerprint(Path(m.__file__).read_bytes()) for m in
+                  (fire_fixed_edges, fire_visibility, smoke_fixed_view, smoke_detector)],
         code=[fingerprint(Path(p).read_bytes()) for p in
               (__file__,fire_backdrop.__file__,fire_temporal.__file__,worker.__file__)]))
     print(pin,flush=True)
     seen={}
     try:
         with ThreadPoolExecutor(3) as pool:
-            for clip,item in zip(archive,pool.map(lambda c:process(root,pin,c),archive),strict=True):
+            for clip,item in zip(archive,pool.map(lambda c:process(root,pin,c,output),archive),strict=True):
                 rows=item['data']
                 changed=[s['at'] for s in rows if s['changed']]
-                seen[clip['name']]=fingerprint((root/DIRECTORY/pin/(clip['sha']+'.json')).read_bytes())
+                seen[clip['name']]=fingerprint((output/pin/(clip['sha']+'.json')).read_bytes())
                 print(clip['name'],len(rows),len(changed),changed[:1],changed[-1:],
                       sum(s['alarm'] and s['changed'] for s in rows),flush=True)
     finally:
         worker.close_workers()
-    return seal(root/DIRECTORY/'results.json',dict(plan=pin,files=seen))
+    return seal(output/'results.json',dict(plan=pin,files=seen))
 
 
 if __name__=='__main__':
     os.umask(0o077)
     cv2.setNumThreads(1)
-    print(run(Path(sys.argv[1]).resolve()))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('root', type=Path)
+    parser.add_argument('--output', type=Path, help='Fresh or resumable checkpoint directory for this revision')
+    args = parser.parse_args()
+    print(run(args.root.resolve(),args.output))

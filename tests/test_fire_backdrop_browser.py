@@ -10,16 +10,16 @@ import threading
 import time
 
 
-def _decode(destination):
+def _decode(destination, name):
     # OpenCV lives in the detector's environment, not in the web service.
     base = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(base), str(base/'src')]
     from scripts.fire_backdrop_check import clips, frames, checked
-    source = next(c for c in clips(Path(os.environ['GA_FIRE_BACKDROP_ROOT'])) if c['name']=='vehicle')
+    source = next(c for c in clips(Path(os.environ['GA_FIRE_BACKDROP_ROOT'])) if c['name']==name)
     checked(source['path'], source['sha'])
     timeline = []
     for index, seconds, jpeg in frames(source):
-        if seconds > 7.2:
+        if seconds > (7.2 if name == 'vehicle' else 1.34):
             break
         (destination/f'{index}.jpg').write_bytes(jpeg)
         timeline.append([index, seconds])
@@ -66,7 +66,7 @@ def _browser():
             assert opener.bounding_box()['width'] >= 170
             assert card.evaluate('e => e.scrollWidth <= e.clientWidth')
             assert result.inner_text().count('其他机位') == 1
-            # Check the displayed bytes against the actual 7.2 s frame.
+            # Check the displayed bytes against the selected source frame.
             assert opener.locator('img').evaluate("""async img => {
                 await img.decode();
                 const bytes = await (await fetch(img.currentSrc)).arrayBuffer();
@@ -169,8 +169,8 @@ def _after_restart():
 if __name__ == '__main__':
     if sys.argv[1:] == ['--after-restart']:
         _after_restart()
-    elif len(sys.argv) == 2:
-        _decode(Path(sys.argv[1]))
+    elif len(sys.argv) == 3:
+        _decode(Path(sys.argv[1]), sys.argv[2])
     else:
         _browser()
 else:
@@ -185,13 +185,16 @@ else:
     from tests.test_setup_trial import _ok
 
     @pytest.mark.skipif(not os.getenv('GA_FIRE_BACKDROP_ROOT'), reason='Needs private FIRESENSE archive')
-    def test_changed_background_retains_independent_alarm(client, account, monkeypatch, tmp_path):
-        decoded = subprocess.check_output([os.environ['GA_SMOKE_PYTHON'], __file__, str(tmp_path)],
+    @pytest.mark.parametrize('name', ['vehicle', 'testpos09.825'])
+    def test_changed_background_retains_independent_alarm(client, account, monkeypatch, tmp_path, name):
+        decoded = subprocess.check_output([os.environ['GA_SMOKE_PYTHON'], __file__, str(tmp_path), name],
                                           text=True, timeout=30)
         frames = [(index, seconds, (tmp_path/f'{index}.jpg').read_bytes())
                   for index, seconds in json.loads(decoded)]
-        assert len(frames) == 25 and frames[0][1] == 0 and frames[-1][1] == 7.2
-        digest = sha256(frames[-1][2]).hexdigest()
+        startup = name == 'testpos09.825'
+        assert len(frames) == (6 if startup else 25) and frames[0][1] == 0
+        assert round(frames[-1][1], 6) == (1.333333 if startup else 7.2)
+        chunk = 3 if startup else 5
 
         for station in _station(client, account):
             wid, current, _ = start(client, station)
@@ -201,9 +204,9 @@ else:
             def replay(gateway, channel, deadline, validate, submit):
                 # Replace only the source, preserving frame ordinal, PTS and capture cadence.
                 began = now()
-                for start_at in range(0, len(frames), 5):
+                for start_at in range(0, len(frames), chunk):
                     batch = Capture()
-                    for index, seconds, jpeg in frames[start_at:start_at+5]:
+                    for index, seconds, jpeg in frames[start_at:start_at+chunk]:
                         batch.append((began+timedelta(seconds=seconds), jpeg))
                         batch.media.append((round(seconds*1e6), index+1))
                     time.sleep(max(0, (batch[-1][0]-now()).total_seconds()))
@@ -219,7 +222,9 @@ else:
             engine().dispose()
             row = current()
             assert not row['issue'] and not row['streaming']
-            assert history == [(False,False), (True,False), (False,False), (False,True), (True,True)]
+            expected = [(True,False),(True,True)] if startup else [
+                (False,False), (True,False), (False,False), (False,True), (True,True)]
+            assert history == expected
             assert row['frame']['signal'] == row['latest']['signal']
             camera, = [v for v in _ok(client.get(url+'/operations'))['feeds'] if v['source']=='camera']
             assert camera['state']=='view_changed'
@@ -232,6 +237,11 @@ else:
             photo, = [item for item in evidence['items'] if item.get('frame') == row['frame']['signal']]
             assert photo['triggered'] and photo['use'] == '需补充观测'
             assert '摄像头' not in evidence['fusion']['sources']
+            delivered = client.get(url+'/tasks/'+changed['id']+'/frames/'+photo['frame'])
+            assert delivered.status_code == 200
+            digest = sha256(delivered.content).hexdigest()
+            candidates = frames[-3:] if startup else frames[-1:]
+            assert digest in {sha256(raw).hexdigest() for _, _, raw in candidates}
 
             server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning',
                                                    lifespan='off', access_log=False))

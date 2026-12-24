@@ -11,7 +11,7 @@ from time import perf_counter
 from scripts import fire_backdrop_capacity as baseline
 from scripts.fire_onset import fingerprint, read, require
 
-REFERENCE = '7312544053e889d295564bca826c374223cee2d4f9304cc8f9103c99e479eac9'
+REFERENCE = '8433de97e9a094f7be98e883b463e1414b7989902c8dc8610dd6aa605c376932'
 
 
 def owners(slots, count, index):
@@ -35,7 +35,7 @@ def _wave(wave, schedule, start):
 
 
 def checked(records, expected, slots):
-    fields = ('slot','wave','clip','ready','changed','alerts')
+    fields = ('slot','wave','clip','ready','changed','alerts','decisions','alarm_times')
     def identity(r):
         return tuple(r[k] for k in fields)
     require(len(records)==len(expected)==len(slots), 'Wrong partition size')
@@ -63,8 +63,11 @@ def run(root, out, count):
     require(count in (1,2,3), 'Use one to three local partitions')
     config = baseline.processor('coreml')
     samples = baseline.archive(root)
-    prior = root/baseline.check.DIRECTORY/'连续五批'
+    prior = root/baseline.check.DIRECTORY/baseline.REFERENCE_DIR/'连续五批'
     ref = read(prior/'summary.json', REFERENCE)
+    protocol = read(prior/'protocol.json',ref['protocol'])
+    require(protocol['index']==baseline.INDEX and protocol['inference']==baseline.inference_files()
+            and protocol['processor']=='coreml', 'Reference is from a different pipeline')
     timing = (prior/'timing.jsonl').read_bytes()
     require(fingerprint(timing)==ref['timing'],'Reference changed')
     rows = [json.loads(line) for line in timing.splitlines()]

@@ -12,14 +12,11 @@ from scripts import fire_backdrop_check as check
 from scripts.fire_onset import read, require, fingerprint
 from generic_agents.fire_media_clock import Capture, Timeline
 
-INDEX = '6f1a45f6aa0e08fb65577243539c3fbe70fad8df1b32598ec5a7069bb93ad98d'
+REFERENCE_DIR = '启动视野'
+INDEX = 'ef1c017c9236481cc312f6a18f7b7a3fa679613a97871a7f87f04915c09a2b35'
 SLOTS = 295
 WORKERS = 4
 WAVES = 5
-PRIOR_VIEW = '3685cf40b3059af9b39100f10ea1a20d0ad61341ec825430644af0b947f72609'
-STABLE_VIEW = '5f14e4d582405cb7049d0c538b05f2d3fa3b46f1e69c497cb41155ccc6b29bfa'
-PRIOR_WORKER = 'aa7c0a4026a69fb9413203774fbe23c316f0fd4925ae95be4dd6ab839b33d562'
-PAIRED_WORKER = '1c062c1c0c89f1e47974c48a60d1d731e8e83beb632c1cb15e7cf8865d467ed5'
 
 
 def inference_files():
@@ -29,21 +26,15 @@ def inference_files():
 
 def archive(root):
     """Use only FIRESENSE. Match timestamps and encoded bytes to the CPU replay."""
-    base = root/check.DIRECTORY
+    from generic_agents import fire_fixed_edges, fire_visibility, smoke_fixed_view, smoke_detector
+    base = root/check.DIRECTORY/REFERENCE_DIR
     index = read(base/'results.json', INDEX)
     plan = read(base/'plan.json', index['plan'])
     require(plan['models'] == [check.PRIMARY, check.SECONDARY], 'Model versions differ')
-    expected = list(plan['code'])
-    code = inference_files()
-    # View stability metadata was added for pre-alarm review. Before accepting
-    # this exact revision, compare the original four decisions on all samples.
-    if expected[1] == PRIOR_VIEW and code[1] == STABLE_VIEW:
-        expected[1] = STABLE_VIEW
-    # The optional adjacent-frame comparison is off in the five-frame load
-    # test. Still require the full CPU replay below for this exact revision.
-    if expected[3] == PRIOR_WORKER and code[3] == PAIRED_WORKER:
-        expected[3] = PAIRED_WORKER
-    require(expected==code, 'Inference versions differ')
+    require(plan['code']==inference_files(), 'Inference versions differ')
+    require(plan['features']==[fingerprint(Path(m.__file__).read_bytes()) for m in
+            (fire_fixed_edges, fire_visibility, smoke_fixed_view, smoke_detector)],
+            'Feature extraction versions differ')
     result = []
     for clip in check.clips(root):
         if clip['name'] not in ('vehicle','grass') and not clip['name'].startswith(('testpos','testneg')):
@@ -60,8 +51,6 @@ def archive(root):
         require(len(rows)==5*WAVES, 'Short capture')
         result.append((clip['name'],rows))
     require(len(result)==11, 'Incomplete clip set')
-    if code != plan['code']:
-        recheck_cpu(result)
     return result
 
 
@@ -124,8 +113,10 @@ def measurements(samples, pin, config, slots):
         for (_,_,_,ref),pred in zip(part,predictions,strict=True):
             require(not pred.get('comparison_failed') and pred['secondary_score'] is not None,
                     'Incomplete decision')
-            diff += (ref['alarm'],ref['changed'],ref['follow'],ref['visibility']) != (
-                pred['alarm'],pred.get('view_changed',False),pred['follow_up'],pred['visibility'])
+            diff += (ref['alarm'],ref['changed'],ref['follow'],ref['visibility'],
+                     ref['check'],ref['stable'],ref['review']) != (
+                pred['alarm'],pred.get('view_changed',False),pred['follow_up'],pred['visibility'],
+                pred.get('view_check'),pred.get('view_stable',False),bool(pred.get('temporal_review')))
         decisions = decision_hash(predictions,window['history'],context)
         return dict(slot=slot,wave=wave+1,clip=name,ready=ready,started=started,done=perf_counter()-start,
                     decisions=decisions,alarm_times=[item[1] for item,p in zip(part,predictions,strict=True) if p['alarm']],
