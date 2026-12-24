@@ -89,6 +89,7 @@
 .ia-source-detail>button span{flex:1 1 200px}
 .ia-source-detail>button small{display:block}
 .ia-source-detail time{color:#245894;font-size:13px}
+.ia-source-detail .ia-thermal-clocks{display:grid;gap:3px;flex:0 1 auto}
 .ia-source-detail>div button{padding:4px 8px;border:0;background:transparent;color:#205f9d}
 .ia-source-detail p{font-size:14px;color:#334d65;margin:6px 0 0}
 .ia-observations .ia-report:focus{outline:2px solid #216bb9;outline-offset:1px;border-radius:5px}

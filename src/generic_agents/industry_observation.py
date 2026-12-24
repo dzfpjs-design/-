@@ -409,6 +409,9 @@ def _reading(db, p, grant, obs, *, checking=False, predecessor=False, with_pixel
     metric = grant.data['metric']
     if metric in CONTEXT:
         facts = project(metric,report['attributes'],obs.observed_at)
+        if metric == 'thermal_anomaly':
+            # Local receipt, never a time asserted by the image provider.
+            context['thermal_received_at'] = obs.created_at.astimezone(timezone.utc).isoformat()
         if with_pixel and facts and 'lat' in facts:
             # A signed grid cell is more specific than its reported footprint.
             # Uploaded observations have only their grant and declared geometry.

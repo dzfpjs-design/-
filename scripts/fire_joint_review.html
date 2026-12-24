@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; img-src 'self' file:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>火场观测回看</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f5f7;color:#183345;font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+main{max-width:1320px;margin:auto;padding:18px 24px 30px}
+h1,h2,p,figure{margin:0}h1{font-size:23px;letter-spacing:1px}h2{font-size:16px}
+header,nav,.bar,.seek,.line,.marks,.flags{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.line{justify-content:space-between}header{margin-bottom:15px}
+button{color:#13394c;font:inherit;cursor:pointer;background:white;border:1px solid #c9d8e0;padding:6px 12px;border-radius:7px}
+button:is(:hover,:focus-visible):enabled{border-color:#067262;color:#035948}
+button[aria-pressed=true],button[aria-pressed=true]:hover{background:#075e53;color:white;border-color:#075e53}
+button:disabled{cursor:default;opacity:.48}
+time,output,.number{font-variant-numeric:tabular-nums}
+section,article,aside,footer{min-width:0}
+section,article,footer{border:1px solid #d8e2e7;border-radius:12px;background:white;padding:14px 16px}
+.muted,small,footer,figcaption{color:#526b7b;font-size:13px}
+.seek{margin:9px 0 12px;flex-wrap:nowrap}
+.seek input{flex:1;min-width:0;accent-color:#077669}
+output{color:#075e53;font-size:22px;font-weight:640}
+.marks button{font-size:14px;padding:5px 10px}.marks span{font-size:13px;color:#526b7b}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:14px;margin:13px 0}
+aside,.stack{display:grid;gap:12px;align-content:start}
+#photos{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr))}
+figcaption{margin:3px 0 9px}.photo{display:block;padding:0;border:none;width:100%;position:relative;overflow:hidden;cursor:zoom-in;background:#17242e}
+.photo img,dialog img{display:block;width:100%;height:auto}
+.rect{position:absolute;border:2px solid var(--color);box-shadow:0 0 0 1px #0008;border-radius:2px;pointer-events:none}
+.flags{margin-top:12px;gap:6px}.flag{font-size:13px;padding:4px 7px;border-radius:6px;background:#eef3f5;color:#43606e}
+.flag.hit{color:#122d3f;border-left:5px solid var(--color);font-weight:590}
+#photos figure:focus{outline:2px solid #147869;outline-offset:3px;border-radius:8px}
+#large.hide-boxes .rect{display:none}
+.lead{display:block;font-weight:bold;margin:9px 0;color:#14435c}
+.heat{color:#ba3825}.pill{background:#eef5f3;color:#17685f;padding:4px 8px;font-size:13px;border-radius:6px}
+.tile{display:grid;grid-template-columns:repeat(3,26px);gap:3px;margin:10px 0}
+.tile i{height:26px;border-radius:4px;background:#dbe9ee}.tile i.heat{background:#de5847}.tile .gap{background:repeating-linear-gradient(45deg,#fafafa,#fafafa 4px,#d9dfe5 4px,#d9dfe5 6px)}.tile .uncertain{background:#f8c67b}.tile i:nth-child(5){outline:2px solid #183345}
+.kv{display:flex;gap:12px;align-items:center}
+.note{font-size:13px;background:#fff4df;color:#865210;border-radius:7px;margin-top:10px;padding:7px}
+hr{border:0;border-top:1px solid #e0e8ed;margin:11px 0}
+.blank{background:#f5f8fa;border-radius:8px;padding:26px 10px;text-align:center;color:#4e6570}
+footer{line-height:1.8}footer p{margin-top:4px}a{color:#136383}
+dialog{max-width:95vw;border:none;border-radius:12px;padding:12px}dialog::backdrop{background:#132433cf}
+dialog .photo{cursor:zoom-out;margin-top:8px}dialog img{max-height:80vh;width:auto;max-width:100%}
+@media(max-width:930px){.layout{grid-template-columns:1fr}aside{grid-template-columns:1fr 1fr}}
+@media(max-width:620px){main{padding:12px}aside{grid-template-columns:1fr}section,article,footer{padding:12px}h1{font-size:21px}.seek button{padding:6px 9px}.marks button{font-size:13px}nav{width:100%}nav button{flex:1}}
+</style>
+<main>
+<header><div><h1>火场观测回看</h1><p class="muted">南加州 · 2025 年 1 月 7 日 · 当地时间（UTC−8）</p></div>
+<nav aria-label="选择火场"></nav></header>
+<section>
+<div class="line"><div class="bar"><output id="when"></output><span class="pill" id="offset"></span></div><small id="clock"></small></div>
+<div class="seek"><button id="prev">上一刻</button><input aria-label="选择回看时刻" id="slider" type="range" min="0" step="1"><button id="next">下一刻</button></div>
+<div id="jumps" class="marks"></div>
+</section>
+<div class="layout">
+<div class="stack">
+<section>
+<div class="line"><h2>摄像头</h2><small>点击画面放大 · 只显示此前 90 秒内的最近一帧</small></div>
+<div id="photos"></div>
+</section>
+<section id="comparison"><h2>三种方案最早提示</h2><p class="muted">每个机位约每分钟一张。点击时间核对原图。提示时间不能当作实际起烟时间。</p><div id="early"></div></section>
+</div>
+<aside>
+<article><div class="line"><h2>卫星热异常</h2><small>GOES-18</small></div><div id="sat"></div></article>
+<article><div class="line"><h2>周边气象</h2><small id="station"></small></div><div id="met"></div></article>
+<article><h2>时间怎么读</h2><p class="muted">发现时间取自火场登记。相机用拍摄时间，气象用测站记录时间。卫星产品生成前不显示该次结果。三者都缺少实际告警送达时刻。</p></article>
+</aside></div>
+<footer><strong>历史资料 · 仅供研究</strong>
+<p>三路相机分属两场火灾。彩框表示各方案的提示范围，分数未经跨模型校准。SmokeyNet 使用同机位 48 至 72 秒前的原图，缺少合适图片时标为缺前帧。时序方案含主模型报警和补查建议。</p>
+<p>卫星格网以官方登记的地图点所在像元为中心。红色为热异常，黄色待核，条纹为观测受限，浅蓝为该次未检出。邻格不能作为中心格的独立证据。气象测站风速与阵风分别列出，缺测不补值。</p>
+<p>Data courtesy of HPWREN, University of California San Diego (<a href="https://www.hpwren.ucsd.edu/">HPWREN</a>).
+<a href="https://doi.org/10.3390/rs14041007">Dewangan 等，2022，FIgLib &amp; SmokeyNet</a> ·
+<a href="https://www.hpwren.ucsd.edu/cc.html">资料使用说明</a> · <a href="https://creativecommons.org/licenses/by-nc/4.0/">CC BY-NC 4.0</a>。原片上的提示框为本次研究叠加。请勿用历史回看指挥现场处置。</p>
+<p><a href="https://registry.opendata.aws/noaa-goes/">NOAA GOES</a> · <a href="https://mesonet.agron.iastate.edu/request/download.phtml">Iowa Environmental Mesonet</a> · <a href="https://data-nifc.opendata.arcgis.com/">NIFC WFIGS</a></p>
+</footer>
+</main>
+<dialog><div class="line"><h2 id="caption"></h2><div class="bar"><button id="boxes">隐藏标记</button><button id="close">关闭大图</button></div></div><div id="large"></div></dialog>
+<script type="application/json" id="dataset">__REVIEW_DATA__</script>
+<script>
+'use strict';
+const $=s=>document.querySelector(s), data=JSON.parse($('#dataset').textContent).cases;
+const arms={yolo11n:['主模型','#ff6c58'],temporal:['时序','#3bd8eb'],smokeynet:['SmokeyNet','#fec94e']};
+const time=t=>new Date(1000*(t-28800)).toISOString().slice(11,19);
+const label=t=>time(t)+(Number.isInteger(t)?'':'.'+Math.round((t%1)*10));
+const kinds={heat:'检出热异常',quiet:'该次未检出热异常',uncertain:'热源待核',gap:'观测受限'};
+let event,index=0;
+function make(tag,cls,text){let node=document.createElement(tag);if(cls)node.className=cls;if(text!=null)node.textContent=text;return node}
+function go(t){const i=event.steps.findIndex(r=>r.at===t);if(i>=0)render(i)}
+function jump(box,name,t,camera){
+ const btn=make('button','',name+' '+(t==null?'未提示':label(t)));btn.disabled=t==null;
+ btn.onclick=()=>{
+  go(t);
+  if(camera!=null){
+   const photo=$('#photos').children[camera];photo.focus({preventScroll:true});photo.scrollIntoView({block:'center'});
+  }
+ };
+ box.append(btn);
+}
+function load(e){
+ event=e;$('#slider').max=e.steps.length-1;$('#jumps').replaceChildren();$('#early').replaceChildren();
+ [...$('nav').children].forEach((b,i)=>b.setAttribute('aria-pressed',String(data[i]===e)));
+ jump($('#jumps'),'登记发现',e.registered);
+ if(e.first_heat)jump($('#jumps'),'卫星首份热异常',e.first_heat.at);
+ for(const [i,view] of e.cameras.entries()){
+   const bar=make('div','marks');bar.append(make('span','',view.title));
+   const totals=[];
+   for(const [k,[name]] of Object.entries(arms)){
+     jump(bar,name,view.responses[k],i);
+     const eligible=view.frames.filter(f=>f[k]);
+     totals.push(name+' '+eligible.filter(f=>f[k].response).length+'/'+eligible.length);
+   }
+   $('#early').append(make('hr'),bar,make('small','','提示帧数 / 可判读帧数　'+totals.join('　')));
+ }
+ go(e.registered);
+}
+function card(v,idx){
+ const el=make('figure'); el.tabIndex=-1; const frame=v.frames[idx];
+ el.append(make('hr'),make('h2','',v.title));
+ if(!frame){el.append(make('p','blank','这个时刻没有近期画面'));return el}
+ el.append(make('figcaption','',time(frame.at)+' 拍摄'));
+ const photo=make('button','photo');photo.setAttribute('aria-label','放大'+v.title);
+ const image=make('img');image.src=frame.file;image.alt=v.title+' '+time(frame.at);
+ image.onerror=()=>{photo.replaceWith(make('p','blank','原图无法读取，请核对档案目录'))};
+ photo.append(image);el.append(photo);
+ const flags=make('div','flags');el.append(flags);
+ for(const [key,[name,color]] of Object.entries(arms)){
+  const r=frame[key];const hit=r?.response;
+  const tag=make('span','flag'+(hit?' hit':''),name+' '+(!r?'缺前帧':!hit?'未提示':key==='temporal'&&!r.alarm?'补查':'提示'));
+  tag.style.setProperty('--color',color);flags.append(tag);
+  if(hit&&r.box){
+    const [x,y,x1,y1]=r.box,rect=make('i','rect');
+    rect.style.setProperty('--color',color);Object.assign(rect.style,{left:x*100+'%',top:y*100+'%',width:(x1-x)*100+'%',height:(y1-y)*100+'%'});
+    if(key==='temporal'&&frame.yolo11n.response)rect.style.borderStyle='dashed';
+    photo.append(rect);
+  }
+ }
+ if(!v.in_view)el.append(make('p','note','登记点在公开标称视角外，画面中的亮光或烟迹仍需另行定位。'));
+ photo.onclick=()=>{
+  const big=photo.cloneNode(true);big.onclick=()=>$('#close').click();
+  $('#large').replaceChildren(big);$('#caption').textContent=image.alt;
+  $('#large').classList.remove('hide-boxes');$('#boxes').textContent='隐藏标记';
+  $('#boxes').disabled=!big.querySelector('.rect');$('dialog').showModal();
+ };
+ return el;
+}
+function render(i){
+ index=i;const s=event.steps[i],sat=s.satellite,met=s.weather;
+ $('#slider').value=i;$('#prev').disabled=!i;$('#next').disabled=i===event.steps.length-1;
+ $('#when').textContent=label(s.at);const dt=Math.round(s.at-event.registered);
+ $('#offset').textContent=dt?'登记发现'+(dt<0?'前':'后')+' '+Math.floor(Math.abs(dt)/60)+' 分 '+Math.abs(dt)%60+' 秒':'登记发现时刻';
+ $('#clock').textContent=new Date(s.at*1000).toISOString().slice(0,19).replace('T',' ')+' UTC';
+ $('#photos').replaceChildren(...event.cameras.map((v,j)=>card(v,s.views[j])));
+ $('#sat').replaceChildren();$('#met').replaceChildren();
+ if(sat){
+  const grid=make('div','tile');for(const c of sat.cells){const a=make('i',c.kind);a.title=kinds[c.kind];grid.append(a)}
+  const kv=make('div','kv');kv.append(grid,make('small','',sat.mw==null?'中心格为火场登记点':'火辐射功率 '+sat.mw+' MW'));
+  $('#sat').append(make('strong','lead '+sat.kind,kinds[sat.kind]),kv,
+   make('p','muted','扫描 '+label(sat.start)+' – '+label(sat.end)),make('p','muted','生成 '+label(sat.at)));
+ }else $('#sat').append(make('p','blank','缺少近期卫星产品'));
+ $('#station').textContent=event.station+' · 距登记点 '+event.distance+' 公里';
+ if(met){
+  for(const [k,title,unit] of [['wind','风速',' m/s'],['gust','阵风',' m/s'],['humidity','相对湿度','%']]){
+    const row=make('div','line');row.append(make('span','muted',title),make('span','number',met[k]==null?'缺测':met[k]+unit));$('#met').append(row)
+  }
+  $('#met').append(make('small','',time(met.at)+' 测站记录'));
+ }else $('#met').append(make('p','blank','没有同期观测'));
+}
+for(const item of data){let b=make('button','',item.name);b.onclick=()=>load(item);$('nav').append(b)}
+$('#prev').onclick=()=>render(index-1);$('#next').onclick=()=>render(index+1);$('#slider').oninput=e=>render(+e.target.value);
+$('#boxes').onclick=()=>{$('#boxes').textContent=$('#large').classList.toggle('hide-boxes')?'显示标记':'隐藏标记'};
+$('#close').onclick=()=>$('dialog').close();load(data[0]);
+</script>
+</html>

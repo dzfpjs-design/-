@@ -450,9 +450,15 @@ def test_intake_persistent_heat_loses_current_support_on_next_scan(client, monke
 
     h09.freeze_scans(monkeypatch)
     slot = h09.worker._latest(now())
+    # Receive the third hot scan during intake, then advance the platform
+    # clock for the later recheck. The worker and DB use distinct clocks.
+    h09.freeze_scans(monkeypatch, (slot + timedelta(minutes=3)).isoformat())
     app, ws, sensor, url, _ = h09.setup_watch(client)
+    # Keep the original smoke detector within its authorized freshness
+    # interval across both passes, independently of the 15 min intake.
+    _ok(client.put(url, json=dict(sensor, version=1, max_age_seconds=1800)))
     path = h09.place_fire(client, app, ws, sensor)
-    _age_case(path, 21)
+    _age_case(path, 10)
     h09.simulate(monkeypatch)
     acquire = h09.worker.thermal_sample
 
@@ -483,6 +489,7 @@ def test_intake_persistent_heat_loses_current_support_on_next_scan(client, monke
     before = evidence()
     assert '卫星热异常' in before['fusion']['sources']
     at = slot + timedelta(minutes=13)
+    h09.freeze_scans(monkeypatch, at.isoformat())
     h09.due(ws)
     assert h09.worker.watch_once(ws)
     if kind in ('cloud', 'quiet'):

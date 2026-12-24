@@ -32,6 +32,8 @@ def _view(source, rows, votes):
             return '低湿或风大','context',None
         return ('同期参考' if valid else '缺同期记录'),'context',None
     if source=='satellite':
+        if any(r.get('thermal_late') and not r.get('thermal_rechecked') for r in rows):
+            return '延后收到','check','比对观测和接收时间，确认现场人员是否已核查这处热源。'
         if '卫星热异常' in votes:
             return '持续热异常','support',None
         if '遥感观测' in votes:

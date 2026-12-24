@@ -74,6 +74,12 @@ def evidence_basis(db, p, app, row, readings, *, renewed=None, revisions_at_clos
     from .industry_fire import revisions
     links = revisions(db, p, app, row) if revisions_at_close is None else revisions_at_close
     if revisions_at_close is None:
+        # Old decisions and archived display text retain their original pins.
+        # A changed receipt time can alter the choices on an open task.
+        arrivals = {v['observation_id']: v['thermal_received_at'] for v in readings
+                    if v.get('context_alert') and v.get('thermal_received_at')}
+        if arrivals:
+            links['heat_receipts'] = digest(arrivals)
         gaps = {v['observation_id']: v['scan_gap'] for v in readings if v.get('scan_gap')}
         if gaps:
             links['scan_gaps'] = gaps
@@ -274,6 +280,8 @@ def attach_evidence(db, p, app, row, result):
         elif value.get('thermal_update') and not summary.startswith('复测'):
             summary = '复测' + summary.replace('像元质量存疑', '结果存疑')
         items.append(dict(**({'satellite_received_at':origin_time} if origin_time else {}),
+                          **({'thermal_received_at':value['thermal_received_at']}
+                             if value.get('thermal_received_at') else {}),
                           **({'infrared':infrared[key].label(location)} if key in infrared else {}),
                           **({'use':use} if use else {}),**({'frame':key, 'coverage':value.get('coverage'), 'basis':value.get('basis'),
                                **camera_time(frames[key]),

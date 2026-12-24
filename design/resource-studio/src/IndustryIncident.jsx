@@ -469,7 +469,10 @@ function SourceReview({channels,entries,rows,frameViewer}){
         return item&&<button key={i} type="button" onClick={()=>find(i)}>
           <span>{item.camera_name&&<b>{item.camera_name} · </b>}{item.frame?cameraSummary(item.summary):item.summary}
             {item.basis&&<small>{item.basis}</small>}</span>
-          <time dateTime={item.observed_at}>{cameraClock.format(new Date(item.observed_at))} ›</time>
+          {item.thermal_received_at?<span className="ia-thermal-clocks">
+            <time dateTime={item.observed_at}>观测 {exactTime(item.observed_at)}</time>
+            <time dateTime={item.thermal_received_at}>接收 {exactTime(item.thermal_received_at)} ›</time>
+          </span>:<time dateTime={item.observed_at}>{cameraClock.format(new Date(item.observed_at))} ›</time>}
         </button>;
       })}
       <p>{selected.guide}</p>

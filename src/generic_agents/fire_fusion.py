@@ -132,6 +132,13 @@ def relate(item, point, task, *, followup=False, native_pixel=None):
         # opening alarm, even if three successive passes agree.
         item['thermal_followup'] = True
         label = '核查期间' + label
+    elif item.get('context_alert'):
+        # Preserve the observation clock, pixel sequence and signed summary.
+        # A product acquired inside intake may reach the desk much later.
+        from .industry_incidents import MERGE_WINDOW
+        received = heat_receipt(item)
+        if received and received >= task.created_at + MERGE_WINDOW:
+            item['thermal_late'] = True
     item['summary']=('气象' if kind=='weather' else '卫星')+'：'+label
 
 
@@ -141,6 +148,17 @@ def _receipt_time(value):
         return stamp if stamp.tzinfo else None
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def heat_receipt(item):
+    return _receipt_time(item.get('thermal_received_at') or item.get('satellite_received_at'))
+
+
+def heat_after(item, signed):
+    if not item.get('context_alert'):
+        return False
+    observed = datetime.fromisoformat(item['observed_at'])
+    return not signed or max(observed, heat_receipt(item) or observed) > signed
 
 
 def _flight_clock(value, receipts, opened):
@@ -226,6 +244,7 @@ def combine(readings, records, flight, *, has_location, renewed=False):
     satellite=False
     fixed_review=False
     current_followup=False
+    late_heat=False
     updates=[]
     advisory=False
     for item in readings:
@@ -252,6 +271,9 @@ def combine(readings, records, flight, *, has_location, renewed=False):
                 update = '同一像元复测' + item['context']['text'].replace('像元质量存疑', '结果存疑')
                 if update not in updates:
                     updates.append(update)
+            elif item.get('thermal_late') and item.get('context_alert'):
+                late_heat=True
+                fixed_review |= item['context'].get('fixed_review',False)
             elif item.get('thermal_followup') and item.get('context_alert'):
                 current_followup=True
                 fixed_review |= item['context'].get('fixed_review',False)
@@ -286,6 +308,8 @@ def combine(readings, records, flight, *, has_location, renewed=False):
         reasons.append('现场位于热异常像元范围内，需核对热源')
     if current_followup:
         reasons.append('核查期间卫星发现热异常，请核对现场热源')
+    if late_heat:
+        reasons.append('卫星热异常在接警满 15 分钟后才收到，请对照现场反馈复核')
     reasons.extend(updates)
     if fixed_review:
         reasons.append('固定热源附近出现额外升温，请核查周边是否有新火点')
@@ -339,6 +363,8 @@ def combine(readings, records, flight, *, has_location, renewed=False):
         title='多类观测提示异常，请优先核查'
     elif current_followup:
         title='核查期间出现新的热源线索，请复核'
+    elif late_heat:
+        title='收到延迟的卫星热异常记录，请复核'
     elif updates:
         title='先前的热源线索仍需核查'
     elif satellite or fixed_review or advisory or votes or weak or any(

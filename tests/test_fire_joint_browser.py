@@ -50,6 +50,10 @@ def watch():
                     expect(panel).to_contain_text('不参与火情确认')
                 if name=='卫星':
                     expect(panel).to_contain_text('距像元中心')
+                    clocks=panel.locator('.ia-thermal-clocks').first
+                    expect(clocks).to_contain_text('观测')
+                    expect(clocks).to_contain_text('接收')
+                    expect(clocks.locator('time')).to_have_count(2)
                     panel.locator(':scope > button').first.click()
                     focused = evidence.locator('.ia-observations .ia-report:focus')
                     expect(focused).to_contain_text('距像元中心')
