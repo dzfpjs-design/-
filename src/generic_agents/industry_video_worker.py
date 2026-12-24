@@ -6,7 +6,7 @@ import threading
 import time
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from .contracts import digest
@@ -223,7 +223,13 @@ def _claim(workspace, node=None):
         if node:
             ready = node.filter(db, workspace, ready)
         due = ready.where(_due(db))
-        head = db.scalar(due.order_by(Watch.due, Watch.id).limit(1).with_for_update(skip_locked=True))
+        # A dead reader cannot finish inference. _due still fences capture
+        # until the decoder deadline, but the old 30 s processing grace must
+        # not let the same healthy cameras jump ahead on every rotation.
+        priority = case((Watch.data['lease'].as_string().is_not(None),
+                         func.least(Watch.due, func.to_timestamp(Watch.data['stream_until'].as_float()))),
+                        else_=Watch.due)
+        head = db.scalar(due.order_by(priority, Watch.id).limit(1).with_for_update(skip_locked=True))
         # Each ordinary head may yield once per priority class, across worker
         # restarts. Its original due time and monitoring consent stay intact.
         yielded = set(head.data.get('yielded_to', ())) if head else set()
@@ -268,11 +274,12 @@ def _claim(workspace, node=None):
             unopened = (not opened and not data.get('reader_lock') and not data.get('continuous')
                         and data.get('requested') and recheck.pending(data))
             row.data = data if unopened else recheck.fail(data)
+        claimed = media_monitor.clock(db)
         row.data = {**row.data, 'lease': token, 'stream_until': None,
                     'reader_lock':node.lock if node else None}
         row.data.pop('yielded_to', None)
         # No decoder can start before a second, fenced reservation transaction.
-        row.due = media_monitor.clock(db) + timedelta(seconds=_CLAIM_SECONDS)
+        row.due = claimed + timedelta(seconds=_CLAIM_SECONDS)
         return _Authority(workspace, row.actor_id), row.id, token, extra
 
 
@@ -1067,6 +1074,27 @@ def _blocked(p, identity, lease, stage, exc):
     logger.warning('Camera watch %s: %s (%s at %s:%s)', identity, stage, type(exc).__name__, *location)
 
 
+def _shared_fleet(db, ready, node, capacity):
+    """Discount only cameras currently served by another dedicated reader.
+
+    This changes only the length of the reservation. Claims, authorized
+    cameras, and the independent decoder stop time stay unchanged. Check
+    again at each renewal so a dead peer or a waiting camera forces rotation.
+    """
+    peers = live_readers(db) - {node.lock}
+    if not peers:
+        return None
+    at = media_monitor.clock(db)
+    occupied = (Watch.data['reader_lock'].as_integer().in_(peers)
+                & Watch.data['keep_open'].as_boolean().is_(True)
+                & Watch.data['lease'].as_string().is_not(None)
+                & Watch.data['receipt'].as_string().is_not(None)
+                & (Watch.due > at)
+                & (Watch.data['stream_until'].as_float() > at.timestamp()))
+    # NULL includes a newly enabled or unclaimed camera. Count it as demand.
+    return db.scalars(ready.where(occupied.is_not(True)).limit(capacity+1)).all()
+
+
 def _duration(db,row,node=None, *, persistent=False):
     if not row.data.get('continuous'):
         return SECONDS
@@ -1081,11 +1109,15 @@ def _duration(db,row,node=None, *, persistent=False):
     if node is not None:
         ready = node.filter(db, row.workspace_id, ready)
     fleet = db.scalars(ready.limit(capacity+1)).all()
+    long_read = persistent and row.data.get('keep_open') is True and cap == CONTINUOUS_SECONDS
+    if (len(fleet)>capacity and node is not None and long_read
+            and row.data.get('reader_lock') == node.lock):
+        fleet = _shared_fleet(db, ready, node, capacity) or fleet
     if len(fleet)>capacity:
         return SECONDS
     if node is not None and row.id not in fleet:
         raise HTTPException(409)
-    if persistent and row.data.get('keep_open') is True and cap == CONTINUOUS_SECONDS:
+    if long_read:
         return cap
     cap = min(cap, STANDARD_SECONDS)
     if len(fleet)>_LONG_SEGMENT_LIMIT:

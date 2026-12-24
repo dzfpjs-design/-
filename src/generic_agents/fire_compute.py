@@ -7,6 +7,25 @@ from hashlib import sha256
 from pathlib import Path
 import os
 
+from .smoke_detector import SmokeDetector
+
+
+class _CoreMLDetector(SmokeDetector):
+    """Two independent sessions on one decoded image. Never overlap captures."""
+
+    def _scores(self, image, *, threshold=None, hints=None):
+        pending = self._features.submit(self.secondary, image)
+        try:
+            score, box = self.primary(image, threshold=threshold, hints=hints)
+        finally:
+            # Drain the other session even when the primary fails. A CPU
+            # recovery or a new camera must not race this image.
+            try:
+                secondary, second_box = pending.result()
+            except Exception:
+                secondary = second_box = None
+        return score, box, secondary, second_box
+
 
 def _session(detector, path):
     import onnxruntime as ort
@@ -42,16 +61,15 @@ def _session(detector, path):
 
 def load_detector(provider='cpu'):
     import cv2
-    from .smoke_detector import SmokeDetector
     if provider not in ('cpu','coreml','cpu_parallel'):
         raise ValueError('Unknown local inference backend')
     cv2.setNumThreads(1)
-    detector = SmokeDetector.from_env()
+    detector = (_CoreMLDetector if provider == 'coreml' else SmokeDetector).from_env()
     if provider == 'cpu_parallel':
         detector._parallel_cpu = True
     if provider == 'coreml':
         detector.primary.model = _session(detector.primary, os.environ['GA_SMOKE_PRIMARY_ONNX'])
         detector.secondary.model = _session(detector.secondary, os.environ['GA_SMOKE_SECONDARY_ONNX'])
         from concurrent.futures import ThreadPoolExecutor
-        detector._features = ThreadPoolExecutor(max_workers=1, thread_name_prefix='camera-landmarks')
+        detector._features = ThreadPoolExecutor(max_workers=2, thread_name_prefix='camera-frame')
     return detector

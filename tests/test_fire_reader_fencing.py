@@ -81,6 +81,32 @@ def test_database_clock_fences_reclaimed_owner(client,station,monkeypatch):
         assert not db.scalar(select(Ticket).filter_by(workspace_id=wid))
 
 
+def test_stop_can_wait_for_a_claim_without_blocking_its_final_write(station):
+    """Overlap the stop API with the two database writes of an in-flight claim."""
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import text
+
+    wid, _, current, change, _ = station
+    with ThreadPoolExecutor(1) as pool:
+        with Session(engine()) as db, db.begin():
+            row = db.scalar(select(Watch).filter_by(workspace_id=wid).with_for_update())
+            row.data = dict(row.data, lease='in-progress', stream_until=None)
+            db.flush()
+            stopping = pool.submit(change, 'stop')
+            waiting = text('SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted '
+                           'AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))')
+            deadline = time.monotonic()+5
+            while not db.scalar(waiting):
+                assert not stopping.done() and time.monotonic() < deadline
+                time.sleep(.02)
+            db.execute(text("SET LOCAL lock_timeout = '600ms'"))
+            row.due = clock(db)+timedelta(seconds=10)
+            db.flush()
+        assert stopping.result(timeout=5).status_code == 200
+    engine().dispose()
+    assert not current()['active']
+
+
 def test_stop_restart_holds_only_old_source_until_closed(client,station,monkeypatch):
     wid,_,current,change,_ = station
     def restart(*args):

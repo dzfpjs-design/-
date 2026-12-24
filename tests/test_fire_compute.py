@@ -25,6 +25,74 @@ def packet():
         (t.isoformat(),base64.b64encode(raw).decode()) for t,raw in capture()])
 
 
+def test_same_frame_overlap_keeps_primary_boxes_and_drains_failed_capture():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    detector = fire_compute._CoreMLDetector.__new__(fire_compute._CoreMLDetector)
+    box = (.1,.1,.2,.2)
+    image = object()
+    sync = Barrier(2, timeout=3)
+    raised, release = Event(), Event()
+
+    def secondary(pixels):
+        assert pixels is image
+        sync.wait()
+        if raised.wait(.1):
+            assert release.wait(3)
+        return .78, box
+
+    def primary(pixels, *, threshold, hints):
+        assert pixels is image and threshold == .5
+        sync.wait()
+        hints['other_primary'] = [box]
+        return .94, box
+
+    def fail(pixels, **kwargs):
+        sync.wait()
+        raised.set()
+        raise ValueError('primary failed')
+
+    detector.primary, detector.secondary = primary, secondary
+    with ThreadPoolExecutor(2) as tasks, ThreadPoolExecutor(1) as caller:
+        detector._features = tasks
+        hints = {}
+        assert detector._scores(image,threshold=.5,hints=hints) == (.94,box,.78,box)
+        assert hints == {'other_primary':[box]}
+        detector.primary = fail
+        result = caller.submit(detector._scores,image)
+        try:
+            assert raised.wait(3)
+            with pytest.raises(TimeoutError):
+                result.result(timeout=.05)
+        finally:
+            release.set()
+        with pytest.raises(ValueError,match='primary failed'):
+            result.result(timeout=3)
+
+
+def test_auxiliary_error_keeps_primary_and_forces_batch_recovery(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    detector = fire_compute._CoreMLDetector.__new__(fire_compute._CoreMLDetector)
+    detector.primary = lambda image, **kw: (.93, (.1,.2,.3,.4))
+
+    def unavailable(image):
+        raise RuntimeError('secondary failed')
+
+    detector.secondary = unavailable
+    with ThreadPoolExecutor(2) as tasks:
+        detector._features = tasks
+        score, box, secondary, second_box = detector._scores(object())
+        assert (score,box,secondary,second_box) == (.93,(.1,.2,.3,.4),None,None)
+        fast = Controlled(score)
+        fast.analyze = lambda raw, **kw: dict(smoke_probability=score,secondary_score=secondary)
+        monkeypatch.setattr(fire_compute,'load_detector',lambda name:Controlled(.92))
+        instance,rows = resident._infer(fast,packet(),'coreml')
+        assert instance is None and len(rows) == 5
+        assert all(r['compute_recovered'] and r['smoke_probability']==.92 for r in rows)
+
+
 class Controlled:
     def __init__(self, value):
         self.value=value

@@ -394,7 +394,10 @@ def change(app_id: str, body: Command, p: P, db: DB):
     if body.action == 'stop':
         from .setup_content_review import _lock_actor
         _lock_actor(db, p)
-    grant = db.scalar(_grants(p, app).filter_by(id=str(body.grant_id)).with_for_update())
+    # Commands serialize against edits and revocations, but never change
+    # the grant key. PostgreSQL FOR NO KEY UPDATE also permits a reader
+    # holding the watch to finish its FK check while stop waits for it.
+    grant = db.scalar(_grants(p, app).filter_by(id=str(body.grant_id)).with_for_update(key_share=True))
     if not grant or grant.version != body.grant_version:
         raise HTTPException(409, '监测来源已变化，请刷新。')
     row = _row(db, p, grant, lock=True)

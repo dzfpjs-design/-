@@ -98,6 +98,60 @@ def test_duration_follows_claim_scope_including_future_turns(dedicated, monkeypa
         assert row.data.get('latest') and not row.data.get('issue')
 
 
+def test_shared_gateway_counts_only_current_live_peer_streams(dedicated):
+    from datetime import timedelta
+    from generic_agents.media_monitor import clock
+    wid = dedicated.scope
+    with Session(engine()) as db, db.begin():
+        watches = db.scalars(select(Watch).filter_by(workspace_id=wid)).all()
+        assert len(watches) == 8
+        current = watches[0]
+        for w in watches:
+            w.data = dict(w.data,keep_open=True,continuous_seconds=900,reader_lock=dedicated.lock)
+        assert worker._duration(db,current,dedicated,persistent=True) == 12
+        with node.lifetime() as peer:
+            at = clock(db)
+            for w in watches[4:]:
+                w.due = at + timedelta(seconds=41)
+                w.data = dict(w.data,lease='active',reader_lock=peer,receipt=w.id,
+                              stream_until=at.timestamp()+11)
+            db.flush()
+            assert worker._duration(db,current,dedicated,persistent=True) == 900
+            assert worker._duration(db,current,dedicated) == 12
+            assert worker._duration(db,current,persistent=True) == 12
+            good = w.data
+            for alteration in [dict(lease=None),dict(receipt=None),dict(stream_until=None),
+                               dict(stream_until=at.timestamp()),dict(reader_lock=None),
+                               dict(reader_lock=dedicated.lock),dict(keep_open=False)]:
+                w.data = dict(good,**alteration)
+                db.flush()
+                assert worker._duration(db,current,dedicated,persistent=True) == 12
+            w.data = good
+            db.flush()
+            assert worker._duration(db,current,dedicated,persistent=True) == 900
+        assert worker._duration(db,current,dedicated,persistent=True) == 12
+
+
+def test_recover_expired_stream_before_reopening_the_just_served_camera(dedicated):
+    from datetime import timedelta
+    from generic_agents.media_monitor import clock
+    wid = dedicated.scope
+    with node.lifetime() as dead:
+        pass
+    with Session(engine()) as db, db.begin():
+        watches = db.scalars(select(Watch).filter_by(workspace_id=wid)).all()
+        at = clock(db)
+        for w in watches:
+            w.due = at + timedelta(minutes=1)
+        served, lost = watches[:2]
+        served.due = at
+        lost.due = at + timedelta(seconds=28)
+        lost.data = dict(lost.data,lease='old',reader_lock=dead,receipt='expired',
+                         stream_until=(at-timedelta(seconds=2)).timestamp())
+        expected = lost.id
+    assert worker._claim(wid,dedicated)[1] == expected
+
+
 @pytest.mark.parametrize('change', ['revoke', 'models'])
 def test_long_segment_does_not_keep_permission_after_change(dedicated, monkeypatch, change):
     wid = dedicated.scope
