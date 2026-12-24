@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import timedelta
 from hashlib import sha256
 from io import BytesIO
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
@@ -149,6 +149,93 @@ def test_two_reads_overlap_without_double_claim(client, pair, monkeypatch):
     assert_evidence(client, pair, set(pair.images))
 
 
+def test_manual_budget_owner_can_lock_camera_while_auto_start_waits(station):
+    """No application or channel lock may precede the shared budget lock."""
+    from time import monotonic, sleep
+    from sqlalchemy import text
+    from generic_agents import media_monitor
+    from generic_agents.models import DomainInstance
+
+    wid, url, current, change, _ = station
+    camera = current()['channel_id']
+    app = url.rsplit('/', 1)[1]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with Session(engine()) as manual, manual.begin():
+            media_monitor.node_lock(manual)
+            # Stopping must not join the budget queue.
+            _ok(pool.submit(change, 'stop').result(timeout=5))
+
+        for action in ('start', 'read'):
+            with Session(engine()) as manual, manual.begin():
+                media_monitor.node_lock(manual)
+                queued = (pool.submit(change, 'start') if action == 'start'
+                          else pool.submit(worker.watch_once, wid))
+                limit = monotonic() + 5
+                waiting = text("""
+                    SELECT EXISTS (SELECT FROM pg_locks
+                        WHERE locktype = 'advisory' AND NOT granted
+                          AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))
+                """)
+                while not manual.scalar(waiting):
+                    assert not queued.done() and monotonic() < limit
+                    sleep(.005)
+                for model, key in ((DomainInstance, app), (MediaChannel, camera)):
+                    assert manual.scalar(select(model).filter_by(id=key).with_for_update(nowait=True))
+            if action == 'start':
+                _ok(queued.result(timeout=5))
+            else:
+                assert queued.result(timeout=5)
+    assert current()['frame']['alarm']
+    with Session(engine()) as db:
+        assert len(db.scalars(select(VideoReadReservation).filter_by(workspace_id=wid)).all()) == 1
+
+
+def test_parallel_identical_photos_are_one_observation(client, pair, monkeypatch):
+    from generic_agents.industry_camera_reports import _ACTION
+    from generic_agents.models import Evidence
+
+    pair.images[pair.south] = pair.images[pair.north]
+    pair.scores[pair.south] = pair.scores[pair.north]
+    digest = sha256(pair.images[pair.north]).hexdigest()
+    reserved, submitting = Barrier(2), Barrier(2)
+    lock_photos = worker.lock_photos
+
+    def infer(*args, **kwargs):
+        results = pair.infer(*args, **kwargs)
+        reserved.wait(WAIT)
+        return results
+
+    def contend(db, p, hashes):
+        # Both authorizations must be held before either transaction can win
+        # the real PostgreSQL lock for these exact bytes.
+        assert hashes == [digest]
+        submitting.wait(WAIT)
+        return lock_photos(db, p, hashes)
+
+    monkeypatch.setattr(worker, 'infer', infer)
+    monkeypatch.setattr(worker, 'lock_photos', contend)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(worker.watch_once, pair.workspace) for _ in range(2)]
+        assert all(job.result(timeout=20) for job in jobs)
+
+    rows = {r['channel_id']: r for r in pair.rows()}
+    assert set(rows) == set(pair.images)
+    for row in rows.values():
+        assert row['current'] and not row['reading'] and not row['issue']
+        assert row['latest']['alarm'] and row['latest']['count'] == 1
+    winner, = [channel for channel, row in rows.items() if row['latest'].get('signal')]
+    duplicate, = [channel for channel, row in rows.items() if row['latest'].get('duplicate')]
+    assert winner != duplicate and not rows[duplicate]['frame']
+    assert_evidence(client, pair, {winner})
+    with Session(engine()) as db:
+        photo, = db.scalars(select(Evidence).filter_by(workspace_id=pair.workspace, sha256=digest))
+        record, = db.scalars(select(Audit).filter_by(workspace_id=pair.workspace, action=_ACTION))
+        assert record.object_id == rows[winner]['latest']['signal']
+        assert record.data['image'] == photo.id and record.data['sha'] == digest
+        assert not db.scalar(select(Audit.id).filter_by(
+            workspace_id=pair.workspace, action='industry.video.interrupted'))
+
+
 @pytest.mark.parametrize('action', ['stop', 'revoke'])
 def test_stopped_camera_cannot_commit_inflight_result(client, pair, monkeypatch, action):
     detected, release, returned = Event(), Event(), Event()
@@ -267,12 +354,14 @@ def test_rearm_after_gap_without_repeating_unlocalized_alarms(station, monkeypat
         assert sorted(signals) == sorted([original['signal'], fresh['signal']])
 
 
-def test_parallel_permits_exclude_writes_and_recheck_lease(client, pair, monkeypatch):
-    """Hold one live permit while validating a peer on the same gateway and release."""
+@pytest.mark.parametrize('checking', [True, False], ids=['permit', 'batch'])
+def test_parallel_permits_exclude_writes_and_recheck_lease(client, pair, monkeypatch, checking):
+    """Peer cameras can save and renew while the current watch remains protected."""
     from fastapi import HTTPException
     from sqlalchemy import text
     from sqlalchemy.exc import OperationalError
-    from generic_agents.models import DomainInstance, MediaGateway, SetupMaterial
+    from generic_agents.industry_automation import IndustryAutomation
+    from generic_agents.models import DomainInstance, InstanceRelease, MediaGateway, SetupMaterial
 
     entered = {channel: Event() for channel in pair.images}
     release = Event()
@@ -291,25 +380,43 @@ def test_parallel_permits_exclude_writes_and_recheck_lease(client, pair, monkeyp
                 select(IndustryVideoWatch).filter_by(workspace_id=pair.workspace, enabled=True))}
             args = {k: (worker._Authority(pair.workspace, w.actor_id), w.id, w.data['lease'], w.data['receipt'])
                     for k, w in watches.items()}
-            row, grant, app, channel, gateway = worker._authorized_read(first, *args[pair.north], checking=True)
-            with Session(engine()) as second, second.begin():
-                second.execute(text("SET LOCAL lock_timeout = '500ms'"))
-                other = worker._authorized_read(second, *args[pair.south], checking=True)
-                assert other[4].id == gateway.id and other[3].id == pair.south
-            # Publication, stop and revocation cannot race an in-flight permit.
-            for model, identity in ((DomainInstance, grant.app_id), (SetupMaterial, app['source']['id']),
+            row, grant, app, channel, gateway = worker._authorized_read(first, *args[pair.north], checking=checking)
+            for peer_check in (True, False):
+                with Session(engine()) as second, second.begin():
+                    second.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                    other = worker._authorized_read(second, *args[pair.south], checking=peer_check)
+                    assert other[4].id == gateway.id and other[3].id == pair.south
+                    assert other[1].app_id == grant.app_id and other[1].release_id == grant.release_id
+                    assert other[0].id != row.id and other[1].id != grant.id
+            # A second writer on the very same receipt must wait for the first transaction.
+            with pytest.raises(OperationalError) as blocked, Session(engine()) as same, same.begin():
+                same.execute(text("SET LOCAL lock_timeout = '100ms'"))
+                worker._authorized_read(same, *args[pair.north], checking=False)
+            assert blocked.value.orig.sqlstate == '55P03'
+            automation_id = first.scalar(select(IndustryAutomation.id).filter_by(
+                workspace_id=pair.workspace, app_id=grant.app_id, release_id=grant.release_id))
+            assert automation_id
+            # Publication, stop and revocation exclude both permits and batch commits.
+            for model, identity in ((DomainInstance, grant.app_id), (InstanceRelease, grant.release_id),
+                                    (IndustryAutomation, automation_id), (SetupMaterial, app['source']['id']),
                                     (MediaGateway, gateway.id), (MediaChannel, channel.id),
                                     (IndustryObservationGrant, grant.id), (IndustryVideoWatch, row.id)):
                 with pytest.raises(OperationalError) as locked, Session(engine()) as writer, writer.begin():
                     writer.scalar(select(model).filter_by(id=identity).with_for_update(nowait=True))
                 assert locked.value.orig.sqlstate == '55P03'
-            with Session(engine()) as stale, pytest.raises(HTTPException) as denied:
-                worker._authorized_read(stale, *args[pair.north][:2], 'expired', args[pair.north][3], checking=True)
-            assert denied.value.status_code == 409
+            if not checking:
+                # A shared watch lock would let two writers race a later lock upgrade.
+                with pytest.raises(OperationalError) as locked, Session(engine()) as reader, reader.begin():
+                    reader.scalar(select(IndustryVideoWatch).filter_by(id=row.id).with_for_update(read=True, nowait=True))
+                assert locked.value.orig.sqlstate == '55P03'
+        # Release the actual watch lock before checking stale or withdrawn leases.
+        with Session(engine()) as stale, pytest.raises(HTTPException) as denied:
+            worker._authorized_read(stale, *args[pair.north][:2], 'expired', args[pair.north][3], checking=checking)
+        assert denied.value.status_code == 409
         north = next(r for r in pair.rows() if r['channel_id'] == pair.north)
         _ok(pair.command(north, 'stop'))
         with Session(engine()) as revoked, pytest.raises(HTTPException) as denied:
-            worker._authorized_read(revoked, *args[pair.north], checking=True)
+            worker._authorized_read(revoked, *args[pair.north], checking=checking)
         assert denied.value.status_code == 409
     finally:
         release.set()

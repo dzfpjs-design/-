@@ -171,7 +171,24 @@ def test_read_deadline_has_no_inference_grace_and_no_fallback(client,station,mon
         assert len(db.scalars(select(VideoReadReservation).filter_by(workspace_id=wid)).all())==1
 
 
-@pytest.mark.parametrize('case',['same','moved','signed','two_weak','missing_photo','separate_hint'])
+def _sampled_pictures(*colors, gap=False):
+    """Acquire the controlled sequence inside the open ticket, before processing.
+
+    Real capture continues while the downstream workflow is busy. Running a
+    full alarm cycle between calls to now() made slow SQL look like a camera
+    outage and exercised the wrong branch in the duplicate-alert tests.
+    """
+    start = now()
+    samples = []
+    for i, color in enumerate(colors):
+        elapsed = timedelta(milliseconds=250*i + (1800 if gap and i else 0))
+        samples.append([(start + elapsed, picture(color)[0][1])])
+    time.sleep(max(0, (samples[-1][0][0] - now()).total_seconds()))
+    assert samples[-1][0][0] <= now()
+    return samples
+
+
+@pytest.mark.parametrize('case',['same','moved','signed','two_weak','missing_photo','separate_hint','gap'])
 def test_near_threshold_repeat_requires_one_open_case_and_one_valid_camera_read(
         client,station,monkeypatch,case):
     from tests.test_industry_tasks import _post
@@ -189,7 +206,9 @@ def test_near_threshold_repeat_requires_one_open_case_and_one_valid_camera_read(
             secondary_box=[.1,.2,.2,.3] if case=='separate_hint' and len(events)==3 else None,
             category='broad' if is_hot else 'weak',reason='疑似烟雾')]
     def replay(gw,ch,deadline,validate,submit):
-        submit(picture('red'))
+        start_frame, *later = _sampled_pictures('red','black',*(['white'] if case=='two_weak' else []),
+                                                'orange', gap=case=='gap')
+        submit(start_frame)
         process(wid)
         alarm,=_ok(client.get(path+'/alerts'))['items']
         if case=='signed':
@@ -200,10 +219,8 @@ def test_near_threshold_repeat_requires_one_open_case_and_one_valid_camera_read(
             with Session(engine()) as db,db.begin():
                 rec=db.scalar(select(Audit).filter_by(workspace_id=wid,action='industry.video.frame'))
                 rec.data={**rec.data,'receipt':'unknown'}
-        submit(picture('black'))
-        if case=='two_weak':
-            submit(picture('white'))
-        submit(picture('orange'))
+        for frame in later:
+            submit(frame)
     monkeypatch.setattr(video,'read_segment',replay)
     monkeypatch.setattr(video,'infer',infer)
     assert video.watch_once(wid)
@@ -234,13 +251,14 @@ def test_repeat_cannot_walk_away_from_first_alarm(client,station,monkeypatch,cas
             category='broad' if hot else 'weak',reason='疑似烟雾')]
 
     def replay(gw,ch,deadline,validate,submit):
-        submit(picture('red'))
+        red, black, orange, white, purple = _sampled_pictures('red','black','orange','white','purple')
+        submit(red)
         process(wid)
-        submit(picture('black'))
-        submit(picture('orange'))
+        submit(black)
+        submit(orange)
         process(wid)
-        submit(picture('white'))
-        submit(picture('purple'))
+        submit(white)
+        submit(purple)
 
     monkeypatch.setattr(video,'read_segment',replay)
     monkeypatch.setattr(video,'infer',infer)

@@ -27,7 +27,7 @@ from .industry_observation import IndustryObservationGrant
 from .industry_preview import _ACTIVE
 from .industry_task_models import IndustryTask
 from .industry_video import (SECONDS, STANDARD_SECONDS, CONTINUOUS_SECONDS, IndustryVideoWatch as Watch,
-                             _bound, consent_matches, eligible, models, permission)
+                             _bound, _check_channel, _permit, consent_matches, eligible, models, permission)
 from .industry_video_inference import capture, infer
 from .industry_video_segment import read_segment
 from .industry_worker import _Authority, _authorized
@@ -106,37 +106,64 @@ def _supplement(db, p, grant, data):
 
 
 def _authorized_read(db, p, identity, lease, receipt=None, node=None, *, checking=False):
-    # Only the short, read-only permit transaction can share row locks.
-    # Reservation, evidence writes and lease closure keep exclusive locks.
+    # reserve() serializes budget changes with the node transaction lock.
+    # Camera reads only consult the common application and gateway.
+    # FOR SHARE still excludes edits, release changes and revocation. Writes
+    # keep the grant, watch and channel exclusive from the outset, before
+    # taking any of the workspace's per-photo duplicate locks.
     if checking and not receipt:
         raise HTTPException(409)
-    row = scoped(db, Watch, identity, p)
-    grant = scoped(db, IndustryObservationGrant, row.grant_id, p)
-    instance = scoped(db, DomainInstance, grant.app_id, p, not checking, shared_lock=checking)
-    opt = db.scalar(select(IndustryAutomation).filter_by(workspace_id=p.workspace_id,
-        app_id=grant.app_id, release_id=grant.release_id).with_for_update(read=checking)
-        .execution_options(populate_existing=True))
-    db.refresh(grant, with_for_update={'read':checking})
-    db.refresh(row, with_for_update={'read':checking})
-    if (not opt or instance.status != _ACTIVE or instance.active_release_id != grant.release_id
+    # Lock parents before children. Repeat all join predicates on the locked
+    # grant so a concurrent rebind cannot carry the old app into a new watch.
+    Grant = IndustryObservationGrant
+    scope = p.workspace_id
+    parents = db.execute(select(DomainInstance, IndustryAutomation, Grant.id)
+        .select_from(DomainInstance)
+        .join(IndustryAutomation, IndustryAutomation.app_id == DomainInstance.id)
+        .join(Grant, Grant.app_id == DomainInstance.id)
+        .join(Watch, Watch.grant_id == Grant.id)
+        .where(Watch.id == identity, Watch.workspace_id == scope, Grant.workspace_id == scope,
+               IndustryAutomation.workspace_id == scope, DomainInstance.workspace_id == scope,
+               Grant.release_id == IndustryAutomation.release_id)
+        .with_for_update(read=True, of=(DomainInstance, IndustryAutomation))
+        .execution_options(populate_existing=True)).one_or_none()
+    if not parents:
+        raise HTTPException(409)
+    instance, opt, grant_id = parents
+    locked = db.execute(select(Grant, Watch).select_from(Grant).join(Watch, Watch.grant_id == Grant.id)
+        .where(Watch.id == identity, Watch.workspace_id == scope, Grant.workspace_id == scope,
+               Grant.id == grant_id, Grant.app_id == instance.id, Grant.release_id == opt.release_id)
+        .with_for_update(read=checking, of=(Grant, Watch))
+        .execution_options(populate_existing=True)).one_or_none()
+    if not locked:
+        raise HTTPException(409)
+    grant, row = locked
+    if (instance.status != _ACTIVE or instance.active_release_id != grant.release_id
             or not row.enabled or row.data.get('lease') != lease or row.actor_id != p.user_id
             or row.due <= media_monitor.clock(db) or not _bound(row, grant, opt, models())):
         raise HTTPException(409)
-    app = _authorized(db, p, instance, opt, shared_lock=checking)
+    app = _authorized(db, p, instance, opt, shared_lock=True)
     if not eligible(db, p, app, grant):
         raise HTTPException(409)
     channel = scoped(db, MediaChannel, row.channel_id, p, not checking, shared_lock=checking)
-    gateway = scoped(db, MediaGateway, channel.gateway_id, p, not checking, shared_lock=checking)
+    gateway = scoped(db, MediaGateway, channel.gateway_id, p, shared_lock=True)
     if node:
         node.guard(db, row, gateway)
-    proof = permission(db, p, app, grant, channel, gateway)
+    if receipt:
+        # guard recomputes live authority, including every binding for the
+        # physical source, and verifies the ticket against it on each call.
+        _check_channel(channel, gateway)
+        ticket = guard(db, p, receipt)
+        proof = ticket.data['receipt']['authority']
+        if (ticket.channel_id != channel.id or ticket.request_key != 'watch:'+lease
+                or row.data.get('receipt') != receipt or proof['mode'] != 'automatic'
+                or ticket.data['receipt']['request']['mode'] != 'automatic'):
+            raise HTTPException(409)
+        _permit(app, grant, proof)
+    else:
+        proof = permission(db, p, app, grant, channel, gateway)
     if not consent_matches(row, grant, proof):
         raise HTTPException(409)
-    if receipt:
-        ticket = guard(db, p, receipt)
-        if (ticket.data['receipt']['authority'] != proof or ticket.request_key != 'watch:'+lease
-                or row.data.get('receipt') != receipt):
-            raise HTTPException(409)
     return row, grant, app, channel, gateway
 
 
@@ -1150,6 +1177,10 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
     stage = 'permissions'
     try:
         with Session(engine(), expire_on_commit=False) as db, db.begin():
+            # Match manual capture: budget before application/channel locks.
+            # reserve() takes the same transaction lock again. Neither renewal
+            # nor a batch write needs it.
+            media_monitor.node_lock(db)
             row, grant, app, channel, gateway = _authorized_read(db, p, identity, lease, node=node)
             continuous = row.data.get('continuous',False)
             seconds = _duration(db,row,node,persistent=yield_at is not None and picture_mode is None)

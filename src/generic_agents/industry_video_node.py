@@ -167,6 +167,9 @@ class Reader:
 
 def run(reader, once):
     from .fire_inference_worker import prepare_readers
+    # Loading the ingestion routes on the first picture holds camera locks
+    # while Python imports the web application. Do it before accepting jobs.
+    from .api import ingest_observation_record  # noqa: F401
     stopping = reader.stopping
     for sig in (signal.SIGINT,signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())

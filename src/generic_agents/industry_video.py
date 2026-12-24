@@ -6,17 +6,17 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import Field, StrictBool
 from sqlalchemy import Boolean, DateTime, ForeignKey, select
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, aliased, mapped_column
 
 from .contracts import Contract, digest
 from .industry_automation import settings_for
-from .industry_observation import IndustryObservationGrant, _checked_pins, _excluded, _grants, _recipients, _valid
+from .industry_observation import IndustryObservationGrant, _checked_pins, _excluded, _grants, _recipients
 from .industry_preview import load_app
 from .industry_video_inference import runtime, _PINS
 from . import fire_stream_recheck as recheck, fire_watch_coverage, fire_watch_history, media_monitor
 from .models import (Base, Capability, Entity, MediaChannel, MediaGateway, Membership, Payload, Row, Scoped, User)
 from .observation_integrity import CHECK_ERRORS
-from .services import audit, published, require, scoped, validate_publication
+from .services import audit, require, scoped, validate_publication
 from .setup_api import DB, P
 from .video_read_boundary import authority, stop_read
 from .video_reader_lease import live_readers
@@ -83,9 +83,36 @@ def _camera_pipeline(source, extractor):
             and execution['adapter'] == 'builtin' and execution.get('handler') == 'numeric_rules')
 
 
+_package = aliased(Capability)
+_source = aliased(Capability)
+_extractor = aliased(Capability)
+
+
 def eligible(db, p, app, grant):
-    return (_camera_business(app, grant) and _valid(db, p, grant)
-            and _camera_pipeline(published(db, p, grant.source_id, 'source'), published(db, p, grant.extractor_id)))
+    """Recheck the owner, object and all three publications in one snapshot."""
+    if not _camera_business(app, grant) or grant.workspace_id != p.workspace_id:
+        return False
+    owner = select(User.id).join(Membership, User.id == Membership.user_id).where(
+        User.id == grant.actor_id, User.active.is_(True), Membership.workspace_id == p.workspace_id,
+        Membership.role == 'admin')
+    record = db.execute(select(Entity, _package, _source, _extractor)
+        .select_from(Entity).join(_package, _package.id == Entity.schema_capability_id)
+        .join(_source, _source.id == grant.source_id).join(_extractor, _extractor.id == grant.extractor_id)
+        .where(Entity.id == grant.entity_id, Entity.workspace_id == p.workspace_id,
+               _package.workspace_id == p.workspace_id, _source.workspace_id == p.workspace_id,
+               _extractor.workspace_id == p.workspace_id, owner.exists())
+        .execution_options(populate_existing=True)).one_or_none()
+    if record is None:
+        return False
+    entity, package, source, extractor = record
+    try:
+        subject, pin = _checked_pins(entity, validate_publication(package, 'domain_package'),
+                                     validate_publication(source, 'source'), validate_publication(extractor),
+                                     grant.data['source'])
+        return (subject == grant.data['subject'] and pin == grant.data['pin']
+                and _camera_pipeline(source, extractor))
+    except CHECK_ERRORS:
+        return False
 
 
 def _overview_grants(db, p, app, grants, watches):
@@ -132,13 +159,17 @@ def _overview_grants(db, p, app, grants, watches):
     return approved, caps
 
 
-def _channel_proof(db, p, channel, gateway):
+def _check_channel(channel, gateway):
     for origin in (channel.data, gateway.data):
         spec = origin.get('specification',{})
         if _excluded(origin) or (isinstance(spec,dict) and _excluded(spec)):
             raise HTTPException(409,'公开参考或回放通道不能用于现场值守。')
     if channel.status not in ('confirmed', 'validated'):
         raise HTTPException(409, '通道尚未确认。')
+
+
+def _channel_proof(db, p, channel, gateway):
+    _check_channel(channel, gateway)
     return authority(db, p, channel, gateway, 'automatic')
 
 
@@ -355,6 +386,10 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
 def change(app_id: str, body: Command, p: P, db: DB):
     from .media_monitor import node_lock
     require(p, 'admin')
+    if body.action == 'start':
+        # Manual capture and supplement approval take the budget lock first.
+        # A stop must never queue behind an unrelated budget decision.
+        node_lock(db)
     app = load_app(db, p, app_id, for_write=body.action != 'stop')
     if body.action == 'stop':
         from .setup_content_review import _lock_actor
@@ -375,7 +410,6 @@ def change(app_id: str, body: Command, p: P, db: DB):
         pins = models()
         if not opt.enabled or not pins or not eligible(db, p, app, grant) or (row and row.enabled):
             raise HTTPException(409, '请核对办理设置、监测来源和识别服务。')
-        node_lock(db)
         device = scoped(db, MediaChannel, str(body.channel_id), p, True)
         gateway = scoped(db, MediaGateway, device.gateway_id, p, True)
         proof = permission(db, p, app, grant, device, gateway)

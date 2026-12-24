@@ -71,7 +71,11 @@ def test_hard_limit_issues_a_new_ticket(client, account, monkeypatch, tmp_path):
                         assert active['receipt'] == tickets[-1].id
                         if len(tickets) == 2:
                             break
+                        totals = list(row.data['coverage']['totals'].values())
+                        assert sum(active.get('unverified_ms', {}).values()) == sum(v[3] for v in totals)
                         progress.append(dict(samples=active['samples'], remaining=round(remaining,3),
+                                             clear_ms=sum(v[0] for v in totals),
+                                             unverified_ms=sum(v[3] for v in totals),
                                              batch=row.data['segment_batch'],
                                              lag=round((clock(db)-datetime.fromisoformat(active['last'])).total_seconds(),3)))
                         (folder/'progress.json').write_text(json.dumps(progress, allow_nan=False))
@@ -88,11 +92,14 @@ def test_hard_limit_issues_a_new_ticket(client, account, monkeypatch, tmp_path):
                 assert (end-start).total_seconds() > 890
                 current = datetime.fromisoformat(active['first'])
                 assert current >= second.created_at
+                totals = list(row.data['coverage']['totals'].values())
+                causes = [read.get('unverified_ms', {}) for read in (prior, active)]
+                assert sum(sum(r.values()) for r in causes) == sum(v[3] for v in totals)
                 report = dict(clip=clip.name, manifest=wire.MANIFEST, frames=prior['samples'],
                               missing=prior['missing'], gaps=prior['gaps'], resets=prior['resets'],
                               span=(end-start).total_seconds(), handoff=(current-end).total_seconds(),
                               interval=(second.created_at-first.created_at).total_seconds(),
-                              coverage=list(row.data['coverage']['totals'].values()),
+                              coverage=totals, unverified_by_read=causes,
                               second_span=(datetime.fromisoformat(active['last'])-current).total_seconds())
             wire.stop(client, url+'/video-watch', channel)
             with Session(engine()) as db:

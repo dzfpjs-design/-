@@ -169,14 +169,46 @@ def test_interruption_report_is_scoped_and_precedes_coverage(client, account, mo
                                reason='capture_backlog', samples=None)
 
 
+def _continuity_issue(data, previous, now):
+    """Expose the first unusable interval even before a failed reader drains."""
+    active = data.get('capture') or {}
+    if not data.get('lease'):
+        return 'closed'
+    if (data.get('stream_until') or 0) <= now:
+        return 'permit_expired'
+    if active.get('receipt') != previous['receipt'] or data.get('receipt') != previous['receipt']:
+        return 'replaced'
+    if not active.get('samples'):
+        return 'no_samples'
+
+
+def test_gap_before_interruption_audit_is_not_treated_as_an_active_read():
+    read = dict(receipt='previous', samples=8)
+    data = dict(lease='one', capture=read, receipt='previous', stream_until=12.)
+    assert _continuity_issue(data, read, 11.) is None
+    assert _continuity_issue(data, read, 12.) == 'permit_expired'
+    assert _continuity_issue(dict(data, lease=None), read, 11.) == 'closed'
+    assert _continuity_issue(dict(data, receipt='new'), read, 11.) == 'replaced'
+    assert _continuity_issue(dict(data, capture=dict(read, samples=0)), read, 11.) == 'no_samples'
+
+
 def _long_read(wid, expected, first, folder, labels):
     assert tuple(expected) == tuple(labels)
     active = _sampling(wid, expected, 900, labels=labels, folder=folder)
-    assert active and all(active[ch]['receipt'] == first[ch]['receipt'] for ch in expected)
     with Session(engine()) as db:
         cameras = {r.channel_id:r for r in db.scalars(select(Watch).filter_by(workspace_id=wid, enabled=True))}
         now = clock(db).timestamp()
         assert set(cameras) == set(expected)
+        failures = []
+        for ch, camera in cameras.items():
+            reason = _continuity_issue(camera.data, first[ch], now)
+            if reason:
+                failures.append(dict(**labels[ch], reason=reason,
+                                     samples=(camera.data.get('capture') or {}).get('samples')))
+        if failures:
+            (folder/'gap.json').write_text(json.dumps(failures, allow_nan=False))
+            pytest.fail('Camera continuity lost, see gap.json')
+        assert active and all(active[ch]['receipt'] == first[ch]['receipt'] for ch in expected)
         progress = []
         for ch in expected:
             data = cameras[ch].data
@@ -192,6 +224,25 @@ def _long_read(wid, expected, first, folder, labels):
                                  resets=info['resets'], coverage=list(data['coverage']['totals'].values())))
         (folder/'coverage.json').write_text(json.dumps(progress, allow_nan=False))
         return min(r['span'] for r in progress) >= 90
+
+
+def _camera_inputs(clips, folder, verified_inputs):
+    """Build once before either gateway starts. Keep original exposure times."""
+    archive = os.getenv('GA_FIRE_ENCODED_ARCHIVE')
+    if not archive:
+        return clips, False
+    from scripts.fire_wire_probe import encode
+    directory = folder/'camera-input'
+    directory.mkdir(mode=0o700)
+    sources = []
+    for i, clip in enumerate(clips):
+        path = directory/f'stream-{i}.mkv'
+        encode(os.environ['GA_FIRE_ENCODER'], clip, path)
+        sources.append(path)
+    subprocess.run([os.environ['GA_VIDEO_DECODER_PYTHON'], '-m', 'tests.fire_camera_input',
+                    archive, directory, *clips], timeout=180, check=True)
+    verified_inputs.update(zip(sources, clips, strict=True))
+    return sources, True
 
 
 @pytest.mark.skipif(os.getenv('GA_FIRE_RTSP_TRIAL') not in ('parallel','persistent'), reason='Opt in to sixteen loopback streams')
@@ -212,10 +263,12 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
         assert len(subjects) == 16
         with ExitStack() as media:
             pairs, verified_inputs = [], {}
+            feeds, encoded = _camera_inputs(clips, folder, verified_inputs)
             for i in range(2):
                 path = tmp_path / f'gateway-{i}'
                 path.mkdir()
-                pairs.append(wire.gateway(media, clips, path, verified_inputs=verified_inputs))
+                pairs.append(wire.gateway(media, feeds, path, verified_inputs=verified_inputs,
+                                          passthrough=encoded))
             origins = ','.join(origin for pair in pairs for origin in pair[:2])
             monkeypatch.setenv('GA_MEDIA_ALLOWED_ORIGINS', origins)
             monkeypatch.setattr(settings(), 'media_allowed_origins', origins)
@@ -229,6 +282,8 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
             assert len(set(channels.values())) == 16
             labels = _stream_labels(clips, pairs, channels, subjects, _bindings(wid), verified_inputs)
             env = dict(os.environ, GA_VIDEO_WATCH_READERS='8', GA_STORAGE_DIR=str(settings().storage_dir))
+            if slots := os.getenv('GA_FIRE_READER_DB_SLOTS'):
+                env.update(GA_DATABASE_POOL_SIZE=slots, GA_DATABASE_MAX_OVERFLOW='0')
             args = [sys.executable, '-u', '-m', 'generic_agents.industry_video_node', '--workspace', wid, '--local']
             pin = subprocess.check_output([*args, '--prepare'], env=env, timeout=15, text=True).strip()
             assert re.fullmatch('[0-9a-f]{64}', pin)
@@ -239,6 +294,8 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                     with Session(engine()) as db:
                         began = clock(db)
                     expected, workers = {}, [browser, worker, *senders]
+                    if os.getenv('GA_FIRE_WATCH_COST') == '1':
+                        args[args.index('generic_agents.industry_video_node')] = 'tests.fire_watch_cost'
                     for i, (api, rtsp, _, _) in enumerate(pairs):
                         children = _launch(readers, [*args, '--volume', pin],
                                            dict(env, GA_MEDIA_ALLOWED_ORIGINS=api+','+rtsp),
@@ -297,7 +354,7 @@ def test_simultaneous_readers_to_duty_desk(client, account, monkeypatch, tmp_pat
                         break
                     time.sleep(.5)
                 (folder/'delivery.json').write_text(json.dumps(dict(traces=traces, readers=2, streams=len(snapshot),
-                    provider=os.environ['GA_SMOKE_PROVIDER'],
+                    provider=os.environ['GA_SMOKE_PROVIDER'], preencoded=encoded,
                     clips=[p.name for p in clips], manifest=wire.MANIFEST, opened=len(opened),
                     displayed=sum(a['shown'] is not None for a in opened)), allow_nan=False))
                 (tmp_path/'total').write_text(str(len(opened)))
