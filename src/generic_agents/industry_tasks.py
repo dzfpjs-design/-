@@ -13,6 +13,7 @@ from .industry_alert_display import DisplayReceipt, offer_displays, record_displ
 from .industry_camera_reports import CameraReport, frame, receive
 from .fire_neighbor_review import NeighborReview, access as neighbor_access
 from .fire_camera_pairs import CameraComparison, compare
+from .fire_area_dispatch import AreaRequest, dispatch as dispatch_area, photo_response
 from . import fire_joint_dispatch as joint
 from .industry_incidents import (alert_details, alert_view, correlate, is_smoke, linked_report, pending_alerts,
                                  record_report)
@@ -309,7 +310,7 @@ def _advance(db, p, app, row, body):
         objects.archive(db, app, row)
 
 
-def _write(db, p, app_id, body, task_id=None, *, hint=None, camera_reading=None):
+def _write(db, p, app_id, body, task_id=None, *, hint=None, camera_reading=None, area=None, area_signature=None):
     # load_app locks the instance before validating the frozen version, original
     # material and members. Every command in this app takes that lock first.
     if task_id is not None:
@@ -317,7 +318,7 @@ def _write(db, p, app_id, body, task_id=None, *, hint=None, camera_reading=None)
     else:
         app = load_app(db, p, app_id, for_write=True, task_business=body.business_key)
     request_id = str(body.request_id)
-    signature = digest({'task_id': task_id, 'body': body.model_dump(mode='json', exclude_unset=True),
+    signature = area_signature if area else digest({'task_id': task_id, 'body': body.model_dump(mode='json', exclude_unset=True),
                         **({'hint': hint} if hint else {})})
     receipt = db.scalar(select(IndustryTaskRequest).where(
         IndustryTaskRequest.workspace_id == p.workspace_id,
@@ -354,7 +355,10 @@ def _write(db, p, app_id, body, task_id=None, *, hint=None, camera_reading=None)
                 stage = original['coordination'][parent.business_key].get(parent.current_step_id)
                 if stage == 'decide' or any(c.status != 'completed' for c in responses(db, p, original, parent)):
                     raise HTTPException(409, '请回到原警情查看应急处置或选择下一步。')
-        if hint:
+        if area:
+            # A signed referral is deliberately independent of the parent.
+            match = None
+        elif hint:
             from .fire_hint_reporting import referral_match
             match = referral_match(db, p, app, body.business_key, camera_reading, hint)
         else:
@@ -371,7 +375,10 @@ def _write(db, p, app_id, body, task_id=None, *, hint=None, camera_reading=None)
                 _create_coordination(db, app, row)
             action = 'create'
         if is_smoke(app, body.business_key):
-            record_report(db, p, row, body, linked=bool(match), hint=hint)
+            record_report(db, p, row, body, linked=bool(match), hint=hint, area=area)
+            if area:
+                audit(db,p,'industry.area.dispatched',row.id,dict(app_id=app_id,release_id=row.release_id,
+                      parent=area['task_id'],number=area['number'],request_id=request_id,source=digest(area)))
     else:
         row = _one(db, app, p, task_id, lock=True)
         _advance(db, p, app, row, body)
@@ -512,6 +519,18 @@ def incident_infrared(app_id: str, task_id: UUID, observation_id: UUID, p: P, db
     from .fire_incident_infrared import images
     response.headers['Cache-Control'] = 'private, no-store'
     return images(db, p, app_id, str(task_id), str(observation_id))
+
+
+@router.post('/{app_id}/tasks/{task_id}/area-dispatch')
+def dispatch_location(app_id: str, task_id: UUID, body: AreaRequest, p: P, db: DB, response: Response):
+    response.headers['Cache-Control']='no-store'
+    return dispatch_area(db,p,app_id,str(task_id),body)
+
+
+@router.get('/{app_id}/tasks/{task_id}/area-photo')
+def area_photo(app_id: str, task_id: UUID, p: P, db: DB):
+    app = load_task_app(db,p,app_id,str(task_id))
+    return photo_response(db,p,app,_one(db,app,p,str(task_id)))
 
 
 @router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}')

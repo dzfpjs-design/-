@@ -1,0 +1,45 @@
+.ia-area-list {
+  display:grid;
+  gap:6px;
+  min-width:0;
+  margin-top:4px;
+}
+.ia-area-link,.ia-area-action {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px 10px;
+  min-width:0;
+}
+.ia-area-link {
+  justify-content:space-between;
+  padding:8px;
+  background:#fff;
+  border-radius:7px;
+  font-size:14px;
+}
+.ia-area-link>span {display:grid;gap:2px;overflow-wrap:anywhere}
+.ia-area-action {
+  justify-content:center;
+  border-top:1px solid #d5e1ed;
+  margin-top:9px;
+  padding-top:9px;
+  font-size:14px;
+}
+.ia-area-action>.ia-area-link {padding:0;flex:1}
+.ia-area-action [role=alert] {color:#9a3904}
+.ia-desk .ia-area-link button,.ia-desk .ia-area-origin>div:last-child button {
+  justify-self:start;
+  padding:6px 10px;
+  font-size:13px;
+}
+.ia-camera-frame .ia-photo dialog:has(.ia-area-action) .ia-smoke-map img {
+  --photo-room:max(72px,calc(96dvh - 204px));
+}
+@media(max-width:620px){
+  .ia-camera-frame .ia-photo dialog:has(.ia-area-action) .ia-smoke-map img {
+    --photo-room:max(72px,calc(96dvh - 300px));
+  }
+  .ia-area-action strong {text-align:center;flex-basis:100%}
+  .ia-camera-frame.ia-area-origin>div:last-child {flex-basis:124px}
+}

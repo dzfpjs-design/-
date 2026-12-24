@@ -482,7 +482,9 @@ def _incident_filter(db, row, point):
     from .industry_task_models import IndustryTask
     from .models import Audit
     from .fire_notice import live_case
-    same = (live_case(IndustryTask), IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
+    from .fire_area_dispatch import independent_source, origin
+    separate = origin(db,row) is not None
+    same = (live_case(IndustryTask), independent_source(), IndustryTask.workspace_id == row.workspace_id, IndustryTask.app_id == row.app_id,
             IndustryTask.subject == row.subject, IndustryTask.business_key == row.business_key)
     previous = db.scalar(select(func.max(func.least(
         IndustryTask.completed_at, IndustryTask.created_at + MERGE_WINDOW))).where(
@@ -506,8 +508,10 @@ def _incident_filter(db, row, point):
     assigned = select(Audit.id).where(Audit.workspace_id==row.workspace_id,
         Audit.action=='industry.video.frame', Audit.object_id==Observation.id,
         Audit.data['supplement_task'].as_string().is_not(None))
-    visible = linked.where(IndustryAlarm.task_id == row.id).exists() | (
-        ~linked.exists() & ~assigned.exists() & (Observation.observed_at >= start) & (Observation.observed_at < end))
+    visible = linked.where(IndustryAlarm.task_id == row.id).exists()
+    if not separate:
+        visible |= (~linked.exists() & ~assigned.exists() &
+                    (Observation.observed_at >= start) & (Observation.observed_at < end))
     if point:
         # A later independent alarm keeps its own intake. The camera's
         # requester may still inspect the photo, with no extra vote.

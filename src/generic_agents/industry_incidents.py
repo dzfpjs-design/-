@@ -11,6 +11,7 @@ from sqlalchemy import select
 from .industry_preview import load_app
 from .industry_task_models import IndustryIncident, IndustryObjectRecord, IndustryTask
 from .fire_joint_dispatch import independent
+from .fire_area_dispatch import independent_source
 from .models import Membership, User, now
 from .services import audit
 
@@ -61,7 +62,7 @@ def correlate(db, p, app, key, subject, *, observed_at=None, origin=None):
         return None
     at = now()
     from .fire_notice import live_case
-    query = select(IndustryTask).where(live_case(IndustryTask), independent(),
+    query = select(IndustryTask).where(live_case(IndustryTask), independent(), independent_source(),
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
         IndustryTask.business_key == key, IndustryTask.status != 'completed',
         IndustryTask.subject == subject.strip(), IndustryTask.created_at >= at - MERGE_WINDOW)
@@ -307,7 +308,7 @@ def _match_alarm(db, p, app, key, sign):
             from .fire_notice import live_case
             other = db.scalar(select(IndustryTask.id).filter_by(
                 workspace_id=p.workspace_id, app_id=app['id'], business_key=key,
-                subject=sign['subject'].strip()).where(live_case(IndustryTask), IndustryTask.id != row.id,
+                subject=sign['subject'].strip()).where(live_case(IndustryTask), independent_source(), IndustryTask.id != row.id,
                     IndustryTask.created_at >= now()-MERGE_WINDOW).limit(1))
             if other or row.release_id != app['release_id']:
                 return None, 'separate'
@@ -381,7 +382,7 @@ def continuing_video(db, p, app, key, sign, *, within=None, group=None):
     latest = db.execute(select(IndustryTask, independent()).where(
         IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app['id'],
         IndustryTask.business_key == key, IndustryTask.subject == sign['subject'].strip(),
-        ~live if delayed else live).order_by(
+        ~live if delayed else live, independent_source()).order_by(
         IndustryTask.created_at.desc(), IndustryTask.id).limit(1).with_for_update()).first()
     if not latest:
         return None
@@ -490,7 +491,7 @@ def _record(db, row):
     return entry
 
 
-def record_report(db, p, row, body, *, linked, hint=None):
+def record_report(db, p, row, body, *, linked, hint=None, area=None):
     entry = _record(db, row)
     # Keep every referral on its own report without replacing the original
     # incident's dossier. Source identifiers never enter the public projection.
@@ -498,6 +499,8 @@ def record_report(db, p, row, body, *, linked, hint=None):
                ('object_ref', body.object_ref)) if value}
     if hint:
         origins['hint'] = hint
+    if area:
+        origins['area_origin'] = area
     entry.reports = [*entry.reports, dict(at=_iso(now()), actor_id=p.user_id,
                     title=body.title.strip(), note=body.description.strip(),
                     linked=linked, request_id=str(body.request_id), **origins)]

@@ -354,6 +354,8 @@ def attach_evidence(db, p, app, row, result):
                                          has_location=bool(basis['links'].get('location')))):
         result['incident_evidence']['fusion'] = fusion
     from .industry_fire import instruction
+    from .fire_area_dispatch import attach as attach_locations
+    attach_locations(db,p,app,row,result,frames,changed)
     if plan := instruction(db, p, app, row, readings, conflict, changed, basis['token']):
         result['incident_evidence']['fire'] = plan
         if result.get('coordination') and result['coordination']['stage'] == 'decide':

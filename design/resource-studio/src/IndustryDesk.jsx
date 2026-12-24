@@ -5,6 +5,7 @@ import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} fr
 import {IncidentBell, AckStatus, CameraTimes, cameraSummary, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
 import BeforeAlarm from './IndustryBeforeAlarm';
 import IndustryCameraPair, {DispatchGroup} from './IndustryCameraPair';
+import {AreaContext,AreaOrigin,useAreaDispatch} from './IndustryAreaDispatch';
 import IndustryNeighborViews from './IndustryNeighborViews';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import HeatReview from './IndustryHeatReview';
@@ -124,10 +125,10 @@ function AlarmThumbnail({src,label,regions,failed,onLoaded,neighbor}){
   </>;
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState,primaryLabel}){
+function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState,primaryLabel,initialFocus=null,areaAction}){
   const regions=smokeRegions(smoke,neighbor);
   const renderPreview=custom||(regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}
-    neighbor={neighbor} primaryLabel={primaryLabel}/>:null);
+    {...{neighbor,primaryLabel,initialFocus,areaAction}}/>:null);
   const [src,setSrc]=useState(''),[attempt,retry]=useState(0),[failed,fail]=useState(false);
   const modal=useRef(null);
   const [preview,openPreview]=useState(false);
@@ -196,11 +197,11 @@ function smokeView(region){
   return {scale,x:shift((l+r)/2),y:shift((t+b)/2)};
 }
 
-function SmokePreview({src,label,regions,neighbor,primaryLabel='报警位置'}){
+function SmokePreview({src,label,regions,neighbor,primaryLabel='报警位置',initialFocus,areaAction,close}){
   const [ratio,setRatio]=useState(null);
   const [marked,mark]=useState(true);
   const [state,setState]=useState('loading');
-  const [focus,choose]=useState(null);
+  const [focus,choose]=useState(initialFocus);
   const selected=regions[focus];
   const numbered=regions[1]?.kind==='primary';
   const {scale,x,y}=smokeView(selected);
@@ -225,20 +226,22 @@ function SmokePreview({src,label,regions,neighbor,primaryLabel='报警位置'}){
     {state==='ready'&&<div className="ia-smoke-legend">
       {regions.map(({kind},i)=><button type="button" key={i} data-kind={kind} aria-pressed={focus===i}
         onClick={()=>choose(focus===i?null:i)}>
-        {neighbor?'疑点位置':kind==='primary'?(numbered?primaryLabel+' '+(i+1):primaryLabel):'另一处疑点'}</button>)}
+        {neighbor?'疑点位置':kind==='primary'?(numbered?(i===initialFocus?'核查位置':primaryLabel)+' '+(i+1):primaryLabel):'另一处疑点'}</button>)}
     </div>}
+    {state==='ready'&&marked&&selected?.kind==='primary'&&areaAction?.(focus+1,close)}
   </>;
 }
 
 function CameraObservation({current,base,requestFile,peer=false,endpoint,children}){
   const url=base+'/frames/'+current.frame;
   const regions=smokeRegions(current.smoke_regions);
+  const area=useAreaDispatch(current,regions);
   const label=endpoint||(current.supplement?'补拍画面':peer?'对照画面':'摄像头画面');
   const title=endpoint||(current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':
     current.supplement?(current.triggered?'补拍画面 · 关联告警':'补拍画面'):current.triggered?'报警画面':'摄像头画面');
   return <div className="ia-camera-frame" data-view={current.origin?'origin':current.supplement?'supplement':'other'}>
     <Photo key={url} url={url} requestFile={requestFile} label={label}
-      smoke={regions} markThumbnail/>
+      smoke={regions} markThumbnail areaAction={area.action}/>
     <div>
       <b>{title}</b>
       {current.camera_name&&<span className="ia-camera-name">{current.camera_name}</span>}
@@ -248,6 +251,7 @@ function CameraObservation({current,base,requestFile,peer=false,endpoint,childre
       <span>{cameraSummary(current.summary)}</span>
       {current.assessment&&<small>{current.assessment}</small>}
       {current.basis&&<small>{current.basis}</small>}
+      {area.list}
       {!peer&&<BeforeAlarm key={url} {...{current,url,regions,requestFile}}/>}
       {children}
     </div>
@@ -562,7 +566,12 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
   const secondary=incident.dispatchGroup?.role==='secondary';
   const group=incident.dispatchGroup&&<DispatchGroup group={incident.dispatchGroup} {...{task,requestJSON,requestFile,base,dirty,dispatchChanged,locked,open,deny,Photo}}/>;
   const cameras=<>
-    <CameraFrames {...{incident,base,requestFile}}/>
+    {!incident.stale&&!incident.error&&requestFile&&incident.evidence?.area_origin&&
+      <AreaOrigin origin={incident.evidence.area_origin} regions={smokeRegions(incident.evidence.area_origin.regions)}
+        {...{base,requestFile,open,locked,Photo,stamp}}/>}
+    <AreaContext.Provider value={{incident,base,locked,open,scope,uploading,deny}}>
+      <CameraFrames {...{incident,base,requestFile}}/>
+    </AreaContext.Provider>
     {!secondary&&!incident.stale&&!incident.error&&requestFile&&incident.evidence?.neighbor_views?.length>0&&
       <IndustryNeighborViews key={task.id} {...{incident,base,requestFile,requestJSON,locked,deny,finished,task}}
         setBusy={uploading} Photo={Photo} stamp={stamp}/>}
