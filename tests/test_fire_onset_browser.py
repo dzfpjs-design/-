@@ -120,11 +120,11 @@ def _browser():
             expect(camera).to_contain_text('保留 7 天')
             expect(camera).to_contain_text('处置期间，当前负责人和管理员')
             press('确认开启')
-            expect(camera.locator('.iv-meta')).to_contain_text('报警前留图')
+            expect(camera.get_by_text('报警前留图 · 可在处置时查看',exact=True)).to_be_visible()
             assert not errors
             browser.close()
             return
-        expect(camera.locator('.iv-meta')).to_contain_text('报警前留图')
+        expect(camera.get_by_text('报警前留图 · 可在处置时查看',exact=True)).to_be_visible()
         press('画面复核与抽查')
         if phase in ('mark','correct','confirmed'):
             daily=page.locator('.ivr-daily')
@@ -231,6 +231,40 @@ def _browser():
             expect(last).to_have_attribute('aria-pressed','true')
             check_photos()
         votes=dlg.locator('.ifo-votes')
+        comparison=dlg.get_by_role('group',name='画面对照',exact=True)
+        def switch(label):
+            button=comparison.get_by_role('button',name=label,exact=True)
+            button.click()
+            expect(button).to_have_attribute('aria-pressed','true')
+        if phase in ('mark','resume'):
+            ports=dlg.locator('.ifo-port')
+            expect(ports).to_have_count(2)
+            urls=dlg.locator('.ifo-pair img').evaluate_all("imgs=>imgs.map(i=>i.src)")
+            dlg.get_by_role('button',name='2×',exact=True).click()
+            switch('报警前')
+            expect(ports.last).to_be_hidden()
+            before=ports.first.bounding_box()
+            transform=ports.first.locator('img').evaluate('i=>i.style.transform')
+            switch('报警时')
+            expect(ports.first).to_be_hidden()
+            expect(ports.last).to_be_visible()
+            after=ports.last.bounding_box()
+            assert all(abs(before[k]-after[k])<1 for k in before), (before,after)
+            assert ports.last.locator('img').evaluate('i=>i.style.transform')==transform
+            assert not votes.locator('button:enabled').count()
+            assert dlg.evaluate("e=>e.scrollWidth <= e.clientWidth+1")
+            if os.getenv("GA_ONSET_UI_SHOTS"):
+                dlg.screenshot(path=str(Path(os.environ["GA_ONSET_UI_SHOTS"])/(phase+".png")))
+            switch('报警前')
+            assert urls==dlg.locator('.ifo-pair img').evaluate_all("imgs=>imgs.map(i=>i.src)")
+            expect(votes.get_by_role('button',name=re.compile('标记烟羽|修改位置'))).to_be_enabled()
+            switch('报警时')
+            rail.first.click()
+            expect(comparison.get_by_role('button',name='报警前',exact=True)).to_have_attribute('aria-pressed','true')
+            last.click()
+            check_photos()
+            switch('双图')
+            dlg.get_by_role('button',name='全图',exact=True).click()
         def vote(label):
             votes.locator('[data-label="'+label+'"]').click()
         def draw_box():
@@ -249,6 +283,7 @@ def _browser():
             zoom.click()
             expect(zoom).to_have_attribute('aria-pressed','true')
             dlg.get_by_role('button',name='标记烟羽').click()
+            expect(comparison.get_by_role('button',name='报警时')).to_be_disabled()
             expect(dlg.get_by_role('button',name='看最早一张')).to_be_disabled()
             draw_box()
             dlg.get_by_role('button',name='取消',exact=True).click()

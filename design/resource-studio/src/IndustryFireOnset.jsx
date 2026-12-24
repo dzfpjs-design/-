@@ -232,6 +232,7 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
   const dialog=useRef(null),request=useRef(null);
   const [data,replace]=useState(null),[index,select]=useState(null);
   const [view,move]=useState(()=>viewport(1));
+  const [comparison,compare]=useState('pair');
   const [saving,busy]=useState(false),[retry,remember]=useState(null);
   const [error,warn]=useState(''),[status,tell]=useState('');
   const [editing,edit]=useState(false),[draft,draw]=useState(null);
@@ -240,7 +241,8 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
   const right=usePhoto(selected&&!archived?original:null,requestFile);
   const mismatch=!!(left.ratio&&right.ratio&&Math.abs(left.ratio-right.ratio)>.001);
   const ready=!!(left.ratio&&right.ratio&&!mismatch);
-  const blocked=locked||saving||!ready;
+  const visible=ready?comparison:'pair';
+  const blocked=locked||saving||!ready||visible==='alarm';
   const target=selected?.region||data?.alarm_region;
   function editingMode(active){
     edit(active);draw(null);tell('');
@@ -250,7 +252,7 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
     if(request.current)return;
     const ctrl=new AbortController();
     request.current=ctrl;
-    replace(null);warn('');editingMode(false);remember(null);
+    replace(null);warn('');editingMode(false);remember(null);compare('pair');
     try{
       const result=checked(await bounded(ctrl,signal=>requestJSON(archived?path+'/history':path,{signal,cache:'no-store'})),frame.at);
       if(archived!==!!result.archived)throw Error();
@@ -305,7 +307,10 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
   }
   const vote=(label,box=null)=>save({version:data.version,request_id:crypto.randomUUID(),index,label,
     ...(box?{region:box}:{})});
-  const choose=next=>{select(next);tell('');};
+  const choose=next=>{
+    if(comparison==='alarm')compare('before');
+    select(next);tell('');
+  };
   const caption=archived?'见烟复核记录':'核对见烟时间';
   const preventExit=saving||!!retry||!!draft;
   return createPortal(<dialog ref={dialog} className="ifo-dialog" data-loaded={!!selected&&!archived} aria-label={caption}
@@ -331,6 +336,11 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
         <div className="ifo-tools">
           <b aria-live="polite">{editing?'拖框标出烟羽':selected.needs_review?'报警位置已变，请重新核对':
             '相差 '+delayLabel((micros(data.alarm_at)-micros(selected.at))/1000000)}　{data.frames.indexOf(selected)+1}/{data.frames.length}</b>
+          <div className="ifo-compare" role="group" aria-label="画面对照">
+            {Object.entries({pair:'双图',before:'报警前',alarm:'报警时'}).map(([mode,label])=>
+              <button type="button" key={mode} aria-pressed={visible===mode}
+                disabled={!ready||saving||!!retry||editing} onClick={()=>compare(mode)}>{label}</button>)}
+          </div>
           <div role="group" aria-label="两图同步缩放">
             {target&&<button type="button" disabled={!ready} onClick={()=>move(viewport(4,
               (target[0]+target[2])/2,(target[1]+target[3])/2))}>定位烟羽</button>}
@@ -340,7 +350,7 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
             </button>)}
           </div>
         </div>
-        <div className="ifo-pair">
+        <div className="ifo-pair" data-mode={visible}>
           <Photo key={index} title="报警前画面" photo={left} at={selected.at} alarm={data.alarm_at}
             jump={<JumpReference frames={data.frames} selected={selected} select={choose} disabled={editing||saving||!!retry}/>}
             region={draft||selected.region} other={!draft&&(selected.label==='other'||selected.needs_review)}

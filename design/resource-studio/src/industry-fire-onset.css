@@ -174,3 +174,31 @@
   .ifo-tools button {font-size:12px;padding:6px}
   .ifo-votes button {font-size:12px;padding:9px 2px}
 }
+
+/* Both instants occupy exactly the same viewing area when switching photos. */
+.ifo-pair:is([data-mode=before],[data-mode=alarm]) {
+  grid-template-columns:minmax(0,1fr);
+  grid-template-rows:minmax(112px,1fr);
+  gap:4px;
+}
+.ifo-pair:is([data-mode=before],[data-mode=alarm]) figure {grid-area:1 / 1}
+.ifo-pair[data-mode=before] figure:last-child,
+.ifo-pair[data-mode=alarm] figure:first-child {visibility:hidden;pointer-events:none}
+.ifo-pair[data-mode=before] figure:last-child .ifo-port,
+.ifo-pair[data-mode=alarm] figure:first-child .ifo-port {visibility:hidden!important}
+@supports (grid-template-rows:subgrid) {
+  .ifo-pair:is([data-mode=before],[data-mode=alarm]) {grid-template-rows:auto minmax(100px,1fr)}
+  .ifo-pair:is([data-mode=before],[data-mode=alarm]) figure {
+    display:grid;grid-row:1 / span 2;grid-template-rows:subgrid;
+  }
+}
+.ifo-tools .ifo-compare {gap:0}
+.ifo-compare button {border-radius:0}
+.ifo-compare button:first-child {border-radius:7px 0 0 7px}
+.ifo-compare button:last-child {border-radius:0 7px 7px 0}
+.ifo-compare button+button {border-left:0}
+@media (max-width:700px) {
+  .ifo-dialog .ifo-tools {flex-wrap:wrap}
+  .ifo-tools .ifo-compare button {padding:5px 9px}
+  .ifo-tools .ifo-compare+div {justify-content:flex-end;margin-left:auto}
+}

@@ -169,8 +169,9 @@ def _after_restart():
 if __name__ == '__main__':
     if sys.argv[1:] == ['--after-restart']:
         _after_restart()
-    elif len(sys.argv) == 3:
-        _decode(Path(sys.argv[1]), sys.argv[2])
+    elif len(sys.argv) in (2, 3):
+        # Existing receipt and onset replays use the original one-argument vehicle sequence.
+        _decode(Path(sys.argv[1]), sys.argv[2] if len(sys.argv)==3 else "vehicle")
     else:
         _browser()
 else:
