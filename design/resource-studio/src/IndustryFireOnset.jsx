@@ -197,7 +197,15 @@ function Timeline({frames,selected,select,alarm,disabled,describe}){
   </div>;
 }
 
-export {Photo,Timeline,usePhoto,viewport};
+export {Photo,Timeline,usePhoto,viewport,bounded};
+
+export function ComparisonMode({mode,change,disabled}){
+  return <div className="ifo-compare" role="group" aria-label="画面对照">
+    {Object.entries({pair:'双图',before:'报警前',alarm:'报警时'}).map(([key,label])=>
+      <button type="button" key={key} aria-pressed={mode===key}
+        disabled={disabled} onClick={()=>change(key)}>{label}</button>)}
+  </div>;
+}
 
 function Summary({data}){
   const time=at=><Time at={at} alarm={data.alarm_at}/>;
@@ -336,11 +344,7 @@ function Review({frame,original,requestJSON,requestFile,locked,close}){
         <div className="ifo-tools">
           <b aria-live="polite">{editing?'拖框标出烟羽':selected.needs_review?'报警位置已变，请重新核对':
             '相差 '+delayLabel((micros(data.alarm_at)-micros(selected.at))/1000000)}　{data.frames.indexOf(selected)+1}/{data.frames.length}</b>
-          <div className="ifo-compare" role="group" aria-label="画面对照">
-            {Object.entries({pair:'双图',before:'报警前',alarm:'报警时'}).map(([mode,label])=>
-              <button type="button" key={mode} aria-pressed={visible===mode}
-                disabled={!ready||saving||!!retry||editing} onClick={()=>compare(mode)}>{label}</button>)}
-          </div>
+          <ComparisonMode mode={visible} change={compare} disabled={!ready||saving||!!retry||editing}/>
           <div role="group" aria-label="两图同步缩放">
             {target&&<button type="button" disabled={!ready} onClick={()=>move(viewport(4,
               (target[0]+target[2])/2,(target[1]+target[3])/2))}>定位烟羽</button>}

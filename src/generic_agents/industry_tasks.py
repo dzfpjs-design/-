@@ -13,6 +13,7 @@ from .industry_alert_display import DisplayReceipt, offer_displays, record_displ
 from .industry_camera_reports import CameraReport, frame, receive
 from .fire_neighbor_review import NeighborReview, access as neighbor_access
 from .fire_camera_pairs import CameraComparison, compare
+from .fire_before_alarm import Impression, impressions
 from .fire_area_dispatch import AreaRequest, dispatch as dispatch_area, photo_response, reference_photo
 from . import fire_joint_dispatch as joint
 from .industry_incidents import (alert_details, alert_view, correlate, is_smoke, linked_report, pending_alerts,
@@ -550,6 +551,21 @@ def read_before_alarm(app_id: str, task_id: UUID, observation_id: UUID, index: i
     from .fire_before_alarm import original
     app = load_task_app(db, p, app_id, str(task_id))
     return original(db, p, app, _one(db, app, p, str(task_id)), str(observation_id), index)
+
+
+@router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}/before-notes')
+def before_notes(app_id: str, task_id: UUID, observation_id: UUID, p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    app = load_task_app(db, p, app_id, str(task_id))
+    return impressions(db, p, app, _one(db, app, p, str(task_id)), str(observation_id))
+
+
+@router.post('/{app_id}/tasks/{task_id}/frames/{observation_id}/before-notes')
+def update_before_notes(app_id: str, task_id: UUID, observation_id: UUID, body: Impression,
+                        p: P, db: DB, response: Response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    app = load_task_app(db, p, app_id, str(task_id), for_write=True, task_only=True)
+    return impressions(db, p, app, _one(db, app, p, str(task_id), lock=True), str(observation_id), body)
 
 
 @router.get('/{app_id}/tasks/{task_id}/neighbor-views/{view_id}/image')

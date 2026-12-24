@@ -40,7 +40,7 @@ def _browser():
         page.goto(f'{site}/setup/?view=industry&instance={app}&workspace={wid}')
         page.locator('input[autocomplete=username]').fill(user)
         page.locator('input[type=password]').fill(password)
-        if phase=='receive':
+        if phase in ('receive','takeover'):
             with page.expect_response(lambda r:r.url.endswith('/alerts/shown') and r.ok):
                 page.locator('form button').first.click()
             expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 1')
@@ -66,17 +66,68 @@ def _browser():
             expect(buttons).to_have_count(len(pair)-1)
             assert len(pair)>2
             assert all(url.endswith('/before/'+str(len(pair)-2)) for url in fetched) and len(fetched)==2
+            modes=dialog.get_by_role('group',name='画面对照')
+            def switch_duty(label):
+                button=modes.get_by_role('button',name=label,exact=True)
+                button.click()
+                expect(button).to_have_attribute('aria-pressed','true')
+            notes=dialog.get_by_role('group',name='报警前画面初判')
+            cloud=notes.get_by_role('button',name='疑似云雾')
+            if phase=='takeover':
+                # New server instance, new authenticated role, same saved comparison.
+                expect(cloud).to_have_attribute('aria-pressed','true')
+                expect(dialog.locator('.ibf-notes')).to_contain_text('同事已初判')
+                notes.get_by_role('button',name='撤销初判').click()
+                expect(dialog.locator('.ibf-notes')).to_contain_text('已撤销初判')
+            expect(cloud).to_be_enabled()
             dialog.get_by_role('button',name='4×',exact=True).click()
-            dialog.get_by_role('button',name='看最早一张').click()
+            switch_duty('报警前')
+            ports=dialog.locator('.ifo-port')
+            expect(ports.last).to_be_hidden()
+            before=ports.first.bounding_box()
+            transform=ports.first.locator('img').evaluate('i=>i.style.transform')
+            urls=dialog.locator('.ifo-pair img').evaluate_all("imgs=>imgs.map(i=>i.src)")
+            switch_duty('报警时')
+            expect(ports.first).to_be_hidden()
+            assert ports.last.bounding_box()==before
+            assert ports.last.locator('img').evaluate('i=>i.style.transform')==transform
+            assert urls==dialog.locator('.ifo-pair img').evaluate_all("imgs=>imgs.map(i=>i.src)")
+            expect(cloud).to_be_disabled()
+            assert len(fetched)==2
+            buttons.first.click()
+            expect(modes.get_by_role('button',name='报警前')).to_have_attribute('aria-pressed','true')
             check_photos([pair[0],pair[-1]])
             expect(buttons.first).to_have_attribute('aria-pressed','true')
             expect(dialog.get_by_role('button',name='4×',exact=True)).to_have_attribute('aria-pressed','true')
             dialog.get_by_role('button',name='看最近一张').click()
             check_photos(pair[-2:])
             dialog.get_by_role('button',name='全图',exact=True).click()
+            switch_duty('双图')
+            # The server commits, then the connection drops before the response arrives.
+            writes=[]
+            def lose_note(route):
+                assert route.request.method=='POST'
+                reply=route.fetch()
+                assert reply.ok
+                writes.append(reply.json()['version'])
+                route.abort()
+            page.route('**/before-notes',lose_note,times=1)
+            cloud.click()
+            expect(dialog.get_by_role('alert')).to_contain_text('保存结果待确认')
+            page.keyboard.press('Escape')
+            expect(dialog.get_by_role('button',name='稍后核对')).to_be_visible()
+            expect(buttons.first).to_be_disabled()
+            with page.expect_response(lambda r:r.url.endswith('/before-notes') and r.ok) as recovered:
+                dialog.get_by_role('button',name='重试保存').click()
+            expected_revision = 1 if phase=='receive' else 3
+            assert writes==[expected_revision] and recovered.value.json()['version']==expected_revision
+            expect(cloud).to_have_attribute('aria-pressed','true')
+            expect(buttons.last).to_contain_text('疑似云雾')
+            expect(buttons.first).not_to_contain_text('疑似云雾')
             for w,h in [(1280,800),(807,636),(390,730),(360,640)]:
                 page.set_viewport_size(dict(width=w,height=h))
                 assert dialog.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+                assert dialog.evaluate("el=>el.scrollHeight<=el.clientHeight+1")
                 if folder:=os.getenv('GA_FIRE_ONSET_SCREENSHOTS'):
                     page.screenshot(path=str(Path(folder)/f'before-{w}.png'))
             dialog.get_by_role('button',name='关闭',exact=True).click()
@@ -85,6 +136,15 @@ def _browser():
             page.reload()
             compare.click()
             check_photos(pair[-2:])
+            expect(cloud).to_have_attribute('aria-pressed','true')
+            if phase=='takeover':
+                terrain=notes.get_by_role('button',name='固定地物')
+                terrain.click()
+                expect(terrain).to_have_attribute('aria-pressed','true')
+                notes.get_by_role('button',name='撤销初判').click()
+                expect(terrain).to_have_attribute('aria-pressed','false')
+                expect(dialog.locator('.ibf-notes')).to_contain_text('已撤销初判')
+            expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 1')
             page.keyboard.press('Escape')
             expect(dialog).to_have_count(0)
             assert not errors
@@ -444,7 +504,7 @@ else:
                 user = db.get(User,officer)
                 duty = (user.username, str(uuid4()))
                 user.password_hash = password_hash(duty[1])
-            visit('receive',burst,login=duty)
+            visit('takeover',burst,login=duty)
             _close(client,url,current,task['id'])
             path=_endpoint(url,current)
             frame,=_ok(client.get(path))['frames']

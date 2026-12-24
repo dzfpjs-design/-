@@ -232,7 +232,7 @@ function SmokePreview({src,label,regions,neighbor,primaryLabel='报警位置',in
   </>;
 }
 
-function CameraObservation({current,base,requestFile,peer=false,endpoint,children}){
+function CameraObservation({current,base,requestFile,requestJSON,peer=false,endpoint,children}){
   const url=base+'/frames/'+current.frame;
   const regions=smokeRegions(current.smoke_regions);
   const area=useAreaDispatch(current,regions);
@@ -252,7 +252,7 @@ function CameraObservation({current,base,requestFile,peer=false,endpoint,childre
       {current.assessment&&<small>{current.assessment}</small>}
       {current.basis&&<small>{current.basis}</small>}
       {area.list}
-      {!peer&&<BeforeAlarm key={url} {...{current,url,regions,requestFile}}/>}
+      {!peer&&<BeforeAlarm key={url} {...{current,url,regions,requestFile,requestJSON}}/>}
       {children}
     </div>
   </div>;
@@ -267,7 +267,7 @@ function frameGap(origin,other){
   return '拍摄相隔 '+(seconds>=60?Math.floor(seconds/60)+' 分 ':'')+(seconds%60?seconds%60+' 秒':'');
 }
 
-function SameCameraViews({first,latest,sequence,current,base,requestFile,controls}){
+function SameCameraViews({first,latest,sequence,current,base,requestFile,requestJSON,controls}){
   const [compared,compare]=useState('');
   // A new arrival must not replace the image currently under inspection.
   const index=sequence.findIndex(item=>item.frame===compared);
@@ -281,7 +281,7 @@ function SameCameraViews({first,latest,sequence,current,base,requestFile,control
     restoreFocus.current=true;
     compare(comparing?'':latest.frame);
   }}>{comparing?'返回逐张查看':'首末对照'}</button>;
-  if(!comparing)return <CameraObservation {...{current,base,requestFile}}>
+  if(!comparing)return <CameraObservation {...{current,base,requestFile,requestJSON}}>
     <div className="ia-camera-browse">{controls}{toggle}</div>
   </CameraObservation>;
   const selected=sequence[index],last=selected===latest;
@@ -293,9 +293,9 @@ function SameCameraViews({first,latest,sequence,current,base,requestFile,control
       {toggle}
     </div>
     <div className="ia-camera-columns">
-      <CameraObservation current={first} endpoint="首次报警画面" {...{base,requestFile}}/>
+      <CameraObservation current={first} endpoint="首次报警画面" {...{base,requestFile,requestJSON}}/>
       <CameraObservation current={selected} endpoint={last?'最新报警画面':'第 '+(index+1)+' 张报警画面'}
-        {...{base,requestFile}}/>
+        {...{base,requestFile,requestJSON}}/>
     </div>
     {sequence.length>2&&<div className="ia-compare-steps" role="group" aria-label="切换对照画面">
       <button type="button" disabled={index<=1} onClick={()=>go(-1)}>上一张</button>
@@ -306,7 +306,7 @@ function SameCameraViews({first,latest,sequence,current,base,requestFile,control
   </section>;
 }
 
-function CameraFrames({incident,base,requestFile}){
+function CameraFrames({incident,base,requestFile,requestJSON}){
   const [target,select]=useState('');
   if(!requestFile||incident.stale||incident.error)return null;
   const evidence=incident.evidence;
@@ -358,8 +358,8 @@ function CameraFrames({incident,base,requestFile}){
       &&sequence.every((item,i)=>item.same_camera_order===i+1&&item.triggered&&!item.delayed)
       &&!frames.some(item=>item.supplement);
     return <>
-      {pair?<SameCameraViews key={base+'/'+first.frame} {...{first,latest,sequence,current,base,requestFile,controls}}/>:
-        <CameraObservation {...{current,base,requestFile}}>{controls}</CameraObservation>}
+      {pair?<SameCameraViews key={base+'/'+first.frame} {...{first,latest,sequence,current,base,requestFile,requestJSON,controls}}/>:
+        <CameraObservation {...{current,base,requestFile,requestJSON}}>{controls}</CameraObservation>}
       {status}
     </>;
   }
@@ -370,7 +370,7 @@ function CameraFrames({incident,base,requestFile}){
       {controls}
     </div>
     <div className="ia-camera-columns">
-      <CameraObservation current={origin} {...{base,requestFile}}/>
+      <CameraObservation current={origin} {...{base,requestFile,requestJSON}}/>
       <CameraObservation {...{current,base,requestFile}} peer/>
     </div>
     {status}
@@ -572,7 +572,7 @@ function CaseDetail({app,task,scope,refresh,base,requestFile,requestJSON,locked,
     {!incident.stale&&!incident.error&&
       <AreaFollowups items={incident.evidence?.area_followups} {...{open,locked}}/>}
     <AreaContext.Provider value={{incident,base,locked,open,scope,uploading,deny,requestFile}}>
-      <CameraFrames {...{incident,base,requestFile}}/>
+      <CameraFrames {...{incident,base,requestFile,requestJSON}}/>
     </AreaContext.Provider>
     {!secondary&&!incident.stale&&!incident.error&&requestFile&&incident.evidence?.neighbor_views?.length>0&&
       <IndustryNeighborViews key={task.id} {...{incident,base,requestFile,requestJSON,locked,deny,finished,task}}

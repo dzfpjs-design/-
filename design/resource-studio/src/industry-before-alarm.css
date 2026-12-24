@@ -1,10 +1,19 @@
 .ifo-dialog.ibf-dialog[open]:has(.ifo-pair) {
-  height:min(94dvh,calc(32vw + 226px),1000px);
-  grid-template-rows:auto auto minmax(min-content,1fr) auto;
+  height:min(94dvh,calc(32vw + 280px),1000px);
+  grid-template-rows:auto auto minmax(min-content,1fr) auto auto;
 }
 .ibf-dialog .ifo-tools,.ibf-dialog .ifo-tools>div {flex-wrap:wrap}
 .ibf-dialog .ifo-tools>b {white-space:nowrap}
 .ibf-dialog .ifo-pair figure:first-child .ifo-box {border-style:dashed}
+.ifo-dialog .ibf-notes {
+  padding-top:8px;
+  border-top:1px solid #e1e8f1;
+  min-height:44px;
+}
+.ibf-notes>div {display:flex; gap:6px; align-items:center; flex-wrap:wrap}
+.ibf-notes b {margin-right:5px}
+.ibf-notes [role=status] {white-space:nowrap}
+.ibf-notes button[aria-pressed=true] {opacity:1}
 @media (max-width:700px), (max-height:480px) {
   .ifo-dialog.ibf-dialog[open]:has(.ifo-pair) {height:100dvh;max-height:100dvh}
 }
@@ -12,4 +21,10 @@
   .ibf-dialog .ibf-places {order:1;flex-basis:100%}
   .ibf-dialog .ibf-places button span {display:none}
   .ibf-dialog .ibf-places button {flex:auto}
+  .ifo-dialog .ibf-notes {position:relative;padding-top:5px;min-height:62px}
+  .ibf-notes>div {width:100%;gap:4px}
+  .ibf-notes b {flex-basis:100%}
+  .ibf-notes [role=status] {position:absolute;right:0;top:5px}
+  .ibf-notes button {flex:auto;padding:8px 3px;font-size:12px}
+  .ibf-dialog .ifo-tools .ifo-compare button {padding:6px 8px}
 }

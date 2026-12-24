@@ -62,6 +62,125 @@ def _hidden(client, route, path):
     assert client.get(path+'0').status_code == 404
 
 
+def _note(version, index, note):
+    return dict(request_id=str(uuid4()), version=version, index=index, note=note)
+
+
+def _no_notes(actor, endpoint, body):
+    assert actor.get(endpoint).status_code in (403, 404)
+    assert actor.post(endpoint, json=body).status_code in (403, 404)
+
+
+def test_duty_impressions_are_versioned_independently_of_the_alarm_and_training(client, station, monkeypatch):
+    wid, url, current, _, _ = station
+    route, signal, _ = _incident(client, station, monkeypatch)
+    endpoint = route+'/frames/'+signal+'/before-notes'
+    staff = current.staff
+    duty = _ok(staff.get(route))
+    frames = _origin(duty)['before_alarm']['frames']
+    initial = dict(version=0, frames=[dict(f, note=None, by=None) for f in frames])
+    assert _ok(staff.get(endpoint)) == initial
+    first = _note(0, 1, 'cloud')
+    for change in (dict(index=-1), dict(index=len(frames)), dict(index=True), dict(index='1'),
+                   dict(version=False), dict(version=-1), dict(note='clear'), dict(by='me'),
+                   dict(request_id='bad')):
+        assert staff.post(endpoint, json=dict(first, **change)).status_code == 422
+    for key in first:
+        assert staff.post(endpoint, json={k:v for k,v in first.items() if k!=key}).status_code == 422
+    reply = staff.post(endpoint, json=first)
+    saved = _ok(reply)
+    assert 'no-store' in reply.headers['cache-control']
+    assert saved['version'] == 1 and saved['frames'][1] == dict(frames[1], note='cloud', by='me')
+    engine().dispose()
+    restored = staff.get(endpoint)
+    assert 'no-store' in restored.headers['cache-control'] and _ok(restored) == saved
+    assert _ok(staff.post(endpoint, json=first)) == saved
+    assert staff.post(endpoint, json=dict(first, note='landmark')).status_code == 409
+    assert staff.post(endpoint, json=_note(0, 1, 'smoke')).status_code == 409
+    assert client.post(endpoint, json=first).status_code == 409
+    assert _ok(client.get(endpoint))['frames'][1] == dict(frames[1], note='cloud', by='other')
+    with TestClient(app) as other:
+        _, _, foreign = _operator(other, wid)
+        _no_notes(other, endpoint, _note(1, 0, 'cloud'))
+        other.headers['X-Workspace-ID'] = foreign
+        _no_notes(other, endpoint, first)
+    _no_notes(staff, endpoint.replace(signal, str(uuid4())), first)
+    corrected = _ok(client.post(endpoint, json=_note(1, 1, 'landmark')))
+    assert corrected['version'] == 2 and corrected['frames'][1]['by'] == 'me'
+    # A late retry cannot undo the administrator's correction.
+    latest = _ok(staff.post(endpoint, json=first))
+    assert latest['version'] == 2 and latest['frames'][1] == dict(frames[1], note='landmark', by='other')
+    after = _ok(staff.get(route))
+    assert after['status'] == 'pending' and after['version'] == duty['version']
+    assert after['incident_evidence']['token'] == duty['incident_evidence']['token']
+    _post(staff, route, duty, 'accept')
+    assert _ok(staff.get(endpoint)) == latest
+    _ok(staff.post(endpoint, json=_note(2, 0, 'uncertain')))
+    smoke = _note(3, 0, 'smoke')
+    _ok(staff.post(endpoint, json=smoke))
+    undo = _note(4, 1, None)
+    result = _ok(client.post(endpoint, json=undo))
+    expected = dict(version=5, frames=[dict(f) for f in initial['frames']])
+    expected['frames'][0].update(note='smoke', by='other')
+    assert result == _ok(client.post(endpoint, json=undo)) == expected
+    with Session(engine()) as db:
+        assert db.scalar(select(FireFrame).filter_by(signal=signal)).label is None
+    _, _, root = _book(client, url, current, duty['id'])
+    _no_notes(staff, endpoint, smoke)
+    _no_notes(client, endpoint, undo)
+    assert all(f['label'] is None for f in _ok(client.get(root))['frames'])
+
+
+def test_two_people_cannot_silently_overwrite_the_same_initial_view(client, station, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    route, signal, _ = _incident(client, station, monkeypatch)
+    url = route+'/frames/'+signal+'/before-notes'
+    staff = station[2].staff
+    waiting = Barrier(2)
+    def save(actor, note):
+        waiting.wait(6)
+        return actor.post(url,json=_note(0, 1, note))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(save,actor,note) for actor,note in ((client,'landmark'),(staff,'cloud'))]
+        replies = [job.result(timeout=12) for job in pending]
+    assert sorted(r.status_code for r in replies)==[200,409]
+    winner = next(r.json() for r in replies if r.status_code==200)
+    for actor in (client,staff):
+        saved = _ok(actor.get(url))
+        assert saved['version']==1 and saved['frames'][1]['note']==winner['frames'][1]['note']
+
+
+def test_stop_before_final_authorization_wins_over_a_note(client, station, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from generic_agents import fire_camera_pairs
+    from generic_agents.models import Audit
+    from generic_agents.fire_before_alarm import _NOTE
+
+    wid, _, current, change, _ = station
+    route, signal, _ = _incident(client, station, monkeypatch)
+    url = route+'/frames/'+signal+'/before-notes'
+    ready, resume = threading.Event(), threading.Event()
+    lock = fire_camera_pairs._lock_source
+    def delay(*args):
+        ready.set()
+        assert resume.wait(12)
+        return lock(*args)
+    monkeypatch.setattr(fire_camera_pairs, '_lock_source', delay)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(current.staff.post,url,json=_note(0,1,'cloud'))
+        try:
+            assert ready.wait(6)
+            _ok(change('stop'))
+        finally:
+            resume.set()
+        assert request.result(timeout=8).status_code == 404
+    with Session(engine()) as db:
+        assert not db.scalar(select(Audit.id).filter_by(workspace_id=wid,action=_NOTE))
+
+
 def test_duty_view_is_read_only_and_ends_at_archive(client, station, monkeypatch):
     wid, url, current, _, _ = station
     route, signal, path = _incident(client, station, monkeypatch)
@@ -111,10 +230,15 @@ def test_old_storage_consent_does_not_grant_duty_access(client, station, monkeyp
     assert client.get(route+'/frames/'+signal).content == _media(4)
     _hidden(client, route, path)
     _hidden(station[2].staff, route, path)
+    for actor in (client, station[2].staff):
+        _no_notes(actor, route+'/frames/'+signal+'/before-notes', _note(0, 0, 'smoke'))
 
 
 def test_duty_sequence_rechecks_integrity_expiry_and_activation(client, station, monkeypatch):
     route, signal, path = _incident(client, station, monkeypatch)
+    notes = route+'/frames/'+signal+'/before-notes'
+    first = _note(0, 0, 'uncertain')
+    saved = _ok(client.post(notes, json=first))
     assert client.get(path+'0').content == _media(0)
     q = select(FireWindow).filter_by(signal=signal)
     with Session(engine()) as db, db.begin():
@@ -123,6 +247,7 @@ def test_duty_sequence_rechecks_integrity_expiry_and_activation(client, station,
         window.images = raw[:-1] + bytes([raw[-1] ^ 1])
     # Damage to any image invalidates the entire comparison, even a request for index 0.
     assert client.get(path+'0').status_code == 404
+    _no_notes(client, notes, first)
     with Session(engine()) as db, db.begin():
         db.scalar(q).images = raw
         identity = db.scalar(select(FireFrame).filter_by(signal=signal)).data['photo']
@@ -130,15 +255,19 @@ def test_duty_sequence_rechecks_integrity_expiry_and_activation(client, station,
         sha = photo.sha256
         photo.sha256 = '0'*64
     _hidden(client, route, path)
+    _no_notes(client, notes, _note(1, 0, 'cloud'))
     with Session(engine()) as db, db.begin():
         db.get(Evidence, identity).sha256 = sha
         window = db.scalar(q)
         expiry = window.expires_at
         window.expires_at = now() - timedelta(seconds=1)
     _hidden(client, route, path)
+    _no_notes(client, notes, first)
+    _no_notes(station[2].staff, notes, _note(1, 0, None))
     with Session(engine()) as db, db.begin():
         db.scalar(q).expires_at = expiry
     assert client.get(path+'0').content == _media(0)
+    assert _ok(client.get(notes)) == saved
     _enable(client, station)
     # Even if a backup restores the old bytes, a new activation must not reopen them.
     with Session(engine()) as db, db.begin():
@@ -146,3 +275,4 @@ def test_duty_sequence_rechecks_integrity_expiry_and_activation(client, station,
         if window:
             window.images, window.expires_at = raw, expiry
     _hidden(client, route, path)
+    _no_notes(client, notes, first)

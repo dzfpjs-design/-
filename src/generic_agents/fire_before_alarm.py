@@ -1,8 +1,12 @@
-"""Task-scoped, read-only access to the current watch's pre-alarm photos."""
+"""Read-only alarm photos and separate, task-scoped operator impressions."""
+from typing import Literal
+from uuid import UUID
+
 from fastapi import HTTPException, Response
+from pydantic import Field
 from sqlalchemy import func, select
 
-from .contracts import digest
+from .contracts import Contract, digest
 from .fire_notice import authenticated, authorized_frame, was_delayed
 from .fire_onset import BYTE_LIMIT, LIMIT, FireWindow, _verify_images, _window_binding
 from .fire_review import FireFrame, _scope
@@ -11,15 +15,24 @@ from .industry_automation import IndustryAlarm, settings_for
 from .industry_camera_reports import references
 from .industry_incidents import is_smoke
 from .industry_observation import _excluded, _grants
-from .industry_video import _bound, _row, consent_matches, eligible, models, permission
-from .models import Evidence, MediaChannel, MediaGateway, Observation, VideoReadReservation, now
+from . import industry_video
+from .industry_video import _bound, _row, consent_matches, eligible, permission
+from .models import Audit, Evidence, MediaChannel, MediaGateway, Observation, VideoReadReservation, now
 from .observation_integrity import CHECK_ERRORS
-from .services import scoped
+from .services import audit, scoped
 from .video_read_boundary import checked
 
 _INVALID = CHECK_ERRORS + (AttributeError, OverflowError)
 _FLAGS = ('signal_missing', 'view_changed', 'picture_issue', 'review_only', 'supplement',
           'supplement_task', 'delayed', 'gateway_upload', 'gateway_marker')
+_NOTE = 'industry.camera.before.impression'
+
+
+class Impression(Contract):
+    request_id: UUID
+    version: int = Field(strict=True, ge=0)
+    index: int = Field(strict=True, ge=0, lt=LIMIT)
+    note: Literal['smoke', 'cloud', 'landmark', 'uncertain'] | None
 
 
 def _allowed(p, app, task):
@@ -39,7 +52,7 @@ def _current_capture(db, p, app, reading, photo, entry, frame, obs, size):
     if not (watch and watch.enabled and watch.id == entry.watch_id and watch.data.get('activation')
             and all(watch.data.get(k) is True for k in ('continuous', 'retain_before', 'duty_before'))
             and _scope(watch) == entry.scope == frame.scope and is_admin(db, p.workspace_id, watch.actor_id)
-            and _bound(watch, grant, settings_for(db, app, p.workspace_id), models())):
+            and _bound(watch, grant, settings_for(db, app, p.workspace_id), industry_video.models())):
         return
     channel = scoped(db, MediaChannel, watch.channel_id, p)
     proof = permission(db, p, app, grant, channel, scoped(db, MediaGateway, channel.gateway_id, p))
@@ -65,7 +78,7 @@ def _current_capture(db, p, app, reading, photo, entry, frame, obs, size):
         return grant
 
 
-def _sequences(db, p, app, task, readings, photos, signals):
+def _sequences(db, p, app, task, readings, photos, signals, *, lock=False):
     selected = {}
     for r in readings:
         key = r['observation_id']
@@ -85,6 +98,20 @@ def _sequences(db, p, app, task, readings, photos, signals):
                 Observation.workspace_id == p.workspace_id, IndustryAlarm.workspace_id == p.workspace_id,
                 IndustryAlarm.release_id == task.release_id, IndustryAlarm.task_id == task.id,
                 FireFrame.task_id.is_(None), ~was_delayed(p.workspace_id, FireWindow.signal)))
+    if lock:
+        # A watch can be stopped without taking the app lock. Lock its current
+        # source in reader order, then re-evaluate the window and its expiry.
+        from .fire_camera_pairs import _lock_source
+        source = db.execute(q.with_only_columns(FireWindow.signal,FireWindow.watch_id)).one_or_none()
+        if not source:
+            return
+        try:
+            _lock_source(db,p,dict(alarm_grant=selected[source.signal]['grant_id'],watch=source.watch_id))
+        except HTTPException as exc:
+            if exc.status_code not in (403,404,409):
+                raise
+            return
+        q = q.with_for_update(of=FireWindow).execution_options(populate_existing=True)
     for entry, frame, obs, size in db.execute(q):
         reading = selected[entry.signal]
         try:
@@ -106,22 +133,76 @@ def attach(db, p, app, task, items, readings, photos, alarm_ids):
             dict(index=i, at=f['at']) for i, f in enumerate(info['frames'])])
 
 
-def original(db, p, app, task, signal, index):
+def _verified(db, p, app, task, signal, *, lock=False):
     from .industry_incident_evidence import _check
-    if 0 <= index < LIMIT and _allowed(p, app, task):
+    if _allowed(p, app, task):
         _, readings, changed = _check(db, p, app, task)
         if not changed:
             current = [r for r in readings if r['observation_id'] == signal]
             photos = references(db, p, task, current)
-            for entry, grant, obs, reading in _sequences(db, p, app, task, current, photos, {signal}):
+            for entry, grant, obs, reading in _sequences(db, p, app, task, current, photos, {signal}, lock=lock):
                 try:
                     if not authenticated(db, p, app, grant, obs, reading):
                         break
                     parts = _verify_images(entry)
                 except _INVALID:
                     break
-                if index < len(parts) and entry.expires_at > now():
-                    return Response(parts[index], media_type='image/jpeg', headers={
-                        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
-                        'Content-Security-Policy': "default-src 'none'"})
+                if entry.expires_at > now():
+                    return entry, parts
     raise HTTPException(404, '没有可查看的报警前画面。')
+
+
+def original(db, p, app, task, signal, index):
+    if 0 <= index < LIMIT:
+        _, parts = _verified(db,p,app,task,signal)
+        if index < len(parts):
+            return Response(parts[index], media_type='image/jpeg', headers={
+                'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+                'Content-Security-Policy': "default-src 'none'"})
+    raise HTTPException(404, '没有可查看的报警前画面。')
+
+
+def impressions(db, p, app, task, signal, body=None):
+    # The task and window locks serialize writes with reassignment, expiry and corrections.
+    # A note is never a training label, an incident finding or a dispatch decision.
+    entry, parts = _verified(db, p, app, task, signal, lock=body is not None)
+    info = entry.data['info']
+    binding = digest([task.id, task.release_id, entry.id, entry.scope, signal, info])
+    records = select(Audit).filter_by(workspace_id=p.workspace_id, action=_NOTE, object_id=entry.id)
+    last = db.scalar(records.order_by(Audit.data['version'].as_integer().desc()).limit(1))
+    version, values = 0, {}
+    if last:
+        version = last.data['version']
+        values = last.data['values']
+        if last.data['proof'] != digest([binding,version,values]):
+            raise HTTPException(409,'原画面或初判记录已变化，请重新核对。')
+    if body is not None:
+        if body.index >= len(parts):
+            raise HTTPException(422,'请选择报警前的画面。')
+        key = str(body.request_id)
+        signature = digest([binding,p.user_id,body.model_dump(mode='json')])
+        previous = db.scalar(records.where(Audit.data['request'].as_string()==key))
+        if previous:
+            if previous.actor_id != p.user_id or previous.data['signature'] != signature:
+                raise HTTPException(409,'提交内容已变更，请重新核对。')
+        else:
+            if body.version != version:
+                raise HTTPException(409,'已有新初判，请先查看。')
+            values = dict(values)
+            if body.note is None:
+                values.pop(str(body.index),None)
+            else:
+                values[str(body.index)] = dict(note=body.note,actor=p.user_id)
+            version += 1
+            audit(db,p,_NOTE,entry.id,dict(task=task.id,signal=signal,request=key,signature=signature,
+                version=version,position=body.index,values=values,proof=digest([binding,version,values])))
+    result = []
+    for i,frame in enumerate(info['frames']):
+        mark = values.get(str(i))
+        result.append(dict(index=i,at=frame['at'],note=mark and mark['note'],
+                           by=('me' if mark['actor']==p.user_id else 'other') if mark else None))
+    if entry.expires_at <= now():
+        raise HTTPException(404,'没有可查看的报警前画面。')
+    if body is not None:
+        db.commit()
+    return dict(version=version,frames=result)
