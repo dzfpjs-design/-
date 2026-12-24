@@ -18,42 +18,55 @@ RECEIPTS = '5caf8e3ed3e33e7ab1cf7373ed6dd5f105bae94a7a0dbf3f9b023705cdbc8911'
 AUDIT = 'c86418e41ddd60a84390f09d3d00e1e7472559c5bb87bef6058a584967b06158'
 
 
-def dependency_index(root):
-    """Read only locked orientation, time, and content identifiers."""
+def supplemental_views(root, pack, records):
+    """Bind each secondary view to its parent without folding the two fields of view."""
     path = root/'机位通视与同期核验-0212/同期机位'
-    pack = json.loads(read(root/'林区远景细节-1222/同视场分组/holdout.json',ARCHIVE))
     report = json.loads(read(path/'audit.json',AUDIT))
     plan = json.loads(read(path/'plan.json',PLAN))
     views = json.loads(read(path.parent/'通视/views.json',VIEWS))
     first = root/'新火情留出-1221'
-    records = archive.registry(first,root/'新火情补充-1222')
     sites = json.loads(read(first/'sites.js',SITES).decode().split('=',1)[1].strip().rstrip(';'))
-    parents, extras = {}, []
-    for row,group in zip(pack['events'],report['groups'],strict=True):
-        uid = row['irwin']
-        context = pack['contexts'][uid]
-        parents[row['sha256']] = dict(old=pack['blocks'][uid],block=group,
-            identity=canonical(uid),station=row['instrument'].casefold(),
-            others={canonical(v['id']) for v in context['other']},
-            unplaced={canonical(v) for v in context['unplaced']})
-    contexts = []
+    additions = []
     for item,proof,(i,opt,levels) in zip(plan['rows'],report['additions'],options(views['rows']),strict=True):
         require(item['index']==proof['parent']==i and item['camera']==opt['instrument']
                 and levels==proof['levels'])
-        stem = item['stem']
+        event = pack['events'][i]
+        q = int(event['stem'][-1])
+        stem = f"{event['day']}_{item['camera']}_Q{q}"
+        require(item['stem']==stem and item['q']==q and item['date']==event['day']
+                and item['clock']==event['reported'])
         r = json.loads(read(path/(stem+'.json'),proof['receipt']))
         times = chronology(read(path/(stem+'.txt'),r['clock']),item['date'],item['q'],item['clock'])
-        days = {exposure(dict(camera=item['camera'],epoch=t)) for t in times}
-        event = pack['events'][i]
-        context = archive.context(link(event,opt,sites),times,records)
+        require(r['frames']==len(times) and all(r[k] is False for k in OFFLINE))
+        linked = link(event,opt,sites)
+        context = archive.context(linked,times,records)
         require(len(context['other'])==proof['other'] and len(context['unplaced'])==proof['unplaced'])
-        contexts.append((event['irwin'],context))
+        additions.append((linked,times,r['digest'],context))
+    blocks,_ = regroup(pack,[(e['irwin'],c) for e,_,_,c in additions])
+    require([blocks[row['irwin']] for row in pack['events']]==report['groups'])
+    require(len(additions)==13 and len(set(blocks.values()))==40)
+    return blocks,additions
+
+
+def dependency_index(root):
+    """Read only locked orientation, time, and content identifiers."""
+    pack = json.loads(read(root/'林区远景细节-1222/同视场分组/holdout.json',ARCHIVE))
+    records = archive.registry(root/'新火情留出-1221',root/'新火情补充-1222')
+    blocks,additions = supplemental_views(root,pack,records)
+    parents, extras = {}, []
+    for row in pack['events']:
+        uid = row['irwin']
+        context = pack['contexts'][uid]
+        parents[row['sha256']] = dict(old=pack['blocks'][uid],block=blocks[uid],
+            identity=canonical(uid),station=row['instrument'].casefold(),
+            others={canonical(v['id']) for v in context['other']},
+            unplaced={canonical(v) for v in context['unplaced']})
+    for event,times,clip,context in additions:
+        days = {exposure(dict(camera=event['instrument'],epoch=t)) for t in times}
         parent = parents[event['sha256']]
         parent['others'].update(canonical(v['id']) for v in context['other'])
         parent['unplaced'].update(canonical(v) for v in context['unplaced'])
-        extras.append((event['sha256'],r['digest'],days))
-    blocks,_ = regroup(pack,contexts)
-    require(all(parents[row['sha256']]['block']==blocks[row['irwin']] for row in pack['events']))
+        extras.append((event['sha256'],clip,days))
     require(len(parents)==113 and len(extras)==13 and len({p['block'] for p in parents.values()})==40)
     return parents,extras
 

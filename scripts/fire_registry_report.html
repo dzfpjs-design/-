@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>火场归属核对</title>
+<style>
+*{box-sizing:border-box}
+:root{color:#17372f;background:#f3f6f4;font:15px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;--main:#006452;--line:#dae4df}
+body{margin:0}header,nav,main{width:min(1370px,100%);margin:auto;padding:0 24px}
+header,.row,nav,.tags,.choose{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{justify-content:space-between;padding-top:19px;padding-bottom:14px}
+h1,h2,h3,p{margin:0}h1{font-size:23px}h2{font-size:22px;line-height:1.3}h3{font-size:16px}
+p,small,.muted{font-size:13px;color:#536b64}b{font-weight:600}
+main{display:grid;grid-template-columns:minmax(250px,27%) minmax(0,1fr);gap:16px;margin-bottom:20px}
+nav{padding-bottom:14px}button,input{color:inherit;background:white;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:8px 13px;font:inherit;line-height:1.45;overflow-wrap:anywhere}
+input{width:100%;cursor:text;border-color:#afc6bd}button:hover{border-color:var(--main);color:var(--main)}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #cb8722;outline-offset:1px}
+nav button[aria-pressed=true],.choose button[aria-pressed=true]{background:var(--main);border-color:var(--main);color:white}
+nav b{margin-left:8px;font-variant-numeric:tabular-nums}
+aside,article{background:white;border-radius:14px;border:1px solid var(--line);min-width:0}
+aside{position:sticky;top:12px;align-self:start;padding:13px 12px 0;overflow:hidden}
+#matches{padding:8px 1px 9px}
+#list{overflow:auto;max-height:max(235px,calc(100dvh - 260px));margin:0 -8px;padding:2px 8px 10px}
+#list button{display:block;width:100%;text-align:left;border-radius:8px;border:1px solid transparent;padding:11px 10px;border-bottom-color:#ebefed}
+#list button[aria-current=true]{background:#e4f3eb;border-color:#acd5c2;box-shadow:inset 3px 0 var(--main)}
+#list small{display:block;margin-top:3px}
+article{padding:20px;overflow-wrap:anywhere}section{border-top:1px solid var(--line);padding-top:15px;margin-top:15px}
+.row{justify-content:space-between}.tags{gap:5px;margin-top:6px}
+.tag{background:#edf3f1;color:#39594e;border-radius:5px;padding:3px 7px;font-size:12px}
+.warn{background:#fff1db;color:#8c4b00}.on{background:#e3f3e9;color:#075f43}
+.choose{margin-top:15px}.choose button{padding:6px 11px;font-size:14px}
+.note{color:#834100;background:#fff6e7;padding:9px 12px;margin-top:12px;border-radius:7px;font-size:14px}
+button.link{border:0;color:var(--main);padding:3px;background:none;text-decoration:underline;text-underline-offset:3px}
+.track{position:relative;height:9px;background:#f1f4f2;border-radius:4px;margin:5px 0 12px;overflow:hidden}
+.bar{position:absolute;height:100%;background:#168267;border-radius:4px}.bar.alt{background:#c47b22}
+.tick{position:absolute;background:white;width:3px;top:1px;height:7px}
+.record{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:9px;align-items:start;padding:12px 0;border-bottom:1px solid #e6ede9;font-size:14px}
+.record p{margin-top:3px}.record .tag{display:inline-block;margin-right:4px;margin-top:5px}
+.record:last-child{border-bottom:none;padding-bottom:0}
+details{margin-top:12px}summary{cursor:pointer;color:var(--main);padding:6px 0;font-size:14px}
+#empty{text-align:center;margin:55px auto;max-width:280px}
+#empty button{margin-top:14px}#return{display:none}
+@media(max-width:940px){header,nav,main{padding-inline:13px}main{gap:10px;grid-template-columns:221px minmax(0,1fr)}
+article{padding:14px}.record{grid-template-columns:1fr 1fr}.record>div:first-child{grid-column:1/-1}.record .tag{margin-top:0}nav button{font-size:14px;padding:7px 9px}}
+@media(max-width:690px){header{padding-top:12px;padding-bottom:10px}h1{font-size:21px}header small{font-size:12px}main{display:block}
+nav{gap:5px;padding-bottom:9px}nav b{margin-left:4px}aside{position:static;margin-bottom:10px}#list{max-height:180px}article{padding:13px}#return{display:inline-block}h2{font-size:20px}}
+</style>
+<header><h1>火场归属核对</h1><small>资料保管员　·　加州当地时间</small></header>
+<nav aria-label="按登记筛选"></nav>
+<main>
+<aside><input id="search" type="search" aria-label="搜索登记" placeholder="火场、调度号或机位"><p id="matches" aria-live="polite"></p><div id="list"></div></aside>
+<article><div id="empty" hidden><h3>没有匹配的登记</h3><button id="reset">清除筛选</button></div>
+<div id="detail"><div class="row"><h2 tabindex="-1" id="title"></h2><button id="return" class="link">返回清单</button></div><p id="number"></p>
+<div id="view" class="choose"></div><div id="sheet"></div></div></article>
+</main>
+<script type="application/json" id="catalog"><!--catalog--></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), {records,reviewed}=JSON.parse($('catalog').textContent);
+const fmt=new Intl.DateTimeFormat('zh-CN',{timeZone:'America/Los_Angeles',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+const time=stamp=>fmt.format(stamp), clock=stamp=>time(stamp).slice(-8);
+const labels={all:'全部',shared:'共用录像',new:'新增线索',missing:'同期缺坐标',linked:'跨组关联',other:'同向线索'};
+if(reviewed)Object.assign(labels,{gap:'查看有缺口',multi:'多个标记框'});
+let filter='shared',index=-1,angle=0,selection=[];
+const el=(parent,tag,text,cls='')=>{let n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n};
+const btn=(parent,name,fn,cls='')=>{const b=el(parent,'button',name,cls);b.onclick=fn;return b};
+const tag=(p,name,cls='')=>el(p,'span',name,'tag '+cls);
+const matches=(row,f)=>f==='all'||row.flags.includes(f);
+const narrow=()=>matchMedia('(max-width:690px)').matches;
+function relevant(v){
+  const query=$('search').value.trim().toLowerCase();
+  if(filter==='linked')return v.linked;
+  if(filter==='shared')return v.periods.length>1;
+  if(filter==='new')return v.rivals.some(r=>r.possible&&!r.original);
+  if(filter==='other')return v.rivals.some(r=>r.original&&!r.unplaced);
+  if(filter==='missing')return v.rivals.some(r=>r.unplaced);
+  return query&&[v.camera,v.station].some(s=>s.toLowerCase().includes(query));
+}
+function openEntry(i,j,focus=false){
+  if(j==null)j=Math.max(0,records[i]?.views.findIndex(relevant)??0);
+  index=i;angle=j;
+  history.replaceState(null,'','#'+filter+'-'+index+'-'+angle);
+  for(const b of $('list').children)b.setAttribute('aria-current',String(+b.value===index));
+  const active=$('list').querySelector('[aria-current=true]');
+  if(active){
+    const box=$('list'),r=active.getBoundingClientRect(),q=box.getBoundingClientRect();
+    if(r.top<q.top||r.bottom>q.bottom)box.scrollTop+=r.top-q.top-5;
+  }
+  const row=records[index];
+  $('empty').hidden=!!row;$('detail').hidden=!row;
+  if(!row)return;
+  $('title').textContent=row.name;
+  $('number').textContent=(row.name!==row.number?'调度号 '+row.number+'　·　':'')+time(row.start)+' 登记';
+  $('view').replaceChildren();
+  row.views.forEach((v,i)=>{
+    const cue=v.rivals.some(r=>r.possible&&!r.original)?' · 新线索':'';
+    const compass=['北','东北','东','东南','南','西南','西','西北'][Math.round(v.center/45)%8];
+    const caption=(v.extra?'补充机位 ':'机位 ')+v.station+' · 朝'+compass+cue;
+    if(row.views.length===1)el($('view'),'b',caption);
+    else btn($('view'),caption,()=>openEntry(index,i)).setAttribute('aria-pressed',String(i===angle));
+  });
+  sheet(row.views[angle]);
+  if(focus){$('title').focus({preventScroll:true});if(narrow()||scrollY>100)$('detail').scrollIntoView({block:'start'})}
+}
+function joinTitle(p,item){
+  if(item.index!=null&&item.index!==index)btn(p,item.name,()=>jump(item.index),'link');
+  else el(p,'b',item.name);
+}
+function jump(id){
+  if(!selection.includes(id)){filter='all';$('search').value='';draw(id)}
+  openEntry(id,null,true);
+}
+function describe(p,point,label){
+  const c=el(p,'div');el(c,'p',label);
+  const state={at_camera:'与机位重合',unknown:'无有效坐标',far:'超出 55 公里',side:'朝向范围外',inside:'朝向范围内'}[point.position];
+  if(point.offset!=null){
+    const heading=Math.abs(point.offset)<.05?'正前方':(point.offset>0?'右偏 ':'左偏 ')+Math.abs(point.offset).toFixed(1)+'°';
+    el(c,'div',point.km.toFixed(2)+' 公里 · '+heading);
+  }
+  tag(c,state,point.position==='inside'?'on':point.position==='unknown'?'warn':'');
+}
+function rival(p,r){
+  const block=el(p,'div',null,'record'),text=el(block,'div');
+  joinTitle(text,r);
+  el(text,'p',time(r.start)+(r.open_end?' · 灭火时间未登记':''));
+  const tags=el(text,'div',null,'tags');
+  if(r.prior)tag(tags,'此前登记');
+  if(r.revised)tag(tags,'灭火时间有变更','warn');
+  if(r.possible&&!r.original)tag(tags,'新增线索','warn');
+  if(r.unplaced)tag(tags,'原位置待核','warn');
+  if(r.added)tag(tags,'新增登记');
+  describe(block,r.initial,'起火点');describe(block,r.mapped,'制图点');
+}
+function sheet(v){
+  const p=$('sheet');p.replaceChildren();
+  const area=el(p,'div',null,'record');
+  const base=el(area,'div');el(base,'p','机位朝向');el(base,'div',v.center+'° · 水平视角 '+v.width+'°');
+  describe(area,v.target.initial,'登记起火点');describe(area,v.target.mapped,'登记制图点');
+  const w=el(p,'section'),blocks=v.periods;
+  el(w,'h3',blocks.length>1?'共用录像':'核对时段');
+  if(blocks.length>1){
+    const left=Math.max(...blocks.map(a=>a.begin)),right=Math.min(...blocks.map(a=>a.end));
+    el(w,'p',clock(left*1000)+' – '+clock(right*1000)+' 画面重叠，需分别核对烟团归属。','note');
+  }
+  const start=Math.min(...blocks.map(a=>a.begin)),end=Math.max(...blocks.map(a=>a.end));
+  blocks.forEach(a=>{
+    const head=el(w,'div',null,'row');joinTitle(head,a);
+    el(head,'small',clock(1000*a.begin)+' – '+clock(1000*a.end));
+    const line=el(w,'div',null,'track');
+    const bar=el(line,'div',null,'bar'+(a.index===index?'':' alt'));
+    bar.style.left=100*(a.begin-start)/(end-start)+'%';bar.style.width=100*(a.end-a.begin)/(end-start)+'%';
+    const tick=el(line,'div',null,'tick');tick.style.left=100*(a.start/1000-start)/(end-start)+'%';
+    if(a.coverage){
+      const c=a.coverage;
+      el(w,'p','两人均已查看 '+c.both+' / '+c.total+' 张'+(c.first_gap!=null?' · 首个缺口 '+clock(c.first_gap*1000):'')+(c.multiple?' · 存在多个标记框':''),c.both<c.total?'note':'');
+    }
+  });
+  const primary=v.rivals.filter(r=>r.possible||r.original);
+  const rest=v.rivals.filter(r=>!r.possible&&!r.original);
+  const peers=el(p,'section');
+  el(peers,'h3','同期其他登记 · '+primary.length);
+  if(!primary.length)el(peers,'p','未匹配到朝向范围内的其他登记。');
+  for(const r of primary)rival(peers,r);
+  if(rest.length){
+    const more=el(peers,'details');el(more,'summary','另有 '+rest.length+' 条此前登记缺少定位依据');
+    rest.forEach(r=>rival(more,r));
+  }
+  el(p,'p','制图点与起火点可能不同。机位朝向不能证明拍到了该火场。','note');
+}
+function draw(id=-1,view){
+  const query=$('search').value.trim().toLowerCase();
+  document.querySelector('nav').replaceChildren();$('list').replaceChildren();
+  const names=records.filter(a=>[a.name,a.number,...a.views.flatMap(v=>[v.camera,v.station])].some(s=>s.toLowerCase().includes(query)));
+  for(const [flag,label] of Object.entries(labels)){
+    if(flag!==filter&&!records.some(a=>matches(a,flag)))continue;
+    const n=names.filter(a=>matches(a,flag)).length;
+    const b=btn(document.querySelector('nav'),label,()=>{filter=flag;draw()});el(b,'b',n);
+    b.setAttribute('aria-pressed',String(flag===filter));
+  }
+  const rows=names.filter(a=>matches(a,filter));
+  selection=rows.map(r=>r.index);
+  $('matches').textContent='共 '+rows.length+' 条登记';
+  for(const a of rows){
+    const b=btn($('list'),'',()=>openEntry(a.index,null,true));b.value=a.index;el(b,'b',a.name);
+    el(b,'small',time(a.start).slice(0,-3)+' · '+a.views.length+' 个机位');
+    if(a.flags.length){
+      const tags=el(b,'div',null,'tags');
+      for(const f of a.flags.filter(k=>k!==filter).slice(0,2))tag(tags,labels[f],f==='new'||f==='gap'?'warn':'');
+    }
+  }
+  const found=selection.includes(id);
+  openEntry(found?id:selection[0]??-1,found&&records[id].views[view]?view:null);
+}
+$('search').oninput=()=>{filter='all';draw()};
+$('reset').onclick=()=>{filter='all';$('search').value='';draw()};
+$('return').onclick=()=>$('search').scrollIntoView();
+const initial=/^#([a-z]+)-(\d+)-(\d+)$/.exec(location.hash);
+if(initial&&Object.hasOwn(labels,initial[1])){filter=initial[1];draw(+initial[2],+initial[3])}
+else draw();
+</script></html>
