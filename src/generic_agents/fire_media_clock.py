@@ -113,6 +113,7 @@ class Timeline:
 
     def before(self, batch, window):
         data=self.data
+        self.has_origin = bool(window.get('area',{}).get('origin'))
         self.broken=False
         changes = self._changes(batch)
         batch.cuts = set(changes)
@@ -144,6 +145,19 @@ class Timeline:
     def after(self, batch, results, window):
         if self.broken:
             window.pop('history',None)
+            if window.get('area',{}).get('origin') and not self.has_origin:
+                # Never install the first reference from an untimed section.
+                window['area'] = {}
+                for result in results:
+                    result.pop('view_stable',None)
+                    result.pop('temporal_review',None)
+                    result['view_check'] = 'unconfirmed'
+            elif window.get('area',{}).get('origin'):
+                # A jump or a run of absent PTS cannot certify the old view.
+                # Keep alarms but require a fresh comparison on timed images.
+                from .fire_area_guard import withhold
+                window['area']['reconnecting'] = True
+                withhold(results)
         for (stamp,jpeg),(pts,ordinal),result in zip(batch,batch.media,results,strict=True):
             result['media_clock']=dict(pts_us=None if pts==UNKNOWN else pts,ordinal=ordinal)
             match=result.get('temporal_review')

@@ -351,6 +351,13 @@ def authorize(app_id: UUID, body: Binding, p: P, db: DB):
     grant.actor_id = p.user_id
     grant.version = body.version + 1
     grant.bound = body.bound
+    if body.version:
+        # The grant lock also fences the video worker. Do not retain
+        # landmarks beyond the authority that supplied the original view.
+        from . import fire_area_guard, industry_video
+        watch = industry_video._row(db, p, grant, lock=True)
+        if watch:
+            fire_area_guard.discard(db, watch)
     db.flush()
     ahi.configure(db, grant)
     result = _view(grant, body.bound and bool(_recipients(app, grant.data)))

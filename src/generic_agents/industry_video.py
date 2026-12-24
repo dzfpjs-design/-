@@ -13,7 +13,7 @@ from .industry_automation import settings_for
 from .industry_observation import IndustryObservationGrant, _checked_pins, _excluded, _grants, _recipients
 from .industry_preview import load_app
 from .industry_video_inference import runtime, _PINS
-from . import fire_stream_recheck as recheck, fire_watch_coverage, fire_watch_history, media_monitor
+from . import fire_area_guard, fire_stream_recheck as recheck, fire_watch_coverage, fire_watch_history, media_monitor
 from .models import (Base, Capability, Entity, MediaChannel, MediaGateway, Membership, Payload, Row, Scoped, User)
 from .observation_integrity import CHECK_ERRORS
 from .services import audit, require, scoped, validate_publication
@@ -45,6 +45,13 @@ class IndustryVideoWatch(Row, Scoped, Payload, Base):
     channel_id: Mapped[str] = mapped_column(ForeignKey('media_channels.id'))
     due: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     enabled: Mapped[bool] = mapped_column(Boolean)
+
+
+class IndustryVideoOrigin(Row, Scoped, Payload, Base):
+    """Immutable geometry for one consenting activation. Never part of the overview."""
+    __tablename__ = 'industry_video_origins'
+    watch_id: Mapped[str] = mapped_column(ForeignKey('industry_video_watches.id', ondelete='CASCADE'),
+                                         unique=True)
 
 
 class Command(Contract):
@@ -203,7 +210,8 @@ def valid_segment_batch(watch, seconds, serial):
             and type(serial) is int and 1 <= serial <= seconds * 4)
 
 
-def _consent(grant, proof, continuous=False, retain_before=False, duty_before=False, keep_open=False):
+def _consent(grant, proof, continuous=False, retain_before=False, duty_before=False, keep_open=False,
+             *, fixed_area=True):
     # A standalone probe authorizes source validation only. Require the
     # administrator to approve this exact device for this released business.
     mode = ['continuous-v1',STANDARD_SECONDS] if continuous else 'monitor-v1'
@@ -215,6 +223,8 @@ def _consent(grant, proof, continuous=False, retain_before=False, duty_before=Fa
     if duty_before:
         # Do not extend an existing storage-only authorization to the on-duty viewer.
         mode = ['active-alarm-readonly-v1',mode]
+    if continuous and fixed_area:
+        mode = ['fixed-view-until-stop-v1',mode]
     return digest([mode,grant.workspace_id,grant.release_id,grant.id,grant.version,proof])
 
 
@@ -234,7 +244,8 @@ def consent_matches(row, grant, proof):
     return (type(continuous) is bool and row.data.get('proof') == digest(proof)
             and type(retain) is bool and (not retain or continuous)
             and type(duty) is bool and (not duty or retain)
-            and row.data.get('monitoring_consent') == _consent(grant, proof, continuous, retain, duty, keep_open))
+            and row.data.get('monitoring_consent') == _consent(grant, proof, continuous, retain, duty, keep_open,
+                                                              fixed_area=row.data.get('fixed_area') is True))
 
 
 def _bound(row, grant, opt, pins):
@@ -363,6 +374,7 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             streaming=bool(current and not lost and data.get('continuous') and data.get('lease')
                            and data.get('stream_until') and data['stream_until'] > at.timestamp()),
             threshold=grant.data.get('threshold'), has_view=bool(grant.data.get('camera_view')),
+            area_check=fire_area_guard.status(data),
             coverage=fire_watch_history.summary(db, row, fire_watch_coverage.summary(
                 data, at, history=grant.id == str(coverage_for))),
             review_scope=scopes.get(grant.id),requested=review['state']=='pending' if review else bool(data.get('requested')),
@@ -434,7 +446,8 @@ def change(app_id: str, body: Command, p: P, db: DB):
         row.actor_id, row.channel_id, row.enabled = p.user_id, device.id, True
         row.data = dict(grant=grant.version, activation=row.version+1, automation=opt.revision, proof=digest(proof),
                         endpoint=proof['source_key'], models=pins, monitoring_consent=body.monitoring_consent,
-                        continuous=body.continuous, retain_before=body.retain_before, duty_before=body.duty_before,
+                        continuous=body.continuous, fixed_area=body.continuous,
+                        retain_before=body.retain_before, duty_before=body.duty_before,
                         keep_open=body.keep_open,
                         continuous_seconds=CONTINUOUS_SECONDS if body.keep_open else
                         min(STANDARD_SECONDS,proof['max_read_seconds'] or STANDARD_SECONDS)
@@ -452,6 +465,7 @@ def change(app_id: str, body: Command, p: P, db: DB):
         row.enabled = False
         row.data = {**row.data, 'lease': None, 'sampling': None, 'stream_until': None,
                     'requested':False, 'recheck':None}
+        fire_area_guard.discard(db, row)
     else:
         at = media_monitor.clock(db)
         data = row.data

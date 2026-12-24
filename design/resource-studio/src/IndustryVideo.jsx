@@ -181,11 +181,14 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
   const fault=latest?.camera_fault;
   const viewCheck=latest?.view_check;
   const uncertain=['unconfirmed','transition','failed'].includes(viewCheck);
-  const detail=missing?since+' 起画面中断，请检查视频源或调看其他机位。':
+  const signalDetail=missing?since+' 起画面中断，请检查视频源或调看其他机位。':
     returning?'等待下一帧确认恢复。':
     fault==='frozen'?'画面可能冻结，请检查连接或调看其他机位。':
-    fault==='stale'?'画面时间异常，请检查视频源。':
-    stillChanged?'视野变化，请调看其他机位。':
+    fault==='stale'?'画面时间异常，请检查视频源。':'';
+  const areaDetail=!active||!current||stale?'':row.area_check==='reconnecting'?
+    '请将镜头转回原监测区域，或调看其他机位。':row.area_check==='reset'?
+    '无法比对原视野。请核对镜头方向，停止值守后重新开启。':'';
+  const viewDetail=stillChanged?'视野变化，请调看其他机位。':
     changed?'部分画面无法确认原监测区域，请核对现场。':
     lower?'清晰细节集中在画面下部，请调看其他机位。':
     limited?'画面细节不足，请调看其他机位。':unclear?'画面质量检查失败，请复查。':
@@ -193,10 +196,13 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     viewCheck==='transition'?'请核对摄像头是否仍对准原监测区域。':
     viewCheck==='failed'?'连续画面对比暂不可用，请核对单帧画面。':
     uncertain?'暂时无法确认画面来自同一区域，请调看其他机位。':'';
+  const detail=signalDetail||areaDetail||viewDetail;
+  const priorAreaAlarm=areaDetail&&!signalDetail&&!row.issue&&!row.overdue&&frame?.alarm&&
+    (frame.view_changed||frame.view_unverified);
   const status=stale?'状态待更新':!active?'未开启':!current?'待核对':missing?'信号中断':row.overdue?'画面未更新':
-    row.issue?'等候重试':returning?'恢复确认中':stillChanged?'视野待核':
+    row.issue?'等候重试':returning?'恢复确认中':stillChanged&&!areaDetail?'视野待核':
     fault==='frozen'?'疑似冻结':fault==='stale'?'画面时间异常':
-    changed?'视野曾变化':limited?'视野受限':unclear?'画面待核':lower||latest?.visibility==='partial'?'视野部分受限':
+    areaDetail?'视野待核':changed?'视野曾变化':limited?'视野受限':unclear?'画面待核':lower||latest?.visibility==='partial'?'视野部分受限':
     uncertain?'视野待核':viewCheck==='checking'?'正在确认视野':
       row.streaming?'正在取流':row.reading?'正在分析':continuous?'等待读取':!latest?'等待画面':'值守中';
   const act=async action=>{
@@ -251,7 +257,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
       {selected&&!canStream&&<small>该机位仅支持按需轮询。</small>}
     </div>:<p>{row.all_in_use?'已授权的通道均在值守，请先停止原机位值守或授权新通道。':'请先在视频网关授权可用通道。'}</p>)}
     {active&&!current&&<p className="ia-warn">授权或办理设置已变化，请停止后重新核对。</p>}
-    {current&&!stale&&missing&&!latest&&<p role="alert">{detail}</p>}
+    {current&&!stale&&(missing||areaDetail)&&!latest&&<p role="alert">{detail}</p>}
     {current&&!stale&&row.overdue?<p role="alert">
       {row.issue&&<>{row.issue}。<br/></>}
       {row.last_received?'最近画面 '+receivedTime(row.last_received):'尚无新画面'}，
@@ -262,19 +268,19 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     {row.window_error&&<p className="ia-warn">报警前画面保存失败，请检查存储。</p>}
     {row.window_full&&<p className="ia-warn">报警前画面暂存已满，旧图到期后自动恢复。报警照常发送。</p>}
     {latest&&<div className="iv-result" data-routine={!latest.alarm&&!detail&&!latest.quality&&!latest.processor_issue&&!latest.degraded}>
-      {frame&&Photo&&(currentImage||(!detail&&(!latest.alarm||frame.alarm)))&&<div className={changed||uncertain?'iv-area-check':undefined}><Photo key={frame.signal}
+      {frame&&Photo&&(currentImage||priorAreaAlarm||(!detail&&(!latest.alarm||frame.alarm)))&&<div className={changed||uncertain||areaDetail?'iv-area-check':undefined}><Photo key={frame.signal}
         url={url+'/'+row.grant_id+'/frame/'+frame.signal}
         renderPreview={props=><WatchFocus key={props.src} {...props} box={frame.focus} caption={frameLabel+' '+receivedTime(frame.at)}/>}
         requestFile={requestFile} label={currentImage?'值守画面':'上次留图'}/>{(!changed||!currentImage)&&
           <small>{frameLabel} {time(frame.at)}</small>}</div>}
       <div><strong className={latest.alarm?'iv-alarm':''}>
         {((row.overdue||stale||row.issue||missing)&&(!missing||latest.alarm))&&'上次结果 · '}{latest.alarm?'疑似烟雾 · '+pct(latest.score):missing?'未收到现场画面':returning?'已收到画面':
-          changed?'请核对监测区域':limited?'无法看清监测区域':
+          (areaDetail&&!signalDetail)||changed?'请核对监测区域':limited?'无法看清监测区域':
           unclear?'请核对监控画面':latest.review_revision||['weak','persistent','broad'].includes(latest.category)?'画面有疑点':
           uncertain?'请复核当前画面':viewCheck==='checking'?'已收到画面':'未达告警线 · '+pct(latest.score)}</strong>
         {(!missing||latest.alarm)&&<small>{time(latest.at)} · {latest.count} 帧</small>}
         {detail&&<p className="ia-warn">{detail}</p>}
-        {latest.reason!==detail&&!changed&&!lower&&(latest.alarm||(!missing&&!returning&&!uncertain&&
+        {latest.reason!==detail&&(!areaDetail||latest.reason!==viewDetail)&&!changed&&!lower&&(latest.alarm||(!missing&&!returning&&!uncertain&&
           ((!limited&&!viewCheck)||latest.category!=='insufficient')))&&<p>{latest.reason}</p>}
         {latest.processor_issue&&<small>{latest.processor_issue}</small>}
         {latest.duplicate&&<small>画面重复，已保留原记录</small>}
@@ -288,6 +294,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     </div>}
     {asking&&<p>{active?<>停止值守、抽查和本机学习，保留复核记录。{row.retain_before&&'同时清除暂存的报警前画面。'}</>:
       <>授权“{selected.name}”为{row.subject}{continuous?'连续值守':'按需轮询'}，保存核查画面并上报告警。
+        {continuous&&'值守期间保留原视野特征，用于重连后核对监测区域，停止值守时清除。'}
         {retainBefore&&'每次报警另存最多 8 张报警前画面，保留 7 天，每个机位最多 64 MB。停止值守时清除。'}
         {dutyBefore&&'处置期间，当前负责人和管理员可查看该次报警前画面。'}
         {keepOpen?<small className="iv-limit">保持连接，每次最长 {seconds/60} 分钟。通道繁忙时分段读取，可随时停止值守。</small>:

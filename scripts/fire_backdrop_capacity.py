@@ -22,7 +22,7 @@ WAVES = 5
 def inference_files():
     return [fingerprint(Path(p).read_bytes()) for p in (
         check.__file__,check.fire_backdrop.__file__,check.fire_temporal.__file__,check.worker.__file__,
-        check.fire_view_return.__file__)]
+        check.fire_view_return.__file__,check.fire_area_guard.__file__)]
 
 
 def archive(root):

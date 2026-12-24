@@ -72,7 +72,7 @@ def run(root, dest):
         changed = [next((t for _,t,s,_ in run if s=='changed'), None) for run in runs]
         print(key, len(runs), sorted(Counter(changed).items(),key=str), flush=True)
     files = [__file__,fire_backdrop.__file__,fire_visibility.__file__,smoke_fixed_view.__file__,
-             fire_fixed_edges.__file__,fire_view_return.__file__]
+             fire_fixed_edges.__file__,fire_view_return.__file__,fire_backdrop.fire_area_guard.__file__]
     print(save(dest, dict(locks=LOCKS, code=[sha256(Path(f).read_bytes()).hexdigest() for f in files],
                           runs=records)))
 

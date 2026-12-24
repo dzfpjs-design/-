@@ -10,7 +10,7 @@ import sys
 import cv2
 from PIL import Image
 
-from generic_agents import fire_backdrop, fire_inference_worker as worker, fire_temporal, fire_view_return
+from generic_agents import fire_area_guard, fire_backdrop, fire_inference_worker as worker, fire_temporal, fire_view_return
 from generic_agents.fire_media_clock import Capture, Timeline
 from scripts.fire_bench import PRIMARY, SECONDARY
 from scripts.fire_feature_maps import checked, seal
@@ -112,7 +112,8 @@ def run(root, output=None):
         features=[fingerprint(Path(m.__file__).read_bytes()) for m in
                   (fire_fixed_edges, fire_visibility, smoke_fixed_view, smoke_detector)],
         code=[fingerprint(Path(p).read_bytes()) for p in
-              (__file__,fire_backdrop.__file__,fire_temporal.__file__,worker.__file__,fire_view_return.__file__)]))
+              (__file__,fire_backdrop.__file__,fire_temporal.__file__,worker.__file__,
+               fire_view_return.__file__,fire_area_guard.__file__)]))
     print(pin,flush=True)
     seen={}
     try:

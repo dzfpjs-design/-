@@ -13,7 +13,7 @@ from .contracts import digest
 from .fire_joint_dispatch import independent
 from .config import settings
 from .db import engine
-from . import fire_batch_locations as locations
+from . import fire_area_guard, fire_batch_locations as locations
 from .fire_batch_locations import primary as _alarm_box
 from .fire_visibility import visibility_status, picture_issue, breaks_view, unconfirmed
 from .fire_media_clock import ReadPermit, arrival_breaks
@@ -552,9 +552,12 @@ def _settle_request(data, request, stamp, *, duplicate=False):
                                   duplicate=duplicate)
 
 
-def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None, neighbors=None):
+def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None, neighbors=None,
+          area_window=None):
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
+    if sequence is not None or row.data.get('area_hold'):
+        fire_area_guard.persist(db, row, results, area_window)
     from .fire_review import boost
     checking = False
     if recheck.pending(row.data) or (sequence is None and row.data.get('requested')):
@@ -1246,6 +1249,7 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
             context = dict(scope_id=workspace, source_id=channel.id, view_id=row.data['proof'],
                            threshold=grant.data['threshold'])
             pins = row.data['models']
+            area = fire_area_guard.read(db, row) if continuous else None
 
         def validate():
             with Session(engine()) as db, db.begin():
@@ -1275,11 +1279,14 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
             before=BeforeAlarm() if row.data.get('retain_before') else None
             serial = 0
             context['_segment'] = dict(segment=digest([workspace,lease,receipt,context['view_id']]),batch=0)
+            if area is not None:
+                context['_segment']['area'] = area
             def score_section(batch):
                 nonlocal serial,stage
                 stage = 'detect'
                 validate()
                 context['_segment']['batch'] = serial+1
+                context['_segment'].pop('area_checked', None)
                 if isinstance(batch,Capture):
                     timeline.before(batch,context['_segment'])
                 if before is not None and (not isinstance(batch,Capture) or timeline.broken):
@@ -1323,7 +1330,8 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                             and not recheck.pending(row.data) and not (row.data.get('sent') or {}).get('alarm')):
                         from .fire_notice import marker
                         detail_activation = marker(row, grant)
-                    _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1,**kwargs)
+                    _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1,
+                          area_window=context['_segment'],**kwargs)
                     if isinstance(batch,Capture):
                         # A failed counter must never abort an alarm. The next
                         # frame starts a new pair with the missed time uncovered.

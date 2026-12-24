@@ -140,6 +140,9 @@ def _infer(batch, context, pins, validate):
     if window and rows:
         following = rows[-1].pop('_next_window',{})
         if not context.get('_check_pairs'):
+            if 'area' in window and isinstance(following.get('area'),dict):
+                window['area'] = following.pop('area')
+                window['area_checked'] = True
             window['history'] = following
     return rows
 

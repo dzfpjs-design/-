@@ -91,7 +91,8 @@ def preparation(root, out, source):
     validate(root,clips)
     programs = [Path(__file__), *(Path(worker.__file__).with_name(s+'.py') for s in
                 ('fire_rapid_review','fire_inference_worker','fire_temporal','fire_backdrop',
-                 'fire_fixed_edges','fire_view_return','fire_visibility','fire_watch_focus','smoke_sequence','smoke_detector',
+                 'fire_fixed_edges','fire_view_return','fire_area_guard','fire_visibility','fire_watch_focus',
+                 'smoke_sequence','smoke_detector',
                  'smoke_fixed_view','smoke_triage','fire_compute'))]
     plan = dict(source=source, rule=POLICY, weights=[*rapid.PINS,rapid.WEIGHT], revision=rapid.REVISION,
                 waves=waves, code={p.name:digest(p.read_bytes()) for p in programs}, **OFFLINE)

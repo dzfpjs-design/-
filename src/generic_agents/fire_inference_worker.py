@@ -266,7 +266,7 @@ def _score(detector, frames, context):
                 from generic_agents.fire_visibility import inspect_frames
                 from generic_agents.fire_temporal import handoff
                 inspect_frames(rows,frames)
-                rows[-1]['_next_window']=handoff(detector,frames,context,rows,window)
+                rows[-1]['_next_window']=handoff(detector,frames,context,rows,window,paired=paired)
             except Exception:
                 # A broken optional comparison must not discard a primary alarm.
                 for row in rows:

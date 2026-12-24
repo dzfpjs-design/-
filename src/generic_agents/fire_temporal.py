@@ -73,7 +73,7 @@ def _match(view, history, threshold):
     return None
 
 
-def handoff(detector,frames,context,rows,window):
+def handoff(detector,frames,context,rows,window,*,paired=False):
     """Return the next bounded envelope. Never install history in a pool worker."""
     if not context.get('view_id') or not window.get('segment'):
         return {}
@@ -97,7 +97,24 @@ def handoff(detector,frames,context,rows,window):
             raise ValueError('Prior clock mismatch')
     from .fire_backdrop import assess
     bound = before.get('binding') == binding and before.get('batch') == sequence-1
-    reference, affected, waiting = assess(frames, rows, incoming, before if bound else {}, MAX_GAP)
+    area = dict(window['area']) if 'area' in window else None
+    # The first exposure in an optional successor check may be the exact
+    # already-scored tail of the prior batch. It cannot count as a new vote
+    # or as a clock reset. Check the successor against the original landmarks,
+    # while preserving the prohibition on location evidence from a pair alone.
+    tail = (paired and bound and len(frames)==2 and last==frames[0][0]
+            and 0 < (frames[1][0]-last).total_seconds() <= .5
+            and before.get('stable_tail')==sha256(frames[0][1]).hexdigest()
+            and area and area.get('origin') and not (area.get('pending') or area.get('reconnecting'))
+            and rows[0].get('visibility')=='detail' and not rows[0].get('signal_missing')
+            and rows[0].get('observation_issue') in (None,'single_frame','secondary_repeat'))
+    offset = 1 if tail else 0
+    reference, affected, waiting = assess(frames[offset:], rows[offset:], incoming,
+                                          before if bound else {}, MAX_GAP, area=area)
+    if tail:
+        rows[0]['view_check'] = 'checking'
+        if rows[1].pop('view_stable',None):
+            rows[1]['view_check'] = 'checking'
     for row in affected:
         row['view_changed'] = True
     current=[]
@@ -141,6 +158,12 @@ def handoff(detector,frames,context,rows,window):
                 views=[_pack(v) for v in (prior+current)[-MAX_VIEWS:]])
     if reference:
         result['backdrop'] = reference
+    if area is not None:
+        result['area'] = area
+        if (not paired and rows[-1].get('view_stable') is True and not breaks_view(rows[-1])
+                and rows[-1].get('observation_issue') in (None,'single_frame','secondary_repeat')
+                and rows[-1].get('visibility')=='detail' and not rows[-1].get('signal_missing')):
+            result['stable_tail'] = sha256(frames[-1][1]).hexdigest()
     if waiting:
         result['checking_since'] = waiting.isoformat()
     if len(json.dumps(result))>MAX_BYTES:

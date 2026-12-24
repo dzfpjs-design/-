@@ -8,7 +8,7 @@ from base64 import b64decode, b64encode
 from datetime import datetime
 from hashlib import sha256
 
-from . import fire_fixed_edges, fire_view_return
+from . import fire_area_guard, fire_fixed_edges, fire_view_return
 
 
 def _unpack(text):
@@ -254,7 +254,7 @@ def _transition(state, now, switching):
     return state
 
 
-def assess(frames, rows, incoming, prior, max_gap):
+def assess(frames, rows, incoming, prior, max_gap, *, area=None):
     """Caller has already bound prior to this scope, source, view, threshold and lease."""
     state = dict(prior['backdrop']) if prior.get('backdrop') else None
     if state and 'transition' in state:
@@ -272,6 +272,12 @@ def assess(frames, rows, incoming, prior, max_gap):
             waiting = None
         last = now
         view = incoming.get((sha256(jpeg).hexdigest(), now))
+        if area:
+            state, unavailable = fire_area_guard.resume(area, state, view, row)
+            if unavailable:
+                waiting = None
+                affected.append(row)
+                continue
         # A moving foreground can leave abundant keypoints yet no repeated
         # matches. Only try another witness while still waiting for first lock.
         starting = waiting is not None and (now-waiting).total_seconds() < 2
@@ -295,7 +301,15 @@ def assess(frames, rows, incoming, prior, max_gap):
         if state and state.get('ready'):
             waiting = None
             if state.get('lost'):
-                affected.append(row)
+                if area is not None and state.get('aligning'):
+                    started = datetime.fromisoformat(state.setdefault('aligning_since', now.isoformat()))
+                    if (now-started).total_seconds() >= .75:
+                        state.pop('aligning')
+                        area['reconnecting'] = True
+                if state.get('aligning'):
+                    row['view_check'] = 'unconfirmed'
+                else:
+                    affected.append(row)
             elif state.get('transition'):
                 # A possible departure is already unsafe for a location-specific
                 # request. Keep the sustained loss rule for raising a view change.
@@ -312,4 +326,6 @@ def assess(frames, rows, incoming, prior, max_gap):
             row['view_check'] = 'checking' if (now-waiting).total_seconds() < 2 else 'unconfirmed'
         else:
             waiting = None
+        if area is not None:
+            fire_area_guard.observe(area, state, row)
     return state, affected, waiting
