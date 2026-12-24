@@ -8,7 +8,7 @@ from base64 import b64decode, b64encode
 from datetime import datetime
 from hashlib import sha256
 
-from . import fire_fixed_edges
+from . import fire_fixed_edges, fire_view_return
 
 
 def _unpack(text):
@@ -84,36 +84,20 @@ def _shift(points, matches, view):
     return (vector / length).tolist(), bool(broad)
 
 
-def _guard(state, points, desc, good, motion, now):
-    """Until the initial framing returns, neither a new lock nor a fallback is safe."""
+def _departure(state, motion, now):
+    """Consecutive movement from the opening frame rules out a new lock."""
+    state.pop('reentry', None)
     run = state.pop('run', {})
     digest = state['last']
     if digest in run.get('images', ()):
         return state
-    if motion and not state.get('lost'):
-        direction, broad = motion
-        if 'direction' not in run or sum(a*b for a,b in zip(direction,run['direction'])) < .85:
-            run = dict(direction=direction, broad=0)
-        run['broad'] += int(broad)
-    elif len(good) >= .25 * len(points) and _distributed(points[good]):
-        if 'anchors' not in run:
-            run = dict(anchors=good)
-        else:
-            common = sorted(set(run['anchors']).intersection(good))
-            if len(common) < .25 * len(points) or not _distributed(points[common]):
-                run = dict(anchors=good)
-            else:
-                run['anchors'] = common
-    else:
-        return state
+    direction, broad = motion
+    if 'direction' not in run or sum(a*b for a,b in zip(direction,run['direction'])) < .85:
+        run = dict(direction=direction, broad=0)
+    run['broad'] += int(broad)
     run['images'] = (run.get('images', []) + [digest])[-32:]
     since = datetime.fromisoformat(run.setdefault('since', now.isoformat()))
     if len(run['images']) >= 3 and (now-since).total_seconds() >= .5:
-        if 'anchors' in run:
-            keep = run['anchors']
-            state.update(features=_pack(points[keep], desc[keep]), ready=True, lost=False)
-            del state['guarded']
-            return state
         if run['broad'] >= 2:
             state.update(ready=True, lost=True)
             return state
@@ -162,6 +146,7 @@ def _start(view, now, jpeg):
     if view.descriptors is not None and _distributed(view.points):
         return dict(features=_pack(view.points, view.descriptors), shape=list(view.shape),
                     edges=b64encode(_edges(jpeg).tobytes()).decode('ascii'),
+                    return_origin=fire_view_return.origin(jpeg),
                     last=view.pixels_sha256.hex(), count=1, since=now.isoformat())
 
 
@@ -177,6 +162,8 @@ def _step(state, view, row, now, jpeg, starting):
         if 'transition' in state:
             state['transition'] = [now.isoformat(), 0]
         state.pop('run', None)
+        state.pop('reentry', None)
+        state.pop('return_mask', None)
         state.pop('candidate', None)
         if 'locked' in state:
             row['view_check'] = 'unconfirmed'
@@ -184,6 +171,8 @@ def _step(state, view, row, now, jpeg, starting):
     state['last'] = view.pixels_sha256.hex()
     if 'locked' in state:
         same = fire_fixed_edges.compare(state, jpeg)
+        if not detailed or not same:
+            state.pop('return_mask', None)
         if same is None:
             if 'transition' in state:
                 state['transition'] = [now.isoformat(), 0]
@@ -196,7 +185,19 @@ def _step(state, view, row, now, jpeg, starting):
     good = _matches(points, desc, view, matches)
     if state.get('guarded'):
         motion = _shift(points, matches, view) if detailed and not state.get('lost') else None
-        return _guard(state, points, desc, good if detailed else [], motion, now)
+        if motion:
+            return _departure(state, motion, now)
+        state.pop('run', None)
+    if state.get('guarded') or state.get('lost'):
+        if not detailed:
+            state.pop('reentry', None)
+            return state
+        keep = fire_view_return.recover(state, points, matches, view, good, now, jpeg)
+        if keep:
+            if state.pop('guarded', False):
+                state.update(features=_pack(points[keep], desc[keep]), ready=True)
+            state['lost'] = False
+        return state
     if not state.get('ready'):
         if not detailed:
             return None
@@ -208,12 +209,12 @@ def _step(state, view, row, now, jpeg, starting):
                 base, original = _unpack(origin['features'])
                 pairs = _pairs(original, view)
             else:
-                origin = {k:state[k] for k in ('features','edges','since')}
+                origin = {k:state[k] for k in ('features','edges','since','return_origin') if k in state}
                 base, original, pairs = points, desc, matches
             motion = _shift(base, pairs, view)
             if motion and motion[1]:
                 guard = dict(origin, shape=state['shape'], last=state['last'], guarded=True)
-                return _guard(guard, base, original, [], motion, now)
+                return _departure(guard, motion, now)
         else:
             origin = None
         if not _distributed(points[good]):
@@ -222,6 +223,8 @@ def _step(state, view, row, now, jpeg, starting):
                 retry['origin'] = origin
             return retry
         state['features'] = _pack(points[good], desc[good])
+        if 'return_origin' in state:
+            state['return_origin'] = fire_view_return.retain(state['return_origin'], jpeg)
         state['count'] += 1
         age = (now - datetime.fromisoformat(state['since'])).total_seconds()
         if state['count'] >= 3 and age >= .5:
@@ -231,14 +234,8 @@ def _step(state, view, row, now, jpeg, starting):
             state['origin'] = origin
         return state
 
-    lost = state.get('lost', False)
-    # Require sustained loss of almost all stable landmarks. Recovery needs
-    # stronger evidence and a return to the original framing.
-    if lost:
-        switching = detailed and len(good) >= .25 * len(points)
-    else:
-        switching = (len(good) <= min(16, .12 * len(points))
-                     and not (detailed and _structure_remains(state['edges'], jpeg)))
+    switching = (len(good) <= min(16, .12 * len(points))
+                 and not (detailed and _structure_remains(state['edges'], jpeg)))
     return _transition(state, now, switching)
 
 
@@ -250,6 +247,7 @@ def _transition(state, now, switching):
         run[1] += 1
         if run[1] >= 3 and (now - datetime.fromisoformat(run[0])).total_seconds() >= .5:
             state['lost'] = not state.get('lost', False)
+            state.pop('return_mask', None)
             del state['transition']
     else:
         state.pop('transition', None)

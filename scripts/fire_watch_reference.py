@@ -133,7 +133,8 @@ def main(fresh,segments,prior,video,clock,out):
     jobs += [('ptz',*job) for job in controls_for(clock)]
     files = [Path(__file__),Path(controls.__file__),Path(replay.__file__)]
     files.extend(Path(coverage.__file__).with_name(name+'.py') for name in (
-        'fire_backdrop','fire_temporal','fire_compute','fire_inference_worker','smoke_detector',
+        'fire_backdrop','fire_fixed_edges','fire_view_return','fire_temporal','fire_compute',
+        'fire_inference_worker','smoke_detector',
         'fire_watch_coverage','smoke_fixed_view','fire_visibility','smoke_sequence'))
     models = [os.environ['GA_SMOKE_'+which+'_SHA256'] for which in ('PRIMARY','SECONDARY')]
     publish(out/'plan.json',dict(programs={p.name:digest(p.read_bytes()) for p in files},

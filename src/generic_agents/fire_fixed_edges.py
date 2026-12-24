@@ -90,5 +90,20 @@ def compare(state, jpeg):
     base = _read(state['locked'])
     if digest in state['recent']:
         return None
-    state['recent'] = state['recent'][-2:] + [digest]
-    return _distributed(_matching(base, current) & common)
+    # A fast four-frame loop can span the entire return interval.
+    # Keep the same bounded replay window as feature-based recovery.
+    window = 32 if state.get('lost') else 3
+    state['recent'] = (state['recent'] + [digest])[-window:]
+    retained = _matching(base, current) & common
+    if state.get('lost') and _distributed(retained):
+        # Different subsets of the original landmarks on alternating frames
+        # cannot jointly demonstrate that the same area stayed visible.
+        previous = state.get('return_mask')
+        if previous is not None:
+            shared = retained & np.asarray(previous, bool)
+            if _distributed(shared):
+                retained = shared
+            else:
+                state.pop('transition', None)
+        state['return_mask'] = retained.tolist()
+    return _distributed(retained)

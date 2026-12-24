@@ -24,14 +24,19 @@ class Background(TestCase):
         rng = np.random.default_rng(381)
         self.scenes = [rng.integers(0, 256, (240, 320, 3), dtype=np.uint8) for _ in range(2)]
 
-    def batch(self, scene, *ticks, frozen_at=None):
-        """Each tick represents 250 ms. Only a corner clock changes within a view."""
+    def batch(self, scene, *ticks, frozen_at=None, moving=False):
+        """250 ms ticks. Positive returns include motion away from the corner clock."""
         import cv2
+        import numpy as np
         start = datetime(2024, 1, 1, tzinfo=timezone.utc)
         frames = []
         for tick in ticks:
             photo = self.scenes[scene].copy()
-            photo[:12, :18] = round((tick if frozen_at is None else frozen_at) * 41) % 256
+            instant = tick if frozen_at is None else frozen_at
+            photo[:12, :18] = round(instant * 41) % 256
+            if moving:
+                rng = np.random.default_rng(round(instant*100))
+                photo[108:124,172:188] = rng.integers(0,256,(16,16,3),dtype=np.uint8)
             frames.append((start + timedelta(seconds=tick/4), cv2.imencode('.jpg', photo)[1].tobytes()))
         self.window['batch'] += 1
         rows = _score(self.detector, frames, dict(self.context, _segment=self.window))
@@ -61,13 +66,13 @@ class Background(TestCase):
         changed = self.batch(self.translate(16), 4, 5, 6, 7, 8)
         self.assertEqual(self.window['history']['backdrop']['features'], start)
         # A, B, A is a repeated image, not three independent returns.
-        returning = self.batch(0, 9, 10) + self.batch(0, 11, frozen_at=9)
-        returning += self.batch(0, 12, 13)
+        returning = self.batch(0, 9, 10, moving=True) + self.batch(0, 11, frozen_at=9, moving=True)
+        returning += self.batch(0, 12, 13, moving=True)
         for row in departing + changed + returning:
             self.assertTrue(row['alarm'] and breaks_view(row))
             self.assertFalse(row.get('view_stable') or row.get('comparison_failed'))
         self.assertTrue(all(r.get('view_changed') for r in changed + returning))
-        self.assertTrue(self.batch(0, 14)[0]['view_stable'])
+        self.assertTrue(self.batch(0, 14, moving=True)[0]['view_stable'])
         self.assertNotIn('guarded', self.window['history']['backdrop'])
 
     def test_replayed_or_reversing_pan_cannot_confirm_or_seed_fallback(self):
@@ -95,7 +100,7 @@ class Background(TestCase):
                 if reset == 'shape':
                     self.scenes[other] = self.scenes[other][:200]
                 tick = 12 if reset == 'gap' else 2
-                rows = self.batch(0 if reset == 'return' else other, tick, tick+1, tick+2)
+                rows = self.batch(0 if reset == 'return' else other, tick, tick+1, tick+2, moving=reset=='return')
                 self.assertFalse(any(r.get('view_changed') for r in rows))
                 self.assertTrue(rows[-1]['view_stable'])
                 self.assertNotIn('guarded', self.window['history']['backdrop'])
@@ -129,16 +134,16 @@ class Background(TestCase):
         half = len(points)//2
         first, second = list(range(half)), list(range(half,len(points)))
         with patch('generic_agents.fire_backdrop._matches', side_effect=[first,second,first]):
-            rows = self.batch(0, 4, 5, 6)
+            rows = self.batch(0, 4, 5, 6, moving=True)
         self.assertTrue(all(r.get('view_changed') and not r.get('view_stable') for r in rows))
-        self.assertTrue(self.batch(0, 7, 8, 9)[-1]['view_stable'])
+        self.assertTrue(self.batch(0, 7, 8, 9, moving=True)[-1]['view_stable'])
 
     def test_loss_and_recovery_keep_the_original_landmarks_and_alarm(self):
         from generic_agents.fire_watch_coverage import _state, _UNCERTAIN, _CLEAR
         from generic_agents.fire_visibility import picture_issue
         ref = self.ready()
         rows = self.batch(1, 3, 4) + self.batch(1, 5, 6, 7, 8)
-        rows += self.batch(0, 9, 10) + self.batch(0, 11)
+        rows += self.batch(0, 9, 10, moving=True) + self.batch(0, 11, moving=True)
         self.assertEqual([bool(row.get('view_changed')) for row in rows],
                          [False]*2 + [True]*6 + [False])
         self.assertEqual([bool(row.get('view_stable')) for row in rows], [False]*8+[True])
@@ -200,7 +205,7 @@ class Background(TestCase):
         self.assertTrue(row['view_changed'])
         self.assertNotIn('temporal_review', row)
         self.assertEqual(self.window['history']['views'], [])
-        restored = self.batch(0, 16, 17, 18)
+        restored = self.batch(0, 16, 17, 18, moving=True)
         self.assertNotIn('view_changed', restored[-1])
         self.assertFalse(any(r.get('temporal_review') for r in restored))
         self.assertEqual(len(self.window['history']['views']), 1)
