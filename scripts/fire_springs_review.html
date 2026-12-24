@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>烟羽定位对照 · Springs Fire</title>
+<style>
+*{box-sizing:border-box}body{margin:0;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr) auto;background:#0c161c;color:#eff8f6;font:14px/1.45 system-ui,"PingFang SC",sans-serif;--edge:#30424a;--sub:#adc1c9;--green:#68efb5}
+body{grid-template-columns:minmax(0,1fr)}header,main,footer,aside{min-width:0}
+button{font:inherit;line-height:1.3;padding:8px 12px;background:#1c2c35;color:inherit;border:1px solid var(--edge);border-radius:7px;cursor:pointer}
+button:hover{background:#2a414b}button:focus-visible{outline:2px solid #fff;outline-offset:2px}button:disabled{cursor:default;opacity:.45}
+button[aria-pressed=true]{border-color:var(--green);color:var(--green);background:#153a34}
+header,nav,.tools,.line,footer,.pair{display:flex;align-items:center;gap:8px}
+header{padding:14px 19px;border-bottom:1px solid var(--edge);gap:14px}header h1{margin:0;font-size:19px;letter-spacing:.05em}
+small,.meta{color:var(--sub);font-size:12px}.grow{flex:1}.badge{color:#81e9c4;background:#0f342e;border-radius:5px;padding:4px 8px}
+main{display:grid;min-height:0;grid-template-columns:minmax(0,1fr) 298px}
+section{display:grid;grid-template-rows:auto minmax(0,1fr);min-width:0;min-height:0}
+.tools{padding:10px 14px;gap:6px;flex-wrap:wrap} .tools button{font-size:13px;padding:7px 9px}
+.layer[data-color]{display:flex;align-items:center;gap:6px}.layer:before{content:'';width:11px;height:9px;border:2px solid var(--color);border-radius:2px}
+.layer[aria-pressed=false]{opacity:.6;text-decoration:line-through}.layer[aria-pressed=true]{background:#21333e;border-color:#435861;color:#fff}
+.layer[data-color=truth]:before{border-style:dashed}
+[data-color=truth]{--color:#75fbbd}[data-color=primary]{--color:#ffc44d}[data-color=extra]{--color:#66dfff}
+#viewport{position:relative;overflow:hidden;touch-action:none;cursor:grab;background:#050b10;isolation:isolate;user-select:none}
+#viewport.drag{cursor:grabbing}#scene,#image,#marks{position:absolute;inset:0;pointer-events:none}#image{width:100%;height:100%}
+.rect{position:absolute;border:2px solid var(--color);box-shadow:0 0 0 1px #0008,inset 0 0 0 1px #0006}
+.rect[data-color=truth]{border-style:dashed;outline:1px solid #0a111c80;box-shadow:none;outline-offset:2px;border-width:2px;transform:translate(-2px,-2px);box-sizing:content-box}
+.rect.on{outline:2px solid white;outline-offset:4px}
+#label,#zoom{position:absolute;background:#071119d9;border:1px solid #fff2;border-radius:7px;padding:6px 10px;font-size:13px;pointer-events:none;font-variant-numeric:tabular-nums}
+#label{left:14px;top:13px}#zoom{right:14px;bottom:12px}
+aside{overflow:auto;padding:18px 16px;background:#14232c;border-left:1px solid var(--edge)}
+h2{font-size:16px;margin:0 0 6px}h3{color:var(--sub);font-size:13px;margin:18px 0 7px;font-weight:500}
+.pair{margin:14px 0;gap:12px}.metric{flex:1;padding:11px 12px;background:#1c303a;border-radius:9px}.metric b{font-size:25px;display:block;font-variant-numeric:tabular-nums}.metric:last-child b{color:var(--green)}
+.item{width:100%;margin:3px 0;justify-content:space-between;padding:10px;font-size:13px;text-align:left}
+.item span{display:flex;align-items:center;gap:6px}.item span:before{content:'';background:var(--color);width:7px;height:7px;border-radius:50%}.ok{color:var(--green)}.warn{color:#ffcb7e}.neutral{color:var(--sub)}
+.note{border-top:1px solid var(--edge);margin-top:14px;padding-top:12px;font-size:12px;color:var(--sub)}
+footer{border-top:1px solid var(--edge);padding:12px 16px;gap:10px}#strip{min-width:0;flex:1;display:flex;gap:6px;overflow:auto;scrollbar-width:thin;scrollbar-color:#36535f transparent;padding:4px}
+.frame{padding:0 0 3px;flex:none;overflow:hidden;border-radius:6px;font-size:12px;font-variant-numeric:tabular-nums}
+.frame img{display:block;width:85px;height:46px;object-fit:cover;margin-bottom:4px}.frame[aria-pressed=true]{outline:1px solid var(--green)}
+#pos{font-size:13px;min-width:45px;text-align:center}footer>button{height:48px;flex-shrink:0}
+@media(max-width:990px){main{grid-template-columns:minmax(0,1fr) 242px}aside{padding:12px}.tools{padding:8px;gap:4px}.tools button{padding:6px;font-size:12px}.metric{padding:7px}.metric b{font-size:20px}header{padding:10px}.meta{display:none}.item{padding:8px}footer{padding:7px;gap:6px}.frame img{width:68px;height:36px}}
+@media(max-width:720px){header{flex-wrap:wrap;gap:6px}header h1{font-size:16px}header button{padding:7px 10px}header .badge{font-size:12px}main{grid-template-columns:1fr;grid-template-rows:minmax(220px,1.4fr) minmax(135px,1fr)}aside{border:0;border-top:1px solid var(--edge)}h2{font-size:15px}.tools{padding:6px}#pos{display:none}footer>button{padding:5px}.pair{margin:6px 0}.metric{display:flex;align-items:center;justify-content:space-between}.metric b{font-size:18px}h3{margin:10px 0 4px}.note{margin-top:9px}.item{padding:7px}#zoom,#label{font-size:11px;padding:4px 6px}.tools .grow{flex-basis:100%;height:0}.frame img{width:56px;height:28px}}
+@media(max-height:510px){body{height:560px}}
+</style>
+</head>
+<body>
+<header><h1>烟羽定位对照</h1><span class="badge">历史影像</span><span class="meta">Springs Fire · 2020 年 8 月 6 日</span><div class="grow"></div>
+<nav aria-label="机位"><button id="lp">LP 机位</button><button id="om">OM 机位</button></nav></header>
+<main>
+<section aria-label="影像对照">
+<div class="tools">
+<button class="layer" data-color="truth" aria-pressed="true">公开标注</button>
+<button class="layer" data-color="primary" aria-pressed="true">主模型</button>
+<button class="layer" data-color="extra" aria-pressed="true">补充位置</button>
+<span class="grow"></span>
+<button id="fit">全图</button><button id="focus">聚焦位置</button>
+<button aria-label="缩小" id="minus">−</button><button aria-label="放大" id="plus">＋</button>
+</div>
+<div id="viewport" tabindex="0" aria-label="可拖动或缩放原图">
+<div id="scene"><img id="image" alt="林区摄像头历史画面" draggable="false"><div id="marks"></div></div>
+<div id="label"></div><div id="zoom"></div>
+</div>
+</section>
+<aside id="summary" aria-live="polite"></aside>
+</main>
+<footer><button id="prev">上一张</button><span id="pos"></span><div id="strip" aria-label="拍摄序列"></div><button id="next">下一张</button></footer>
+<script>
+'use strict'
+const frames=__EXPOSURES__
+const el=id=>document.getElementById(id)
+const layers=Array.from(document.querySelectorAll('.layer'))
+const viewport=el('viewport'),scene=el('scene')
+let row,sequence=[],index=0, zoom=1, cx=.5,cy=.5,drag=null,selected='',view='focus',anchor=null
+const time=t=>'+'+String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0')
+const clamp=(n,lo,hi)=>Math.max(lo,Math.min(n,hi))
+const pressed=(node,v)=>node.setAttribute('aria-pressed',String(v))
+const src=f=>'data:image/jpeg;base64,'+f.image
+function layout(){
+  const w=viewport.clientWidth,h=viewport.clientHeight
+  const a=Math.min(w,h*1.5)*zoom,b=a/1.5
+  cx=a>w?clamp(cx,w/(2*a),1-w/(2*a)):.5
+  cy=b>h?clamp(cy,h/(2*b),1-h/(2*b)):.5
+  Object.assign(scene.style,{left:(w/2-cx*a)+'px',top:(h/2-cy*b)+'px',width:a+'px',height:b+'px'})
+  el('zoom').textContent=zoom.toFixed(1)+' ×'
+  el('plus').disabled=zoom>=32
+  el('minus').disabled=zoom<=1
+}
+function resize(factor,x=0,y=0){
+  const next=clamp(zoom*factor,1,32)
+  cx+=x*(1-zoom/next)/scene.offsetWidth
+  cy+=y*(1-zoom/next)/scene.offsetHeight
+  zoom=next;view='free';layout()
+}
+function focus(boxes){
+  if(!boxes.length){cx=cy=.5;zoom=1;layout();return}
+  const l=Math.min(...boxes.map(b=>b[0])),r=Math.max(...boxes.map(b=>b[2]))
+  const t=Math.min(...boxes.map(b=>b[1])),b=Math.max(...boxes.map(b=>b[3]))
+  const w=viewport.clientWidth,h=viewport.clientHeight,a=Math.min(w,h*1.5)
+  cx=(l+r)/2;cy=(t+b)/2
+  zoom=clamp(Math.min(w/(a*Math.max(.06,r-l)),h/(a/1.5*Math.max(.06,b-t)))*.67,1,24)
+  layout()
+}
+function boxes(){
+  return [...row.labels.map((v,i)=>({...v,key:'t'+i,color:'truth'})),
+    ...row.regions.map((v,i)=>({...v,key:'p'+i,color:v.original?'primary':'extra'}))]
+}
+function draw(){
+  const marks=el('marks')
+  marks.replaceChildren()
+  const all=boxes()
+  for(const item of all){
+    if(!layers.some(l=>l.dataset.color===item.color&&l.ariaPressed==='true'))continue
+    const [x,y,r,b]=item.box,node=document.createElement('div')
+    node.className='rect'+(selected===item.key?' on':'')
+    node.dataset.color=item.color
+    Object.assign(node.style,{left:x*100+'%',top:y*100+'%',width:(r-x)*100+'%',height:(b-y)*100+'%'})
+    marks.append(node)
+  }
+  if(view==='focus')focus(all.filter(b=>!selected||selected===b.key).map(b=>b.box))
+  else layout()
+}
+function entry(parent,key,name,result,style){
+  const item=boxes().find(b=>b.key===key),button=document.createElement('button')
+  button.className='item line';button.dataset.color=item.color
+  pressed(button,selected===key)
+  button.innerHTML='<span>'+name+'</span><strong class="'+style+'">'+result+'</strong>'
+  button.onclick=()=>{
+    selected=selected===key?'':key;view='focus'
+    pressed(layers.find(l=>l.dataset.color===item.color),true)
+    parent.querySelectorAll('.item').forEach(b=>pressed(b,b===button&&!!selected))
+    draw()
+  }
+  parent.append(button)
+}
+function render(){
+  el('image').src=src(row)
+  const delta=anchor&&anchor.camera!==row.camera?row.stamp-anchor.stamp:0
+  const difference=delta?' · 比 '+anchor.camera+' '+(delta>0?'晚':'早')+Math.abs(delta)+' 秒':''
+  el('label').textContent=row.camera+' · '+row.clock+' 当地时间'+difference
+  const side=el('summary'),n=row.labels.length
+  const count=k=>n?row.labels.filter(q=>q[k]).length+' / '+n:'—'
+  side.innerHTML='<h2>本张定位结果</h2><small>识别框与标注框的交并比达到 50% 计入命中</small>'+
+    '<div class="pair"><div class="metric"><small>主模型命中</small><b>'+count('primary')+'</b></div>'+
+    '<div class="metric"><small>补充后命中</small><b>'+count('hit')+'</b></div></div>'+
+    '<h3>'+(n?'公开标注 · 点击定位':'本张缺少位置标注，无法判定命中')+'</h3>'
+  row.labels.forEach((q,i)=>entry(side,'t'+i,'位置 '+(i+1),q.hit?(q.primary?'已命中':'补充命中'):'未命中',q.hit?'ok':'warn'))
+  side.insertAdjacentHTML('beforeend','<h3>'+(row.regions.length?'识别位置 · 交并比':'本张没有识别位置')+'</h3>')
+  row.regions.forEach((q,i)=>entry(side,'p'+i,q.original?'主模型':'补充位置',q.target===null?(n?'未匹配':'待核对'):
+    '位置 '+(q.target+1)+' · '+(q.overlap*100).toFixed(1)+'%',q.target===null?'neutral':'ok'))
+  side.insertAdjacentHTML('beforeend','<div class="note">两个机位拍摄同一场火情。补充位置来自两个检测模型的共同判断，仅用于离线复核。</div>')
+  side.scrollTop=0
+  el('prev').disabled=index===0;el('next').disabled=index===sequence.length-1
+  el('pos').textContent=(index+1)+' / '+sequence.length
+  pressed(el('lp'),row.camera==='LP');pressed(el('om'),row.camera==='OM')
+  const strip=el('strip')
+  Array.from(strip.children).forEach((button,i)=>pressed(button,index===i))
+  const current=strip.children[index]
+  strip.scrollLeft=current.offsetLeft-strip.offsetLeft-strip.clientWidth/2+current.offsetWidth/2
+  draw()
+}
+function openFrame(camera,offset,save=true,reference=null){
+  anchor=reference
+  if(!row||camera!==row.camera){
+    sequence=frames.filter(f=>f.camera===camera)
+    const strip=el('strip');strip.replaceChildren()
+    sequence.forEach((f,i)=>{
+      const button=document.createElement('button')
+      button.className='frame';button.setAttribute('aria-label','序列时间 '+time(f.offset))
+      const image=new Image();image.alt='';image.loading='lazy';image.src=src(f)
+      button.append(image,time(f.offset))
+      button.onclick=()=>openFrame(camera,sequence[i].offset)
+      strip.append(button)
+    })
+  }
+  index=sequence.findIndex(f=>f.offset===offset)
+  if(index<0)index=0
+  row=sequence[index];selected='';view='focus';drag=null
+  if(save)location.hash=row.camera+'-'+row.offset+(anchor&&anchor.camera!==row.camera?'~'+anchor.camera+'-'+anchor.offset:'')
+  render()
+}
+function restore(){
+  const match=/^#(LP|OM)-(\d+)(?:~(LP|OM)-(\d+))?$/.exec(location.hash)
+  const camera=match?match[1]:'LP',offset=match?Number(match[2]):840
+  const other=match?.[3]&&frames.find(f=>f.camera===match[3]&&f.offset===Number(match[4]))
+  if(row?.camera!==camera||row.offset!==offset||other!==(anchor||undefined))openFrame(camera,offset,false,other||null)
+}
+function switchCamera(camera){
+  if(camera===row.camera)return
+  if(anchor?.camera===camera){openFrame(camera,anchor.offset);return}
+  const other=frames.filter(f=>f.camera===camera).reduce((a,b)=>
+    Math.abs(a.stamp-row.stamp)<=Math.abs(b.stamp-row.stamp)?a:b)
+  openFrame(camera,other.offset,true,row)
+}
+function move(delta){
+  const next=sequence[index+delta];if(next)openFrame(next.camera,next.offset)
+}
+function reset(mode){
+  selected='';view=mode
+  el('summary').querySelectorAll('.item').forEach(b=>pressed(b,false))
+  if(mode==='full'){cx=cy=.5;zoom=1}
+  draw()
+}
+layers.forEach(button=>button.onclick=()=>{pressed(button,button.ariaPressed!=='true');draw()})
+el('lp').onclick=()=>switchCamera('LP')
+el('om').onclick=()=>switchCamera('OM')
+el('fit').onclick=()=>reset('full');el('focus').onclick=()=>reset('focus')
+el('plus').onclick=()=>resize(1.5);el('minus').onclick=()=>resize(1/1.5)
+el('prev').onclick=()=>move(-1);el('next').onclick=()=>move(1)
+viewport.onpointerdown=e=>{
+  if(e.button!==0)return
+  viewport.setPointerCapture(e.pointerId)
+  drag=[e.clientX,e.clientY,cx,cy];viewport.classList.add('drag')
+}
+viewport.onpointermove=e=>{
+  if(!drag)return
+  view='free';cx=drag[2]-(e.clientX-drag[0])/scene.offsetWidth
+  cy=drag[3]-(e.clientY-drag[1])/scene.offsetHeight;layout()
+}
+viewport.onlostpointercapture=()=>{drag=null;viewport.classList.remove('drag')}
+viewport.addEventListener('wheel',e=>{
+  e.preventDefault()
+  const b=viewport.getBoundingClientRect()
+  resize(e.deltaY<0?1.15:1/1.15,e.clientX-b.left-b.width/2,e.clientY-b.top-b.height/2)
+},{passive:false})
+window.addEventListener('keydown',e=>{
+  if(e.altKey||e.ctrlKey||e.metaKey)return
+  if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();move(e.key==='ArrowRight'?1:-1)}
+  if(e.key==='Escape')reset('focus')
+})
+window.addEventListener('hashchange',restore)
+window.addEventListener('resize',draw)
+restore()
+</script>
+</body>
+</html>
