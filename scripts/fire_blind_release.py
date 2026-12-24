@@ -22,7 +22,9 @@ def verify(folder, archive, receipt):
     run = units.pin(json.loads(index_bytes)["run"])
     raw = seal.read(folder / "plan.json")
     check(sha256(raw).hexdigest() == run, "Different original plan")
-    recipe = json.loads(raw)["recipe"]
+    metadata = json.loads(raw)
+    recipe, version = metadata["recipe"], metadata["version"]
+    check(type(version) is int and version in (1, 2), "Unsupported archive version")
     units.fields(recipe, "arms weights thresholds sources versions provider")
     units.fields(recipe["versions"], "cv2 numpy ort pillow av libav")
     check(recipe["arms"] == list(ARMS) and recipe["weights"] == units.WEIGHTS
@@ -31,11 +33,11 @@ def verify(folder, archive, receipt):
           "Different comparison recipe")
     seqs = seal.sequences(archive)
     public = seal.read(folder / "public.key")
-    plan = dict(archive=seal.HOLDOUT, recipe=recipe, inputs=[s.identity() for s in seqs],
-                public=public.hex(), version=1, capacity=seal.CAPACITY,
+    plan = dict(archive=seal.binding(archive), recipe=recipe, inputs=[s.identity() for s in seqs],
+                public=public.hex(), version=version, capacity=seal.CAPACITY,
                 field_evidence=False, acceptance=False, training=False)
     check(raw == encode(plan), "Different recordings or permission")
-    packets = seal.checkpoint(folder, seqs, run)
+    packets = seal.checkpoint(folder, seqs, run, version)
     index = dict(run=run, packets=packets)
     check(len(packets) == len(seqs) and digest(index) == receipt
           and seal.read(folder / "index.json") == encode(index), "Wrong or unfinished commitment")
@@ -50,7 +52,8 @@ def _restore(folder, custody, archive, plan, index):
     for review_id, clip in archive.clips.items():
         key = clip.digest[:32]
         blob = seal.read(folder / (key + ".sealed"))
-        check(seal.validate(blob, index["run"]) == index["packets"][key], "Packet changed")
+        check(seal.validate(blob, index["run"], key, plan["version"]) == index["packets"][key],
+              "Packet changed")
         packet = json.loads(reader.decrypt(blob[128:]))
         rows = packet["rows"]
         check(packet["run"] == index["run"] and packet["source"] == clip.digest
@@ -64,7 +67,11 @@ def release(archive, store, folder, custody, receipt, destination):
     # Require the original dual review including any adjudications, independent
     # of whether the key is present. A partial review cannot reveal other views.
     review = compare.closed(archive, store)
-    units.check_export(review)
+    if seal.binding(archive) == seal.HOLDOUT:
+        units.check_export(review)
+    else:
+        from scripts.fire_boundary_review import BINDING, SHAPE
+        units.validate_review_records(review, BINDING, SHAPE)
     for x in (folder, custody):
         seal.private(x)
     for a, b in ((folder, custody), (destination, custody), (destination, folder)):
@@ -110,14 +117,18 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("receipt")
     parser.add_argument("--release", action="store_true")
+    parser.add_argument("--boundary", action="store_true", help="Separate cross-file holdout only")
     for name in ("state", "custody", "destination"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--land", type=Path, help="Optional fixed cover inventory for diagnostic slices")
+    parser.add_argument("--timing", type=Path, help="Cross-file groups relative to release dates")
     args = parser.parse_args()
+    if args.timing and not (args.boundary and args.release):
+        parser.error("Timing breakdown requires --release and --boundary")
     if not args.release:
         if args.state or args.custody or args.destination or args.land:
             parser.error("Offline verification needs no review or private key")
-        archive = seal.load_pack(args.root, bytes(32))
+        archive = seal.archive_for(args.root, bytes(32), args.boundary)
         plan, checked = verify(args.folder, archive, args.receipt)
         print("Verified sealed views", len(checked["packets"]),
               "frames", sum(len(x["epochs"]) for x in plan["inputs"]))
@@ -127,17 +138,29 @@ def main():
     for x in (args.custody, args.folder, args.destination):
         check(not x.resolve().is_relative_to(args.state.resolve())
               and not args.state.resolve().is_relative_to(x.resolve()), "Separate review folder")
-    archive = seal.load_pack(args.root, seal.read(args.state / "mapping"))
+    archive = seal.archive_for(args.root, seal.read(args.state / "mapping"), args.boundary)
     store = reopen(args.state, archive)
+    if args.timing:
+        from scripts.fire_cohort_inventory import TIMING_PIN, timing_strata
+        timing = units.locked(args.timing, TIMING_PIN)
+        check(timing["archive"] == seal.binding(archive)
+              and timing["views"].keys() == {clip.digest for clip in archive.clips.values()})
+    if args.land:
+        from scripts.fire_cohort_land import LAND_PIN, BOUNDARY_LAND_PIN, strata
+        data = units.locked(args.land, BOUNDARY_LAND_PIN if args.boundary else LAND_PIN)
+        check(data["clips"].keys() == {clip.digest for clip in archive.clips.values()},
+              "Different camera inventory")
     print("Verified comparison", release(archive, store, args.folder, args.custody,
                                          args.receipt, args.destination))
-    if args.land:
-        from scripts.fire_cohort_land import LAND_PIN, strata
-        data = units.locked(args.land, LAND_PIN)
+    if args.land or args.timing:
         review = compare.closed(archive, store)
         result = intervals._checked_score(args.destination, review)
+    if args.land:
         print("Cover groups", freeze(args.destination/"by-cover.json",
                                       strata(data, review=review, scored=result)))
+    if args.timing:
+        print("Time groups", freeze(args.destination/"by-time.json",
+                                     timing_strata(timing,review,result)))
 
 
 if __name__ == "__main__":

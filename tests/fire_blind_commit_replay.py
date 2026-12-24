@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from scripts import fire_blind_commit as commit, fire_blind_release as release
+from scripts import fire_boundary_review as boundary
 from scripts.fire_alert_video import MANIFEST, checked
 from scripts.fire_blind_archive import Archive, Clip
 from scripts.fire_blind_infer import digest, freeze, init
@@ -19,7 +20,7 @@ from scripts.fire_blind_server import Frames, provision, reopen
 from tests.test_fire_blind_store import request
 
 
-def exercise(root, work):
+def exercise(root, work, cross_file=False):
     source = root/"连续视频/FIRESENSE"
     recordings = json.loads(checked(source/"manifest.json", MANIFEST))
     item, = [r for r in recordings if r["file"] == "neg/testneg04.810.avi"]
@@ -35,11 +36,25 @@ def exercise(root, work):
     manifest = dict(seal=digest([commit.HOLDOUT, [case]]), cases=[case])
     clip = Clip(media, raw, tuple(1500000000+t for t in case["times"]))
     archive = Archive(manifest, {cid:clip})
+    if cross_file:
+        # Two independent containers. SmokeyNet's first usable pair must cross their join.
+        frames = []
+        for start in (0,2):
+            part = work/f"part-{start}.mp4"
+            run(["ffmpeg","-v","error","-n","-i",str(media),"-an","-vf",
+                 f"trim=start_frame={start}:end_frame={start+2},setpts=PTS-STARTPTS",
+                 "-c:v","libx264","-pix_fmt","yuv420p",str(part)],check=True)
+            segment = Clip(part,sha256(part.read_bytes()).hexdigest(),clip.epochs[start:start+2])
+            frames.extend((segment,k) for k in (0,1))
+        identifier = digest([(part.digest,k) for part,k in frames])
+        clip = boundary.Window(identifier,clip.epochs,tuple(frames))
+        manifest["seal"] = digest([boundary.BINDING, [case]])
+        archive = boundary.BoundaryArchive(manifest,{cid:clip})
     vault, state, custody, result = (work/name for name in ("vault", "state", "keys", "result"))
     commit.prepare(vault, custody)
     public = commit.read(vault/"public.key")
     seq, = commit.sequences(archive)
-    plan_id = freeze(vault/"plan.json", commit.plan_for([seq], public))
+    plan_id = freeze(vault/"plan.json", commit.plan_for([seq], public,commit.binding(archive)))
     init(root)
     commit.record(vault, seq, plan_id, commit._predict(seq, plan_id, public))
     receipt = freeze(vault/"index.json", dict(run=plan_id, packets=commit.checkpoint(vault,[seq],plan_id)))
@@ -65,7 +80,7 @@ def exercise(root, work):
             else:
                 raise AssertionError("A single opinion revealed sealed predictions")
     provision(work/"backup", bytes(32), archive, store)
-    with patch.object(release.units, "ARCHIVE_SHAPE", (1,1)):
+    with patch.object(release.units, "ARCHIVE_SHAPE", (1,1)), patch.object(boundary, "SHAPE", (1,1)):
         first = release.release(archive,reopen(state, archive),vault,custody,receipt,result)
         second = release.release(archive,reopen(work/"backup", archive),vault,custody,receipt,result)
     assert first == second
@@ -79,4 +94,4 @@ def exercise(root, work):
 
 if __name__ == "__main__":
     with TemporaryDirectory() as temp:
-        exercise(Path(sys.argv[1]), Path(temp).resolve())
+        exercise(Path(sys.argv[1]), Path(temp).resolve(), "--boundary" in sys.argv[2:])

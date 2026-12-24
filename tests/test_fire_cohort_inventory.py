@@ -7,6 +7,34 @@ from scripts.fire_cohort_inventory import clock, inventory, report, version_wind
 
 
 class Cohort(TestCase):
+    @skipUnless(os.getenv("GA_FIRE_BOUNDARY_ROOT"), "Needs both dated catalogues")
+    def test_previous_exposures_are_reconciled_before_dating_any_new_group(self):
+        from pathlib import Path
+        from scripts.fire_blind_infer import digest
+        from scripts.fire_cohort_inventory import TIMING_PIN, boundary_timing
+        data = boundary_timing(Path(os.environ["GA_FIRE_BOUNDARY_ROOT"]))
+        self.assertEqual(digest(data),TIMING_PIN)
+        self.assertEqual((data["prior_projected_groups"],data["additional_groups"],
+                          data["joint_groups"],data["groups_after_release"]),(34,5,39,24))
+        self.assertEqual(sum((not d["shared_with_prior"]) and d["group_after_release"]
+                             for d in data["views"].values()),15)
+
+    def test_timing_strata_count_shared_and_uncertain_views_without_positive_only_filter(self):
+        from scripts.fire_cohort_inventory import timing_strata
+        from scripts.fire_cohort_land import score_bins
+        timing = dict(views={k:dict(shared_with_prior=k!="a",group_after_release=k!="c")
+                             for k in "abc"})
+        review = dict(cases=[dict(id=k,source_sha256=k,answer=dict(verdict="uncertain"))
+                             for k in "abc"])
+        scored = dict(mode="reviewed",acceptance=False,details={})
+        report = timing_strata(timing,review,scored)
+        self.assertFalse(report["training_overlap_cleared"])
+        self.assertEqual(set(report["by_timing"]),{"new_after","shared_after","shared_unconfirmed"})
+        self.assertEqual(report["by_timing"]["new_after"]["status"],{"uncertain":1})
+        for bad in ({"group":["a","b"]},{"group":["a","b","b"]},{"group":["a","b","z"]}):
+            with self.assertRaises(ValueError):
+                score_bins(bad,review,scored)
+
     def setUp(self):
         self.captures, self.parents, self.records = {}, {}, []
         self.extras, self.ids, self.days = [], set(), set()
@@ -89,5 +117,6 @@ class Cohort(TestCase):
         self.assertEqual((summary["archive_groups"], summary["dependency_groups"]), (41, 40))
         self.assertEqual(summary["max_gap_pm60"], {"60": 32, "61": 57, "62": 19, "63": 5})
         self.assertEqual((summary["known_exclusions"], summary["no_other_candidates"]), (0, 43))
+
         for key in ("field_evidence", "training_overlap_cleared", "acceptance"):
             self.assertIs(summary[key], False)

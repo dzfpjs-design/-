@@ -38,11 +38,13 @@ def chronology(raw,day,quarter,reported):
     return stamps
 
 
-def decode(path):
+def decode(path, *, expected_frames=180):
+    require(type(expected_frames) is int and expected_frames > 0)
     proc = subprocess.run(['ffmpeg','-nostdin','-v','error','-xerror','-threads','2','-protocol_whitelist','file',
         '-f','mov','-i',str(path),'-map','0:v:0','-fps_mode','passthrough','-progress','pipe:1','-f','null','-'],
         capture_output=True,timeout=100,check=True)
-    require(b'progress=end' in proc.stdout and re.findall(rb'(?m)^frame=(\d+)',proc.stdout)[-1:]==[b'180'])
+    require(b'progress=end' in proc.stdout and
+            re.findall(rb'(?m)^frame=(\d+)',proc.stdout)[-1:]==[str(expected_frames).encode()])
 
 
 def verify(source,archive,redecode):

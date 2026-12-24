@@ -94,7 +94,7 @@ def report(root):
                      fire_opened_crosscheck.opened(root), list(records.values()))
 
 
-def version_window(captures, parents, extras, registry, clips, release_epoch):
+def start_times(captures, parents, extras, registry):
     """Screen whole components by time, without inferring training provenance.
 
     Use the beginning of the UTC day if that is the only bound for another angle.
@@ -102,7 +102,7 @@ def version_window(captures, parents, extras, registry, clips, release_epoch):
     """
     from datetime import datetime, timezone
 
-    check(captures.keys() == parents.keys() == clips.keys())
+    check(captures.keys() == parents.keys())
     start = {}
     for source, clip in captures.items():
         context = parents[source]
@@ -114,6 +114,12 @@ def version_window(captures, parents, extras, registry, clips, release_epoch):
         for _, day in days:
             t = datetime.fromisoformat(day).replace(tzinfo=timezone.utc).timestamp()
             start[parent] = min(start[parent], t)
+    return start
+
+
+def version_window(captures, parents, extras, registry, clips, release_epoch):
+    check(captures.keys() == clips.keys())
+    start = start_times(captures, parents, extras, registry)
     groups = {row["component"] for row in clips.values()}
     for source, row in clips.items():
         if start[source] <= release_epoch or row["excluded_by_known_exposure"]:
@@ -202,6 +208,63 @@ def dated_report(root, evidence):
     return dict(summary, model_dates=dates, all_weights_before_capture=joint)
 
 
+TIMING_PIN = "ab9fc7cbc6f3877682a4794d1f91e03b412655bef2ad75312969d74947d3d42c"
+
+
+def timing_strata(timing, review, scored):
+    from scripts.fire_cohort_land import score_bins
+    bins = {}
+    for source, status in timing["views"].items():
+        phase = "after" if status["group_after_release"] else "unconfirmed"
+        name = ("shared_" if status["shared_with_prior"] else "new_") + phase
+        bins.setdefault(name,[]).append(source)
+    return dict(comparison=digest(scored), timing=digest(timing), by_timing=score_bins(bins,review,scored),
+                independent_fires=None, acceptance=False, field_evidence=False, training_overlap_cleared=False)
+
+
+def boundary_timing(root):
+    """Join old and new groups before comparing them with dated model releases."""
+    from datetime import datetime
+    from scripts.fire_boundary_review import BINDING, FOLDER, INVENTORY, windows
+    from scripts.fire_cohort_land import updates
+    reference = root/"独立事件与封存推理-0218"
+    dated = units.locked(reference/"版本与候选组.json",
+                         "d8e63d0685f6800af9ef596a21765a7b986f36658ba649ab50c0f0cbdb5b94e9")
+    data = units.locked(root/FOLDER/"inventory.json",INVENTORY)
+    registry = {units.canonical(x["IrwinID"]):x for x in units.registry(root)}
+    parents, extras = dependency_index(root)
+    prior = start_times(units.capture_index(root), parents, extras, registry)
+    starts, excluded, components = {}, set(), {}
+    for src, stamp in prior.items():
+        block = data["prior_blocks"][parents[src]["identity"]]
+        prior_info = dated["clips"][src]
+        check(components.setdefault(prior_info["component"],block) == block,
+              "Previous dependency split")
+        starts[block] = min(stamp, starts.get(block,stamp))
+        if prior_info["excluded_by_known_exposure"]:
+            excluded.add(block)
+    old = set(starts)
+    fresh = updates(reference/"发现与结案")
+    for w in data["windows"]:
+        block, context = w["block"], w["context"]
+        related = {w["uid"], *context["unplaced"], *(r["id"] for r in context["other"])}
+        stamp = min(w["epochs"][0], *(fresh[i]["attributes"]["FireDiscoveryDateTime"]/1000
+                                     for i in related))
+        starts[block] = min(stamp,starts.get(block,stamp))
+    views = {clip.digest:item["block"] for item,clip in windows(root,verify_bytes=False)}
+    check(digest([INVENTORY,list(views)]) == BINDING)
+    times = [datetime.fromisoformat(v.get("released") or v["built"]).timestamp()
+             for v in dated["model_dates"].values()]
+    check(len(times)==3)
+    later = {g for g,t in starts.items() if t > max(times)} - excluded
+    return dict(archive=BINDING, prior_projected_groups=len(old), joint_groups=len(starts),
+                additional_groups=len(starts.keys()-old), latest_release=max(times),
+                groups_after_release=len(later), additional_after_release=len(later-old),
+                views={k:dict(shared_with_prior=g in old, group_after_release=g in later)
+                       for k,g in views.items()}, independent_fires=None, field_evidence=False,
+                training_overlap_cleared=False, acceptance=False)
+
+
 if __name__ == "__main__":
     import argparse
     from scripts.fire_blind_infer import freeze
@@ -211,8 +274,14 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("evidence", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--boundary", action="store_true", help="Use the pinned prior evidence with the new windows")
     args = parser.parse_args()
     private_folder(args.out.parent)
+    if args.boundary:
+        check(args.evidence.resolve() == (args.root/"独立事件与封存推理-0218/版本依据").resolve())
+        data = boundary_timing(args.root)
+        print("Joint groups", data["joint_groups"], "inventory",freeze(args.out,data))
+        raise SystemExit(0)
     data = dated_report(args.root, args.evidence)
     print("Registrations", data["registrations"], "components", data["dependency_groups"],
           "inventory", freeze(args.out, data))

@@ -90,3 +90,28 @@ class Commit(TestCase):
         seal.record(self.vault, other, self.run, payload)
         with self.assertRaisesRegex(ValueError, "Duplicate checkpoint"):
             seal.checkpoint(self.vault, [self.seq, other], self.run)
+
+    def test_misfiled_records_are_rejected_before_index_or_opening(self):
+        other = SimpleNamespace(key="b"*32)
+        for clip in (self.seq, other):
+            payload = seal.pack(self.seq, self.run, rows(self.seq), self.public)
+            seal.record(self.vault, clip, self.run, payload)
+        p, q = (self.vault / (seq.key+".sealed") for seq in (self.seq, other))
+        a, b = p.read_bytes(), q.read_bytes()
+        p.write_bytes(b)
+        q.write_bytes(a)
+        with self.assertRaisesRegex(ValueError, "Damaged checkpoint"):
+            seal.checkpoint(self.vault, [self.seq, other], self.run)
+
+    def test_legacy_plan_can_resume_without_rewriting_or_recomputing(self):
+        with patch.object(seal, "load_pack", return_value=fixture()), \
+             patch.object(seal.infer, "recipe", return_value={"test":True}), \
+             patch.object(seal, "ProcessPoolExecutor", side_effect=AssertionError):
+            plan = seal.plan_for([self.seq], self.public, version=1)
+            run = seal.freeze(self.vault/"plan.json",plan)
+            payload = seal.pack(self.seq, run, rows(self.seq), self.public)
+            seal.record(self.vault,self.seq,run,payload,version=1)
+            original = seal.checkpoint(self.vault,[self.seq],run,version=1)
+            self.assertEqual(seal.commit(None,self.vault,1), digest(dict(run=run,packets=original)))
+            with self.assertRaises(ValueError):
+                seal.checkpoint(self.vault,[self.seq],run,version=2)

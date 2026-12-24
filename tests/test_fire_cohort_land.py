@@ -5,6 +5,38 @@ from scripts import fire_cohort_land as land
 
 
 class Cover(TestCase):
+    def test_time_distance_name_and_scope_remain_separate(self):
+        from types import SimpleNamespace
+        toy = SimpleNamespace(inv=lambda lon1,lat1,lon2,lat2:(0,0,lon2))
+        event = dict(irwin="x",lat=0,lon=0,reported=0)
+        row = dict(Started="1970-01-01T00:15:00Z",Latitude=0,Longitude=2000,Name="Test Fire",UniqueId=1)
+        data = [row, dict(row,Longitude=2001), dict(row,Started="1970-01-01T00:15:01Z"),
+                dict(row,Name="Different",Longitude=12,UniqueId=2)]
+        matches = land.corroboration(toy,event,{"x":"TEST"},data)["candidates"]
+        self.assertEqual([(x["id"],x["same_name"]) for x in matches],[(1,True),(2,False)])
+        self.assertFalse(land.corroboration(toy,event,{},[row])["candidates"][0]["same_name"])
+
+    def test_shared_clips_competing_locations_and_outside_views_remain_ambiguous(self):
+        stable = dict(outside=False, initial={"250":{"10":1}}, mapped={"250":{"10":1}},
+                      state={"candidates":[]},metres=0)
+        locations = {"here":stable, "there":dict(stable,outside=True)}
+        def tag(ids, near=None, missing=None):
+            cues = {i:dict(context=dict(other=near or [], unplaced=missing or [])) for i in ids}
+            return land.groups(land.classify_window(ids,cues,locations))["both"]
+        self.assertEqual(tag(["here"]),"10")
+        for result in (tag(["here","there"]),tag(["here"],["x"]),
+                       tag(["here"],missing=["x"]),tag(["there"])):
+            self.assertEqual(result,"ambiguous")
+        stable["metres"] = 250.01
+        self.assertEqual(tag(["here"]),"ambiguous")
+        stable["metres"] = 30
+        stable["state"]["candidates"].append(dict(same_name=True,metres=880))
+        self.assertEqual(tag(["here"]),"ambiguous")
+        stable["state"]["candidates"][0]["metres"] = 172
+        self.assertEqual(tag(["here"]),"10")
+        stable["state"]["candidates"][0]["same_name"] = False
+        self.assertEqual(tag(["here"]),"ambiguous")
+
     def test_strata_keep_location_disagreement_and_unknown_reviews(self):
         def view(a,b):
             return {"initial":{"250":a}, "mapped":{"250":b}}

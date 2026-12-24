@@ -35,6 +35,8 @@ WHERE = ("POOState='US-CA' AND IncidentTypeCategory='WF' AND FireDiscoveryDateTi
          " AND FireDiscoveryDateTime < DATE '2026-12-21'")
 RADII = (100, 250, 500)
 LAND_PIN = "4df5f24ce36841c591b954f6803693e358b49e10c34eebbce63b07fb98518cb6"
+BOUNDARY_LAND_PIN = "a6d46747d97ba2cdcce55ac9e6a305bc29d9904cfdcfa60d6164e084ce316884"
+CALIFORNIA_PIN = "30e6bdb6c4d29557e5c93d721491125432e1da150205b0640b1898a3d04d9931"
 
 
 def updates(directory):
@@ -120,6 +122,8 @@ def dominant(hist):
 
 
 def groups(clip):
+    if clip.get("ambiguous") is True:
+        return dict.fromkeys(("initial","mapped","both"), "ambiguous")
     first, second = (dominant(clip[k]["250"]) for k in ("initial","mapped"))
     common = "unknown" if "unknown" in (first,second) else first if first == second else "different"
     return dict(initial=first, mapped=second, both=common)
@@ -127,7 +131,6 @@ def groups(clip):
 
 def strata(data, *, review=None, scored=None):
     """Diagnostic per-view counts only. Never select or exclude a clip based on a score."""
-    from scripts.fire_blind_compare import aggregate
     from scripts.fire_blind_infer import digest
 
     check((review is None) == (scored is None))
@@ -140,16 +143,24 @@ def strata(data, *, review=None, scored=None):
                   acceptance=False, field_evidence=False, independent_fires=None)
     if review is None:
         return report
+    report.update(comparison=digest(scored), by_cover=score_bins(bins["both"],review,scored))
+    return report
+
+
+def score_bins(bins, review, scored):
+    """Every reviewed sequence must be counted exactly once, including unresolved ones."""
+    from scripts.fire_blind_compare import aggregate
     labels = {c["source_sha256"]:c for c in review["cases"]}
-    check(len(labels) == len(review["cases"]) and labels.keys() == data["clips"].keys())
+    sources = [s for entries in bins.values() for s in entries]
+    check(len(labels) == len(review["cases"]) == len(sources) and labels.keys() == set(sources))
     check(scored["mode"] == "reviewed" and scored["acceptance"] is False
           and scored["details"].keys() == {c["id"] for c in labels.values()
                                           if c["answer"]["verdict"]=="smoke"})
-    report.update(comparison=digest(scored), by_cover={})
-    for group, sources in bins["both"].items():
+    report = {}
+    for group, sources in bins.items():
         cases = [labels[s] for s in sources]
         visible = [scored["details"][c["id"]] for c in cases if c["answer"]["verdict"]=="smoke"]
-        report["by_cover"][group] = dict(
+        report[group] = dict(
             status=dict(Counter(c["answer"]["verdict"] for c in cases)),
             unresolved=sum(item["unresolved"]>0 for item in visible),
             all=aggregate([v["all"] for v in visible]),
@@ -166,11 +177,48 @@ def location_conflict(event, record):
             a["IsValid"] != 1 or a["IsQuarantined"] or a["CpxID"] or a["IsCpxChild"])
 
 
-def screen(root, directory):
+def corroboration(geod, event, names, california):
+    """Preserve discrepancies even with an exact name and discovery-time match."""
+    from datetime import datetime
+    name = names.get(event["irwin"], "")
+    def clean(text):
+        return (text or "").strip().upper().removesuffix(" FIRE")
+    links = []
+    for item in california:
+        delta = datetime.fromisoformat(item["Started"].replace("Z","+00:00")).timestamp()-event["reported"]
+        if abs(delta) > 900 or item["Longitude"] is None or item["Latitude"] is None:
+            continue
+        metres = geod.inv(event["lon"],event["lat"],item["Longitude"],item["Latitude"])[2]
+        if metres <= 2000:
+            links.append(dict(id=item["UniqueId"], same_name=bool(clean(name)) and
+                              clean(name)==clean(item["Name"]), delta_seconds=delta,
+                              metres=round(metres,3)))
+    return dict(has_name=bool(clean(name)), candidates=links)
+
+
+def screen(root, directory, *, boundary=False):
     from pyproj import Geod
     geod = Geod(ellps="WGS84")
     fresh = updates(directory/"发现与结案")
-    old = verified_json(root/"林区远景细节-1222/同视场分组/holdout.json",units.HOLDOUT)["events"]
+    if boundary:
+        from scripts.fire_archive_groups import registry
+        from scripts.fire_boundary_archive import PLAN
+        from scripts.fire_boundary_review import FOLDER, INVENTORY
+        california = verified_json(root/"跨机构火情核对-1219/ca-2026.json",CALIFORNIA_PIN)
+        names = {units.canonical(k):v.get("IncidentName") for k,v in
+                 registry(root/"新火情留出-1221",root/"新火情补充-1222").items()}
+        selection = verified_json(root/FOLDER/"inventory.json", INVENTORY)
+        cues = {w["uid"]:w for w in selection["windows"]}
+        old = []
+        for cue in verified_json(root/FOLDER/"plan.json", PLAN)["rows"]:
+            if cue["uid"] not in cues:
+                continue
+            v = cue["view"]
+            old.append(dict(irwin=cue["uid"], official_id=cue["number"], reported=cue["reported"],
+                            **cue["point"], station_lat=v["lat"], station_lon=v["lon"],
+                            center_deg=v["azimuth"], hfov=v["hfov"], sha256=cue["uid"]))
+    else:
+        old = verified_json(root/"林区远景细节-1222/同视场分组/holdout.json",units.HOLDOUT)["events"]
     records = {}
     with ExitStack() as stack:
         layers = tiles(directory/"地表覆盖",stack)
@@ -189,7 +237,9 @@ def screen(root, directory):
                 metres=round(gap,3), outside=deviation > event["hfov"]/2,
                 discovery_acres=a["DiscoveryAcres"], final_acres=a["FinalAcres"],
                 fuel_group=a["PredominantFuelGroup"], fuel_model=a["PredominantFuelModel"])
-    check(len(records) == len(old) == 113)
+            if boundary:
+                records[event["sha256"]]["state"] = corroboration(geod,event,names,california)
+    check(len(records) == len(old) == (64 if boundary else 113))
     rows = list(records.values())
     by_scale = {}
     for key in map(str,RADII):
@@ -198,22 +248,48 @@ def screen(root, directory):
             a,b = (majority(r[k][key]) for k in ("initial","mapped"))
             count["unknown" if "unknown" in (a,b) else a if a == b else "disagree"] += 1
         by_scale[key] = dict(count)
-    return dict(scale=by_scale, registered=len(rows), map_outside=sum(r["outside"] for r in rows),
+    result = dict(scale=by_scale, registered=len(rows), map_outside=sum(r["outside"] for r in rows),
                 offset_gt250=sum(r["metres"] > 250 for r in rows),
                 offset_gt1000=sum(r["metres"] > 1000 for r in rows),
                 no_final_size=sum(r["final_acres"] is None for r in rows),
                 no_fuel=sum(not (r["fuel_model"] or r["fuel_group"]) for r in rows),
                 clips=records, cover_year=2021, confirmed_forest_fires=None,
                 field_evidence=False, acceptance=False, training=False)
+    if boundary:
+        from scripts.fire_boundary_review import BINDING, windows
+        from scripts.fire_blind_infer import digest
+        result.update(registered_points=records, clips={}, archive=BINDING)
+        for item, clip in windows(root, verify_bytes=False):
+            result["clips"][clip.digest] = classify_window(item["ids"], cues, records)
+        check(digest([INVENTORY,list(result["clips"])]) == BINDING)
+    return result
+
+
+def classify_window(ids, cues, records):
+    """One diagnostic stratum per unique window, never credit a competing ignition."""
+    if len(ids) == 1:
+        key, = ids
+        context = cues[key]["context"]
+        entry = records[key]
+        matches = entry["state"]["candidates"]
+        disputed = len(matches) > 1 or any(not x["same_name"] or x["metres"] > 250 for x in matches)
+        if not (context["other"] or context["unplaced"] or entry["outside"]
+                or entry["metres"] > 250 or disputed):
+            return entry
+    return dict(ambiguous=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root",type=Path)
     parser.add_argument("directory",type=Path)
+    parser.add_argument("--boundary", type=Path, help="Separate output for the cross-file archive")
     args = parser.parse_args()
     private_folder(args.directory)
-    data = screen(args.root, args.directory)
-    print("Map audit", freeze(args.directory/"位置与植被.json",data))
-    print("Groups", freeze(args.directory/"环境分组.json",strata(data)))
-    print({k:v for k,v in data.items() if k!="clips"})
+    output = args.boundary or args.directory
+    private_folder(output)
+    check(not args.boundary or output.resolve() != args.directory.resolve())
+    data = screen(args.root, args.directory, boundary=bool(args.boundary))
+    print("Map audit", freeze(output/"位置与植被.json",data))
+    print("Groups", freeze(output/"环境分组.json",strata(data)))
+    print({k:v for k,v in data.items() if k not in ("clips","registered_points")})

@@ -519,7 +519,12 @@ ARCHIVE_SHAPE = (113, 41)
 
 
 def check_export(review):
-    """Recognize the only supported camera-clock archive; never infer permission from omission."""
+    """The original incident matcher only accepts its own ordered, frozen inputs."""
+    validate_review_records(review, HOLDOUT, ARCHIVE_SHAPE)
+
+
+def validate_review_records(review, binding, shape):
+    """Recompute review decisions and require a trusted caller-supplied collection binding."""
     base = "seal field_evidence acceptance cases independent_fires"
     if "allow_model_access" in review:
         check(review["allow_model_access"] is True, "Review only")
@@ -550,7 +555,7 @@ def check_export(review):
                     version=record["version"] - 1,
                 ),
                 c["times"],
-                legacy=True,
+                legacy=binding == HOLDOUT and "followup" not in record["answer"],
             )
         decision, answer = intervals.store._decision(actors)
         check(
@@ -560,8 +565,8 @@ def check_export(review):
         )
     check(
         cases == sorted(cases, key=lambda c: c["id"])
-        and (len(cases), len({c["group"] for c in cases})) == ARCHIVE_SHAPE
-        and review["seal"] == digest([HOLDOUT, cases]),
+        and (len(cases), len({c["group"] for c in cases})) == shape
+        and review["seal"] == digest([binding, cases]),
         "Unsupported archive binding",
     )
 

@@ -18,7 +18,9 @@ from tests.test_fire_blind_compare import prediction, LEFT
 from tests.test_fire_blind_store import request
 
 
-class ClosedReview(TestCase):
+class ReviewSetup:
+    shape, binding, archive_type, version = (113, 41), HOLDOUT, Archive, 2
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -27,11 +29,11 @@ class ClosedReview(TestCase):
         self.dest, self.db = base/"comparison", base/"records.sqlite"
         seal.prepare(self.vault, self.custody)
         self.public = seal.read(self.vault/"public.key")
-        cases = [dict(id=digest(i)[:32], group=digest(i%41)[:32], times=[0,20,57,73])
-                 for i in range(113)]
+        cases = [dict(id=digest(i)[:32], group=digest(i%self.shape[1])[:32], times=[0,20,57,73])
+                 for i in range(self.shape[0])]
         cases.sort(key=lambda c:c["id"])
-        self.manifest = dict(cases=cases, seal=digest([HOLDOUT,cases]))
-        self.archive = Archive(self.manifest, {
+        self.manifest = dict(cases=cases, seal=digest([self.binding,cases]))
+        self.archive = self.archive_type(self.manifest, {
             c["id"]: Clip(Path("unused"), digest(c["id"]),
                           tuple(1000+i*200+t for t in c["times"]))
             for i,c in enumerate(cases)
@@ -42,17 +44,40 @@ class ClosedReview(TestCase):
                       thresholds=[.9,.5], sources={"fixture": digest("source")},
                       versions={k:"fixture" for k in "cv2 numpy ort pillow av libav".split()})
         with patch.object(seal.infer, "recipe", return_value=recipe):
-            run = freeze(self.vault/"plan.json", seal.plan_for(seqs,self.public))
+            run = freeze(self.vault/"plan.json", seal.plan_for(seqs,self.public,self.binding,self.version))
         for s in seqs:
             rows = [prediction(t, LEFT if i==2 else None) for i,t in enumerate(s.epochs)]
-            seal.record(self.vault, s, run, seal.pack(s, run, rows, self.public))
-        sealed = seal.checkpoint(self.vault, seqs, run)
+            seal.record(self.vault, s, run, seal.pack(s, run, rows, self.public),self.version)
+        sealed = seal.checkpoint(self.vault, seqs, run,self.version)
         self.receipt = freeze(self.vault/"index.json", dict(run=run, packets=sealed))
 
     def release(self):
         return release.release(self.archive, self.store, self.vault,
                                self.custody, self.receipt, self.dest)
 
+class Boundary(ReviewSetup, TestCase):
+    from scripts.fire_boundary_review import SHAPE as shape, BINDING as binding, BoundaryArchive as archive_type
+    version = 1
+
+    def test_cross_file_incomplete_rejected_then_review_reopened(self):
+        with patch.object(release,"_restore",side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError,"Complete every review"):
+                self.release()
+            with self.assertRaisesRegex(ValueError,"Different recordings"):
+                release.verify(self.vault,Archive(self.manifest,self.archive.clips),self.receipt)
+        for key in self.archive.clips:
+            for role in ("a","b"):
+                for i in range(4):
+                    self.store.delivered(role,key,i)
+                self.store.save(role,key,request("smoke",boxes=[LEFT]))
+        self.store = Store(self.db,self.manifest)
+        first = self.release()
+        self.assertEqual(first,self.release())
+        with self.assertRaisesRegex(ValueError,"Unsupported archive binding"):
+            release.units.check_export(self.archive.snapshot(self.store))
+
+
+class ClosedReview(ReviewSetup, TestCase):
     def test_sealed_verification_and_unfinished_reviews_never_access_custody(self):
         with patch.object(release, "_restore", side_effect=AssertionError), \
              patch.object(seal.infer, "recipe", side_effect=ImportError):

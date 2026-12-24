@@ -23,6 +23,15 @@ def review_archive(work):
     cases = [{**original.manifest["cases"][0], "times": times}]
     key = sha256(json.dumps([clip.digest, cases]).encode()).hexdigest()
     marked = Clip(clip.path, clip.digest, tuple(clip.epochs[0] + t for t in times))
+    if (work / "after.mp4").is_file():
+        from scripts.fire_boundary_review import BoundaryArchive, Window
+        after = work / "after.mp4"
+        first = Clip(marked.path, marked.digest, marked.epochs[:2])
+        second = Clip(after, sha256(after.read_bytes()).hexdigest(), marked.epochs[2:])
+        frames = tuple((part, i) for part in (first, second) for i in range(len(part.epochs)))
+        identity = sha256((first.digest + second.digest).encode()).hexdigest()
+        key = sha256(json.dumps([identity, cases]).encode()).hexdigest()
+        return BoundaryArchive(dict(seal=key, cases=cases), {cid: Window(identity, marked.epochs, frames)})
     return Archive(dict(seal=key, cases=cases), {cid: marked})
 
 
@@ -102,7 +111,11 @@ def exercise(python, media, shots):
     with TemporaryDirectory() as temp, sync_playwright() as engine:
         work = Path(temp)
         shots.mkdir(parents=True, exist_ok=True)
-        (work / "clip.mp4").write_bytes(media.read_bytes())
+        if media.is_dir():
+            for name in ("clip.mp4", "after.mp4"):
+                (work / name).write_bytes((media / name).read_bytes())
+        else:
+            (work / "clip.mp4").write_bytes(media.read_bytes())
         browser = engine.chromium.launch()
         errors = []
 

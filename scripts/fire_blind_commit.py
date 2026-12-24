@@ -4,6 +4,7 @@ The inference process only receives the public key. No labels, usernames,
 predictions, image bytes or individual outcomes are published to the console.
 """
 import argparse
+import json
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from hashlib import sha256
 from multiprocessing import get_context
@@ -61,9 +62,28 @@ def sequences(archive):
     return sorted(seqs, key=lambda s: s.key)
 
 
-def plan_for(seqs, public):
-    return dict(archive=HOLDOUT, recipe=infer.recipe(True), inputs=[s.identity() for s in seqs],
-                public=public.hex(), version=1, capacity=CAPACITY, field_evidence=False,
+def archive_for(root, key, boundary):
+    if boundary:
+        from scripts.fire_boundary_review import load_windows
+        return load_windows(root, key)
+    return load_pack(root, key, verify_bytes=True)
+
+
+def binding(archive):
+    from scripts.fire_boundary_review import BoundaryArchive, BINDING
+    return BINDING if isinstance(archive, BoundaryArchive) else HOLDOUT
+
+
+def plan_for(seqs, public, collection=HOLDOUT, version=2):
+    check(type(version) is int and version in (1, 2))
+    recipe = infer.recipe(True)
+    if collection != HOLDOUT:
+        from scripts.fire_boundary_review import BINDING
+        check(collection == BINDING)
+        for name in ("fire_boundary_review.py", "fire_boundary_archive.py"):
+            recipe["sources"][name] = sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+    return dict(archive=collection, recipe=recipe, inputs=[s.identity() for s in seqs],
+                public=public.hex(), version=version, capacity=CAPACITY, field_evidence=False,
                 acceptance=False, training=False)
 
 
@@ -84,26 +104,35 @@ def _path(folder, seq):
     return folder / (seq.key + ".sealed")
 
 
-def validate(blob, run):
+def packet_checksum(payload, key, version):
+    """V1 is retained for in-progress or previously committed private archives."""
+    check(type(version) is int and version in (1, 2))
+    check(len(key) == 32)
+    return sha256((key.encode() if version == 2 else b"") + payload).hexdigest().encode()
+
+
+def validate(blob, run, key, version):
     check(len(blob) == 64 + 64 + CAPACITY + crypto_box_SEALBYTES and blob[:64] == run.encode()
-          and blob[64:128] == sha256(blob[128:]).hexdigest().encode(), "Damaged checkpoint")
+          and blob[64:128] == packet_checksum(blob[128:], key, version), "Damaged checkpoint")
     return sha256(blob).hexdigest()
 
 
-def record(folder, seq, run, payload):
-    data = run.encode() + sha256(payload).hexdigest().encode() + payload
-    validate(data, run)
+def record(folder, seq, run, payload, version=2):
+    data = run.encode() + packet_checksum(payload, seq.key, version) + payload
+    validate(data, run, seq.key, version)
     publish(_path(folder, seq), data)
 
 
-def checkpoint(folder, seqs, run):
-    sealed = {}
+def checkpoint(folder, seqs, run, version=2):
+    sealed, bodies = {}, set()
     for seq in seqs:
         path = _path(folder, seq)
         if path.exists() or path.is_symlink():
-            sealed[seq.key] = validate(read(path), run)
+            raw = read(path)
+            sealed[seq.key] = validate(raw, run, seq.key, version)
+            bodies.add(sha256(raw[128:]).digest())
     check({p.stem for p in folder.glob("*.sealed")} == sealed.keys(), "Foreign packet")
-    check(len(set(sealed.values())) == len(sealed), "Duplicate checkpoint")
+    check(len(bodies) == len(sealed), "Duplicate checkpoint")
     if (folder / "index.json").exists():
         check(len(sealed) == len(seqs) and
               read(folder / "index.json") == encode(dict(run=run, packets=sealed)),
@@ -111,15 +140,17 @@ def checkpoint(folder, seqs, run):
     return sealed
 
 
-def commit(root, folder, workers):
+def commit(root, folder, workers, *, boundary=False):
     private(folder)
     public = read(folder / "public.key")
     PublicKey(public)
-    archive = load_pack(root, bytes(32), verify_bytes=True)
+    archive = archive_for(root, bytes(32), boundary)
     seqs = sequences(archive)
-    plan = plan_for(seqs, public)
-    run = freeze(folder / "plan.json", plan)
-    sealed = checkpoint(folder, seqs, run)
+    path = folder / "plan.json"
+    version = json.loads(read(path))["version"] if path.exists() else 2
+    plan = plan_for(seqs, public, binding(archive), version)
+    run = freeze(path, plan)
+    sealed = checkpoint(folder, seqs, run, version)
     todo = [s for s in seqs if s.key not in sealed]
     print(f"Verified {len(sealed)}/{len(seqs)}. Plan {run}", flush=True)
     if todo:
@@ -127,10 +158,10 @@ def commit(root, folder, workers):
                                  initializer=infer.init, initargs=(root,)) as pool:
             tasks = {pool.submit(_predict, s, run, public): s for s in todo}
             for count, job in enumerate(as_completed(tasks), 1):
-                record(folder, tasks[job], run, job.result())
+                record(folder, tasks[job], run, job.result(), version)
                 print(f"Sealed {len(sealed)+count}/{len(seqs)}", flush=True)
-    check(plan_for(seqs, public) == plan, "Runtime or sources changed")
-    sealed = checkpoint(folder, seqs, run)
+    check(plan_for(seqs, public, binding(archive), version) == plan, "Runtime or sources changed")
+    sealed = checkpoint(folder, seqs, run, version)
     check(len(sealed) == len(seqs), "Missing packets")
     return freeze(folder / "index.json", dict(run=run, packets=sealed))
 
@@ -145,12 +176,13 @@ def main():
     run = commands.add_parser("run")
     run.add_argument("root", type=Path)
     run.add_argument("output", type=Path)
+    run.add_argument("--boundary", action="store_true", help="Separate cross-file holdout only")
     run.add_argument("--workers", type=int, choices=range(1, 9), default=2)
     args = parser.parse_args()
     if args.action == "prepare":
         prepare(args.output, args.custody)
     else:
-        print("Sealed index", commit(args.root, args.output, args.workers))
+        print("Sealed index", commit(args.root, args.output, args.workers, boundary=args.boundary))
 
 
 if __name__ == "__main__":
