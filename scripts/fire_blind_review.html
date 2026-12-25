@@ -461,7 +461,8 @@ async function enter(key) {
       $('retryCase').onclick = () => location.reload();
       return;
     }
-    let start = queue.items.findIndex(c => c.state === 'draft');
+    let start = queue.items.findIndex(c => c.id === queue.resume && c.state === 'draft');
+    if (start < 0) start = queue.items.findIndex(c => c.state === 'draft');
     if (start < 0) start = queue.items.findIndex(c => c.state === 'new');
     try {
       const saved = sessionStorage.getItem('review.'+queue.role);

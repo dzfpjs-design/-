@@ -14,6 +14,7 @@ from scripts.fire_projectx_ptz import PTZ
 from scripts.fire_blind_time import difference
 
 VIEWS = "5399e3adc1f5af76a308eba6024d1ae300b9ed2535fb99b0f9a36871af26dd78"
+FOLLOWUP = "a964348c3a739517c51535ec446e4d86c333d4fb80edad3528b202a9159af18a"
 
 
 @dataclass(frozen=True)
@@ -33,11 +34,12 @@ class View(Clip):
 
 class ReviewViews(Archive):
     allow_model_access = False
+    view_id = VIEWS
 
     def snapshot(self, store):
         report = super().snapshot(store)
         report.update(
-            views=VIEWS,
+            views=self.view_id,
             allow_model_access=False,
             clock="relative_camera_seconds",
             utc_offset=None,
@@ -65,12 +67,34 @@ class ReviewViews(Archive):
         return report
 
 
+class FollowupViews(ReviewViews):
+    view_id = FOLLOWUP
+
+
+def load_followup(root, key, verify_bytes=True):
+    return _load(root, key, verify_bytes, FollowupViews)
+
+
 def load_views(root, key, verify_bytes=True):
+    return _load(root, key, verify_bytes, ReviewViews)
+
+
+def _load(root, key, verify_bytes, collection):
     private_folder(root)
     path = root / "views.json"
     check(not path.is_symlink() and isinstance(key, bytes) and len(key) == 32)
-    data = json.loads(read(path, VIEWS))
-    check(data["archive"] == SEAL and data["ptz"] == PTZ and data["render"] == RENDER)
+    pin = collection.view_id
+    data = json.loads(read(path, pin))
+    if collection is FollowupViews:
+        from scripts.fire_projectx_followup_views import POSES, PLAN
+        from scripts.fire_projectx_followup import ORIGINALS
+        check(data["archive"] == ORIGINALS and data["ptz"] == POSES)
+        check(data["plan"] == PLAN and data["training"] is False)
+        count, frames = 9, 5331
+    else:
+        check(data["archive"] == SEAL and data["ptz"] == PTZ)
+        count, frames = 25, 3115
+    check(data["render"] == RENDER)
     check(
         tuple(data["crop"]) == CROP
         and not any(
@@ -79,7 +103,7 @@ def load_views(root, key, verify_bytes=True):
     )
 
     def opaque(kind, value):
-        return hmac.new(key, encode([VIEWS, kind, value]), "sha256").hexdigest()[:32]
+        return hmac.new(key, encode([pin, kind, value]), "sha256").hexdigest()[:32]
 
     cases, clips = [], {}
     for name, info in data["clips"].items():
@@ -104,8 +128,8 @@ def load_views(root, key, verify_bytes=True):
                 dict(id=cid, group=opaque("group", info["group"]), times=times)
             )
     check(
-        len(clips) == len(cases) == 25 and sum(len(c["times"]) for c in cases) == 3115
+        len(clips) == len(cases) == count and sum(len(c["times"]) for c in cases) == frames
     )
     cases.sort(key=lambda c: c["id"])
-    seal = sha256(encode([VIEWS, cases])).hexdigest()
-    return ReviewViews(dict(seal=seal, cases=cases), clips)
+    seal = sha256(encode([pin, cases])).hexdigest()
+    return collection(dict(seal=seal, cases=cases), clips)

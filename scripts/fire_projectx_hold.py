@@ -33,7 +33,8 @@ def selection(plan):
     return selected
 
 
-def members(catalog, selected):
+def members(catalog, selected, *, limit=LIMIT):
+    check(0 < limit <= 192 * 1024 * 1024)
     start, stop, pin = source.RANGES["catalog"]
     check(catalog.is_file() and not catalog.is_symlink())
     check(catalog.stat().st_size == stop - start and sha256(catalog.read_bytes()).hexdigest() == pin)
@@ -49,7 +50,7 @@ def members(catalog, selected):
                 continue
             key = digest(path.name)
             check(key not in wanted and info.filename == "smokenet-projectx/raw_data/" + path.name)
-            check(0 < info.compress_size <= LIMIT and 0 < info.file_size <= LIMIT)
+            check(0 < info.compress_size <= limit and 0 < info.file_size <= limit)
             check(source.STOP <= info.header_offset < end <= start)
             check(30 <= end - info.header_offset - info.compress_size <= 1024)
             wanted[key] = (info, end)
@@ -57,7 +58,7 @@ def members(catalog, selected):
     return catalog_part, wanted
 
 
-def read_one(folder, catalog_part, item, download):
+def read_one(folder, catalog_part, item, download, *, allow_matroska=False):
     info, end = item
     parts = []
     for offset in range(info.header_offset, end, source.CHUNK):
@@ -66,8 +67,14 @@ def read_one(folder, catalog_part, item, download):
         parts.append(source.chunk(folder, offset, min(offset + source.CHUNK, end), name))
     with ZipFile(source.Window(parts + [catalog_part])) as archive:
         raw = archive.read(info.filename)  # Includes ZIP CRC verification.
-    check(len(raw) == info.file_size and raw[4:8] == b"ftyp")
+    check(len(raw) == info.file_size and (
+        raw[4:8] == b"ftyp" or (allow_matroska and is_matroska(raw))))
     return raw
+
+
+def is_matroska(raw):
+    # The source has several .mp4 names with an EBML Matroska header.
+    return raw.startswith(b"\x1a\x45\xdf\xa3") and b"\x42\x82\x88matroska" in raw[:40]
 
 
 def acquire(plan, catalog, folder, download=False):

@@ -68,6 +68,25 @@ class BlindStoreTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, status)
         self.assertTrue(str(caught.exception))
 
+    def test_resume_last_saved_draft_by_reviewer_after_restart_and_restore(self):
+        for role, key in (("a",X), ("a",Y), ("b",Z)):
+            self.deliver(role,key)
+            self.store.save(role,key,request("pending",submit=False,note="待复核"))
+        restored = Store(self.path, MANIFEST)
+        self.assertEqual(restored.queue("a")["resume"], Y)
+        self.assertEqual(restored.queue("b")["resume"], Z)
+        self.assertNotIn("resume", restored.queue("judge"))
+        self.assertEqual([x["id"] for x in restored.queue("a")["items"]], [X,Y,Z])
+        restored.save("a", X, request("pending", version=1, submit=False,note="稍后核对"))
+        restored.backup(self.path.parent / "restore.db")
+        backup = Store(self.path.parent / "restore.db", MANIFEST)
+        self.assertEqual(backup.queue("a")["resume"], X)
+        backup.save("a", X, request(version=2))
+        self.assertEqual(backup.queue("a")["resume"], Y)
+        backup.save("a", Y, request(version=1))
+        self.assertNotIn("resume", backup.queue("a"))
+        self.assertEqual(backup.queue("b")["resume"], Z)
+
     def test_followup_tracks_actual_times_and_requires_a_decision_per_frame(self):
         manifest = deepcopy(MANIFEST)
         manifest["cases"][0]["times"] = [0, 30, 34, 90, 91, 121]

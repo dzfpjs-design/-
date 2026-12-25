@@ -309,13 +309,21 @@ class Store:
             raise Error(403, "无权访问审阅记录。")
         with self._connect() as db:
             reviews = self._reviews(db, role)
-        items = []
-        for key in self._cases:
-            records = reviews.get(key, {})
-            if role == "judge" and _decision(records)[0] not in ("conflict", "adjudicated"):
-                continue
-            items.append({"id": key, "state": records.get(role, {}).get("state", "new")})
-        return {"total": len(items), "done": sum(i["state"] == "done" for i in items), "items": items}
+            items = []
+            for key in self._cases:
+                records = reviews.get(key, {})
+                if role == "judge" and _decision(records)[0] not in ("conflict", "adjudicated"):
+                    continue
+                items.append({"id": key, "state": records.get(role, {}).get("state", "new")})
+            queue = {"total": len(items), "done": sum(i["state"] == "done" for i in items), "items": items}
+            drafts = {item["id"] for item in items if item["state"] == "draft"}
+            if drafts:
+                # Revisions are append-only. Insert order also resolves saves
+                # within one millisecond. Keep the anonymous case order fixed.
+                rows = db.execute("SELECT case_id FROM revisions WHERE role=? AND submitted=0 "
+                                  "ORDER BY rowid DESC", (role,))
+                queue["resume"] = next(key for key, in rows if key in drafts)
+            return queue
 
     def _get(self, db, role, case_id):
         if role not in _ROLES:

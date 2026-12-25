@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 
 @contextmanager
-def service(python, root, state):
+def service(python, root, state, collection):
     cmd = [
         python,
         "-B",
@@ -20,7 +20,7 @@ def service(python, root, state):
         "--root",
         root,
         "--collection",
-        "projectx",
+        collection,
         "--state",
         state,
     ]
@@ -36,7 +36,8 @@ def service(python, root, state):
         proc.wait(timeout=10)
 
 
-def run(python, root):
+def run(python, root, collection="projectx"):
+    expected = {"projectx": 25, "projectx-followup": 9}[collection]
     from playwright.sync_api import sync_playwright, expect
 
     os.umask(0o077)
@@ -55,7 +56,7 @@ def run(python, root):
             expect(page.locator("#frame")).to_be_visible()
             return page
 
-        with service(python, root, state) as url:
+        with service(python, root, state, collection) as url:
             export = Path(space) / "initial.json"
             subprocess.run(
                 [
@@ -65,7 +66,7 @@ def run(python, root):
                     "scripts.fire_blind_server",
                     "export",
                     "--collection",
-                    "projectx",
+                    collection,
                     "--state",
                     state,
                     "--root",
@@ -78,10 +79,16 @@ def run(python, root):
             )
             clips = {row["id"]: row for row in json.loads(export.read_bytes())["cases"]}
             page = login(url, "a")
-            expect(page.locator("#count")).to_have_text("已完成 0 / 25")
+            expect(page.locator("#count")).to_have_text(f"已完成 0 / {expected}")
             options = page.evaluate("queue.items.map(item=>item.id)")
             assert set(options) == set(clips)
             target = max(options, key=lambda key: len(clips[key]["times"]))
+            # Pre-existing drafts must not override the last saved position,
+            # even when the random case order happens to put the target first.
+            if target == options[0]:
+                target = max(options[1:], key=lambda key: len(clips[key]["times"]))
+            page.fill("#note", "前一条尚未完成")
+            expect(page.locator("#status")).to_have_text("已保存")
             clip = clips[target]
             epochs = clip["times"]
             position = options.index(target)
@@ -129,7 +136,7 @@ def run(python, root):
             expect(page.locator("#time")).to_have_text(stamp)
             page.close()
 
-        with service(python, root, state) as url:
+        with service(python, root, state, collection) as url:
             page = login(url, "a")
             expect(page.locator("#note")).to_have_value("定位核对")
             expect(page.locator("#time")).to_have_text(stamp)
@@ -168,4 +175,4 @@ def run(python, root):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], Path(sys.argv[2]))
+    run(sys.argv[1], Path(sys.argv[2]), *sys.argv[3:])

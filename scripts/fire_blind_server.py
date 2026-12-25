@@ -321,7 +321,7 @@ def main():
         "action", choices=("check", "init", "serve", "backup", "export")
     )
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--collection", choices=("hpwren", "projectx"), default="hpwren")
+    parser.add_argument("--collection", choices=("hpwren", "projectx", "projectx-followup"), default="hpwren")
     parser.add_argument("--state", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--port", type=int, default=0)
@@ -336,10 +336,10 @@ def main():
     else:
         key = secrets.token_bytes(32)
     loader = load_pack
-    if opt.collection == "projectx":
-        from scripts.fire_projectx_review import load_views
-        loader = load_views
-    verify = opt.action != "serve" and not (opt.collection == "projectx" and opt.action == "export")
+    if opt.collection != "hpwren":
+        from scripts.fire_projectx_review import load_views, load_followup
+        loader = load_views if opt.collection == "projectx" else load_followup
+    verify = opt.action != "serve" and not (opt.collection != "hpwren" and opt.action == "export")
     archive = loader(opt.root, key, verify_bytes=verify)
     if opt.action == "check":
         print(f"已校验 {len(archive.clips)} 段录像，未解码画面。")
@@ -368,7 +368,8 @@ def main():
     else:
         from importlib.util import find_spec
 
-        if find_spec("av") is None or find_spec("PIL") is None:
+        # Project X serves previously verified JPEG bytes without a decoder.
+        if opt.collection == "hpwren" and (find_spec("av") is None or find_spec("PIL") is None):
             raise RuntimeError("请检查解码环境")
         with ReviewServer(archive, store, credentials(state), opt.port) as server:
             print("http://" + server.host + "/", flush=True)
