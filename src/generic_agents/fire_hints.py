@@ -112,6 +112,29 @@ def pending_counts(db, workspace, scopes):
     return dict(db.execute(query.with_only_columns(f.scope, func.count(f.id)).group_by(f.scope)).all())
 
 
+def wide_positions(db, workspace, active, at):
+    """Rank within the chronological inbox before filtering. At most one shortcut per watch."""
+    from .fire_review import FireFrame as f
+    from datetime import timedelta
+    from sqlalchemy import tuple_
+    if not active:
+        return {}
+    allowed = [(scope,g.source_id,g.entity_id) for scope,(_,g) in active.items()]
+    order = (f.observed.desc(),f.id)
+    position = func.row_number().over(partition_by=f.scope, order_by=order)
+    eligible = (f.data['viewing']['wide_hint']['count'].as_string().is_not(None)
+                & f.observed.between(at-timedelta(hours=24), at))
+    newest = func.row_number().over(partition_by=(f.scope,eligible), order_by=order)
+    ranked = (_unassigned(workspace,list(active)).where(f.label.is_(None))
+              .where(tuple_(f.scope,Observation.source_id,Observation.entity_id).in_(allowed))
+              .with_only_columns(f.id,position.label('place'),eligible.label('wide'),newest.label('priority'))
+              .subquery())
+    picks = (select(f,ranked.c.place).join(ranked,ranked.c.id==f.id)
+             .where(ranked.c.wide,ranked.c.priority==1,f.workspace_id==workspace))
+    return {frame.scope:dict(id=frame.id,position=place-1,at=frame.observed,count=wide['count'])
+            for frame,place in db.execute(picks) if (wide:=fire_hint_board.wide_hint(frame,*active[frame.scope]))}
+
+
 def listing(db, row, grant, view, offset, *, p=None):
     from .fire_review import FireFrame as f
     query = _frames(row, grant)
@@ -127,6 +150,8 @@ def listing(db, row, grant, view, offset, *, p=None):
         for i,frame in enumerate(rows[:20]):
             item = dict(id=frame.id, at=frame.observed, subject=grant.data['subject'],
                         label=frame.label, hint=True)
+            if view == 'hints' and (wide := fire_hint_board.wide_hint(frame,row,grant)):
+                item['wide_hint'] = wide
             if frame.data.get('region'):
                 item['region'] = frame.data['region']
             if view == 'hints' and (cue := _magnifier(frame, row)):

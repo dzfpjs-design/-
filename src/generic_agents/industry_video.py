@@ -386,11 +386,17 @@ def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = Fals
             reading=bool(current and not lost and data.get('lease') and row.due>at)))
     pending=pending_counts(db,p.workspace_id,scopes.values())
     leads=fire_hints.pending_counts(db,p.workspace_id,scopes.values())
+    priority=fire_hints.wide_positions(db,p.workspace_id,
+        {scopes[g.id]:(watches[g.id],g) for g in grants if scopes.get(g.id) in leads},at)
     details=fire_detail_review.pending(db,p.workspace_id,activations.values())
     for item in rows:
+        if item['grant_id'] in activations:
+            item['review_activation'] = activations[item['grant_id']]
         item['pending_detail']=details.get(activations.get(item['grant_id']),0)
         item['pending_spot']=pending.get(scopes.get(item['grant_id']),0)
         item['pending_hints']=leads.get(scopes.get(item['grant_id']),0)
+        if jump := priority.get(scopes.get(item['grant_id'])):
+            item['wide_hint'] = jump
     return dict(rows=rows, ready=bool(pins), enabled=opt.enabled)
 
 

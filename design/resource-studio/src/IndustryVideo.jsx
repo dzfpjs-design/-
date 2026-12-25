@@ -321,7 +321,7 @@ function Camera({row,save,choose,stale,busy,ready,url,Photo,requestFile,requestJ
     </div>
     {active&&current&&continuous&&<Coverage coverage={row.coverage} open={coverageOpen}
       toggle={toggleCoverage} busy={busy} stale={stale} retry={retryCoverage}/>}
-    {current&&<IndustryVideoReview {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading:reading||stale||!!cooldown,checkError,cooldown,retryCheck,openTask}}
+    {current&&<IndustryVideoReview key={row.review_activation} {...{row,url,requestJSON,requestFile,Photo,busy,setBusy,reading:reading||stale||!!cooldown,checkError,cooldown,retryCheck,openTask}}
       check={()=>act('check')}/>}
   </article>;
 }
@@ -465,7 +465,7 @@ export default function IndustryVideo({base,requestJSON,Photo,requestFile,busy,s
           disabled={busy} onChange={e=>{search(e.target.value);move(0);}}/>
         {!stale&&!!issues.length&&<select aria-label="定位需关注机位" value="" disabled={busy} onChange={e=>locate(e.target.value)}>
           <option value="">需关注 {issues.length} 路</option>
-          {issues.map(r=><option key={r.grant_id} value={r.grant_id}>{r.subject} · {r.channels[0]?.name||r.name}</option>)}
+          {issues.map(r=><option key={r.grant_id} value={r.grant_id}>{r.wide_hint?'大范围疑点 · ':''}{r.subject} · {r.channels[0]?.name||r.name}</option>)}
         </select>}
         <div className="iv-pages">
           <span role="status">{matching.length?matching.length+' 路'+(count>1?' · 第 '+(page+1)+' / '+count+' 页':''):'未找到机位'}</span>

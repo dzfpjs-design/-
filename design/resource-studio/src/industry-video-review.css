@@ -1,6 +1,8 @@
 .ivr-review,.ivr-model,.ivr-verdict {display:grid;gap:10px;min-width:0}
 .ivr-review,.ivr-model {padding-top:12px;border-top:1px solid #dae4ea}
 .ivr-review .ivr-toggle {justify-self:start}
+.ivr-review .ivr-wide {display:inline-block;max-width:100%;border-radius:6px;padding:5px 9px;font-size:.88rem;color:#804107;background:#fff4df;border:1px solid #eac189}
+.ivr-review button.ivr-wide:hover:not(:disabled) {background:#ffe4b5;color:#653100}
 .iv-camera:has(.ivr-frame[data-independent=true]) .iv-result[data-routine=true]{display:none}
 .ivr-section,.ivr-review .ia-actions {flex-wrap:wrap}
 .ivr-sampling {display:grid;gap:6px;padding:10px;background:#f2f7fa;border-radius:8px}

@@ -315,6 +315,11 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
     </div>
     {tile?(saved||votes(null)):<div className="ivr-verdict">
       <b>{frame.subject}</b>
+      {frame.hint&&!frame.label&&frame.wide_hint&&<strong className="ivr-wide">
+        {frame.wide_hint.count>1?
+          (Math.ceil(frame.wide_hint.interval_ms/100)/10)+' 秒内有 '+frame.wide_hint.count+' 张画面出现大范围疑点':
+          '单张画面有大范围疑点'}
+      </strong>}
       <time dateTime={frame.at}>{stamp(frame.at)}{region&&<span className="ivr-marked">已标记烟羽</span>}</time>
       {frame.hint&&!frame.spot&&<HintContext key={frame.id+':'+frame.label}
         locked={locked||!ready} {...{frame,url,requestJSON,openTask,setBusy,stamp}}/>}
@@ -361,11 +366,12 @@ function ReviewPanel({initialView,...props}){
     openDaily={notice=>showDay({query:daily?.query,returnId:focused?.id,notice})}/>;
 }
 
-function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,initialView,recheck,retryCheck,openTask,focused,openDaily}){
-  const [view,change]=useState(initialView), [index,position]=useState(focused?.position??0);
+function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,reading,close,initialView,recheck,retryCheck,openTask,focused,openDaily,initialHint}){
+  const [view,change]=useState(initialView), [index,position]=useState(focused?.position??initialHint?.position??0);
   const [data,replace]=useState(null), [confirm,ask]=useState(''), [error,warn]=useState('');
   const [notice,say]=useState(''), [retry,retryWith]=useState(null), [loading,wait]=useState(true);
   const serial=useRef(0), writing=useRef(false), backButton=useRef(null);
+  const jump=useRef(!focused&&initialView==='hints'?initialHint:null);
   const offset=Math.floor(index/pageSize)*pageSize;
   const count=data?.[view]||0, frame=data?.frames[index-offset];
   const blocked=busy||loading||!!retry||!!error;
@@ -376,7 +382,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   const [recentSmoke,rememberSmoke]=useState(null);
   const [recentHint,rememberHint]=useState(null);
   const [anchor,openBoard]=useState(null);
-  async function read(tab,requested){
+  async function read(tab,requested,target){
     const generation=++serial.current;
     wait(true);warn('');ask('');retryWith(null);
     if(focused)replace(null);
@@ -387,6 +393,13 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
         const route=endpoint+'?view='+tab+(start?'&offset='+start:'');
         const reply=await requestJSON(route,{cache:'no-store'});
         if(serial.current!==generation)return;
+        if(target){
+          const item=reply.frames[requested-start];
+          if(tab!=='hints'||item?.id!==target.id||item.label||!item.wide_hint){
+            replace(null);warn('待核对画面已变化，请收起后重新选择。');return;
+          }
+          jump.current=null;
+        }
         if(focused){
           // A new archive or a changed label may have moved the row between requests.
           const item=reply.frames[requested-start];
@@ -409,7 +422,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
   }
   useEffect(()=>{
     backButton.current?.scrollIntoView({block:'nearest'});
-    read(initialView,focused?.position??0);
+    read(initialView,focused?.position??jump.current?.position??0,jump.current);
     return ()=>{serial.current++;};
   },[endpoint]);
   function navigate(tab,next){
@@ -508,7 +521,7 @@ function Queue({endpoint,requestJSON,requestFile,Photo,busy,setBusy,check,readin
     {loading&&<small role="status">正在读取画面…</small>}
     {error&&<div role="alert">{error}
       {retry&&<button type="button" disabled={busy} onClick={()=>send(retry)}>重试保存</button>}
-      <button type="button" disabled={busy} onClick={()=>read(view,index)}>重新读取</button></div>}
+      <button type="button" disabled={busy} onClick={()=>read(view,jump.current?.position??index,jump.current)}>重新读取</button></div>}
     {data&&!loading&&frame&&<>
       <Frame key={frame.id} locked={blocked||!!confirm} focused={!!focused} url={endpoint} {...{frame,requestFile,requestJSON,Photo,submit,openTask,setBusy,withdraw}}/>
       {!focused&&count>1&&<div className="ia-bar">
@@ -535,8 +548,13 @@ export default function IndustryVideoReview({row,url,checkError,cooldown,...rest
     check={rest.check} disabled={rest.busy||rest.reading}
     Photo={rest.Photo} requestFile={rest.requestFile}/>;
   return <section className="ivr-review" aria-label="画面复核">
-    {opened?<ReviewPanel key={endpoint} endpoint={endpoint} initialView={row.pending_detail>0?'detail':row.pending_hints>0?'hints':'pending'} close={()=>toggle(false)} recheck={recheck} {...rest}/>:<>
+    {opened?<ReviewPanel key={endpoint} endpoint={endpoint} initialHint={opened.target}
+      initialView={opened.target?'hints':row.pending_detail>0?'detail':row.pending_hints>0?'hints':'pending'} close={()=>toggle(false)} recheck={recheck} {...rest}/>:<>
       {recheck}
+      {row.wide_hint&&<button type="button" className={'ivr-toggle'+(row.wide_hint.count>1?' ivr-wide':'')}
+        disabled={rest.busy||rest.reading} onClick={()=>toggle({target:row.wide_hint})}>
+        {row.wide_hint.count>1?'核对多帧疑点':'核对大范围疑点'} · {stamp(row.wide_hint.at)}
+      </button>}
       <button className="ivr-toggle" type="button" disabled={rest.busy} aria-expanded="false"
         onClick={()=>toggle(true)}>画面复核与抽查{pending>0?' · 待核对 '+pending+' 张':''}{row.pending_spot>0?' · 待抽查 '+row.pending_spot+' 张':''}</button></>}
   </section>;

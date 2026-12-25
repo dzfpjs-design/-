@@ -17,6 +17,31 @@ def describe(frame, row, grant, result):
             or fire_sampling.hide_suggestions(row,frame.observed)):
         return
     frame.data['viewing'] = dict(watch=marker(row,grant), visibility=visibility)
+    if result.get('wide_hint'):
+        frame.data['viewing']['wide_hint'] = result['wide_hint']
+
+
+def wide_hint(frame, row, grant):
+    """Only disclose a bound, pending camera-level cue. Never imply the view was fixed."""
+    from .fire_hints import validate
+    from .fire_wide_sequence import peak
+    origin = frame.data.get('viewing')
+    if (not isinstance(origin,dict) or frame.label is not None or not row.enabled
+            or not isinstance(origin.get('wide_hint'),dict)):
+        return None
+    try:
+        validate(frame)
+    except HTTPException:
+        return None
+    info = origin['wide_hint']
+    r = frame.data['features']
+    if condition(frame,row,grant) != 'wide' or not peak(r) or type(info.get('count')) is not int:
+        return None
+    if info == {'count':1}:
+        return dict(count=1)
+    if (3 <= info['count'] <= 5
+            and type(info.get('interval_ms')) is int and 500 <= info['interval_ms'] <= 2000):
+        return dict(count=info['count'], interval_ms=info['interval_ms'])
 
 
 def condition(frame,row,grant):
@@ -93,6 +118,8 @@ def board(db, row, grant, book, anchor, newer, older, keep):
             if frame.label is None:
                 if tag:=condition(frame,row,grant):
                     item['condition'] = tag
+                if wide:=wide_hint(frame,row,grant):
+                    item['wide_hint'] = wide
                 if cue:=_magnifier(frame,row):
                     item['review_cue'] = cue
         result['frames'].append(item)

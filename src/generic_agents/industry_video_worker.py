@@ -579,6 +579,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     # startup comparison cannot restore the original location by itself.
     pending = latest.get('last_view_changed') or unconfirmed(latest)
     for i, result in enumerate(results):
+        result.pop('wide_hint',None)  # Computed locally only after selecting the photo.
         if i in cuts or i in (getattr(batch,'cuts',None) or ()):
             pending = True
         if pending and result.get('view_check')=='checking':
@@ -836,6 +837,16 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                 # Bind the new primary region without changing repeat tracking.
                 separate_area = alarm and bool(returning or (multi and known and all(
                     locations.distinct(_alarm_box(result), prior['box']) for prior in known)))
+                # Describe only a photo that was already going to be delivered.
+                # No extra publication, position claim, or change to the reminder clock.
+                if (not alarm and sequence is not None and threshold == .5 and detail == 'wide'
+                        and not (matched or issue or changed or missing)):
+                    from .fire_wide_sequence import context, highlight
+                    if (len(results)==1 or (stable and not cuts)) and highlight(batch,results,index):
+                        # An untimed first image can stand on its own. It cannot
+                        # be grouped with the first timestamped image after it.
+                        wide = context(batch,results,index) if stable and not cuts else None
+                        result = dict(result, wide_hint=wide or dict(count=1))
                 signals[index] = _publish_photo(db,p,row,grant,app,data,stamp,image,result,sequence,
                     plume=plume, matched=matched, extra=extra, requested_view=requested_view, separate_area=separate_area,
                     single=bool(sequence and len(batch)==1 and not (manual or checking or others or requested_view)))

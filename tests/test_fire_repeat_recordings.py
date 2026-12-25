@@ -38,15 +38,17 @@ from tests.test_industry_video import _station
 from tests.test_setup_trial import _ok
 
 
-def material(name):
+def material(name, *, original=False):
     entry, _, clock = source((Path(os.environ['GA_FIRE_TEMPORAL'])/'FIRESENSE').resolve(), name)
     folder = Path(os.environ['GA_WIRE_ORIGINAL'])
     locks = {k:v for f, h in LOCKS.items() for k,v in json.loads(checked(folder/f,h)).items()}
-    sub = name+'/relay'
+    sub = name+('/source' if original else '/relay')
     archive = json.loads(checked(folder/sub/'result.json', locks[sub]))
     assert archive['key'] == entry['sha256']
     rows = archive['rows']
-    assert len(rows) == len(clock) == len({r['jpeg'] for r in rows})
+    assert [r['pts'] for r in rows] == clock
+    if not original:  # Only the relay needs an unambiguous reverse index of every image.
+        assert len(rows) == len(clock) == len({r['jpeg'] for r in rows})
     unit = Fraction(entry['time_base'])
     assert [at-clock[0] for at in clock] == list(range(len(rows)))
     return folder/sub, rows, unit
@@ -173,9 +175,14 @@ def test_camera_restarts_and_end_of_file(client, account, monkeypatch, tmp_path,
     def trace(db, principal, watch, grant, app, batch, values, *args, **kwargs):
         original_post(db, principal, watch, grant, app, batch, values, *args, **kwargs)
         name = by_channel[watch.channel_id]
-        for (_, photo), (_, number), result in zip(batch, batch.media, values, strict=True):
+        for i, ((stamp, photo), (pts, number), result) in enumerate(zip(batch, batch.media, values, strict=True)):
             frame = clocks[name][sha256(photo).hexdigest()]
             captured[name].append(dict(frame=frame, ordinal=number, batch=kwargs['sequence'],
+                pts=pts, decode_us=round((stamp-batch[0][0]).total_seconds()*1000000),
+                received_us=round((batch.deliveries[i]-batch[0][0]).total_seconds()*1000000)
+                    if batch.deliveries else None,
+                issue=result.get('observation_issue'), visibility=result.get('visibility'),
+                secondary=result.get('secondary_score'), checked=bool(result.get('comparison_failed')),
                 view=result.get('view_check'), stable=result.get('view_stable', False),
                 corroborated=bool(result.get('view_corroborated')),
                 changed=result.get('view_changed', False), category=result['category'],
@@ -210,6 +217,8 @@ def test_camera_restarts_and_end_of_file(client, account, monkeypatch, tmp_path,
             data = {by_channel[w.channel_id]:w.data for w in db.scalars(
                     select(Watch).filter_by(workspace_id=wid))}
         summary = {}
+        monitors = {r['channel_id']:r for r in _ok(client.get(url+'/video-watch?compact=true'))['rows']
+                    if r['current']}
         total = 0
         for subject,cid in channels.items():
             name = by_channel[cid]
@@ -230,8 +239,23 @@ def test_camera_restarts_and_end_of_file(client, account, monkeypatch, tmp_path,
             assert repeat or (not cycle and len(rows)-shots[-1]['frame']<=12)
             alarms, tasks = saved(wid,original,len(rows),source_id=inputs[subject]['source_id'],
                                    positions=positions)
+            monitor = monitors[cid]
+            review = url+'/video-watch/'+monitor['grant_id']+'/review'
+            page = _ok(client.get(review+'?view=hints'))
+            assert monitor['pending_hints'] == page['hints'] == len(page['frames'])
+            hints = []
+            for i,item in enumerate(page['frames']):
+                raw = client.get(review+'/hint/'+item['id'])
+                assert raw.status_code == 200 and raw.content in original.values()
+                frame = clocks[name][sha256(raw.content).hexdigest()]
+                hints.append(dict(frame=frame,wide=item.get('wide_hint')))
+                if monitor.get('wide_hint',{}).get('position') == i:
+                    assert item['id'] == monitor['wide_hint']['id'] and item.get('wide_hint')
+            assert bool(monitor.get('wide_hint')) == any(r['wide'] for r in hints)
+            if name == 'neg07':
+                assert not monitor.get('wide_hint')
             total += len(tasks)
-            summary[name] = dict(samples=shots, records=alarms, end_issue=data[name].get('issue'),
+            summary[name] = dict(samples=shots, records=alarms, hints=hints, end_issue=data[name].get('issue'),
                                  completed=not bool(data[name].get('issue')), length=len(rows))
         # A later playback must never be credited as a successful first pass.
         for name, d in summary.items():
