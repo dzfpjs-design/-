@@ -242,6 +242,25 @@ def report_hint(app_id: str, grant_id: UUID, frame_id: UUID, body: HintReport, p
     return context(db, p, app_id, grant_id, frame_id, token=body.confirmation)
 
 
+@router.get('/hint/{frame_id}/history')
+def hint_history(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB,response: Response):
+    from .fire_hint_history import lookup
+    grant,row,book=_access(db,p,app_id,grant_id)
+    response.headers['Cache-Control']='private, no-store'
+    return lookup(db,p,row,grant,book,frame_id)
+
+
+@router.get('/hint/{frame_id}/history/{image}')
+def hint_history_image(app_id: str,grant_id: UUID,frame_id: UUID,image: str,p: P,db: DB):
+    from .fire_hint_history import lookup
+    grant,row,book=_access(db,p,app_id,grant_id)
+    if len(image)!=64 or any(c not in '0123456789abcdef' for c in image):
+        raise HTTPException(404,'未找到对照画面。')
+    raw=lookup(db,p,row,grant,book,frame_id,image=image)
+    return Response(raw,media_type='image/jpeg',headers={'Cache-Control':'private, no-store',
+                    'X-Content-Type-Options':'nosniff'})
+
+
 @router.get('/hint/{frame_id}')
 def hint_image(app_id: str,grant_id: UUID,frame_id: UUID,p: P,db: DB):
     grant,row,_=_access(db,p,app_id,grant_id)

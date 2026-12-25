@@ -1,0 +1,34 @@
+.ivh-stamp,.ivh-head,.ivh-images figcaption {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.ivh-stamp {justify-content:space-between}
+.ivh-alarm {justify-self:start}
+:is(.ivr-frame,.ivh-alarm) dialog.ivh-dialog {
+  box-sizing:border-box;width:min(96vw,1320px);max-width:96vw;max-height:96dvh;padding:14px;
+  border:0;border-radius:12px;background:#fff;color:#17385a;box-shadow:0 16px 80px #001d3c33;
+}
+.ivh-dialog::backdrop {background:#061d39b8}
+dialog.ivh-dialog:not(:has(.ivh-images)) {max-width:min(96vw,420px)}
+.ivh-head {position:sticky;top:-14px;z-index:1;background:white;margin-top:-10px;padding-block:10px}
+.ivh-head h3 {margin:0 auto 0 0;font-size:1.08rem}
+.ivh-dialog p {margin:10px 0;line-height:1.6}
+.ivh-dialog small {display:block;margin-top:8px;color:#805214}
+.ivh-images {display:grid;gap:12px;grid-template-columns:repeat(var(--ivh-count),minmax(0,1fr))}
+.ivh-images figure {min-width:0;margin:0}
+.ivh-images figcaption {font-size:15px;line-height:1.4;margin-bottom:5px;row-gap:0}
+.ivh-images b {color:#405e73}
+.ivh-images figure:first-child b {color:#855007}
+.ivh-images time {font-variant-numeric:tabular-nums;color:#425c73;font-size:.86rem;line-height:1.5}
+.ivh-image {position:relative;overflow:hidden;margin:auto;background:#102133;
+  width:min(100%,calc((96dvh - 145px) * var(--ivh-ratio)))}
+.ivh-dialog .ivh-image img {display:block;width:100%;height:auto;margin:0;transform-origin:0 0;image-orientation:none}
+.ivh-image span {position:absolute;box-sizing:border-box;border:2px solid #ffcf58;
+  box-shadow:0 0 0 1px #261b00aa;pointer-events:none}
+@media (max-width:720px){
+  :is(.ivr-frame,.ivh-alarm) dialog.ivh-dialog {padding:10px}
+  .ivh-head {top:-10px}
+  .ia-desk .ivh-dialog .ivh-head button {padding:0 8px;font-size:14px}
+  .ivh-images {grid-template-columns:1fr;gap:9px}
+  .ivh-images figure {margin:auto;width:min(100%,max(190px,calc(
+    ((96dvh - 108px) / var(--ivh-count) - 36px) * var(--ivh-ratio))))}
+  .ivh-image {width:100%}
+  .ivh-images figcaption {font-size:14px}
+}

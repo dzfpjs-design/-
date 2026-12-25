@@ -14,8 +14,13 @@ import secrets
 from scripts import fire_blind_infer as infer, fire_blind_server as server
 from scripts import fire_boundary_archive as media, fire_summer_registry as registry
 from scripts import fire_incident_units as units
+from scripts import fire_summer_audit as audit, fire_summer_intake as intake
 from scripts.fire_blind_infer import check, digest, encode, freeze
 from scripts.fire_boundary_review import BoundaryArchive, Window, merge
+
+# Source of the read-only registrar supplied with the already committed index.
+# A new run must always attest the installed sources, never this historical one.
+ORIGINAL_REVIEW = '3b18b9a3a37c1c3881c0134ec1e97144cd2a98e7eedda7e7a54a560fd95aa510'
 
 
 @dataclass(frozen=True)
@@ -42,8 +47,10 @@ def windows(root, inventory_sha256):
     """Recreate selections from native receipt clocks, including every omitted registration."""
     _isolated(root)
     server.private_folder(root)
-    raw = units.locked(_regular(root/'inventory.json'), inventory_sha256)
-    plan = units.locked(_regular(root/'plan.json'), raw['plan'])
+    check(inventory_sha256 == audit.INVENTORY, 'Wrong collection inventory')
+    raw = units.locked(_regular(root/'inventory.json'), audit.INVENTORY)
+    check(raw['plan'] == intake.PLAN, 'Wrong selection plan')
+    plan = units.locked(_regular(root/'plan.json'), intake.PLAN)
     for record in (raw, plan):
         check(record['acceptance'] is record['training'] is record['field_evidence'] is False
               and record.get('independent_fires') is None, 'Not an offline collection')
@@ -107,13 +114,19 @@ def load_windows(root, key, inventory_sha256):
     return SummerArchive(dict(seal=digest([binding,cases]), cases=cases), clips, binding)
 
 
-def _sources():
-    return {name:sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in (
+def _sources(receipt=None):
+    files = (
         'fire_summer_review.py','fire_summer_registry.py','fire_boundary_review.py',
-        'fire_boundary_archive.py','fire_blind_commit.py','fire_blind_archive.py')}
+        'fire_boundary_archive.py','fire_blind_commit.py','fire_blind_archive.py')
+    historical = receipt == audit.RECEIPT
+    if not historical:
+        files += ('fire_summer_intake.py','fire_summer_audit.py')
+    return {name: (ORIGINAL_REVIEW if historical and name=='fire_summer_review.py'
+                   else sha256(Path(__file__).with_name(name).read_bytes()).hexdigest())
+            for name in files}
 
 
-def _plan(archive, seqs, public, recipe):
+def _plan(archive, seqs, public, recipe, *, receipt=None):
     from scripts import fire_blind_commit as seal
     seal.PublicKey(public)
     units.fields(recipe, 'arms weights thresholds sources versions provider')
@@ -121,7 +134,7 @@ def _plan(archive, seqs, public, recipe):
     check(recipe['arms'] == list(infer.ARMS) and recipe['weights'] == units.WEIGHTS
           and recipe['thresholds'] == [.9,.5] and recipe['provider'] == 'cpu'
           and all(units.pin(s) for s in recipe['sources'].values())
-          and _sources().items() <= recipe['sources'].items(), 'Changed comparison recipe')
+          and _sources(receipt).items() <= recipe['sources'].items(), 'Changed comparison recipe')
     return dict(archive=archive.binding, recipe=recipe, inputs=[s.identity() for s in seqs],
                 public=public.hex(), version=2, capacity=seal.CAPACITY,
                 field_evidence=False, acceptance=False, training=False)
@@ -166,7 +179,9 @@ def verify(archive, folder, receipt):
     raw = seal.read(folder/'plan.json')
     check(sha256(raw).hexdigest() == run, 'Changed sealed plan')
     seqs = seal.sequences(archive)
-    plan = _plan(archive,seqs,seal.read(folder/'public.key'),json.loads(raw)['recipe'])
+    # The index and its run digest were checked above. Only that exact frozen
+    # index can vouch for the registrar used before intake pins were promoted.
+    plan = _plan(archive,seqs,seal.read(folder/'public.key'),json.loads(raw)['recipe'],receipt=receipt)
     check(encode(plan) == raw, 'Different media, protocol or permissions')
     packets = seal.checkpoint(folder,seqs,run)
     check(len(packets) == len(seqs) and index == encode(dict(run=run,packets=packets)))
@@ -192,6 +207,7 @@ def main():
     args = parser.parse_args()
     action, state, pin = args.action, args.state, units.pin(args.inventory_sha256)
     _isolated(args.root, state, args.sealed, args.output)
+    check(pin==audit.INVENTORY,'Wrong collection inventory')
     if action in ('run','verify'):
         if not args.sealed or (action=='run' and not args.models) or (action=='verify' and not args.receipt):
             parser.error('请指定独立推理目录，以及模型目录或封存回执')

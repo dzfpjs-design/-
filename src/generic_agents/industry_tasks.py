@@ -547,6 +547,25 @@ def read_camera(app_id: str, task_id: str, observation_id: UUID, p: P, db: DB):
     return frame(db, p, app, _one(db, app, p, task_id), str(observation_id))
 
 
+@router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}/history')
+def alarm_background(app_id: str,task_id: UUID,observation_id: UUID,p: P,db: DB,response: Response):
+    from .fire_hint_history import alarm_history
+    response.headers['Cache-Control']='private, no-store'
+    app = load_task_app(db,p,app_id,str(task_id))
+    return alarm_history(db,p,app,_one(db,app,p,str(task_id)),str(observation_id))
+
+
+@router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}/history/{image}')
+def alarm_background_image(app_id: str,task_id: UUID,observation_id: UUID,image: str,p: P,db: DB):
+    from .fire_hint_history import alarm_history
+    if len(image)!=64 or any(c not in '0123456789abcdef' for c in image):
+        raise HTTPException(404,'未找到对照画面。')
+    app = load_task_app(db,p,app_id,str(task_id))
+    raw = alarm_history(db,p,app,_one(db,app,p,str(task_id)),str(observation_id),image)
+    return Response(raw,media_type='image/jpeg',headers={'Cache-Control':'private, no-store',
+                    'X-Content-Type-Options':'nosniff'})
+
+
 @router.get('/{app_id}/tasks/{task_id}/frames/{observation_id}/before/{index}')
 def read_before_alarm(app_id: str, task_id: UUID, observation_id: UUID, index: int, p: P, db: DB):
     from .fire_before_alarm import original

@@ -4,6 +4,7 @@ import {CompareHints} from './IndustrySmokeFocus';
 import FireOnset from './IndustryFireOnset';
 import HintBoard from './IndustryHintBoard';
 import HintContext from './IndustryHintContext';
+import HintHistory from './IndustryHintHistory';
 import AlarmDaily from './IndustryAlarmDaily';
 import {cueViewport,viewport} from './industry-review-viewport.mjs';
 
@@ -320,7 +321,11 @@ export function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,til
           (Math.ceil(frame.wide_hint.interval_ms/100)/10)+' 秒内有 '+frame.wide_hint.count+' 张画面出现大范围疑点':
           '单张画面有大范围疑点'}
       </strong>}
-      <time dateTime={frame.at}>{stamp(frame.at)}{region&&<span className="ivr-marked">已标记烟羽</span>}</time>
+      {cue&&frame.hint&&!frame.detail?<div className="ivh-stamp">
+        <time dateTime={frame.at}>{stamp(frame.at)}</time>
+        <HintHistory key={[url,frame.id,frame.at,frame.version,cue].join(':')} disabled={locked||!ready}
+          {...{frame,url,requestJSON,requestFile,stamp}}/>
+      </div>:<time dateTime={frame.at}>{stamp(frame.at)}{region&&<span className="ivr-marked">已标记烟羽</span>}</time>}
       {frame.hint&&!frame.spot&&<HintContext key={frame.id+':'+frame.label}
         locked={locked||!ready} {...{frame,url,requestJSON,openTask,setBusy,stamp}}/>}
       {frame.hint&&frame.earlier&&<RecurringArea frame={frame}/>}

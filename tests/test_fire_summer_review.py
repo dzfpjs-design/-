@@ -52,6 +52,16 @@ class SummerReview(unittest.TestCase):
         self.raw = dict(media=refs,original_rejections=recovery,windows=windows,
                         omitted={'missing':['txt_404']},**media.OFFLINE)
         self.pin = self.persist()
+        self.authorize_fixture()
+
+    def authorize_fixture(self):
+        # No production override. Bind the in-memory test process only to
+        # these synthetic receipts, before any intentional tampering.
+        for module, name, value in ((review.audit,'INVENTORY',self.pin),
+                                    (review.intake,'PLAN',digest(self.plan))):
+            fixed = patch.object(module,name,value)
+            fixed.start()
+            self.addCleanup(fixed.stop)
 
     def persist(self):
         self.raw['plan'] = digest(self.plan)
@@ -82,8 +92,25 @@ class SummerReview(unittest.TestCase):
             self.load()
         self.raw['windows'][0]['epochs'][3] += 3
         self.pin = self.persist()
+        self.authorize_fixture()
         with self.assertRaises(ValueError):
             self.load()
+
+    def test_rehashed_group_and_selection_rejected_before_reading_any_recording(self):
+        with patch.object(media,'media_inventory',side_effect=AssertionError('premature media read')):
+            self.raw['windows'][0]['block'] = self.raw['windows'][1]['block'] = 'override'
+            self.pin = self.persist()
+            state = self.directory/'desk'
+            with self.assertRaisesRegex(ValueError,'Wrong collection inventory'):
+                self.cli('init',state)
+            self.assertFalse(state.exists())
+            with self.assertRaisesRegex(ValueError,'Wrong collection inventory'):
+                self.load()
+            self.plan['rows'][0]['reported'] += 1
+            self.pin = self.persist()
+            with patch.object(review.audit,'INVENTORY',self.pin):
+                with self.assertRaisesRegex(ValueError,'Wrong selection plan'):
+                    self.load()
 
     def footage(self):
         try:
@@ -112,6 +139,7 @@ class SummerReview(unittest.TestCase):
         for row,w in zip(self.rows,self.raw['windows']):
             w.update(registry.select(row,clips))
         self.pin = self.persist()
+        self.authorize_fixture()
 
     def test_cross_file_decoder_and_model_input_use_the_same_real_pixels(self):
         self.footage()
@@ -129,12 +157,14 @@ class SummerReview(unittest.TestCase):
         original = self.raw['windows'].pop()
         self.raw['omitted']['two'] = ['complete']
         self.pin = self.persist()
+        self.authorize_fixture()
         with self.assertRaises(ValueError):
             self.load()
         self.raw['omitted'].pop('two')
         self.raw['windows'].append(original)
         self.plan['rows'][0]['view']['parts'][0]['stem'] = '../private'
         self.pin = self.persist()
+        self.authorize_fixture()
         with self.assertRaises(ValueError):
             self.load()
 
@@ -154,6 +184,7 @@ class SummerReview(unittest.TestCase):
     def test_changed_camera_time_period_rejected(self):
         self.plan['rows'][0]['reported'] = int(datetime(2026,11,3,9,2,tzinfo=media.ZONE).timestamp())
         self.pin = self.persist()
+        self.authorize_fixture()
         with self.assertRaises(ValueError):
             self.load()
 
@@ -184,6 +215,7 @@ class SummerReview(unittest.TestCase):
         self.assertNotEqual(review.server.credentials(state),review.server.credentials(backup))
         self.raw['windows'][0]['block'] = self.raw['windows'][1]['block'] = 'different'
         self.pin = self.persist()
+        self.authorize_fixture()
         with self.assertRaises(ValueError):
             self.cli('export',state,'--output',self.directory/'result.json')
 
@@ -232,6 +264,13 @@ class SummerReview(unittest.TestCase):
         recipe = dict(arms=list(review.infer.ARMS),weights=review.units.WEIGHTS,thresholds=[.9,.5],
                       sources=review._sources(),versions=versions,provider='cpu')
         plan = review._plan(archive,seqs,public,recipe)
+        historical = dict(recipe,sources=review._sources(review.audit.RECEIPT))
+        self.assertEqual(historical['sources']['fire_summer_review.py'],review.ORIGINAL_REVIEW)
+        self.assertNotIn('fire_summer_audit.py', historical['sources'])
+        for receipt in (None, 'f'*64):
+            with self.assertRaisesRegex(ValueError,'Changed comparison recipe'):
+                review._plan(archive,seqs,public,historical,receipt=receipt)
+        review._plan(archive,seqs,public,historical,receipt=review.audit.RECEIPT)
         self.assertNotIn(plan['archive'],(media.PLAN,seal.HOLDOUT))
         run = review.freeze(folder/'plan.json',plan)
         for seq in seqs:

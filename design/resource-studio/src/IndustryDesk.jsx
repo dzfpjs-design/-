@@ -4,6 +4,7 @@ import {FlowPath, completedStepIds, targetFor} from './HandlingPreview';
 import {AircraftReview, Coordination, FindingEditor, Findings, readyToSubmit} from './IndustryCoordination';
 import {IncidentBell, AckStatus, CameraTimes, cameraSummary, IncidentTrail, IncidentEvidence, useIncident} from './IndustryIncident';
 import BeforeAlarm from './IndustryBeforeAlarm';
+import {AlarmHistory} from './IndustryHintHistory';
 import IndustryCameraPair, {DispatchGroup} from './IndustryCameraPair';
 import {AreaContext,AreaOrigin,AreaFollowups,useAreaDispatch} from './IndustryAreaDispatch';
 import IndustryNeighborViews from './IndustryNeighborViews';
@@ -237,6 +238,7 @@ function SmokePreview({src,label,regions,neighbor,primaryLabel='报警位置',in
 function CameraObservation({current,base,requestFile,requestJSON,peer=false,endpoint,children,frameRef}){
   const url=base+'/frames/'+current.frame;
   const regions=smokeRegions(current.smoke_regions);
+  const primary=regions.length===1&&regions[0].kind==='primary'?regions[0]:null;
   const area=useAreaDispatch(current,regions);
   const label=endpoint||(current.supplement?'补拍画面':peer?'对照画面':'摄像头画面');
   const title=endpoint||(current.delayed?'延迟报警 · 历史画面':current.origin?'首次报警画面':
@@ -255,6 +257,8 @@ function CameraObservation({current,base,requestFile,requestJSON,peer=false,endp
       {current.assessment&&<small>{current.assessment}</small>}
       {current.basis&&<small>{current.basis}</small>}
       {area.list}
+      {!peer&&current.can_compare_days===true&&primary&&typeof requestJSON==='function'&&
+        <AlarmHistory current={url} at={current.observed_at} box={primary.box} {...{requestJSON,requestFile,stamp}}/>}
       {!peer&&<BeforeAlarm key={url} {...{current,url,regions,requestFile,requestJSON}}/>}
       {children}
     </div>

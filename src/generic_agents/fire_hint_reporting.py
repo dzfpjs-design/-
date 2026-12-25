@@ -38,12 +38,19 @@ def _current(db, p, watch, grant, frame, at):
         return False
     actor = SimpleNamespace(workspace_id=p.workspace_id, user_id=watch.actor_id)
     source = _frame_audit(db, actor, frame.signal, 'industry.video.frame')
+    if source.get('alarm_watch'):
+        return False
+    return original_reading(db, p, watch, grant, frame, actor, source)
+
+
+def original_reading(db, p, watch, grant, frame, actor, source):
+    """Verify a retained camera original. Live referral eligibility still requires _current."""
     photo = _frame_audit(db, actor, frame.signal, _ACTION)
     obs = scoped(db, Observation, frame.signal, p)
     if (source['watch'] != watch.id or source['endpoint'] != watch.data['endpoint']
             or source.get('signal_missing') or _uncertain_view(source)
             or db.scalar(select(was_delayed(p.workspace_id, frame.signal)))
-            or source['models'] != watch.data['models'] or source.get('alarm_watch')
+            or source['models'] != watch.data['models']
             or photo['app'] != grant.app_id or photo['release'] != grant.release_id
             or photo['image'] != frame.data['photo'] or photo['sha'] != frame.data['sha']
             or photo['input_hash'] != obs.data['input_hash'] or obs.observed_at != frame.observed

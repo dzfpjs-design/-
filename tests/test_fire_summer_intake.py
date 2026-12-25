@@ -94,6 +94,41 @@ class Selection(TestCase):
         self.assertFalse(matches['ongoing']['end_unknown'] or matches['moved']['initial'])
         self.assertTrue(matches['moved']['mapped'])
 
+    def test_cross_day_ongoing_sources_link_their_windows_only_for_audit(self):
+        start = 1_800_000_000
+        view = dict(lon=-117,lat=33,azimuth=0,hfov=70)
+        rows = {uid:dict(uid=uid,day=str(i),view=view) for i,uid in enumerate('abcd')}
+        windows = [dict(uid=uid,epochs=[start+i*2*audit.DAY,start+i*2*audit.DAY+3540],
+                        block='paired' if uid in 'bc' else uid) for i,uid in enumerate('abcd')]
+        original = json.dumps(windows)
+
+        def entry(offset,end=None,*,missing=False):
+            item = record()
+            item['attributes'].update(FireDiscoveryDateTime=(start+offset*audit.DAY)*1000,
+                                      FireOutDateTime=None if end is None else end*1000)
+            if missing:
+                item['attributes']['InitialLatitude'] = None
+                item['geometry'] = None
+            return item
+        second = windows[1]['epochs'][0]
+        registry = {uid:entry(i*2,windows[i]['epochs'][-1]) for i,uid in enumerate('abcd')}
+        registry.update(long=entry(-4,second),unknown=entry(-3,second,missing=True),
+                        closed=entry(-6,start-1),old=entry(-35,second),
+                        late=entry(9),other=entry(-2,second-1))
+        baseline = audit.lookback(rows['a'],windows[0],registry,set())
+        self.assertNotIn('old',{r['uid'] for r in baseline['candidates']})
+        result = audit.dependencies(rows,windows,registry,{'unknown','long','other'})
+        self.assertEqual(json.dumps(windows),original)
+        self.assertEqual(result['exclusion_groups'],dict(a='0',b='0',c='0',d='3'))
+        reasons = {(r['left'],r['right'],r['shared']) for r in result['links']}
+        self.assertEqual(reasons,{('a','b','long'),('a','b','unknown'),('a','b','old'),
+                                  ('b','c','paired')})
+        self.assertEqual(result['contexts']['b']['prior'],['long','unknown'])
+        self.assertEqual(result['contexts']['b']['unplaced'],['unknown'])
+        self.assertFalse(result['acceptance'] or result['training'] or result['field_evidence'])
+        self.assertIsNone(result['independent_fires'])
+        self.assertEqual(result['accepted_events'],0)
+
     def test_denied_movie_is_not_retrieved_again(self):
         stem = '20260920_A-n-mobo-c_Q4'
         with TemporaryDirectory() as tmp:
