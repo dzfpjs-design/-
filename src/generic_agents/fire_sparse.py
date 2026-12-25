@@ -46,9 +46,9 @@ def adjacent(before,after,elapsed):
             and consistent(before['box'],after['box'],.5))
 
 
-def background(raw):
+def background(raw, *, bounds=(1280,720)):
     with Image.open(BytesIO(raw)) as img:
-        if img.format!='JPEG' or not (96<=img.width<=1280 and 54<=img.height<=720):
+        if img.format!='JPEG' or not (96<=img.width<=bounds[0] and 54<=img.height<=bounds[1]):
             return None
         small = img.convert('L').resize((96,54))
         if ImageStat.Stat(small).stddev[0]<12:

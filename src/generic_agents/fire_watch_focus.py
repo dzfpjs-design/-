@@ -61,6 +61,25 @@ def weak_detail(result, threshold):
     return None
 
 
+def separate_detail(prior, current):
+    """Allow one closer look, never a claim of two independent fires.
+
+    The old primary region and new auxiliary region must have at least
+    a full smaller box of empty space between them along one axis.
+    """
+    a,b = compact(prior.get('box')),compact(current.get('secondary_box'))
+    if (not a or not b or prior.get('threshold')!=.5 or prior.get('follow_up') is not False
+            or not all(_unit(r.get(k)) for r in (prior,current)
+                       for k in ('smoke_probability','secondary_score'))
+            or not .2<=prior['smoke_probability']<.5 or prior['secondary_score']>=.5
+            or current['smoke_probability']>=.2 or current['secondary_score']<.5
+            or weak_detail(current,.5)!='localized'
+            or max(box[j+2]-box[j] for box in (a,b) for j in (0,1))>.15):
+        return False
+    return any(max(a[j]-b[j+2],b[j]-a[j+2]) >= min(a[j+2]-a[j],b[j+2]-b[j])
+               for j in (0,1))
+
+
 def comparable(a,b):
     """Two different pending photos, one watch, nearby times and overlapping image regions."""
     if a is None or b is None or a.scope!=b.scope or a.workspace_id!=b.workspace_id:

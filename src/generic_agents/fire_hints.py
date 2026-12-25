@@ -206,6 +206,34 @@ def load(db, p, row, grant, identity: UUID):
     return frame, _photo(db, p, frame.data['photo'], frame.data['sha'])
 
 
+def another_position(db,p,row,grant,last,stamp,image,result):
+    """An unreviewed, authenticated automatic photo can qualify one additional poll."""
+    from datetime import datetime
+    from .fire_notice import marker
+    from .fire_review import FireFrame
+    from .fire_sparse import background,same_scene
+    from .fire_watch_focus import separate_detail
+    from .observation_integrity import CHECK_ERRORS
+    try:
+        observed = datetime.fromisoformat(last['at'])
+        if (not 2<=(stamp-observed).total_seconds()<=120
+                or fire_sampling.hide_suggestions(row,observed)):
+            return False
+        old = db.scalar(_frames(row,grant).where(FireFrame.signal==last['signal'],
+                                                FireFrame.label.is_(None)))
+        if not old or old.observed!=observed:
+            return False
+        validate(old)
+        if (old.data.get('viewing')!=dict(watch=marker(row,grant),visibility='detail')
+                or old.data.get('learned') or 'temporal' in old.data
+                or not separate_detail(old.data['features'],result)):
+            return False
+        _,raw = _photo(db,p,old.data['photo'],old.data['sha'])
+        return same_scene(background(raw,bounds=(1920,1080)),background(image,bounds=(1920,1080)))
+    except CHECK_ERRORS:
+        return False
+
+
 def basis(db, row, grant):
     """Bind reviewed hints as a set. A missing row or lost hint must not erase a veto."""
     from .fire_review import FireFrame as f

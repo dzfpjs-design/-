@@ -161,3 +161,64 @@ def test_archived_burst_infers_retains_and_reviews_the_original(client, account,
             saved = db.get(FireFrame, identity)
             assert saved.label=='smoke' and not saved.data.get('region')
         assert current()['pending_hints']==0 and _ok(client.get(url+'/alerts'))['total']==0
+
+
+@pytest.mark.parametrize('variation',['different','overlap','pan','contrast','reviewed'])
+def test_later_secondary_position_has_one_slot_and_does_not_suppress_an_alarm(client,station,monkeypatch,variation):
+    """Accelerate only the scheduler, with synthetic weak predictions and an actual database."""
+    from io import BytesIO
+    from PIL import Image,ImageDraw
+    from generic_agents import industry_video_worker as worker
+    from generic_agents.models import now
+    from tests.test_fire_review import _change
+
+    wid,url,current,_,_ = station
+    path = _endpoint(url,current)
+    first_box = [.02,.04,.08,.12]
+    previous = _prediction(smoke_probability=.34,secondary_score=.1,box=first_box,
+                           secondary_box=first_box,observation_issue='single_frame',support_count=0)
+    new = dict(_local(),support_count=0,observation_issue='single_frame')
+    if variation=='overlap':
+        new['secondary_box'] = first_box
+    another = dict(new,secondary_box=[.57,.55,.63,.6])
+    alarm = dict(another,category='alert',smoke_probability=.87,box=SMALL,follow_up_box=SMALL,
+                 alarm=True,follow_up=True,observation_issue=None)
+    shots = []
+    for i in range(4):
+        frame = Image.new('RGB',(320,180),'white')
+        paint = ImageDraw.Draw(frame)
+        paint.rectangle([0,0,65 if i and variation=='pan' else 170,179],fill='navy')
+        size = 8 if variation=='contrast' else 4
+        paint.rectangle([195+10*i,10,195+size+10*i,10+size],fill='red')
+        data = BytesIO()
+        frame.save(data,format='JPEG')
+        shots.append(data.getvalue())
+    incoming = iter(shots)
+    answers = iter([previous,new,another,alarm])
+    monkeypatch.setattr(worker,'_blocked',_raise_blocked)
+    monkeypatch.setattr(worker,'capture',lambda *args:[(now(),next(incoming))])
+    monkeypatch.setattr(worker,'infer',lambda *args:[dict(next(answers))])
+    assert worker.watch_once(wid)
+    process(wid)
+    original = current()['latest']['signal']
+    if variation=='reviewed':
+        f, = _ok(client.get(path+'?view=hints'))['frames']
+        _change(client,path,'hint_label',frame_id=f['id'],label='clear')
+    sleep(2.05)
+    # A repeated region spends no slot. The third photo can still show a new one.
+    extra = {'different':1,'overlap':2}.get(variation)
+    for i in range(1,4):
+        with Session(engine()) as db,db.begin():
+            row = db.scalars(select(worker.Watch).filter_by(workspace_id=wid)).one()
+            assert row.data['sent']['signal']==original
+            row.due = now()-timedelta(seconds=1)
+        assert worker.watch_once(wid)
+        expected = i==3 or i==extra
+        assert bool(current()['latest'].get('signal'))==expected, (variation,i)
+        if expected:
+            process(wid)
+    assert _ok(client.get(url+'/alerts'))['total']==1
+    expected = [] if variation=='reviewed' else [shots[0]]
+    if extra:
+        expected.insert(0,shots[extra])
+    assert _hint_images(client,path,current)==expected

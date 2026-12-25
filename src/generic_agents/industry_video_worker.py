@@ -779,6 +779,17 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     clearer = bool(not publish and not matched and last and last.get('isolated_hint')
                    and last.get('needs_detail') and not last['alarm'] and detail == 'localized'
                    and stamp > datetime.fromisoformat(last['at']))
+    # A different small area in a later poll can be the first view of smoke.
+    # Spend the existing extra-photo slot, retaining the original reminder deadline.
+    if (not publish and not clearer and sequence is None and stable and last and last.get('isolated_hint')
+            and not last.get('alarm') and not last.get('needs_detail') and not data.get('review_photo')
+            and not (manual or checking or answer or issue or changed or missing or others
+                     or row.data.get('issue') or row.data.get('signal_outage')
+                     or getattr(batch,'interruption',None) or result.get('view_check')
+                     or result.get('view_stable') is False)
+            and detail=='localized' and result['smoke_probability']<.2):
+        from .fire_hints import another_position
+        clearer = another_position(db,p,row,grant,last,stamp,image,result)
     if clearer:
         publish = True
     if missing and not alarm:
