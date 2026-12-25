@@ -213,7 +213,7 @@ def aircraft(db, p, app, row):
                   pin=digest([value,aligned]), **_flight_clock(value,order.data['receipts'],row.created_at))
     if aligned and value.get('images') and service.paired_images and row.status != 'completed':
         from .fire_aircraft_pair import summary
-        flight['images'] = summary(value)
+        flight['images'] = summary(db, order, service)
     return flight
 
 

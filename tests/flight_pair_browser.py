@@ -7,7 +7,7 @@ from playwright.sync_api import expect, sync_playwright
 
 
 def run():
-    url, username, password, folder, digests = json.load(sys.stdin)
+    url, username, password, folder, digests, *measurements = json.load(sys.stdin)
     with sync_playwright() as runner:
         browser = runner.chromium.launch()
         page = browser.new_page(viewport={'width': 807, 'height': 636}, locale='zh-CN', timezone_id='Asia/Shanghai')
@@ -52,23 +52,29 @@ def run():
         page.route('**/flight-images/*/thermal', lambda route: route.fulfill(status=503), times=1)
         open_incident()
         expect(pair.get_by_role('button', name='放大查看可见光')).to_be_visible()
+        expect(pair.get_by_role('button', name='重试查看')).to_be_visible()
+        expect(pair).not_to_contain_text('°C')
         pair.get_by_role('button', name='重试查看').click()
-        for width, height in ((807, 636), (390, 844)):
+        for width, height in ((807, 636), (390, 844), (1280, 800)):
             page.set_viewport_size(dict(width=width, height=height))
             if width == 390:
                 page.reload()
                 open_incident()
+            if measurements:
+                expect(pair).to_contain_text(measurements[0])
+            else:
+                expect(pair).not_to_contain_text('°C')
             for name, digest in zip(('可见光', '热红外'), digests):
                 preview = pair.get_by_role('button', name='放大查看' + name)
                 expect(preview).to_be_visible()
                 image = preview.locator('img')
-                assert image.evaluate("""async img => {
+                assert image.evaluate("""async (img, size) => {
                     await img.decode();
-                    if (img.naturalWidth !== 254 || img.naturalHeight !== 254) return 'unexpected size';
+                    if (img.naturalWidth !== size[0] || img.naturalHeight !== size[1]) return 'unexpected size';
                     const bytes = await (await fetch(img.src)).arrayBuffer();
                     const sha = await crypto.subtle.digest("SHA-256",bytes);
                     return Array.from(new Uint8Array(sha),x=>x.toString(16).padStart(2,"0")).join("");
-                }""") == digest
+                }""", [640,512] if measurements else [254,254]) == digest
                 preview.click()
                 modal = pair.get_by_role('dialog', name=name+'大图')
                 expect(modal.locator('img')).to_be_visible()
@@ -77,6 +83,65 @@ def run():
             assert pair.evaluate("el => el.scrollWidth <= el.clientWidth+1")
             assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth")
             pair.screenshot(path=str(Path(folder)/f'flight-{width}.png'))
+            if width == 807:
+                page.route('**/flight-images/*/thermal', lambda route: route.fulfill(status=503), times=1)
+            times = pair.locator(':scope > figure time').evaluate_all('list => list.map(t => t.dateTime)')
+            pair.get_by_role('button', name='同屏对照', exact=True).click()
+            dialog = page.get_by_role('dialog', name='无人机同屏对照')
+            expect(dialog).to_be_visible()
+            panes = dialog.locator('figure')
+            first, second = panes.nth(0), panes.nth(1)
+            zoom = first.locator('.iv-focus')
+            first.get_by_role('button', name='放大画面').click()
+            expect(zoom).to_have_attribute('data-scale', '2')
+            if width == 807:
+                expect(second.get_by_role('button', name='重试查看')).to_be_visible()
+                expect(dialog).not_to_contain_text('°C')
+                second.get_by_role('button', name='重试查看').click()
+            expect(second.locator('.iv-focus')).to_have_attribute('data-scale', '1')
+            if measurements:
+                expect(dialog).to_contain_text(measurements[0])
+            else:
+                expect(dialog).not_to_contain_text('°C')
+            expect(zoom).to_have_attribute('data-scale', '2')
+            for index, digest in enumerate(digests):
+                pane = panes.nth(index)
+                expect(pane.locator('time')).to_have_attribute('datetime', times[index])
+                assert pane.locator('img').evaluate("""async img => {
+                    await img.decode();
+                    const bytes = await (await fetch(img.src)).arrayBuffer();
+                    const sha = await crypto.subtle.digest('SHA-256', bytes);
+                    return Array.from(new Uint8Array(sha),x=>x.toString(16).padStart(2,'0')).join('');
+                }""") == digest
+                expect(pane.locator('.iv-focus')).to_be_in_viewport(ratio=0.99)
+            rect = zoom.bounding_box()
+            if width>700:
+                other = second.locator('.iv-focus').bounding_box()
+                assert abs(rect['y']+rect['height']/2-other['y']-other['height']/2)<1
+            assert rect['width'] > 160 and rect['height'] > 160
+            x, y = rect['x'] + rect['width']/2, rect['y'] + rect['height']/2
+            before = zoom.locator('img').evaluate('img => img.style.transform')
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x + 32, y + 12, steps=4)
+            page.mouse.up()
+            page.wait_for_function('prev => document.querySelector(".ia-flight-frame img").style.transform !== prev', arg=before)
+            first.get_by_role('button', name='恢复全图').click()
+            expect(zoom).to_have_attribute('data-scale', '1')
+            assert dialog.evaluate("el => el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1")
+            page.screenshot(path=str(Path(folder)/f'flight-compare-{width}.png'))
+            if width == 390:
+                page.keyboard.press('Escape')
+            else:
+                dialog.get_by_role('button', name='关闭对照').click()
+            expect(dialog).not_to_be_visible()
+            expect(page.locator('dialog.ia-flight-compare img')).to_have_count(0)
+            expect(pair.get_by_role('button', name='放大查看可见光')).to_be_visible()
+        if measurements:
+            page.route('**/flight-images/*/thermal', lambda route: route.fulfill(status=403), times=1)
+            pair.get_by_role('button', name='同屏对照', exact=True).click()
+            expect(page.get_by_text('无人机画面访问权限已变更，请刷新材料。')).to_be_visible()
+            expect(page.locator('.ia-flight-pair img')).to_have_count(0)
         assert not errors
         browser.close()
 

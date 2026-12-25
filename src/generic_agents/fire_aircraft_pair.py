@@ -13,6 +13,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .contracts import Contract, digest
 from .models import Base, Row, Scoped, now
+from . import fire_radiometry as radiometry
 
 MAX_IMAGE = 1_048_576
 MAX_BODY = 2_830_000
@@ -33,6 +34,7 @@ class Images(Contract):
     thermal_at: AwareDatetime
     visible: str = Field(max_length=1_398_104, repr=False)
     thermal: str = Field(max_length=1_398_104, repr=False)
+    thermal_format: radiometry.ThermalFormat | None = None
 
     @field_validator('visible_at', 'thermal_at', mode='before')
     @classmethod
@@ -49,13 +51,18 @@ class Images(Contract):
             raw = [base64.b64decode(s, validate=True) for s in (self.visible, self.thermal)]
             if any(len(b) > MAX_IMAGE for b in raw) or raw[0] == raw[1]:
                 raise ValueError
-            if _pixels(raw[0]).tobytes() == _pixels(raw[1]).tobytes():
+            visible = _pixels(raw[0])
+            if self.thermal_format:
+                radiometry.raster(raw[1])
+            elif visible.tobytes() == _pixels(raw[1]).tobytes():
                 raise ValueError
         except (ValueError, OverflowError):
             raise HTTPException(422, '请核对同次拍摄的可见光和热红外画面。') from None
         details = dict(visible_at=times[0].isoformat(), thermal_at=times[1].isoformat(),
                        visible_sha=hashlib.sha256(raw[0]).hexdigest(),
                        thermal_sha=hashlib.sha256(raw[1]).hexdigest())
+        if self.thermal_format:
+            details['thermal_format'] = self.thermal_format
         return raw, times, details
 
 
@@ -87,7 +94,7 @@ def save(db, order, signature, decoded):
     data = order.data
     flight = data['flight_observation']
     if existing := flight.get('images'):
-        if any(existing[k] != v for k, v in details.items()):
+        if {k:v for k,v in existing.items() if k!='id'} != details:
             raise HTTPException(409, '已收到不同的画面。')
         saved = db.scalar(select(FlightImages).filter_by(
             workspace_id=order.workspace_id, order_id=order.id, receipt=signature).with_for_update())
@@ -114,8 +121,22 @@ def save(db, order, signature, decoded):
     return True
 
 
-def summary(observation):
-    return {k: observation['images'][k] for k in ('id', 'visible_at', 'thermal_at')}
+def _raw(db, order, channel):
+    obs = order.data['flight_observation']
+    raw = db.scalar(select(getattr(FlightImages, channel)).filter_by(
+        workspace_id=order.workspace_id, order_id=order.id, receipt=obs['receipt'], id=obs['images']['id']))
+    if raw and hashlib.sha256(raw).hexdigest() == obs['images'][channel + '_sha']:
+        return raw
+
+
+def summary(db, order, service):
+    images = order.data['flight_observation']['images']
+    result = {k: images[k] for k in ('id', 'visible_at', 'thermal_at')}
+    if images.get('thermal_format') and images['thermal_format'] == service.thermal_format:
+        # Never reuse an old number if the underlying exposure has been lost.
+        if raw := _raw(db, order, 'thermal'):
+            result['thermal_reading'] = radiometry.reading(raw)
+    return result
 
 
 def photograph(db, p, app, row, identity, channel):
@@ -132,13 +153,19 @@ def photograph(db, p, app, row, identity, channel):
     if not flight or flight.get('images', {}).get('id') != identity:
         raise missing
     order = db.scalar(_orders(_link(db, p, app)).filter_by(task_id=row.id))
-    obs = order.data['flight_observation']
-    raw = db.scalar(select(getattr(FlightImages, channel)).filter_by(
-        workspace_id=p.workspace_id, order_id=order.id, receipt=obs['receipt'], id=identity))
-    if not raw or hashlib.sha256(raw).hexdigest() != obs['images'][channel + '_sha']:
+    if not order or order.data.get('flight_observation', {}).get('images', {}).get('id') != identity:
+        raise missing
+    raw = _raw(db, order, channel)
+    if not raw:
         raise missing
     stream = io.BytesIO()
-    _pixels(raw).save(stream, format='PNG', compress_level=2)
+    if channel == 'thermal' and order.data['flight_observation']['images'].get('thermal_format'):
+        if 'thermal_reading' not in flight['images']:
+            raise missing
+        pixels = radiometry.render(raw)
+    else:
+        pixels = _pixels(raw)
+    pixels.save(stream, format='PNG', compress_level=2)
     return Response(stream.getvalue(), media_type='image/png', headers={
         'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'"})

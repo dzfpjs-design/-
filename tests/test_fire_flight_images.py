@@ -57,10 +57,12 @@ def check_photos(client, path, pair, url, account, tmp_path, monkeypatch):
         engine().dispose()
 
 
-def submit(client, gateway, enabled=True):
+def submit(client, gateway, enabled=True, *, thermal_format=None):
     machine, path, manage, issue, service, config = gateway
     catalogue = json.loads(config.read_text())
     catalogue['services'][0].update(corridor=network(), paired_images=enabled)
+    if thermal_format:
+        catalogue['services'][0].update(thermal_format=thermal_format)
     config.write_text(json.dumps(catalogue))
     _ok(client.post(manage, json=issue))
     _ok(machine.post(service + '/receive'))

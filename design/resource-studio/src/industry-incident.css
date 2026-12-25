@@ -42,6 +42,31 @@
 .ia-desk .ia-flight-pair .ia-photo button.ia-thumb{width:100%;height:auto;aspect-ratio:4/3;max-height:208px;background:#142639;border:0}
 .ia-flight-pair .ia-photo .ia-thumb img{object-fit:contain}
 .ia-flight-pair .ia-photo dialog img{width:min(86vw,1040px);height:min(74dvh,780px)}
+.ia-desk .ia-flight-pair .ia-bar{gap:6px}
+.ia-desk .ia-flight-pair figcaption small{flex-basis:100%;font-size:13px}
+.ia-hot-reading::before{content:"";display:inline-block;width:10px;height:10px;margin-right:5px;background:#ff6812;border-radius:2px}
+.ia-flight-compare[open]{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:auto minmax(0,1fr);gap:12px;
+  position:fixed;inset:0;margin:0;border:0;padding:12px;width:100vw;height:100dvh;max-width:none;max-height:none;
+  color:#19324d;background:#f3f7fb
+}
+.ia-flight-compare>.ia-bar{grid-column:1/-1}
+.ia-flight-compare figure{display:grid;grid-template-rows:auto minmax(0,1fr);min-width:0}
+.ia-flight-compare figure>button,.ia-flight-compare figure>span{place-self:center}
+.ia-flight-frame{position:relative;display:grid;place-items:center;container-type:size;margin-top:52px;background:#101c27}
+.ia-flight-frame .iv-watch-tools{position:absolute;top:-46px;left:0;right:0;justify-content:space-between}
+.ia-desk .ia-flight-frame .iv-watch-scale button{width:38px;padding:0;font-size:19px}
+.ia-flight-frame .iv-focus{margin:0;aspect-ratio:var(--ratio,1);width:min(100cqw,calc(100cqh * var(--ratio,1)))}
+.ia-flight-frame .iv-focus img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;transform-origin:0 0}
+.ia-desk .ia-flight-frame .iv-watch-caption{display:none}
+@media(min-width:701px),(orientation:landscape){
+  .ia-flight-compare[open]{grid-template-rows:auto auto minmax(0,1fr)}
+  .ia-flight-compare figure{grid-row:2/4;grid-template-rows:subgrid;row-gap:0}
+  .ia-flight-compare figcaption{align-content:start}
+}
+@media(max-width:700px) and (orientation:portrait){
+  .ia-flight-compare[open]{grid-template-columns:minmax(0,1fr);grid-template-rows:auto repeat(2,minmax(0,1fr));padding:8px;gap:6px}
+}
 .ia-incident-trail{margin:0 0 12px;background:white;border:1px solid #dbe4ee}
 .ia-report,.ia-incident-trail>div{display:flex;gap:4px 10px;align-items:baseline;flex-wrap:wrap;padding:8px 0;border-top:1px solid #d4e0ec;margin-top:6px}
 .ia-incident-trail>div{padding-block:6px 0;margin-top:6px}

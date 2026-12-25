@@ -33,7 +33,7 @@ function Tools({zoom,marked,show,mark,area}){
   </div>;
 }
 
-export function WatchFocus({src,label,box,caption}){
+export function WatchFocus({src,label,box,caption,onError}){
   const [view,move]=useState(full),[marked,mark]=useState(true);
   const drag=useRef(null);
   const {scale,x,y}=view;
@@ -92,7 +92,7 @@ export function WatchFocus({src,label,box,caption}){
           {marked?'隐藏标记':'显示标记'}</button>
       </div>}
     </div>
-    <Detail {...{src,label,box,view,marked}} controls={{
+    <Detail {...{src,label,box,view,marked,onError}} controls={{
       tabIndex:0,role:'group','aria-label':label+'缩放区域','data-scale':scale,
       onPointerDown:start,onPointerMove:pan,onPointerUp:finish,onPointerCancel:finish,
       onLostPointerCapture:finish,onKeyDown:key

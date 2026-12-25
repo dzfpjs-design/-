@@ -128,7 +128,7 @@ function AlarmThumbnail({src,label,regions,failed,onLoaded,neighbor,renderOverla
   </>;
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState,primaryLabel,initialFocus=null,areaAction,renderOverlay}){
+function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState,primaryLabel,initialFocus=null,areaAction,renderOverlay,renderInline}){
   const regions=smokeRegions(smoke,neighbor);
   const renderPreview=custom||(regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}
     {...{neighbor,primaryLabel,initialFocus,areaAction}}/>:null);
@@ -154,6 +154,8 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markT
   },[url,requestFile,attempt,onUnavailable,onImageState]);
   function decoded(event){onImageState?.('ready');onLoaded?.(event);}
   function unreadable(){fail(true);onImageState?.('failed');}
+  if(renderInline)return failed?<button type="button" onClick={()=>retry(attempt+1)}>重试查看</button>:
+    src?renderInline({src,label,onError:unreadable}):<span role="status">读取中…</span>;
   return <div className="ia-photo">
     {markThumbnail&&regions.length>0&&src&&!failed&&!custom&&
       <strong className="ia-photo-zone">{primaryLabel && primaryLabel+' · '}{regions[1]?.kind==='primary'?'多处疑似烟雾':pictureZone(regions[0].box)}</strong>}

@@ -77,6 +77,7 @@ class Service(Contract):
     token_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
     corridor: Corridor | None = None
     paired_images: StrictBool | None = None
+    thermal_format: pairs.radiometry.ThermalFormat | None = None
 
     @property
     def pin(self):
@@ -609,6 +610,8 @@ def _save_images(db, request, service_id, content):
     app = load_app(db, owner, link.app_id)
     _check(service.paired_images and service.corridor and _allowed(db, app, link, service),
            '当前服务未获画面回传授权。', 403)
+    _check(not upload.images.thermal_format or service.thermal_format == upload.images.thermal_format,
+           '当前服务未获测温数据回传授权。', 403)
     order = db.scalar(_orders(link).filter_by(task_id=str(body.task_id)).with_for_update())
     _check(order and order.data['pin'] == service.pin and body.device_id == service.device_id
            and order.data.get('airborne_automation') == settings_for(db, app, link.workspace_id).revision)

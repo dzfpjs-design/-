@@ -2,6 +2,7 @@ import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import {AlertTitle,useDisplayReceipt} from './IndustryAlertDisplay.jsx';
 import IndustryInfrared from './IndustryInfrared';
+import {WatchFocus} from './IndustrySmokeFocus.jsx';
 import './industry-incident.css';
 
 const displayTime=value=>value?new Date(value).toLocaleString('zh-CN',{
@@ -494,6 +495,67 @@ function SourceReview({channels,entries,rows,frameViewer}){
   </>;
 }
 
+function FlightPair({pair,base,Photo,requestFile}){
+  const modal=useRef(null);
+  const [open,setOpen]=useState(false);
+  const [previewHeat,setPreviewHeat]=useState('loading');
+  const [largeHeat,setLargeHeat]=useState('loading');
+  const [denied,setDenied]=useState(false);
+  const unavailable=useCallback(status=>{
+    if(status===401||status===403){modal.current?.close();setDenied(true);}
+  },[]);
+  useEffect(()=>{
+    if(!open)return;
+    const close=()=>modal.current?.close();
+    const hide=()=>{if(document.hidden)close();};
+    document.addEventListener('visibilitychange',hide);
+    window.addEventListener('pagehide',close);
+    return ()=>{
+      document.removeEventListener('visibilitychange',hide);
+      window.removeEventListener('pagehide',close);
+    };
+  },[open]);
+  if(denied)return <p role="alert">无人机画面访问权限已变更，请刷新材料。</p>;
+  const reading=pair.thermal_reading;
+  const temperature=Number.isFinite(reading?.peak_c)&&Number.isSafeInteger(reading.pixels_80c)&&reading.pixels_80c>=0?
+    '最高表观温度 '+reading.peak_c.toFixed(1)+' °C　'+(reading.pixels_80c?
+      reading.pixels_80c.toLocaleString('zh-CN')+' 个像素达到 80 °C':'未见 80 °C 以上区域'):null;
+  const pictures=[['visible','可见光',pair.visible_at],['thermal','热红外',pair.thermal_at]].map(([channel,label,at])=>({
+    channel,photo:{label,requestFile,onUnavailable:unavailable,url:base+'/flight-images/'+encodeURIComponent(pair.id)+'/'+channel},
+    caption:state=><figcaption>{label}<time dateTime={at}>{cameraClock.format(new Date(at))}</time>
+      {channel==='thermal'&&state==='ready'&&temperature&&
+        <small className={reading.pixels_80c?'ia-hot-reading':''}>{temperature}</small>}
+    </figcaption>
+  }));
+  return <section className="ia-flight-pair" aria-label="无人机回传">
+    <div className="ia-bar"><b>无人机回传</b><small>北京时间</small>
+      <button type="button" aria-haspopup="dialog" onClick={()=>{setLargeHeat('loading');setOpen(true);modal.current.showModal();}}>同屏对照</button>
+    </div>
+    {pictures.map(({channel,photo,caption})=><figure key={channel}>
+      <Photo {...photo} onImageState={channel==='thermal'?setPreviewHeat:undefined}/>{caption(previewHeat)}
+    </figure>)}
+    <dialog ref={modal} className="ia-flight-compare" aria-label="无人机同屏对照"
+      onCancel={e=>e.stopPropagation()} onClose={e=>{if(!e.currentTarget.open)setOpen(false);}}>
+      {open&&<>
+        <div className="ia-bar"><b>无人机同屏对照</b><small>北京时间</small>
+          <button type="button" onClick={()=>modal.current.close()}>关闭对照</button>
+        </div>
+        {pictures.map(({channel,photo,caption})=><figure key={channel}>
+          {caption(largeHeat)}
+          <Photo {...photo} onImageState={channel==='thermal'?setLargeHeat:undefined}
+            renderInline={props=><div key={props.src} className="ia-flight-frame"
+            onLoadCapture={({currentTarget,target})=>{
+              currentTarget.style.setProperty('--ratio',target.naturalWidth/target.naturalHeight);
+              if(channel==='thermal')setLargeHeat('ready');
+            }}>
+            <WatchFocus {...props}/>
+          </div>}/>
+        </figure>)}
+      </>}
+    </dialog>
+  </section>;
+}
+
 export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
   const rows=useRef([]);
   const keep=useRef(null);
@@ -531,14 +593,8 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
     {!stale&&!error&&!entries.length&&!reports.length&&!showPair&&!evidence?.message&&!evidence?.fusion&&<small>暂无可核对的观测</small>}
     {!stale&&!error&&evidence?.message&&<p className={evidence.conflict||evidence.changed?'ia-incident-conflict':''}>{evidence.message}</p>}
     {!stale&&!error&&evidence?.conflict&&!evidence.message&&<p className="ia-incident-conflict">观测结果有分歧，需核对原始记录。</p>}
-    {showPair&&<section className="ia-flight-pair" aria-label="无人机回传" key={pair.id}>
-      <div className="ia-bar"><b>无人机回传</b><small>北京时间</small></div>
-      {[['visible','可见光',pair.visible_at],['thermal','热红外',pair.thermal_at]].map(([channel,label,at])=>
-        <figure key={channel}>
-          <Photo label={label} requestFile={requestFile} url={base+'/flight-images/'+encodeURIComponent(pair.id)+'/'+channel}/>
-          <figcaption>{label}<time dateTime={at}>{cameraClock.format(new Date(at))}</time></figcaption>
-        </figure>)}
-    </section>}
+    {showPair&&<FlightPair key={JSON.stringify([base,taskId,taskVersion,evidence.token,pair.id,pair.visible_at,pair.thermal_at])}
+      {...{pair,base,Photo,requestFile}}/>}
     {reports.length>0&&<details open={reports.length===1}>
       <summary>人工上报 · {reports.length} 条</summary>
       {reports.map((entry,i)=><div className="ia-report" key={i}>
