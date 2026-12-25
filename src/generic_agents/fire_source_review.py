@@ -90,6 +90,8 @@ def _flight(flight, votes):
         return '回报异常','support',None
     if flight['verdict']=='alarm':
         return '后续异常','check','接警满 15 分钟后收到异常回报，请重新核查现场。'
+    if flight['verdict']=='clear':
+        return '回报未见异常','check','请核实观测是否覆盖异常位置，并到场核查。'
     return _READINGS[flight['verdict']],'context',None
 
 

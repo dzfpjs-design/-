@@ -10,6 +10,18 @@ from generic_agents.fire_source_review import channels
 OPEN = datetime(2026,12,1,2,0,tzinfo=timezone.utc)
 
 
+@pytest.mark.parametrize("reading", [None, {"peak_c":33, "pixels_80c":0}, {"peak_c":189.57, "pixels_80c":8187}])
+def test_a_flight_negative_and_temperature_are_not_independent_verification(reading):
+    images = {"thermal_reading": reading} if reading else {}
+    flight = dict(aligned=True, period="intake", verdict="clear", images=images)
+    result = combine([], [], flight, has_location=True)
+    assert not result["sources"] and "不足以排除" in result["title"]
+    card, = channels([], [], flight, result["sources"])
+    assert card["tone"] == "check" and "覆盖异常位置" in card["guide"]
+    moved, = channels([], [], dict(flight, aligned=False), [])
+    assert moved["label"] == "航线待核"
+
+
 def test_an_unresolved_recheck_does_not_present_an_earlier_clear_as_current():
     flight = dict(aligned=True, period="intake", verdict="alarm")
     records = [dict(findings={"field": v}) for v in ("clear", "unknown")]

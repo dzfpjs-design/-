@@ -63,10 +63,12 @@ def test_do_not_infer_command_permission(change, message):
 
 
 @pytest.fixture
-def routes(client, site):
+def routes(client, site, request):
     machine, path, manage, issue, service, config = site
     catalogue = json.loads(config.read_text())
     catalogue['services'][0]['corridor'] = network()
+    if getattr(request, 'param', False):
+        catalogue['services'][0]['paired_images'] = True
     config.write_text(json.dumps(catalogue))
     _ok(client.post(manage, json=issue))
     assert _ok(machine.post(service+'/receive'))['authorization_revision'] == 1
@@ -189,7 +191,9 @@ def _fire_app(client):
 
 
 @pytest.mark.parametrize('site', [_fire_app], indirect=True)
-@pytest.mark.parametrize('landing', ['alarm', 'clear', 'unknown', None])
+@pytest.mark.parametrize('landing,routes', [('alarm', False), ('clear', False), ('unknown', False),
+                                            (None, False), ('airborne', True)], indirect=['routes'],
+                         ids=['alarm', 'clear', 'unknown', 'None', 'airborne'])
 def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(
         client, routes, site, landing, account, tmp_path, monkeypatch):
     from uuid import uuid4
@@ -241,14 +245,38 @@ def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(
     _ok(machine.post(receipt, json=result))
     start = send('start')
     flying = dict(result, status='flying', plan=None, request_id=start['request_id'], evidence_digest='2'*64)
+    airborne = landing == 'airborne'
+    if airborne:
+        landing = 'clear'
     early = landing != 'alarm'
     if early:
-        flying['finding'] = 'alarm'
+        flying['finding'] = 'clear' if airborne else 'alarm'
     _ok(machine.post(receipt, json=flying))
+    if airborne:
+        from tests.test_fire_flight_images import pictures, prepare
+        initial = read()['incident_evidence']
+        assert '无人机' not in initial['fusion']['sources']
+        assert '仍需现场核实' in _ok(client.get(path+'/aircraft'))['observation']
+        report = {k: flying[k] for k in ('task_id', 'request_id', 'route_digest', 'device_id')}
+        report.update(status='observed', finding='alarm')
+        pair, at = pictures(), now()
+        endpoint = service+'/flight-images'
+        for bad, stamp in ((dict(report, finding='clear'), at), (dict(report, route_digest='0'*64), at),
+                           (dict(report, request_id=str(uuid4())), at), (report, at-timedelta(minutes=3))):
+            assert machine.post(endpoint, json=prepare(bad, pair, stamp)).status_code == 409
+        assert read()['incident_evidence']['token'] == initial['token']
+        upload = prepare(report, pair, at)
+        _ok(machine.post(endpoint, json=upload))
+        alert_token = read()['incident_evidence']['token']
+        assert alert_token != initial['token']
+        _ok(machine.post(receipt, json=flying))
+        _ok(machine.post(endpoint, json=upload))
+        assert read()['incident_evidence']['token'] == alert_token
+        assert _ok(client.get(path+'/aircraft'))['status'] == 'flying'
     if early:
         engine().dispose()
         observed = read()['incident_evidence']
-        assert 'flight_images' not in observed and '无人机' in observed['fusion']['sources']
+        assert ('flight_images' in observed) == airborne and '无人机' in observed['fusion']['sources']
 
     # Withdraw the detector grant. The new flight report must be sufficient
     # by itself to challenge the signed clear camera and ground observations.
@@ -282,6 +310,9 @@ def test_field_clear_cannot_exclude_after_a_new_verified_flight_alarm(
     assert read()['incident_evidence']['token'] == before['token']
     _ok(machine.post(receipt, json=landed))
     _ok(machine.post(receipt, json=landed))
+    if airborne:
+        assert machine.post(endpoint, json=upload).status_code == 409
+        assert client.get(path+'/flight-images/'+observed['flight_images']['id']+'/thermal').status_code == 404
     _ok(machine.post(receipt, json=dict(landed, status='ended', finding=None, evidence_digest='4'*64)))
     _ok(client.post(path+'/aircraft/reconcile', json={}))
     if early:

@@ -4,6 +4,8 @@
 
 ## 对值守的实际影响
 
+下表的 113 起只排除了复合火场成员。与影像定标资料联用时，还需另剔除 3 起元数据冲突，最终保留 [110 起独立野火](FIRE_HMS.md)。该批档案用于历史对照，未提供摄像头首烟时间真值。
+
 对[原 116 个历史火场](FIRE_PERIMETERS.md)按 IRWIN 编号查询 [NIFC WFIGS](https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Incident_Locations/FeatureServer/0)。116 条的州、UTC 发现日、野火类别和唯一编号都能核对。3 条有复合火场归属，成员单独列出。保留的 113 个不同编号可复测过火区域、热观测和时间关联，**不能充当 113 起摄像头首烟盲测**。
 
 | 发现后的观测 | 全部 116 条 | 排除复合火场成员的 113 条 |

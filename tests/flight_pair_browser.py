@@ -42,6 +42,13 @@ def run():
                 expect(pair).to_have_count(0)
                 expect(page.get_by_role('button', name='派人复查')).to_be_visible()
                 expect(page.get_by_role('button', name='排除并归档')).to_have_count(0)
+                result.get_by_role('group', name='按来源核对').get_by_role('button', name='无人机').click()
+                detail = result.get_by_role('region', name='无人机依据')
+                expect(detail).to_contain_text('飞行中回报异常')
+                expect(detail).to_contain_text('降落回报 · 未见异常')
+                expect(detail.locator('time')).to_have_count(2)
+                times = detail.locator('time').evaluate_all('list => list.map(t => Date.parse(t.dateTime))')
+                assert times[0] < times[1]
                 assert page.evaluate("document.documentElement.scrollWidth<=window.innerWidth")
                 assert result.evaluate("el => el.scrollWidth <= el.clientWidth+1")
                 result.screenshot(path=str(Path(folder)/f'conflict-{width}.png'))

@@ -57,7 +57,7 @@ def check_photos(client, path, pair, url, account, tmp_path, monkeypatch):
         engine().dispose()
 
 
-def submit(client, gateway, enabled=True, *, thermal_format=None):
+def submit(client, gateway, enabled=True, *, thermal_format=None, takeoff_finding=None):
     machine, path, manage, issue, service, config = gateway
     catalogue = json.loads(config.read_text())
     catalogue['services'][0].update(corridor=network(), paired_images=enabled)
@@ -81,6 +81,8 @@ def submit(client, gateway, enabled=True, *, thermal_format=None):
     _ok(machine.post(service + '/receipt', json=planned))
     start = fly('start')
     flying = dict(planned, status='flying', plan=None, request_id=start['request_id'], evidence_digest='2'*64)
+    if takeoff_finding:
+        flying['finding'] = takeoff_finding
     _ok(machine.post(service + '/receipt', json=flying))
     return dict(flying, status='landed', grounded=True, finding='alarm')
 
@@ -96,6 +98,58 @@ def prepare(receipt, pair, at):
                   thermal=base64.b64encode(pair[1]).decode())
     images['thermal_at'] = local.isoformat()
     return dict(receipt=dict(receipt, evidence_digest=proof), images=images)
+
+
+@pytest.mark.parametrize('finding', ['clear', 'unknown'])
+def test_only_a_bound_takeoff_without_existing_images_can_yield_to_an_alarm(finding):
+    from types import SimpleNamespace
+    from generic_agents.industry_aircraft_gateway import _initial_report_can_yield
+    observation = dict(phase='flying', finding=finding, revision=1, route='outbound', receipt='start')
+    report = SimpleNamespace(finding='alarm', route_digest='outbound')
+    assert _initial_report_can_yield(observation, report, ['start'], 1)
+    old = dict(observation)
+    del old['phase']
+    for invalid in (old, dict(observation, phase='landed'), dict(observation, phase='observed'),
+                    dict(observation, revision=0), dict(observation, receipt='old'), dict(observation, route='other'),
+                    dict(observation, finding='alarm'), dict(observation, images={'id':'old'}),
+                    dict(observation, prior_alarm=True)):
+        assert not _initial_report_can_yield(invalid, report, ['start'], 1)
+
+
+@pytest.mark.parametrize('site', [_fire_app], indirect=True)
+@pytest.mark.parametrize('finding', ['clear', 'unknown'])
+def test_legacy_takeoff_requires_the_original_receipt_before_accepting_alarm(client, site, finding):  # noqa: F811
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from generic_agents.industry_aircraft_gateway import IndustryAircraftOrder
+
+    machine, path, _, _, service, _ = site
+    landed = submit(client, site, takeoff_finding=finding)
+    report = {k: landed[k] for k in ('request_id', 'task_id', 'device_id', 'route_digest')}
+    upload = prepare(dict(report, status='observed', finding='alarm'), pictures(), now())
+    endpoint = service + '/flight-images'
+
+    def legacy(evidence):
+        with Session(engine()) as db, db.begin():
+            order = db.scalar(select(IndustryAircraftOrder).filter_by(task_id=landed['task_id']))
+            observation = dict(order.data['flight_observation'])
+            observation.pop('phase', None)
+            assert observation['receipt'] == order.data['receipts'][-1]
+            order.data = dict(order.data, flight_observation=observation, evidence_digest=evidence)
+        engine().dispose()
+
+    # A matching route and an existing receipt ID alone cannot prove takeoff.
+    legacy('3'*64)
+    assert machine.post(endpoint, json=upload).status_code == 409
+    assert 'flight_images' not in _ok(client.get(path))['incident_evidence']
+    legacy('2'*64)
+    _ok(machine.post(endpoint, json=upload))
+    engine().dispose()
+    current = _ok(client.get(path))['incident_evidence']
+    assert 'flight_images' in current and current['fusion']['sources'].count('无人机') == 1
+    assert _ok(client.get(path+'/aircraft'))['status'] == 'flying'
+    _ok(machine.post(endpoint, json=upload))
+    assert _ok(client.get(path))['incident_evidence']['token'] == current['token']
 
 
 @pytest.mark.parametrize('site', [_fire_app], indirect=True)
@@ -153,6 +207,7 @@ def test_inflight_return_does_not_control_aircraft_or_erase_alarm(
         assert evidence()['flight_images'] == current['flight_images']
         _ok(machine.post(endpoint, json=upload))
     else:
+        assert '飞行中曾报告异常' in _ok(client.get(path+'/aircraft'))['observation']
         assert client.get(original).status_code == 404
         assert 'flight_images' not in evidence()
         assert machine.post(endpoint, json=upload).status_code == 409

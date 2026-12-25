@@ -251,7 +251,15 @@ _STATES = {
     'landed': ('已降落，请核对后结束任务。', ['finish']),
     'ended': ('设备端已确认任务结束。', []),
 }
-_OBSERVATIONS = {'alarm': '发现异常，请核实现场。', 'clear': '现场未见异常。', 'unknown': '暂时无法判断。'}
+_OBSERVATIONS = {'alarm': '发现异常，请核实现场。', 'clear': '无人机回报未见异常，仍需现场核实。', 'unknown': '暂时无法判断。'}
+
+
+def _observation_text(order):
+    if order:
+        observation = order.data.get('flight_observation') or {}
+        if observation.get('prior_alarm'):
+            return '飞行中曾报告异常，请核对飞行记录并核实现场。'
+        return _OBSERVATIONS.get(observation.get('finding', order.data.get('finding')))
 
 
 def _valid_plan(order):
@@ -369,7 +377,7 @@ class SiteProvider:
             device_name=link.data['name'], last_request_id=order.request_id if order else None,
             status=status, **info,
             plan=order.data.get('plan') if order else None,
-            observation=_OBSERVATIONS.get(order.data.get('finding')) if order else None)
+            observation=_observation_text(order))
 
     def record_intent(self, db, scope, action, request_id):
         state = self.read(db, scope)
@@ -562,7 +570,7 @@ def receipt(service_id: UUID, body: ServiceReceipt, request: Request, db: DB):
     if body.finding:
         previous = data.get('flight_observation', {})
         data['finding'] = body.finding
-        data['flight_observation'] = dict(finding=body.finding, at=now().isoformat(),
+        data['flight_observation'] = dict(finding=body.finding, phase=body.status, at=now().isoformat(),
             route=data.get('route_digest'), receipt=signature, revision=link.revision)
         # Images are optional. Keep the earlier signed alarm for this order
         # and route, without transferring its pictures to the landing report.
@@ -594,6 +602,30 @@ class FlightUpload(Contract):
     images: pairs.Images
 
 
+def _initial_report_can_yield(observation, body, receipts, revision, *, order=None):
+    # The takeoff acknowledgement may precede the first view of the incident.
+    # Only an explicit alarm can replace its non-alarm, never an existing pair.
+    if not (body.finding == 'alarm' and observation.get('finding') in ('clear', 'unknown')
+            and not observation.get('prior_alarm') and 'images' not in observation
+            and observation.get('revision') == revision and observation.get('route') == body.route_digest
+            and observation.get('receipt') in receipts):
+        return False
+    if 'phase' in observation:
+        return observation['phase'] == 'flying'
+    # Older orders did not store the phase. Require an exact reconstruction of
+    # the last accepted takeoff receipt, including its original evidence digest.
+    if (not order or order.action != 'start' or order.status != 'flying'
+            or receipts[-1] != observation['receipt'] or order.data.get('finding') != observation['finding']):
+        return False
+    try:
+        takeoff = ServiceReceipt(request_id=order.request_id, task_id=order.task_id, device_id=body.device_id,
+                                 status='flying', route_digest=order.data.get('route_digest'),
+                                 finding=observation['finding'], evidence_digest=order.data.get('evidence_digest'))
+    except ValidationError:
+        return False
+    return digest(takeoff.model_dump(mode='json')) == observation['receipt']
+
+
 def _save_images(db, request, service_id, content):
     try:
         upload = FlightUpload.model_validate_json(content)
@@ -617,7 +649,8 @@ def _save_images(db, request, service_id, content):
            and order.data.get('airborne_automation') == settings_for(db, app, link.workspace_id).revision)
     signature = digest(body.model_dump(mode='json'))
     observation = order.data.get('flight_observation')
-    first = body.status == 'observed' and not observation
+    first = body.status == 'observed' and (not observation or _initial_report_can_yield(
+        observation, body, order.data['receipts'], link.revision, order=order))
     if first:
         _check(order.status == 'flying' and order.action == 'start'
                and str(body.request_id) == order.request_id and body.route_digest == order.data.get('route_digest'))
@@ -634,7 +667,7 @@ def _save_images(db, request, service_id, content):
     if first:
         # Only the observation changes. This is not a command acknowledgement
         # and cannot advance the flight state or refresh the safety heartbeat.
-        observation = dict(finding=body.finding, at=now().isoformat(), route=body.route_digest,
+        observation = dict(finding=body.finding, phase=body.status, at=now().isoformat(), route=body.route_digest,
                            receipt=signature, revision=link.revision)
         order.data = dict(order.data, flight_observation=observation, finding=body.finding,
                           receipts=[*order.data['receipts'], signature])

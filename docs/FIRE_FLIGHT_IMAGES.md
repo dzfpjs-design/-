@@ -16,7 +16,8 @@
 
 1. 网关完成航线核对，收到起飞回执成功响应后再取同一次观测的两张 JPEG。各不超过 1 MiB，边长 128 至 4096 像素，每张不超过 4194304 像素，支持 RGB 和灰度。两图应各自具有时区明确的拍摄时刻，相差不超过 1 秒。两通道像素相同会被拒绝。
 2. 可在飞行中首次回传，也可对已收到的降落判读补图。使用同一受信服务、HTTPS 和原设备鉴权，向 `POST /api/industry-aircraft/{service_id}/flight-images` 发送 JSON，最大 2830000 字节。顶层 `images` 包含固定来源 `source=onboard`、ISO 8601 格式的 `visible_at` 和 `thermal_at`，以及标准 Base64 的 `visible` 和 `thermal`。顶层 `receipt` 分两种。
-   - **飞行中**。在起飞回执成功、飞行状态仍为飞行中且本航次尚未提交判读时使用。字段仅包含 `status=observed`、`task_id`、起飞请求的 `request_id`、`device_id`、`route_digest`、`finding` 和 `evidence_digest`。判读取值为 `alarm`、`clear` 或 `unknown`。提交后不改变飞行状态或延长设备心跳，不触发起飞或返航。同一航次只接收一组在途判读。在途回传无论是否成功，降落都应独立上报。
+   - **飞行中**。起飞回执成功、飞行状态仍为飞行中时使用。字段仅包含 `status=observed`、`task_id`、起飞请求的 `request_id`、`device_id`、`route_digest`、`finding` 和 `evidence_digest`。判读取值为 `alarm`、`clear` 或 `unknown`。提交后不改变飞行状态或延长设备心跳，不触发起飞或返航。同一航次只接收一组在途判读。在途回传无论是否成功，降落都应独立上报。
+   - 起飞时已回报“未见异常”或“无法判断”且尚无双图时，同一授权、任务、位置和航线的首次在途告警双图可更新判读。旧版未保存飞行阶段时，须能用原始证据摘要重建并匹配最近一次起飞回执。已收到的双图和既有告警不能被替换。返航后不接受新的在途判读。降落时未见异常仍保留此前告警，分别展示两个时刻，要求核实实际观测范围。
    - **降落后补图**。先按原接口提交含有判读和证据摘要的降落回执，再用该回执原文补图。没有新判读时正常提交无判读的降落回执，系统保留已收到的在途画面。有新判读时仅展示与新回执匹配的画面，旧链接失效。在途曾报告异常但降落报告未复现时，保留分歧并提示重新核查。新旧图均归同一无人机来源。
 3. 仅允许在起飞回执后拍摄的画面，拍摄时刻不得晚于相应在途上报或降落回执的接收时刻。首次登记时距较早拍摄时间至多 120 秒。该时限需要现场校时和回传时延验证。长航程优先在途回传，不能改写原始拍摄时间。
 4. 网关计算 `evidence_digest` 的参考实现为 `fire_aircraft_pair.evidence_digest`。先把两图原始字节分别做 SHA-256，得到小写十六进制的 `visible_sha` 和 `thermal_sha`。加上两个时间字段组成四项字典，时间统一转 UTC 并按 Python 的 `datetime.isoformat()` 输出。对列表 `["flight-images-v1", status, task_id, request_id, device_id, route_digest, finding, 四项字典]` 取平台 `contracts.digest`。UUID 使用标准小写带连字符格式。测试中的 `prepare` 演示独立计算。
