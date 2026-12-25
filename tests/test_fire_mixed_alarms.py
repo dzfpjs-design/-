@@ -31,7 +31,7 @@ def _break(kind):
                 category='insufficient', visibility='detail', view_changed=True, reason='镜头转向')
 
 
-def _read(wid, monkeypatch, frames, *following, verified=False):
+def _read(wid, monkeypatch, frames, *following, verified=False, disconnect=False):
     def batch(items):
         return [(now(), _media(serial)) for serial, _ in items]
 
@@ -39,6 +39,8 @@ def _read(wid, monkeypatch, frames, *following, verified=False):
         for items in (frames, *following):
             validate()
             submit(batch(items))
+        if disconnect:
+            raise EOFError('stream ended')
 
     predictions = {_media(serial): result for items in (frames, *following) for serial, result in items}
 
@@ -56,7 +58,7 @@ def _read(wid, monkeypatch, frames, *following, verified=False):
         return results
 
     monkeypatch.setattr(video, 'infer', infer)
-    if following:
+    if following or disconnect:
         monkeypatch.setattr(video, 'read_segment', segment)
     else:
         monkeypatch.setattr(video, 'capture', lambda *args: batch(frames))
@@ -225,3 +227,55 @@ def test_alarm_during_pan_survives_beside_a_stable_alarm_without_flooding(
     (signal, task), = after.items()-entries.items()
     assert task not in entries.values()
     assert _original(client, url, task, signal) == _media(9)
+
+
+@pytest.mark.parametrize('interruption', ['disconnect', 'expired_lease', 'clock_gap'])
+def test_reconnect_during_camera_turn_keeps_first_fresh_alarm_after_replay(
+        client, station, monkeypatch, interruption):  # noqa: F811
+    from datetime import timedelta
+    from tests.test_fire_continuous_watch import start
+    from tests.test_fire_sampling import _due
+    wid, url, current, _, _ = station
+    start(client, station)
+    turning = dict(_alarm(SMALL_RIGHT, .88), view_changed=True)
+    replay = [(1, turning)]
+    initial = _read(wid, monkeypatch, replay, [(2, turning)], disconnect=interruption == 'disconnect')
+    (signal, task), = initial.items()
+    assert _original(client, url, task, signal) == _media(1)
+    assert bool(current()['issue']) == (interruption == 'disconnect')
+    if interruption == 'expired_lease':
+        _due(wid)
+        assert video._claim(wid)
+    elif interruption == 'clock_gap':
+        with Session(engine()) as db, db.begin():
+            row = db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
+            row.data = dict(row.data, received_through=(now()-timedelta(seconds=5)).isoformat())
+    _due(wid)
+    # Neither repeated old bytes nor a new reader lease can spend the recovery.
+    assert _read(wid, monkeypatch, replay, replay) == initial
+    assert not current()['issue'] and current()['frame']['signal'] == signal
+    _due(wid)
+    recovered = _read(wid, monkeypatch, replay, [(3, turning)], [(4, turning)])
+    (fresh, new_task), = recovered.items()-initial.items()
+    assert _original(client, url, new_task, fresh) == _media(3)
+    assert current()['frame']['signal'] == fresh
+
+
+def test_reconnect_keeps_unconfirmed_alarm_before_return_to_fixed_view(
+        client, station, monkeypatch):  # noqa: F811
+    from tests.test_fire_continuous_watch import start
+    from tests.test_fire_sampling import _due
+    wid, url, _, _, _ = station
+    start(client, station)
+    moving = dict(_alarm(SMALL_RIGHT, .84), view_check='unconfirmed')
+    fixed = dict(_alarm(SMALL_LEFT, .95), view_stable=True)
+    replay = [(1, moving)]
+    initial = _read(wid, monkeypatch, replay, disconnect=True)
+    assert len(initial) == 1
+    _due(wid)
+    # The fixed-view alarm wins the preview. Its arrival cannot hide the
+    # first original received while the camera was still being aligned.
+    recovered = _read(wid, monkeypatch, replay, [(2, moving), (3, fixed)])
+    photos = {_original(client, url, task, signal)
+              for signal, task in recovered.items()-initial.items()}
+    assert photos == {_media(2), _media(3)}

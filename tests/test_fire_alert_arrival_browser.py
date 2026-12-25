@@ -184,7 +184,11 @@ else:
         # pictures do not include the genuine first successor, frame 446.
         ('pos07','08be03a2c35ec389e80e19a2df9ae3d4671c40d290484a38421ef2effa6c386c',
          '1/10', ((433,436,439,442,445), (450,)), 445, 446, False),
-    ],ids=['opening','interrupted','previous','later'])
+        # First lookback is a genuine short peak. Lose the next inference
+        # after this peak is already confirmed by the local detector.
+        ('pos03','7543fe7e956e999911c4b684a376f0009caad634c52f71a0b625df542cdb1e6f',
+         '66667/1000000', ((156,), (159,)), 159, 157, 'timeout'),
+    ],ids=['opening','interrupted','previous','later','later-timeout'])
     def test_camera_opening_straddles_batches(client,account,monkeypatch,tmp_path,
                                              name,ledger,period,groups,trigger,recovered,damage):
         """Replay pinned short peaks with a controlled sample phase and real inference."""
@@ -198,14 +202,25 @@ else:
         rows = json.loads(checked(folder/'result.json', ledger))['rows']
         first = groups[0][0]
         frames = {i:checked(folder/f'{i:06d}.jpg',rows[i]['jpeg']) for i in range(first,groups[-1][-1]+1)}
-        assert .40 <= rows[trigger]['primary'] < .50 <= rows[recovered]['primary']
+        minimum = .35 if damage == 'timeout' else .40
+        assert minimum <= rows[trigger]['primary'] < .50 <= rows[recovered]['primary']
         assert all(rows[i]['primary'] < .5 for group in groups for i in group)
         monkeypatch.setenv('GA_EXPECT_ALARM_PHOTO', rows[recovered]['jpeg'])
         monkeypatch.setattr(settings(),'video_watch_adjacent',True)
         monkeypatch.setattr(settings(),'video_watch_interval_review',True)
         for station in _station(client,account):
             wid,current,_ = start(client,station)
-            if damage:
+            if damage == 'timeout':
+                original_infer = worker.infer
+                pairs = []
+                def infer(batch, context, pins, validate):
+                    if context.get('_check_pairs'):
+                        pairs.append(batch[0][1])
+                        if len(pairs) == 2:
+                            raise TimeoutError('optional detector')
+                    return original_infer(batch, context, pins, validate)
+                monkeypatch.setattr(worker, 'infer', infer)
+            elif damage:
                 from generic_agents import evidence
                 original = evidence.save_evidence
                 attempts = []
@@ -259,7 +274,9 @@ else:
                     pytest.fail('No alarm for the recovered frame')
             engine().dispose()
             with Session(engine()) as db:
-                if damage:
+                if damage == 'timeout':
+                    assert pairs == [frames[157], frames[158]]
+                elif damage:
                     from generic_agents.models import Evidence
                     assert len(attempts)==2 and db.get(Evidence,attempts[0]) is None
                     assert db.get(Evidence,attempts[1]).sha256 == rows[recovered]['jpeg']
@@ -273,7 +290,8 @@ else:
                 if trigger>first and recovered>trigger:
                     # The pair alone cannot certify the view after a batch cut.
                     assert 'alarm_areas' not in meta and 'review_cue' not in meta
-                assert hint.get('side')==('start' if recovered>trigger else None)
+                expected = 'end' if damage == 'timeout' else 'start' if recovered>trigger else None
+                assert hint.get('side') == expected
                 assert hint['trigger_ordinal']==trigger-first+1
                 assert hint['trigger_sha']==rows[trigger]['jpeg'] and meta['media_clock']['ordinal']==recovered-first+1
                 assert abs(hint['trigger_probability']-rows[trigger]['primary']) < .0001

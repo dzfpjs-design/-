@@ -5,9 +5,10 @@ import os
 import time
 from struct import Struct
 
-from .fire_media_clock import HEADER, UNKNOWN
+from .fire_media_clock import Capture, HEADER, UNKNOWN
 from .fire_visibility import breaks_view
-from .smoke_sequence import _aligned
+from .smoke_regions import distinct, local
+from .smoke_sequence import _aligned, _box
 
 
 _LENGTH = Struct('>I')
@@ -140,6 +141,53 @@ class CameraPipe:
                 and received-at <= timedelta(milliseconds=500) and image != picture != raw)
 
 
+def _independent(batch, results, supported):
+    """Separate only two local primary alarms within one verified, fixed view."""
+    if len(supported) != 2 or len(batch) > 5:
+        return False
+    evidence = [r for _, _, candidate, anchor in supported for r in (candidate, anchor)]
+    if any(breaks_view(r) or r.get('signal_missing') or r.get('view_stable') is not True
+           or r.get('visibility') != 'detail'
+           or r.get('observation_issue') not in (None, 'single_frame', 'secondary_repeat')
+           for r in (*results, *evidence)):
+        return False
+    photos = {raw for _, raw in batch}
+    locations = []
+    for i, (at, raw, pts, n), candidate, anchor in supported:
+        end, number = batch.media[i]
+        box = _box(candidate.get('follow_up_box'))
+        if (not box or box != _box(candidate['box']) or not local(box)
+                or candidate.get('category') != 'alert' or not candidate.get('follow_up')
+                or not _box(anchor.get('box')) or not _aligned(box, anchor['box'], .30)
+                or raw in photos or n+1 != number or not UNKNOWN < pts < end <= pts+250_000
+                or not at < batch[i][0] <= at+timedelta(milliseconds=500)
+                or (i and (batch[i-1][0] >= at or batch.media[i-1][0] >= pts or batch.media[i-1][1] >= n))):
+            return False
+        photos.add(raw)
+        locations.append((box, results[i]['box'], anchor['box']))
+    return all(distinct(a, b) for a in locations[0] for b in locations[1])
+
+
+def dual_recovery(batch, results):
+    """Bind extra rows to their two original lookbacks before lifting the five-row selection limit."""
+    if (not isinstance(batch, Capture) or len(batch) != len(results) or len(batch.media) != len(batch)
+            or len(batch) not in (6, 7)):
+        return False
+    recovered = [i for i, r in enumerate(results) if r['alarm'] or 'adjacent' in r]
+    if len(recovered) != 2:
+        return False
+    for i in recovered:
+        if not results[i]['alarm'] or i+1 >= len(batch) or i+1 in recovered:
+            return False
+        pts, number = batch.media[i+1]
+        link = results[i].get('adjacent') or {}
+        if (link.get('trigger_ordinal') != number or link.get('trigger_pts_us') != pts
+                or link.get('trigger_sha') != sha256(batch[i+1][1]).hexdigest()
+                or batch.adjacent.get(number) != (*batch[i], *batch.media[i])):
+            return False
+    return True
+
+
 def recover(batch, results, context, pins, validate, infer):
     """Only a separately scored primary detection can become evidence. No temporal state is shared."""
     threshold = context['threshold']
@@ -168,12 +216,31 @@ def recover(batch, results, context, pins, validate, infer):
                 and check.get('pair_aligned') is True and not anchor['alarm']
                 and all(not v.get('signal_missing') and not breaks_view(v) for v in (check,anchor))
                 and _aligned(check['box'], results[i]['box'], .30)):
-            supported.append((i,frame,check))
+            supported.append((i,frame,check,anchor))
     stats = dict(checked=len(choices), confirmed=len(supported))
     if not supported:
         return stats
-    # Keep one original at its chronological position, preserving all routine samples and clocks.
-    i, (at,raw,pts,n), check = max(supported, key=lambda v:v[2]['smoke_probability'])
+    # Validate both receipts before modifying any list. A damaged receipt
+    # cannot invalidate an independently verified photo of another location.
+    bound = []
+    for item in supported:
+        try:
+            batch.prior_receipt(item[0], item[1])
+        except ValueError:
+            stats['failed'] = 1
+        else:
+            bound.append(item)
+    if not bound:
+        raise ValueError('Missing valid lookback receipt')
+    if not _independent(batch, results, bound):
+        bound = [max(bound, key=lambda v:v[2]['smoke_probability'])]
+    for i, frame, check, _ in reversed(bound):
+        _insert(batch, results, i, frame, check)
+    return stats
+
+
+def _insert(batch, results, i, frame, check):
+    at, raw, pts, n = frame
     check.pop('temporal_review', None)
     hint_pts, hint_number = batch.media[i]
     check['media_clock'] = dict(pts_us=pts, ordinal=n)
@@ -181,4 +248,3 @@ def recover(batch, results, context, pins, validate, infer):
                               trigger_sha=sha256(batch[i][1]).hexdigest(),
                               trigger_probability=results[i]['smoke_probability'])
     batch.insert_recovered(i, (at,raw,pts,n), results, check)
-    return stats

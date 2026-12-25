@@ -4,6 +4,7 @@ from hashlib import sha256
 from itertools import combinations
 
 from .contracts import digest
+from .fire_adjacent import dual_recovery
 from .fire_alarm_areas import distinct, same_photo
 from .fire_visibility import breaks_view
 from .smoke_sequence import _aligned, _box, _unit
@@ -262,13 +263,13 @@ def separate_views(batch, results, index, others, groups, old, known):
 
 
 def select(batch, results, index, known, old, threshold, positions=None, *, groups=None):
-    """Best mutually separated set in a burst of at most five originals.
+    """Select from at most five normal samples, plus two bound lookbacks.
 
     One wide box can straddle two precise primary alarms. Evaluate all subsets
     before breaking ties by the normal camera priority. An auxiliary box can
     never create a second alarm, nor can two readings of the same JPEG.
     """
-    if not primary(results[index]) or len(results) > 5:
+    if not primary(results[index]) or (len(results) > 5 and not dual_recovery(batch, results)):
         return index, []
     groups = groups or [0] * len(results)
     boxes, photos, first = {}, {}, {}

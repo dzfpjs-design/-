@@ -54,6 +54,45 @@ def test_checked_jpeg_retains_original_position_and_rechecks_both_samples(initia
     assert len(audits)<=3
 
 
+@pytest.mark.parametrize('error', [TimeoutError, BrokenPipeError, EOFError, HTTPException, ValueError])
+def test_first_verified_photo_survives_only_transient_failures(error):
+    batch, rows = group()
+    plan = gap.Review().plan(batch, rows, .5)
+    first = plan[2][0]
+    calls = []
+    def infer(images, *args):
+        calls.append(images)
+        if len(calls) == 1:
+            return [row(.60, pair_aligned=True), row(.33)]
+        raise error(403)
+    args = plan, batch, rows, dict(threshold=.5), [], lambda: None, infer
+    if error in (ValueError, HTTPException):
+        with pytest.raises(error):
+            gap.recover(*args)
+        assert len(batch) == len(rows) == 2
+        return
+    assert gap.recover(*args) == dict(interval_checked=1, interval_confirmed=1, failed=1)
+    assert len(calls) == 2 and len(batch) == len(rows) == len(batch.media) == 3
+    assert batch[1] == first[:2] and batch.media[1] == first[2:] and rows[1]['alarm']
+
+
+def test_revocation_during_timeout_invalidates_the_earlier_pair():
+    batch, rows = group()
+    plan = gap.Review().plan(batch, rows, .5)
+    calls = []
+    def validate():
+        if len(calls) == 2:
+            raise HTTPException(403)
+    def infer(images, *args):
+        calls.append(images)
+        if len(calls) == 2:
+            raise TimeoutError
+        return [row(.60, pair_aligned=True), row(.33)]
+    with pytest.raises(HTTPException):
+        gap.recover(plan, batch, rows, dict(threshold=.5), [], validate, infer)
+    assert len(batch) == len(rows) == len(batch.media) == 2
+
+
 @pytest.mark.parametrize('problem', ['alarm','signal_missing','comparison_failed','view_changed',
                                       'other box','short','bad order','unknown','jump','different threshold'])
 def test_do_not_infer_from_unusable_context(problem):

@@ -2,6 +2,7 @@
 from collections import namedtuple
 from datetime import timedelta
 from hashlib import sha256
+import logging
 
 from .fire_adjacent import ReviewBusy
 from .fire_media_clock import UNKNOWN
@@ -129,6 +130,7 @@ def recover(plan, batch, results, context, pins, validate, infer):
     # descriptor or a visibility decision from an unrelated frame.
     found=[]
     checked = 0
+    interrupted = 'busy'
     for frame in choices:
         pair = [frame[:2],(anchor.stamp,anchor.raw)]
         if side=='start':
@@ -138,6 +140,15 @@ def recover(plan, batch, results, context, pins, validate, infer):
             rows = infer(pair,check,pins,validate)
         except ReviewBusy:
             # Preserve already verified pairs, but yield the remaining slots.
+            break
+        except (TimeoutError, ConnectionError, EOFError) as exc:
+            # A later optional worker can fail after a primary alarm was
+            # independently verified. Never bypass revocation or model checks.
+            if not found:
+                raise
+            validate()
+            logging.getLogger(__name__).warning('camera interval interrupted (%s)', type(exc).__name__)
+            interrupted = 'failed'
             break
         validate()
         checked += 1
@@ -158,5 +169,5 @@ def recover(plan, batch, results, context, pins, validate, infer):
         batch.insert_recovered(i, (at,raw,pts,n), results, best)
     stats = dict(interval_checked=checked, interval_confirmed=len(found)) if checked else {}
     if checked < len(choices):
-        stats['busy'] = 1
+        stats[interrupted] = 1
     return stats

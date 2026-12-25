@@ -31,6 +31,76 @@ def score(p=.45, box=BOX, **kw):
                 follow_up=alarm, category='alert' if alarm else 'insufficient', reason='需现场核实', **kw)
 
 
+def separated(n=5, second=OTHER, first=BOX):
+    from tests.test_fire_review import _media
+    batch, rows, checks = Capture(), [], []
+    origin = now() - timedelta(milliseconds=10+n*32)
+    for j in range(1, n+1):
+        stamp = origin + timedelta(milliseconds=j*32)
+        batch.append((stamp, _media(j+3)))
+        batch.media.append((j*32000, j*2))
+        batch.deliveries.append(stamp+timedelta(milliseconds=1))
+        if j not in (2, 4):
+            rows.append(score(.1, view_stable=True, visibility='detail'))
+            continue
+        before = stamp-timedelta(milliseconds=16)
+        batch.adjacent[j*2] = (before, _media(j//2), j*32000-16000, j*2-1)
+        batch.lookback_deliveries[before,j*2-1] = before+timedelta(milliseconds=1)
+        box = first if j == 2 else second
+        anchor = score(.44 if j == 2 else .46, box, view_stable=True, visibility='detail')
+        rows.append(anchor)
+        checks.extend([score(.82 if j == 2 else .73, box, follow_up_box=box, pair_aligned=True,
+                             view_stable=True, visibility='detail'), dict(anchor)])
+    return batch, rows, checks
+
+
+@pytest.mark.parametrize('size', [4, 5])
+def test_two_independent_alarms_survive_with_their_own_clocks_and_receipts(size):
+    from generic_agents.fire_batch_locations import select as locations
+    batch, rows, checks = separated(size)
+    originals = list(batch)
+    assert recover(batch, rows, dict(threshold=.5), [], lambda:None,
+                   lambda *_: checks) == dict(checked=2, confirmed=2)
+    assert len(batch) == len(rows) == len(batch.media) == len(batch.deliveries) == size+2
+    assert [x for x, r in zip(batch,rows) if not r['alarm']] == originals
+    assert batch.deliveries == sorted(batch.deliveries)
+    for i, number in ((1,4),(4,8)):
+        at, raw, pts, n = batch.adjacent[number]
+        assert batch[i] == (at, raw) and batch.media[i] == (pts,n)
+        assert batch.deliveries[i] == batch.lookback_deliveries[at,n]
+        assert rows[i]['adjacent']['trigger_sha'] == sha256(batch[i+1][1]).hexdigest()
+    assert locations(batch,rows,1,[],set(),.5) == (1,[4])
+    assert locations(list(batch),rows,1,[],set(),.5) == (1,[])
+    rows[4]['adjacent']['trigger_ordinal'] = 42
+    assert locations(batch,rows,1,[],set(),.5) == (1,[])
+
+
+@pytest.mark.parametrize('problem', ['same', 'close', 'uncertain', 'pan', 'unbound', 'stale',
+                                     'timing', 'duplicate', 'missing', 'first_missing'])
+def test_never_split_ambiguous_or_unbound_lookback(problem):
+    second = {'same': BOX, 'close': [.33,.22,.45,.41]}.get(problem, OTHER)
+    batch, rows, checks = separated(second=second)
+    if problem == 'uncertain':
+        checks[2].pop('view_stable')
+    elif problem == 'pan':
+        rows[2]['view_changed'] = True
+    elif problem == 'unbound':
+        checks[3]['box'] = BOX
+    elif problem == 'stale':
+        checks[2]['observation_issue'] = 'stale'
+    elif problem == 'timing':
+        batch.adjacent[8] = (*batch.adjacent[8][:2], batch.media[3][0], 7)
+    elif problem == 'duplicate':
+        batch.adjacent[8] = (batch.adjacent[8][0], batch.adjacent[4][1], *batch.adjacent[8][2:])
+    elif problem in ('missing', 'first_missing'):
+        key = 4 if problem == 'first_missing' else 8
+        del batch.lookback_deliveries[batch.adjacent[key][0],key-1]
+    recover(batch, rows, dict(threshold=.5), [], lambda:None, lambda *_:checks)
+    assert len(batch) == len(rows) == len(batch.media) == len(batch.deliveries) == 6
+    assert [r['adjacent']['trigger_ordinal'] for r in rows if r['alarm']] == [
+        8 if problem == 'first_missing' else 4]
+
+
 def sample():
     batch = Capture()
     batch.append((now(),picture('blue')[0][1]))

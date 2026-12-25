@@ -5,6 +5,7 @@ after the event may not describe what was visible minutes earlier.
 Non-incident frames can veto a candidate but never grant it training credit.
 """
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import Literal
 from uuid import UUID
 
@@ -24,6 +25,7 @@ from .industry_preview import load_app
 from .industry_task_models import IndustryTask
 from .industry_video import _row, _bound, eligible, permission
 from .models import (Base, MediaChannel, MediaGateway, Observation, Payload, Row, Scoped, now)
+from .security import Principal
 from .services import audit, require, scoped
 from .fire_learning import counts_as_error
 from .setup_api import DB, P
@@ -31,6 +33,9 @@ from .setup_api import DB, P
 router = APIRouter(prefix='/api/industry-apps/{app_id}/video-watch/{grant_id}/review')
 _REPORT = ('train_positive','train_negative','holdout_positive','holdout_negative',
            'baseline_hits','candidate_hits','baseline_false','candidate_false')
+# Give optional review one second per positive batch. Never queue a retrain
+# or keep scanning an unbounded archive in front of the primary alarm.
+_LIVE_VERIFY_SECONDS = 1.0
 
 
 class FireFrame(Row, Scoped, Payload, Base):
@@ -135,6 +140,24 @@ def stop_learning(db,row):
         book.version+=1
 
 
+def _training_intact(db,row,grant,book,active,*,live=False):
+    """Reconstruct the release proof from current sources without fitting a model."""
+    deadline=monotonic()+_LIVE_VERIFY_SECONDS if live else None
+    try:
+        # A failed optional lookup must not abort the worker transaction.
+        with db.begin_nested():
+            if live and (not hints.intact(db,row,grant,book) or not samples.intact(db,row,book,verify=True)):
+                return False
+            if 'active_digest' in book.data and digest(active)!=book.data['active_digest']:
+                return False
+            p=Principal(book.data['authorized_by'],row.workspace_id,'admin','')
+            _,_,supported=_evaluate(db,p,grant,row,active['revision'],verify=True,
+                                    active=active,support_only=True,deadline=deadline)
+            return supported and (deadline is None or monotonic()<deadline)
+    except Exception:
+        return False
+
+
 def boost(db, row, grant, results):
     """A review ranker cannot lower scores, suppress alarms or open an incident."""
     book=_book(db,row)
@@ -155,7 +178,8 @@ def boost(db, row, grant, results):
             # One verification per batch, and only if a learned suggestion
             # would actually reach a reviewer. No change to alarm processing.
             if not checked:
-                if not hints.intact(db,row,grant,book) or not samples.intact(db,row,book,verify=True):
+                if not _training_intact(db,row,grant,book,active,live=True):
+                    entry['review_unavailable']=True
                     return
                 checked=True
             entry['learned']=True
@@ -355,6 +379,10 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
     if not hints.intact(db,row,grant,book):
         active,lead_check,unsafe=None,None,True
         data={**data,'note':'补查记录无法核对，当前使用原补查规则。'}
+    invalid_training=bool(active and not _training_intact(db,row,grant,book,active))
+    if invalid_training:
+        active=None
+        data={**data,'note':'归档记录或原图无法核对，当前使用原补查规则。'}
     return dict(version=book.version if book else 0,pending=counts.get(True,0),reviewed=counts.get(False,0),
         active=bool(active),suspended=bool(data.get('active') and not active),learning=learning,
         previous=bool(active and data.get('history')),note=data.get('note',''),
@@ -363,7 +391,7 @@ def review(app_id: str,grant_id: UUID,p: P,db: DB,response: Response,
         hint_check=lead_check,blocked_by_hint=unsafe,
         candidate=dict(**{k:candidate['report'][k] for k in _REPORT},
                        active=bool(active and active['revision']==candidate['revision']),
-                       recommended=candidate['recommended'] and not blocked and not unsafe) if candidate else None)
+                       recommended=candidate['recommended'] and not blocked and not unsafe and not invalid_training) if candidate else None)
 
 def _example(frame):
     return dict(**frame.data['features'],region=frame.data.get('region'),
@@ -375,7 +403,7 @@ def _learn(db,p,grant,row,revision,verify=False,*,pending=None):
     return candidate,note
 
 
-def _evaluate(db,p,grant,row,revision,verify=False,*,pending=None,active=None):
+def _evaluate(db,p,grant,row,revision,verify=False,*,pending=None,active=None,support_only=False,deadline=None):
     """Validate the serving version and build the next one from a single database read."""
     from .fire_learning import train
     from .fire_review_source import capture
@@ -387,7 +415,13 @@ def _evaluate(db,p,grant,row,revision,verify=False,*,pending=None,active=None):
     challenges=[]
     omitted=0
     query=query.add_columns(Observation).order_by(FireFrame.observed,FireFrame.id)
+    if deadline is not None:
+        if monotonic()>=deadline:
+            return None,'',False
+        query=query.execution_options(yield_per=32)
     for frame,task,observation in db.execute(query):
+        if deadline is not None and monotonic()>=deadline:
+            return None,'',False
         if (not isinstance(frame.data,dict) or not isinstance(frame.data.get('features'),dict)
                 or type(frame.data.get('label_revision',0)) is not int):
             return None,'请先核对归档复核记录。',False
@@ -418,6 +452,8 @@ def _evaluate(db,p,grant,row,revision,verify=False,*,pending=None,active=None):
     try:
         pairs=partition.links(db,p.workspace_id,grant)
         supported=partition.still_supported(active,row.channel_id,captures,pairs,challenges)
+        if support_only:
+            return None,'',supported
         examples,proof=partition.snapshot(row.channel_id,captures,pairs,revision)
         candidate=train(examples,threshold=grant.data['threshold'])
         reason=partition.objection(candidate['model'],challenges)
@@ -597,6 +633,10 @@ def update(app_id:str,grant_id:UUID,body:Change,p:P,db:DB):
                 if not _revalidated(db,p,grant,row,data.get('candidate')):
                     data.update(candidate=None,needs_evaluation=True)
         data.update(active=target,history=history,note='已退回上一版。' if target else '已恢复原补查规则。')
+    if not data.get('active'):
+        data.pop('active_digest',None)
+    elif body.action in ('publish','rollback'):
+        data['active_digest']=digest(data['active'])
     book.version=version
     book.data=data
     audit(db,p,event,key,dict(signature=sig,watch=row.id,version=version,action=body.action,

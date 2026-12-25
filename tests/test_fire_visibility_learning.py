@@ -23,8 +23,8 @@ def test_boost_preserves_alarms_and_manual_review_and_skips_limited_pictures(cam
     active = dict(partition=review.partition.POLICY, revision=1, model={})
     monkeypatch.setattr(review, '_book', lambda *_: Obj(data=dict(active=active)))
     monkeypatch.setattr(review, '_allowed', lambda *_: True)
-    monkeypatch.setattr(review.hints, 'intact', lambda *_: True)
-    monkeypatch.setattr(review.samples, 'intact', lambda *_, **kw: True)
+    verify = Mock(return_value=True)
+    monkeypatch.setattr(review, '_training_intact', verify)
     predict = Mock(return_value=dict(follow_up=True))
     monkeypatch.setattr(fire_learning, 'predict', predict)
     blocked = [dict(secondary_score=.4, **flags) for flags in (
@@ -34,7 +34,10 @@ def test_boost_preserves_alarms_and_manual_review_and_skips_limited_pictures(cam
         dict(alarm=True, visibility='limited'), dict(follow_up=True, visibility='unknown'))]
     before = [dict(entry) for entry in blocked]
     allowed = [dict(secondary_score=.4), dict(secondary_score=.4, visibility='detail')]
+    review.boost(None, *camera, blocked)
+    verify.assert_not_called()
     review.boost(None, *camera, blocked + allowed)
+    verify.assert_called_once()
     assert blocked == before
     assert predict.call_count == 2 and all(row['learned'] for row in allowed)
 

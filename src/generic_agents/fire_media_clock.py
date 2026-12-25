@@ -69,14 +69,20 @@ class Capture(list):
         self.adjacent={}
         self.interval={}
 
-    def insert_recovered(self, index, frame, results, result):
-        """Supplemental analysis runs after the primary timeline is counted."""
-        stamp, raw, pts, ordinal = frame
+    def prior_receipt(self, index, frame):
+        stamp, _, _, ordinal = frame
         if self.deliveries:
             received = self.lookback_deliveries.get((stamp, ordinal))
             if (received is None or not stamp <= received <= self.deliveries[index]
                     or (index and received < self.deliveries[index-1])):
                 raise ValueError('Missing or invalid prior frame receipt')
+            return received
+
+    def insert_recovered(self, index, frame, results, result):
+        """Supplemental analysis runs after the primary timeline is counted."""
+        stamp, raw, pts, ordinal = frame
+        received = self.prior_receipt(index, frame)
+        if received is not None:
             result['reader_received_at'] = received.isoformat()
             self.deliveries.insert(index, received)
         self.insert(index, (stamp, raw))

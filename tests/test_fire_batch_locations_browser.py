@@ -183,6 +183,41 @@ else:
                 assert len(_read(wid, observe, 70, (4, box, .80), (5, RIGHT, .97))) == 3
         _verify(client, station, tmp_path, actor, digests)
 
+    @pytest.mark.skipif(not os.getenv('GA_PLAYWRIGHT_PYTHON'), reason='Needs the built duty UI and Chromium')
+    def test_both_lookbacks_have_their_own_original_and_receipt(client, account, station,  # noqa: F811
+                                                               monkeypatch, tmp_path):
+        from generic_agents import industry_video_worker as video
+        from generic_agents.config import settings
+        from generic_agents.models import Audit
+        from tests.test_fire_adjacent import separated
+        from tests.test_fire_continuous_watch import start
+        from tests.test_industry_video import process
+
+        wid, _, _ = start(client, station)
+        digests = [sha256(_media(i)).hexdigest() for i in (1, 2)]
+        calls = []
+        def stream(gw, ch, deadline, validate, submit):
+            time.sleep(.2)
+            batch, rows, checks = separated(first=[.03,.2,.30,.6], second=[.56,.2,.89,.6])
+            def infer(frames, context, pins, validate):
+                calls.append((len(frames), bool(context.get('_check_pairs'))))
+                return checks if calls[-1][1] else rows
+            monkeypatch.setattr(video, 'infer', infer)
+            submit(batch)
+        monkeypatch.setattr(settings(), 'video_watch_adjacent', True)
+        monkeypatch.setattr(video, 'read_segment', stream)
+        with _duty_browser(client, account, station, monkeypatch, tmp_path,
+                           late=digests, viewer=__file__) as (actor, _):
+            assert video.watch_once(wid)
+            assert calls == [(5, False), (4, True)]
+            with Session(engine()) as db:
+                frames = db.scalars(select(Audit).filter_by(workspace_id=wid,action='industry.video.frame')).all()
+                assert sorted((r.data['media_clock']['ordinal'], r.data['adjacent']['trigger_ordinal'])
+                              for r in frames) == [(3, 4), (7, 8)]
+            process(wid)
+            process(wid)
+        _verify(client, station, tmp_path, actor, digests)
+
     def _verify(client, station, tmp_path, actor, digests):  # noqa: F811
         wid, url, current, _, _ = station
         engine().dispose()

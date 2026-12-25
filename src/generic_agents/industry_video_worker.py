@@ -271,6 +271,7 @@ def _claim(workspace, node=None):
             # An unassigned poll that stopped before its reservation has no
             # camera read to replay. Keep its original deadline on reclaim.
             data = break_track(row.data)
+            data['recovery_alarm_pending'] = True
             unopened = (not opened and not data.get('reader_lock') and not data.get('continuous')
                         and data.get('requested') and recheck.pending(data))
             row.data = data if unopened else recheck.fail(data)
@@ -361,7 +362,7 @@ def _restart_changed_view(data, last, result):
     """A new location or quiet interval can rearm a sustained change of view."""
     latest = data.get('latest') or {}
     return bool(not last or not last['alarm'] or not (last.get('view_changed') or last.get('view_unverified'))
-                or data.get('issue') or not latest.get('alarm')
+                or data.get('issue') or data.get('recovery_alarm_pending') or not latest.get('alarm')
                 or not (latest.get('last_view_changed') or unconfirmed(latest))
                 or _new_location(last, result))
 
@@ -1088,6 +1089,16 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         data.pop('last_temporal', None)
     data['alarm_interrupted'] = gap_after or not alarm or (
         (interrupted or bool(returning and not known)) and 'signal' not in item)
+    # A sustained pan breaks location continuity on *every* batch. Only a
+    # real read interruption re-arms that same view. A replay or an original
+    # saved before the last clock gap must not spend the recovery.
+    if cuts or row.data.get('issue') or data.get('recovery_alarm_pending'):
+        last_cut = max(cuts, default=0)
+        if any(i >= last_cut and results[i]['alarm'] and not results[i].get('signal_missing')
+               for i in signals):
+            data.pop('recovery_alarm_pending', None)
+        else:
+            data['recovery_alarm_pending'] = True
     if sequence is not None:
         deliveries = getattr(batch, 'deliveries', ())
         row.data = {**data, 'lease':row.data['lease'], 'segment_batch':sequence,
