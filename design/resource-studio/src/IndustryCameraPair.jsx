@@ -31,9 +31,26 @@ function checked(result,taskId,pair){
   return result;
 }
 
-function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,deny,close,update,Photo,dispatchChanged,dirty}){
+function Compare(props){
+  const dialog=useRef(null);
+  useEffect(()=>{
+    const node=dialog.current;
+    node.showModal();
+    return ()=>node.close();
+  },[]);
+  return <dialog ref={dialog} className="ia-pair-dialog" aria-label="报警画面对比"
+    data-cross-camera={props.pair.cross_camera||undefined}
+    onCancel={e=>e.stopPropagation()}
+    onClose={e=>{if(e.target===e.currentTarget&&!e.currentTarget.open)props.close();}}>
+    {/* A new pair must acquire its own images, permissions, token and retry state. */}
+    <PairReview key={props.pair.peer} {...props} dialog={dialog}/>
+  </dialog>;
+}
+
+function PairReview({pair,subject,base,taskId,requestJSON,requestFile,locked,open,deny,close,update,
+  Photo,dispatchChanged,dirty,dialog,adjacent,choose}){
   const url=base+'/camera-pairs/'+pair.peer;
-  const dialog=useRef(null),pending=useRef(null);
+  const pending=useRef(null);
   const [data,setData]=useState(null),[loaded,setLoaded]=useState({});
   const [error,warn]=useState(''),[retry,remember]=useState(null),[saving,save]=useState(false);
   const [status,tell]=useState('');
@@ -108,12 +125,10 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
   }
 
   useEffect(()=>{
-    const node=dialog.current;
-    node.showModal();
+    dialog.current.scrollTop=0;
     request();
     return ()=>{
       pending.current?.abort();pending.current=null;
-      node.close();
     };
   },[url]);
   // Recheck each task's photo permissions even when a saved relationship
@@ -129,6 +144,16 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
   const changeable=data?.dispatch?.can_change&&dispatchChanged;
   const action=joined?'split':'join';
   const confirming=changeable&&confirm?.action===action&&confirm.token===data.token;
+  useEffect(()=>{
+    const node=dialog.current;
+    function cancel(event){
+      if(event.target!==node||(!saving&&!confirming))return;
+      event.preventDefault();
+      if(!saving)ask(null);
+    }
+    node.addEventListener('cancel',cancel);
+    return ()=>node.removeEventListener('cancel',cancel);
+  },[dialog,saving,confirming]);
   const blocked=locked||saving||!!retry||dirty||(!joined&&!ready);
   function change(){
     if(blocked||!changeable)return;
@@ -146,14 +171,17 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     if(locked||saving||retry||!data?.can_edit||(!ready&&decision!=='undo'))return;
     request({request_id:crypto.randomUUID(),token:data.token,decision});
   }
-  return <dialog ref={dialog} className="ia-pair-dialog" aria-label="报警画面对比" data-cross-camera={cross||undefined}
-    onCancel={e=>{e.stopPropagation();if(saving||confirming)e.preventDefault();if(confirming&&!saving)ask(null);}}
-    onClose={e=>{if(e.target===e.currentTarget&&!e.currentTarget.open)close();}}>
+  return <>
     <div className="ia-pair-head">
       <div><h2>{cross?'跨机位报警对比':'报警画面对比'}</h2>
         <small>{subject}{reversed&&' · 较早画面后到'}
           {Number.isInteger(pair.seconds)&&' · '+(precise?'画面相隔 '+interval+' 毫秒':gap(pair.seconds))}</small>
       </div>
+      {adjacent&&<nav className="ia-pair-switch" aria-label="同机位连续报警">
+        {adjacent.map(item=><button key={item.peer} type="button" aria-pressed={pair.peer===item.peer}
+          disabled={locked||saving||!!retry||confirming||(!data&&!error)}
+          onClick={()=>choose(item.peer)}>{item.direction==='previous'?'上一组':'下一组'}</button>)}
+      </nav>}
       <button type="button" disabled={saving} onClick={()=>dialog.current.close()}>关闭对比</button>
     </div>
     {!data&&!error&&<div role="status">正在读取画面…</div>}
@@ -191,7 +219,7 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     </div>:data&&<div className="ia-pair-tools">
       {cross&&!data.decision&&<b className="ia-pair-pending">待核</b>}
       {data.decision&&<b>{label[data.decision]}{data.decided_at&&' · '+time(data.decided_at)}</b>}
-      {joined&&<b>已合并处置</b>}
+      {data.decision==='same'&&<b>{joined?'已合并处置':'分开处置'}</b>}
       {changeable&&!retry&&(dirty?<span>请先保存草稿</span>:
         <button className={joined?'':'ia-primary'} type="button" disabled={blocked} onClick={change}>{joined?'恢复独立处置':'合并处置'}</button>)}
       {!joined&&data.can_edit&&!retry&&(data.decision?
@@ -203,7 +231,7 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
       <button className="ia-pair-open" type="button" disabled={locked||saving}
         onClick={()=>{dialog.current.close();open(pair.peer);}}>{cross?'查看其他机位报警':'查看另一次报警'}</button>
     </div>}
-  </dialog>;
+  </>;
 }
 
 export function DispatchGroup({task,group,requestJSON,requestFile,base,dirty,dispatchChanged,locked,open,deny,Photo}){
@@ -241,6 +269,8 @@ export default function IndustryCameraPair({incident,taskId,base,locked,finished
   const local=options.filter(pair=>!pair.cross_camera);
   const other=options.filter(pair=>pair.cross_camera);
   const current=options.find(item=>item.peer===peer);
+  const adjacent=current&&!current.cross_camera&&local.length===2&&local[0].direction!==local[1].direction
+    ? [...local].sort((a,b)=>Number(a.direction==='next')-Number(b.direction==='next')):null;
   function update(decision,saved){
     if(finished){
       // Archived tasks do not poll. Keep the last server answer on their card.
@@ -262,7 +292,7 @@ export default function IndustryCameraPair({incident,taskId,base,locked,finished
   return <div className="ia-pair-links">
     {local.map(launch)}
     {other.map(launch)}
-    {current&&<Compare key={base+peer} {...props} {...{taskId,base,locked}}
+    {current&&<Compare key={base} {...props} {...{taskId,base,locked,adjacent}} choose={select}
       pair={current} update={update} close={()=>select(null)}/>}
   </div>;
 }

@@ -225,6 +225,94 @@ def _reported_areas(db, frame, grant):
     return report, others, 0 if match else len(reports)
 
 
+def duty_review(db, p, app, selected=None):
+    """Short list of reportable, repeated sightings. Revalidate on each open and write."""
+    from . import fire_hint_pair
+    from .fire_review import _access, FireFrame as Frame
+    from .industry_observation import IndustryObservationGrant as Grant
+    from .industry_video import IndustryVideoWatch as Watch
+    from .map_access import require_evidence
+
+    at = now()
+    # Only automatic, unassigned originals with a sealed temporal observation
+    # qualify. In particular an archived label or an open spot check cannot
+    # provide the live photo. The existing evidence boundary checks both.
+    query = (select(Frame.id,Grant.id)
+        .join_from(Frame,Observation,Observation.id==Frame.signal)
+        .join(Grant,(Grant.entity_id==Observation.entity_id)&(Grant.source_id==Observation.source_id)
+              &(Grant.extractor_id==Observation.data['extractor_id'].as_string()))
+        .join(Watch,Watch.grant_id==Grant.id)
+        .where(Frame.workspace_id==p.workspace_id,Observation.workspace_id==p.workspace_id,
+               Grant.workspace_id==p.workspace_id,Watch.workspace_id==p.workspace_id,
+               Grant.app_id==app['id'],Grant.release_id==app['release_id'],Grant.bound.is_(True),
+               Watch.enabled.is_(True),Frame.task_id.is_(None),Observation.status=='processed',
+               Frame.observed.between(at-_WINDOW,at),Frame.observed>=Grant.enabled_at,
+               Frame.data['hint'].as_string().is_not(None),
+               Frame.data['pair_source']['watch'].as_string().is_not(None),
+               Frame.data['temporal']['media_interval_us'].as_string().is_not(None)))
+    if selected is not None:
+        query = query.where(Frame.id==str(selected))
+    else:
+        query = query.where(Frame.label.is_(None) | (Frame.label=='smoke'))
+    query = query.order_by(Frame.label.is_(None),Frame.observed,Frame.id)
+    candidates = db.execute(query.execution_options(yield_per=24))
+    items, sources, checked_labels = [], {}, {}
+    partial = False
+    for identity,gid in candidates:
+        if not sources:
+            require_evidence(db,p,None)
+        try:
+            if gid not in sources:
+                sources[gid] = _access(db,p,app['id'],gid)
+            grant,row,book = sources[gid]
+            keys = [k for k in _recipients(app,grant.data) if is_smoke(app,k)]
+            if len(keys)!=1:
+                continue
+            frame,_ = fire_hints.load(db,p,row,grant,identity)
+            if not _current(db,p,row,grant,frame,at):
+                continue
+            if frame.label is not None:
+                if gid not in checked_labels:
+                    checked_labels[gid] = fire_hints.intact(db,row,grant,book)
+                if not (checked_labels[gid] and frame.data.get('reviewer') and frame.data.get('label_revision')):
+                    partial = True
+                    continue
+                if selected is None:
+                    report,_,additional = _reported_areas(db,frame,grant)
+                    if report and not additional:
+                        continue
+            match = frame.data['temporal']
+            item = dict(id=identity,grant_id=gid,subject=grant.data['subject'],at=frame.observed,
+                        label=frame.label,hint=True,version=book.version if book else 0)
+            if frame.label is None:
+                item.update(earlier=match['earlier'],area=match['box'],
+                            interval_ms=round(match['media_interval_us']/1000))
+                fire_hint_pair.decorate(db,p,row,grant,frame,item)
+                if not item.get('review_cue'):
+                    continue
+            if frame.data.get('region'):
+                item['region'] = frame.data['region']
+            expires = frame.observed + min(_WINDOW,timedelta(seconds=grant.data['max_age_seconds']))
+            item['expires_in'] = (expires-now()).total_seconds()
+            if item['expires_in']>0:
+                items.append(item)
+        except HTTPException as exc:
+            if exc.status_code >= 500:
+                partial = True
+            continue
+        except _INVALID:
+            partial = True
+            continue
+        if len(items)==6:
+            break
+    candidates.close()
+    if selected is not None and partial:
+        raise HTTPException(503,'暂时无法核对原图和复核结果。')
+    if selected is not None and len(items)!=1:
+        raise HTTPException(409,'画面已过期或值守授权已变化。')
+    return dict(items=items[:5],more=len(items)>5,partial=partial)
+
+
 def context(db, p, app_id, grant_id, frame_id, token=None):
     from .fire_review import _access
     from .industry_tasks import NewIndustryTask, _write

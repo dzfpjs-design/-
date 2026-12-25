@@ -1,0 +1,15 @@
+.ia-desk .isr-desk {border:1px solid #eac989;background:#fffaf1;border-radius:12px;padding:12px 16px;margin-bottom:12px}
+.isr-bar,.isr-row {display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap}
+.isr-bar {justify-content:space-between;color:#854107}
+.isr-row b {overflow-wrap:anywhere}
+.isr-row time {color:#536676;font-variant-numeric:tabular-nums}
+.isr-row span {color:#854107;font-size:.92rem}
+.isr-row button {margin-left:auto}
+.isr-row+.isr-row {padding-top:8px;border-top:1px solid #efdcb9}
+.isr-desk .ivr-frame {grid-template-columns:minmax(0,1.1fr) minmax(270px,1fr)}
+@media(max-width:680px){
+  .ia-desk .isr-desk {padding:12px}
+  .isr-desk .ivr-frame {grid-template-columns:minmax(0,1fr)}
+  .isr-row b {flex:1 0 55%}
+  .isr-row span {flex:1 0 56%}
+}

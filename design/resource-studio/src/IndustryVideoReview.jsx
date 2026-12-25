@@ -283,7 +283,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue,highUrl,r
   </>;
 }
 
-function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy,withdraw,focused=false,renderOverlay,onImageState}){
+export function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy,withdraw,focused=false,renderOverlay,onImageState}){
   const [ready,allow]=useState(false);
   const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
   const highUrl=!tile&&frame.detail_id&&(frame.hint||frame.detail)&&!frame.spot?

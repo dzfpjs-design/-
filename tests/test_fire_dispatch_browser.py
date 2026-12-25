@@ -57,7 +57,7 @@ def browser_case():
                 Path(output).mkdir(parents=True, exist_ok=True)
                 element.screenshot(path=str(Path(output)/f'{label}-{width}.png'))
 
-        def verify_pictures():
+        def verify_pictures(start=0):
             photos = dialog.locator('.ia-pair-pane .ia-thumb img')
             expect(photos).to_have_count(2)
             digests = photos.evaluate_all("""async images => Promise.all(images.map(async img => {
@@ -66,7 +66,7 @@ def browser_case():
                 const hash = await crypto.subtle.digest('SHA-256',bytes);
                 return Array.from(new Uint8Array(hash), n=>n.toString(16).padStart(2,'0')).join('');
             }))""")
-            assert digests == [item[1] for item in originals]
+            assert digests == [item[1] for item in originals[start:start+2]]
             if late:
                 expect(dialog).to_contain_text('较早画面后到')
                 captions = dialog.locator('.ia-pair-caption')
@@ -111,6 +111,16 @@ def browser_case():
             assert saved.value.ok, saved.value.status
             assert saved.value.request.post_data_json['decision'] == decision
 
+        triple = len(originals)==3
+        def switch(name,start):
+            # Keep the native modal, but re-read both authorized photos on each switch.
+            node = dialog.element_handle()
+            button(name).click()
+            expect(button(name)).to_have_attribute('aria-pressed','true')
+            assert node.evaluate('e=>e.isConnected && e.open')
+            current(newer)
+            verify_pictures(start)
+
         page.goto(desk+'&task='+newer)
         if stopped:
             queue(1)
@@ -131,6 +141,9 @@ def browser_case():
             browser.close()
             return
         queue(2)
+        if triple:
+            expect(launch).to_have_count(2)
+            launch = launch.filter(has_text='对比上次报警')
         expect(launch).to_contain_text('对比先接警画面' if late else '对比上次报警')
         launch.click()
         verify_pictures()
@@ -150,8 +163,34 @@ def browser_case():
         expect(button('合并处置')).to_be_enabled()
         verify_saved(False)
         button('合并处置').click()
+        if triple:
+            expect(button('下一组')).to_be_disabled()
         button('取消').click()
         verify_saved(False)
+        if triple:
+            switch('下一组',1)
+            expect(button('合并处置')).to_have_count(0)
+            saved_requests = []
+            def lose_reply(route):
+                if route.request.method!='POST':
+                    return route.continue_()
+                saved_requests.append(route.request.post_data_json)
+                if len(saved_requests)==1:
+                    assert route.fetch().ok
+                    return route.fulfill(status=503,json={})
+                route.continue_()
+            page.route('**/camera-pairs/'+untouched[0],lose_reply)
+            button('同一火情').click()
+            expect(button('重试保存')).to_be_enabled()
+            expect(button('上一组')).to_be_disabled()
+            confirm('重试保存','same')
+            assert len(saved_requests)==2 and saved_requests[0]==saved_requests[1]
+            expect(dialog).to_contain_text('分开处置')
+            expect(button('合并处置')).to_be_enabled()
+            snapshot(dialog,'third')
+            switch('上一组',0)
+            expect(button('合并处置')).to_be_enabled()
+            verify_saved(False)
         button('合并处置').click()
         snapshot(dialog, 'join')
         confirm('确认合并', 'join')
@@ -169,7 +208,17 @@ def browser_case():
         expect(group).to_have_attribute('data-role', 'secondary')
         expect(accept).to_have_count(0)
         snapshot(group, 'secondary')
-        button('恢复独立处置', group).click()
+        if triple:
+            page.locator('.ia-pair-launch').filter(has_text='对比下次报警').click()
+            verify_pictures(1)
+            expect(dialog).to_contain_text('分开处置')
+            expect(button('合并处置')).to_have_count(0)
+            switch('上一组',0)
+            expect(dialog).to_contain_text('已合并处置')
+            button('恢复独立处置').click()
+            expect(button('下一组')).to_be_disabled()
+        else:
+            button('恢复独立处置', group).click()
         verify_pictures()
         expect(button('撤销标记')).to_have_count(0)
         snapshot(dialog, 'restore')
@@ -183,6 +232,9 @@ def browser_case():
         expect(accept).to_be_enabled()
         expect(group).to_have_count(0)
         verify_saved(False)
+        if triple:
+            available = read(base+newer+'/camera-pairs/'+untouched[0])
+            assert available['decision']=='same' and available['dispatch']['state']=='available'
         assert not errors
         browser.close()
 
@@ -221,13 +273,25 @@ else:
     def test_duty_restores_a_group_after_camera_stops(pair, station, monkeypatch, client):
         exercise(pair, station, monkeypatch, 390, revoke=client)
 
-    def exercise(pair, station, monkeypatch, width, pins=None, revoke=None, *, late=False, unaffected=None):
+    @pytest.mark.skipif(os.getenv('GA_DISPATCH_DESK') != '1', reason='Requires isolated workbench and Chromium')
+    @pytest.mark.parametrize('width', [1280, 390])
+    def test_three_intakes_in_one_dialog(pair, station, stream, monkeypatch, width):
+        wid,observe = stream
+        frame = observe(70,box=(.18,.1,.29,.25))
+        task = alarms(wid)[frame]
+        assert task not in pair[3:5]
+        exercise(pair,station,monkeypatch,width,unaffected={frame:task},triple=True)
+
+    def exercise(pair, station, monkeypatch, width, pins=None, revoke=None, *, late=False, unaffected=None, triple=False):
         isolated()
         stopped = revoke is not None
         duty, _, base, older, newer, first, second = pair
         workspace = station[0]
         originals = []
-        for task, frame in ((older, first), (newer, second)):
+        shots = [(older,first),(newer,second)]
+        if triple:
+            shots.extend((task,frame) for frame,task in unaffected.items())
+        for task, frame in shots:
             response = duty.get(base+task+'/frames/'+frame)
             assert response.status_code == 200
             originals.append((frame, sha256(response.content).hexdigest()))
@@ -270,7 +334,7 @@ else:
         engine().dispose()
         assert alarms(workspace) == {**(unaffected or {}), first: older, second: newer}
         assert _ok(duty.get(station[1]+'/alerts'))['total'] == 2 + len(unaffected or {})
-        for task, (frame, digest) in zip((older, newer), originals, strict=True):
+        for (task, _), (frame, digest) in zip(shots, originals, strict=True):
             detail = _ok(duty.get(base+task))
             assert detail['status'] == 'pending' and not detail.get('dispatch_group')
             response = duty.get(base+task+'/frames/'+frame)

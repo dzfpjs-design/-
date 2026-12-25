@@ -268,6 +268,14 @@ def freshness(data,at):
     return stamp,elapsed>timedelta(seconds=60)
 
 
+@router.get('/smoke-review')
+def smoke_review(app_id:str,p:P,db:DB,response:Response,frame_id:UUID|None=None):
+    from .fire_hint_reporting import duty_review
+    require(p,'admin')
+    response.headers['Cache-Control']='private, no-store'
+    return duty_review(db,p,load_app(db,p,app_id),frame_id)
+
+
 @router.get('')
 def overview(app_id: str, p: P, db: DB, response: Response, compact: bool = False,
              select_for: UUID | None = None, coverage_for: UUID | None = None):

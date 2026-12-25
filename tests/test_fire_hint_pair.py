@@ -68,6 +68,66 @@ def _capture(client,station,monkeypatch,kind):
 
 
 @pytest.mark.parametrize('kind',['secondary','paired'])
+def test_duty_list_requires_a_live_repeated_hint(client,station,monkeypatch,kind):
+    from generic_agents import fire_hint_reporting
+    path,_,_,staff,change = _capture(client,station,monkeypatch,kind)
+    endpoint = station[1]+'/video-watch/smoke-review'
+    current,prior = _ok(client.get(path+'?view=hints'))['frames']
+    response = client.get(endpoint)
+    assert 'no-store' in response.headers['cache-control']
+    item, = _ok(response)['items']
+    assert item['id']==current['id'] and item['comparison']['id']==prior['id']
+    assert item['review_cue']==SECOND and item['expires_in']>0 and not item['label']
+    assert not set(item).intersection(('sha','temporal','pair_source','signal','photo'))
+    selected = endpoint+'?frame_id='+current['id']
+    assert staff.get(endpoint).status_code==staff.get(selected).status_code==403
+    assert client.get(endpoint+'?frame_id='+prior['id']).status_code==409
+    with monkeypatch.context() as clock:
+        expired = fire_hint_reporting.now()+timedelta(minutes=16)
+        clock.setattr(fire_hint_reporting,'now',lambda: expired)
+        assert not _ok(client.get(endpoint))['items'] and client.get(selected).status_code==409
+    with monkeypatch.context() as broken:
+        def unavailable(*args):
+            raise OSError()
+        broken.setattr(fire_hints,'_photo',unavailable)
+        assert _ok(client.get(endpoint))['partial'] and client.get(selected).status_code==503
+    _change(client,path,'hint_label',frame_id=current['id'],label='smoke')
+    engine().dispose()
+    saved, = _ok(client.get(endpoint))['items']
+    assert saved['label']=='smoke' and saved['version']>item['version']
+    with monkeypatch.context() as damaged:
+        damaged.setattr(fire_hints,'intact',lambda *args: False)
+        assert not _ok(client.get(endpoint))['items'] and client.get(selected).status_code==503
+    assert not _ok(client.get(station[1]+'/alerts'))['total']
+    _change(client,path,'hint_label',frame_id=current['id'],label='clear')
+    assert not _ok(client.get(endpoint))['items']
+    assert _ok(client.get(selected))['items'][0]['label']=='clear'
+    _ok(change('stop'))
+    assert not _ok(client.get(endpoint))['items'] and client.get(selected).status_code==409
+
+
+def test_duty_second_marked_plume_survives_refresh(client,station,monkeypatch):
+    path,*_ = _capture(client,station,monkeypatch,'secondary')
+    endpoint = station[1]+'/video-watch/smoke-review'
+    frame, = _ok(client.get(endpoint))['items']
+    base = path+'/hint/'+frame['id']
+    tasks = []
+    for box in (SECOND,OTHER):
+        _change(client,path,'hint_label',frame_id=frame['id'],label='smoke',region=box)
+        engine().dispose()
+        saved, = _ok(client.get(endpoint))['items']
+        assert saved['region']==box and saved['label']=='smoke'
+        payload = dict(confirmation=_ok(client.get(base+'/context'))['confirmation'])
+        assert payload['confirmation']
+        task = _ok(client.post(base+'/report',json=payload))['task_id']
+        assert task not in tasks
+        tasks.append(task)
+        assert not _ok(client.get(endpoint))['items']
+    _change(client,path,'hint_label',frame_id=frame['id'],label='smoke',region=SECOND)
+    assert not _ok(client.get(endpoint))['items']
+
+
+@pytest.mark.parametrize('kind',['secondary','paired'])
 def test_reopen_exact_registered_hint_frames_then_label_and_stop(client,station,monkeypatch,kind):
     path,old,new,staff,change = _capture(client,station,monkeypatch,kind)
     def pending():

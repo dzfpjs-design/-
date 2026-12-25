@@ -73,6 +73,43 @@ def test_confirmation_reversible_and_preserves_every_alarm(pair, station):
         assert events == ['industry.fire.joined','industry.fire.split']
 
 
+def test_three_intakes_do_not_silently_merge(pair,station,stream):
+    duty, _, base, older, middle, _, _ = pair
+    wid,observe = stream
+    third = observe(70,box=(.18,.1,.29,.25))
+    bindings = alarms(wid)
+    newer = bindings[third]
+    assert len({older,middle,newer})==3
+    endpoint = station[1]+'/alerts'
+
+    def waiting():
+        engine().dispose()
+        items = _ok(duty.get(endpoint))['items']
+        return {item['id']:item['alert']['deadline_at'] for item in items}
+
+    before = waiting()
+    assert set(before)=={older,middle,newer} and all(before.values())
+    first,left = mark(pair)
+    second = base+middle+'/camera-pairs/'+newer
+    right = _ok(duty.post(second,json=command(_ok(duty.get(second)))))
+    assert left['dispatch']['state']==right['dispatch']['state']=='available'
+    assert waiting()==before
+    assert duty.post(second,json=command(left,'join')).status_code==409
+    joined = _ok(duty.post(first,json=command(left,'join')))
+    assert waiting()=={t:before[t] for t in (older,newer)}
+    assert duty.post(second,json=command(right,'join')).status_code==409
+    saved = _ok(duty.get(second))
+    assert saved['decision']=='same' and not saved.get('dispatch')
+    assert duty.post(second,json=command(saved,'join')).status_code==409
+    assert _ok(duty.get(base+newer))['can_handle']
+    assert duty.get(base+older+'/camera-pairs/'+newer).status_code==404
+    _ok(duty.post(first,json=command(joined,'split')))
+    after = waiting()
+    assert set(after)==set(before) and after[newer]==before[newer] and after[older]==before[older]
+    assert _ok(duty.get(second))['dispatch']['state']=='available'
+    assert alarms(wid)==bindings
+
+
 @pytest.mark.parametrize('decision', ['same', 'different'])
 def test_label_or_stale_confirmation_cannot_hide_an_accepted_call(pair, station, decision):
     duty, _, base, _, newer, *_ = pair

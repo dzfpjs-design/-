@@ -9,6 +9,7 @@ import {AreaContext,AreaOrigin,AreaFollowups,useAreaDispatch} from './IndustryAr
 import IndustryNeighborViews from './IndustryNeighborViews';
 import IndustryDispatch, {DispatchInbox} from './IndustryDispatch';
 import HeatReview from './IndustryHeatReview';
+import SmokeReview from './IndustrySmokeReview';
 import IndustryPermits from './IndustryPermits';
 import {ObjectChoice, ObjectPanel} from './IndustryObject';
 import References from './IndustryReferences';
@@ -1024,6 +1025,9 @@ export default function IndustryDesk({appId,account,requestJSON,requestFile,onRe
         open={(id,fromAlarm)=>leave(()=>read(id,filter,false,'',fromAlarm===true?task.id:undefined))}
         changed={()=>{message('');setError('');}} base={path+'/tasks/'+task.id} send={write} uploading={setUpload} back={()=>leave(()=>read())}/>:
       list&&<>
+        {requestFile&&account.role==='admin'&&app.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke')&&
+          <SmokeReview key={'smoke:'+scope} base={path} {...{Photo,requestJSON,requestFile,locked}}
+            setBusy={setUpload} openTask={id=>leave(()=>read(id))}/>}
         {account.role==='admin'&&app.execution==='agents'&&app.businesses.some(b=>b.sheet?.code==='smoke')&&
           <HeatReview key={scope} base={path} {...{requestJSON,locked}}/>}
         <Directory {...{app,locked,start}} businessKey={filter.businessKey} select={businessKey=>read('',{...filter,offset:0,businessKey})}>
