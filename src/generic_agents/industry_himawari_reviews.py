@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from .contracts import digest
+from .fire_thermal import consecutive_pair
 from .industry_automation import settings_for
 from .industry_himawari import (HimawariReceipt as Receipt, HimawariWatch as Watch, interruption,
                                prior_run, status, suitable)
@@ -77,8 +78,8 @@ def _evidence(db, p, grant, lock, *, archived=None, recent_id=None,
     persistent = context['persistent']
     if followed_by:
         successor, scan = followed_by
-        interval = (scan.observed_at - last.observed_at).total_seconds()
-        if ((persistent and historical) or not 540 <= interval <= 660
+        if ((persistent and historical) or not consecutive_pair(
+                last.observed_at, receipt.data.get('observed13_at'), scan.observed_at, successor.data.get('observed13_at'))
                 or any(receipt.data[k] != successor.data[k] for k in ('satellite', 'segment', 'pixel'))):
             return
         recent_id = last.id
@@ -86,7 +87,7 @@ def _evidence(db, p, grant, lock, *, archived=None, recent_id=None,
         return
     support = []
     count = prior_run(db, p, grant, receipt.slot, receipt.data['pixel'], last.observed_at,
-                      support=support, lock=lock)
+                      stamp13=receipt.data.get('observed13_at'), support=support, lock=lock)
     # If a previously signed predecessor is now invalid, do not silently
     # reclassify a longer run as a fresh single reading.
     if count+1 != min(last.data['attributes']['consecutive'],3) or persistent != (count == 2):
@@ -145,11 +146,11 @@ def _after_cloud(db, p, grant, latest_id, current):
             if not i:
                 if facts.get('kind') != 'gap':
                     return current
-                stamp = obs.observed_at
+                stamp, stamp13 = obs.observed_at, receipt.data.get('observed13_at')
                 continue
-            if not 540 <= (obs.observed_at-stamp).total_seconds() <= 660:
+            if not consecutive_pair(stamp, stamp13, obs.observed_at, receipt.data.get('observed13_at')):
                 return current
-            stamp = obs.observed_at
+            stamp, stamp13 = obs.observed_at, receipt.data.get('observed13_at')
             if facts.get('kind') == 'thermal' and attributes['quality'] == 'usable':
                 state = 'hot' if facts['anomaly'] else 'quiet'
             elif facts.get('kind') == 'gap' and attributes['quality'] in _INTERRUPTED:

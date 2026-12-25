@@ -180,6 +180,54 @@ def _early_inbox(client, endpoint):
     return _ok(reply)
 
 
+def test_gap_in_b13_restarts_counter_without_dropping_hot_scan(client, monkeypatch, inbox):
+    _, _, _, _, _, endpoint, scan, read, _ = inbox
+    original = worker.thermal_sample
+    offsets = iter((-59,59,59,59))
+    def shifted(*args):
+        raw = original(*args)
+        return replace(raw,observed13_at=raw.observed_at+timedelta(seconds=next(offsets)))
+    monkeypatch.setattr(worker,'thermal_sample',shifted)
+    for i,n in enumerate((1,1,2,3)):
+        row = scan(i)
+        assert row['anomaly'] is True and row['consecutive']==n and row['persistent']==(n==3)
+        engine().dispose()
+        live = _early_inbox(client,endpoint)
+        assert live['pending']==int(n==3)
+        current, = live['items' if n==3 else 'recent']
+        assert len(current['scans'])==n and current['observed_at']==row['observed_at']
+    assert read()['pending']==1
+
+
+def test_signed_legacy_three_scan_claim_rechecked_without_rewriting_data(client, monkeypatch, inbox):
+    from generic_agents import fire_thermal,industry_himawari
+    from tests.test_fire_himawari import status
+    _, ws, _, grants, _, endpoint, scan, read, clock = inbox
+    original = worker.thermal_sample
+    offsets = iter((-59,59,59))
+    def shifted(*args):
+        raw = original(*args)
+        return replace(raw,observed13_at=raw.observed_at+timedelta(seconds=next(offsets)))
+    monkeypatch.setattr(industry_himawari,'now',lambda:clock[0])
+    # Issue authentic receipts under the earlier, shortwave-only continuity rule.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(worker,'thermal_sample',shifted)
+        legacy.setattr(fire_thermal,'consecutive_pair',lambda a,b,c,d: (c-a)==timedelta(minutes=10))
+        for i in range(3):
+            assert scan(i)['consecutive']==i+1
+        assert read()['pending']==1
+        assert '连续' in status(client,grants)['summary']
+    def snapshot():
+        with Session(engine()) as db:
+            receipts = db.scalars(select(Receipt).filter_by(workspace_id=ws).order_by(Receipt.slot))
+            return [(r.id,r.data,db.get(Observation,r.observation_id).data) for r in receipts]
+    before = snapshot()
+    engine().dispose()
+    assert _early_inbox(client,endpoint)==dict(pending=0,items=[],recent=[])
+    assert '待复测' in status(client,grants)['summary']
+    assert len(before)==3 and before==snapshot()
+
+
 def test_recent_tracks_each_processed_scan_without_accepting_early_votes(client, inbox):
     app, ws, _, _, _, endpoint, scan, read, _ = inbox
     empty = dict(pending=0, items=[])

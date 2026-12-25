@@ -34,6 +34,24 @@ def view(client, endpoint):
     return _ok(client.get(endpoint+'?include_recent=true&include_interrupted=true'))
 
 
+@pytest.mark.parametrize('offsets', [(-59,59,59),(-59,-59,59)])
+def test_cloud_revisit_needs_both_band_clocks_on_both_sides(client, monkeypatch, inbox, offsets):
+    _, _, _, _, _, endpoint, scan, _, _ = inbox
+    original = worker.thermal_sample
+    for i,kind in enumerate(('hot','limited','hot')):
+        with monkeypatch.context() as patch:
+            def shifted(*args):
+                raw = original(*args)
+                return replace(raw,observed13_at=raw.observed_at+timedelta(seconds=offsets[i]))
+            patch.setattr(worker,'thermal_sample',shifted)
+            acquire(monkeypatch,scan,i,kind)
+    engine().dispose()
+    result = view(client,endpoint)
+    latest, = result['recent']
+    assert 'follow_up' not in latest and len(latest['scans'])==1
+    assert not result['interrupted'] and not result['items']
+
+
 @pytest.mark.parametrize('pattern', [('hot',), ('quiet','hot'), ('quiet','quiet'), ('limited','limited'),
                                      ('limited','quiet'), ('quiet','limited')])
 def test_follow_up_keeps_interruption_distinct_from_a_new_run(client, monkeypatch, inbox, pattern):

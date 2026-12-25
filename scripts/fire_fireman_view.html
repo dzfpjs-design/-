@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>无人机初烟逐帧对照</title>
+<style>
+:root{color-scheme:light;--ink:#112f33;--dark:#075b50;--pale:#ddf4ea;--muted:#486566;--line:#d4e0dc}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#f1f5f3;font:15px/1.45 system-ui,sans-serif}
+main{width:min(1380px,100%);margin:auto;padding:16px 22px}
+header,nav,.row,.bar,.controls,.track,footer{display:flex;align-items:center;gap:8px}
+header,.bar,footer{justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:clamp(19px,2.1vw,26px);letter-spacing:.02em}h2{font-size:16px}
+button{font:inherit;background:white;color:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 13px;cursor:pointer}
+button:hover{border-color:var(--dark)}button:focus-visible,input:focus-visible{outline:3px solid #3087ee}
+button[aria-pressed=true]{background:var(--dark);color:#fff;border-color:var(--dark)}button:disabled{opacity:.46;cursor:default}
+.panel{background:#fff;border:1px solid var(--line);border-radius:15px;overflow:hidden;margin:14px 0 10px}
+.layout{display:grid;grid-template-columns:1fr 300px;align-items:stretch}
+.stage{min-width:0;position:relative;background:#101f20;overflow:hidden}
+.stage{min-height:clamp(340px,calc(100dvh - 288px),720px)}
+canvas{display:block;position:absolute;inset:0;width:100%;height:100%}
+aside{display:flex;flex-direction:column;gap:12px;padding:18px}
+aside p,.note,footer,small{color:var(--muted);font-size:13px}
+.badge{color:var(--dark);background:var(--pale);padding:4px 9px;border-radius:6px;font-size:14px}
+#models{display:grid;gap:7px}.model{display:flex;align-items:center;justify-content:space-between;padding:10px;font-size:14px}
+.model small{display:block;text-align:right;font-size:12px}.model[aria-pressed=true] small{color:#c5eade}
+.model b{font-size:16px;font-variant-numeric:tabular-nums}
+.line{display:flex;align-items:center;gap:8px}.sample{display:inline-block;width:16px;height:11px;border:2px solid #0775c8}
+.sample.orange{border:2px dashed #ad5801}
+.row{flex-wrap:wrap}.divider{height:1px;background:var(--line)}label{display:flex;align-items:center;gap:4px}
+input{accent-color:var(--dark)}input[type=checkbox]{width:17px;height:17px}
+.controls{border-top:1px solid var(--line);padding:12px 15px;flex-wrap:wrap}
+.track{flex:1;min-width:170px}.track input{flex:1;min-width:50px;width:80%;height:32px}
+.track strong{white-space:nowrap;font-variant-numeric:tabular-nums;min-width:68px}
+#jumps{padding:0 15px 12px}#jumps button{font-size:13px;color:var(--dark);background:#f4faf7}
+a{color:var(--dark)}footer{gap:8px;flex-wrap:wrap}#fail{position:absolute;top:12px;left:15px;color:white}
+@media(max-width:920px){
+main{padding:12px}.layout{grid-template-columns:1fr 246px}aside{padding:12px;gap:9px}
+button{padding:7px 10px}.controls{padding:9px}.model{padding:7px}#jumps{padding:0 9px 9px}.panel{margin:10px 0}
+}
+@media(max-width:680px){
+header{flex-wrap:wrap}.layout{display:flex;flex-direction:column}.stage{height:min(38dvh,74vw);min-height:218px}
+aside{display:grid;gap:7px;padding:10px}#models{grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+.model{padding:5px 6px;font-size:13px}.model b{font-size:14px}.model small{font-size:11px}
+.divider{display:none}main{padding:9px}header{gap:6px}button{font-size:14px;padding:6px 9px}
+#jumps{gap:4px}#jumps button{padding:6px}footer{font-size:12px}.note{font-size:12px}
+}
+</style>
+<main>
+<header><h1>无人机初烟逐帧对照</h1><nav id="which"><button>序列一</button><button>序列二</button></nav></header>
+<section class="panel">
+<div class="layout">
+<div class="stage"><canvas aria-label="无人机原图与烟雾位置"></canvas><p id="fail" role="alert"></p></div>
+<aside>
+<div class="bar"><h2 id="number"></h2><span id="truth" class="badge" aria-live="polite"></span></div>
+<div class="row"><label><input id="ref" type="checkbox" checked><i class="sample"></i>标注框</label>
+<label><input id="pred" type="checkbox" checked><i class="sample orange"></i>检测框</label></div>
+<div class="divider"></div>
+<div class="bar"><h2>烟雾检测</h2><button id="zoom">放大位置</button></div>
+<div id="models"></div>
+<p id="result" aria-live="polite"></p>
+</aside>
+</div>
+<div class="controls">
+<button id="prev" aria-label="上一帧">←</button>
+<div class="track"><input aria-label="逐帧查看" id="step" type="range" min="0" max="63"><strong id="pos"></strong></div>
+<button id="next" aria-label="下一帧">→</button>
+</div>
+<div id="jumps" class="row">
+<button>首个有烟标注</button><button>首个标注框</button><button>首次正确定位</button>
+</div>
+</section>
+<footer><span>芬兰受控烧除 · 按原始帧号查看 · 无逐帧时间</span>
+<span>S.D.M.W. Kularatne 等 · <a href="https://zenodo.org/records/13732947" rel="noreferrer" target="_blank">FireMan-UAV-RGBT</a> · CC BY 4.0</span></footer>
+<footer><small>检测阈值为 YOLO 50%、RT-DETR 10%。检测框与标注框的交并比达到 0.5 才计为定位正确。</small>
+<small>RT-DETR v2 · <a href="https://huggingface.co/fireviewer/litert-models" target="_blank" rel="noreferrer">FireViewer</a></small></footer>
+</main>
+<script>
+'use strict';
+const {clips,limits}=/*CLIPS*/;
+const $=id=>document.getElementById(id),canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');
+const names={y11n:'YOLO11n',y8s:'YOLOv8s',y11s:'YOLO11s',rt:'RT-DETR v2'};
+const modelKeys=Object.keys(names);
+function overlap(a,b){
+ const [l,t,r,s]=a,[x,y,w,h]=b;
+ const shared=Math.max(0,Math.min(r,w)-Math.max(l,x))*Math.max(0,Math.min(s,h)-Math.max(t,y));
+ return shared/((r-l)*(s-t)+(w-x)*(h-y)-shared);
+}
+function detection(frame,key){
+ const h=frame.heads[key],box=h.score>=limits[key]?h.box:null;
+ const ok=box&&frame.boxes.some(b=>overlap(b,box)>=.5);
+ return {box,ok,label:box?(frame.boxes.length?(ok?'定位正确':'位置偏差'):'暂无标注框'):'低于阈值'};
+}
+let ptr=0,stream=0,model='y8s',zoom=false,image=null,loading=0;
+function read(){
+ const p=new URLSearchParams(location.hash.slice(1));
+ stream=p.get('s')==='2'?1:0;
+ const clip=clips[stream],pos=clip.findIndex(x=>x.n===Number(p.get('frame')));
+ model=modelKeys.includes(p.get('m'))?p.get('m'):(stream?'y11n':'y8s');
+ ptr=pos>=0?pos:Math.max(0,clip.findIndex(f=>detection(f,model).ok));
+ zoom=p.get('zoom')==='1';
+ $('ref').checked=p.get('ref')!=='0';$('pred').checked=p.get('pred')!=='0';
+}
+function paint(){
+ const k=window.devicePixelRatio||1,W=canvas.clientWidth,H=canvas.clientHeight;
+ canvas.width=W*k;canvas.height=H*k;ctx.scale(k,k);
+ if(!image)return;
+ const frame=clips[stream][ptr],det=detection(frame,model),iw=image.naturalWidth,ih=image.naturalHeight;
+ const focus=($('ref').checked&&frame.boxes[0])||($('pred').checked&&det.box);
+ let scale=Math.min(W/iw,H/ih),mx=.5,my=.5;
+ if(zoom&&focus){
+  scale=Math.max(scale,Math.min(8,W/((focus[2]-focus[0])*iw*3),H/((focus[3]-focus[1])*ih*3)));
+  mx=(focus[0]+focus[2])/2;my=(focus[1]+focus[3])/2;
+ }
+ const w=iw*scale,h=ih*scale;
+ const origin=(extent,n,center)=>n<=extent?(extent-n)/2:Math.max(extent-n,Math.min(0,extent/2-center*n));
+ const x=origin(W,w,mx),y=origin(H,h,my);
+ ctx.drawImage(image,x,y,w,h);
+ function mark(box,highlight){
+  const [l,t,r,b]=box;
+  const draw=()=>ctx.strokeRect(x+l*w,y+t*h,(r-l)*w,(b-t)*h);
+  ctx.setLineDash(highlight?[7,4]:[]);
+  ctx.strokeStyle='rgba(0,0,0,.8)';ctx.lineWidth=4;draw();
+  ctx.strokeStyle=highlight?'#ffb33f':'#49d7ff';ctx.lineWidth=2.5;draw();
+ }
+ if($('ref').checked)frame.boxes.forEach(b=>mark(b,false));
+ if(det.box&&$('pred').checked)mark(det.box,true);
+}
+function render(){
+ const clip=clips[stream],frame=clip[ptr],choice=detection(frame,model);
+ [...$('which').children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===stream)));
+ $('pos').textContent=(ptr+1)+' / '+clip.length;$('step').value=ptr;
+ $('prev').disabled=ptr===0;$('next').disabled=ptr===clip.length-1;
+ $('number').textContent='第 '+frame.n+' 帧';
+ $('truth').textContent=frame.smoke?(frame.fire?'有烟、有火':'有烟'):'无烟、无火';
+ for(const key of modelKeys){
+  const b=$('model-'+key);b.setAttribute('aria-pressed',String(key===model));
+  b.querySelector('b').textContent=(frame.heads[key].score*100).toFixed(1)+'%';
+  b.querySelector('small').textContent=detection(frame,key).label;
+ }
+ const targets=[clip.findIndex(f=>f.smoke),clip.findIndex(f=>f.boxes.length>0),clip.findIndex(f=>detection(f,model).ok)];
+ [...$('jumps').children].forEach((b,i)=>{b.disabled=targets[i]<0;b.onclick=()=>jump(targets[i]);});
+ const ok=clip.filter(f=>detection(f,model).ok).length,n=clip.filter(f=>f.boxes.length).length;
+ $('result').textContent=names[model]+' 在 '+n+' 张有标注框的画面中定位正确 '+ok+' 张。';
+ $('zoom').disabled=!($('ref').checked&&frame.boxes.length||$('pred').checked&&choice.box);
+ $('zoom').textContent=zoom&&!$('zoom').disabled?'查看全图':'放大位置';
+ const index=++loading;image=null;paint();$('fail').textContent='';
+ const img=new Image();
+ img.onload=()=>{if(index!==loading)return;image=img;paint();canvas.dataset.frame=stream+'-'+frame.n;};
+ img.onerror=()=>{if(index===loading)$('fail').textContent='画面读取失败，请重新打开文件。';};
+ img.src='data:image/jpeg;base64,'+frame.jpeg;
+}
+function jump(i){
+ ptr=Math.max(0,Math.min(63,i));
+ const f=clips[stream][ptr];
+ if(!($('ref').checked&&f.boxes.length||$('pred').checked&&detection(f,model).box))zoom=false;
+ const params=new URLSearchParams({s:stream+1,frame:f.n,m:model,zoom:+zoom,ref:+$('ref').checked,pred:+$('pred').checked});
+ location.replace('#'+params);render();
+}
+for(const key of modelKeys){
+ const b=document.createElement('button');b.type='button';b.id='model-'+key;b.className='model';
+ const caption=document.createElement('span');caption.textContent=names[key];b.append(caption);
+ const status=document.createElement('span');status.append(document.createElement('b'),document.createElement('small'));b.append(status);
+ b.onclick=()=>{model=key;jump(ptr);};$('models').append(b);
+}
+[...$('which').children].forEach((b,i)=>b.onclick=()=>{
+ stream=i;model=i?'y11n':'y8s';zoom=false;jump(clips[i].findIndex(f=>detection(f,model).ok));
+});
+$('zoom').onclick=()=>{zoom=!zoom;jump(ptr);};
+$('ref').onchange=$('pred').onchange=()=>jump(ptr);
+$('prev').onclick=()=>jump(ptr-1);$('next').onclick=()=>jump(ptr+1);
+$('step').oninput=e=>jump(+e.target.value);
+document.addEventListener('keydown',e=>{
+ if(e.target===$('step')||e.altKey||e.ctrlKey||e.metaKey)return;
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();jump(ptr+(e.key==='ArrowLeft'?-1:1));}
+});
+window.addEventListener('resize',paint);
+read();render();
+</script>
+</html>

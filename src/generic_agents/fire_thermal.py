@@ -247,13 +247,26 @@ def _score(s, stamp, fixed):
     return flag('usable', '本次未检出明显热异常。')
 
 
-def advance(row, stamp, previous, count):
+def consecutive_pair(previous, previous13, stamp, stamp13):
+    """Both actual line clocks must advance together, including on receipt replay."""
+    def instant(value):
+        return _utc(datetime.fromisoformat(value) if isinstance(value, str) else value)
+
+    try:
+        a, b, c, d = map(instant, (previous, previous13, stamp, stamp13))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (all(abs((y-x).total_seconds()) <= _MAX_BAND_SKEW for x,y in ((a,b),(c,d)))
+            and all(abs((y-x).total_seconds()-_CADENCE) <= _TOLERANCE for x,y in ((a,c),(b,d))))
+
+
+def advance(row, stamp, previous, count, *, stamp13=None, previous13=None):
     """Carry an anomaly run only within a single validated pixel history."""
     if previous:
         elapsed = (stamp-previous).total_seconds()
         if elapsed <= 0:
             raise ValueError('Duplicate or out-of-order scan')
-        if abs(elapsed-_CADENCE) > _TOLERANCE:
+        if not consecutive_pair(previous, previous13, stamp, stamp13):
             count = 0
     count = count+1 if row.get('anomaly') is True else 0
     row.update(consecutive=count, persistent=count >= 3)
@@ -268,7 +281,7 @@ def assess_series(samples: Iterable[ThermalSample], *,
     fixed = tuple(fixed_sources)
     for f in fixed:
         _location(f.latitude, f.longitude, f.radius_m)
-    track, previous, count, records = None, None, 0, []
+    track, previous, previous13, count, records = None, None, None, 0, []
     for s in samples:
         _location(s.latitude, s.longitude, s.uncertainty_m)
         if (not s.uncertainty_m or s.satellite not in ('Himawari-8', 'Himawari-9')
@@ -282,9 +295,9 @@ def assess_series(samples: Iterable[ThermalSample], *,
             raise ValueError('Different grids, pixels or locations in the same history')
         stamp = _utc(s.observed_at)
         row = _score(s, stamp, fixed)
-        count = advance(row, stamp, previous, count)
+        count = advance(row, stamp, previous, count, stamp13=s.observed13_at, previous13=previous13)
         records.append(row)
-        track, previous = key, stamp
+        track, previous, previous13 = key, stamp, s.observed13_at
     return records
 
 

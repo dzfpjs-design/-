@@ -42,14 +42,15 @@ def reconsider(sample, original):
 def trace(samples, fixed_sources=()):
     samples = list(samples)
     originals = thermal.assess_series(samples, fixed_sources=fixed_sources)
-    previous, count, rows = None, 0, []
+    previous, previous13, count, rows = None, None, 0, []
     for sample, original in zip(samples, originals, strict=True):
         extra = reconsider(sample, original)
         before = original["anomaly"] is True
         added = extra is not None and extra["anomaly"] is True
         stamp = thermal._utc(sample.observed_at)
-        count = thermal.advance({"anomaly": before or added}, stamp, previous, count)
-        previous = stamp
+        count = thermal.advance({"anomaly": before or added}, stamp, previous, count,
+                                stamp13=sample.observed13_at, previous13=previous13)
+        previous, previous13 = stamp, sample.observed13_at
         rows.append(dict(
             stamp=stamp.isoformat(), base=before, base_run=original["persistent"],
             added=added, combined_run=count >= 3, original=original["quality"],

@@ -33,6 +33,14 @@ class Background(unittest.TestCase):
         self.assertTrue(clear["base_run"] and clear["combined_run"])
         self.assertFalse(clear["added"])
 
+    def test_screened_series_cannot_fill_a_gap_in_the_longwave_channel(self):
+        scans = [sample(t) for t in (0,10,20)]
+        scans[0] = replace(scans[0],observed13_at=scans[0].observed_at-timedelta(seconds=40))
+        scans[1] = replace(scans[1],observed13_at=scans[1].observed_at+timedelta(seconds=40))
+        rows = bg.trace(scans)
+        self.assertTrue(all(r['added'] for r in rows))
+        self.assertFalse(rows[-1]['combined_run'])
+
     def test_cloud_missing_water_and_fixed_do_not_gain_alert(self):
         for params in (dict(cloud_masked=True), dict(water_masked=True), dict(observed13_at=None)):
             row = bg.trace([replace(sample(0), **params)])[0]

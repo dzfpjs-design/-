@@ -106,7 +106,7 @@ def _post(db, workspace, ticket, sample, segment, hashes):
     # A processed/reviewable triad, not three consecutive downloads.
     support = []
     if result.get('anomaly') is True:
-        count = prior_run(db, p, grant, slot, pixel, stamp, support=support)
+        count = prior_run(db, p, grant, slot, pixel, stamp, stamp13=sample.observed13_at, support=support)
         advance(result, stamp, None, count)
     zone = ZoneInfo(published(db, p, grant.source_id, 'source').data['specification'].get('timezone','UTC'))
     body = ObservationCreate(source_id=grant.source_id, entity_id=grant.entity_id,

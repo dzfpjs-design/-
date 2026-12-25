@@ -103,6 +103,30 @@ def test_continuity_uses_the_same_pixel_and_acquisition_order_only():
             assess_series([samples[0], other])
 
 
+@pytest.mark.parametrize('skew,expected', [
+    ((-59,59,59,59),[1,1,2,3]), ((59,-59,-59,-59),[1,1,2,3]),
+    ((0,60,0,-60),[1,2,3,4]), ((30,-30,30,-31),[1,2,3,1]),
+])
+def test_both_band_clocks_must_be_contiguous(skew,expected):
+    frames = []
+    for i,offset in enumerate(skew):
+        stamp = NIGHT+timedelta(minutes=i*10)
+        frames.append(replace(_frame(stamp), observed13_at=stamp+timedelta(seconds=offset)))
+    rows = assess_series(frames)
+    assert all(r['anomaly'] and r['quality']=='usable' for r in rows)
+    assert [r['consecutive'] for r in rows] == expected
+    assert [r['persistent'] for r in rows] == [n>=3 for n in expected]
+
+
+def test_bad_historical_b13_clock_cannot_extend_run():
+    from generic_agents.fire_thermal import consecutive_pair
+    current = NIGHT+timedelta(minutes=10)
+    east = timezone(timedelta(hours=8))
+    assert consecutive_pair(NIGHT,NIGHT.astimezone(east).isoformat(),current,current)
+    for bad in (None,'',NIGHT.replace(tzinfo=None).isoformat(),'not-a-time',NIGHT+timedelta(seconds=61)):
+        assert not consecutive_pair(NIGHT,bad,current,current)
+
+
 def test_absent_archives_never_manufacture_scan_times(tmp_path):
     info = replay.replay_region(tmp_path,day=True)
     assert len(info['missing']) == 10 and not info['observations']

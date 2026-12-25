@@ -205,9 +205,10 @@ class HeatReview(Contract):
     decision: Literal['verify', 'known', 'uncertain']
 
 
-def prior_run(db, p, grant, slot, pixel, stamp, *, support=None, lock=False):
+def prior_run(db, p, grant, slot, pixel, stamp, *, stamp13, support=None, lock=False):
     """At most two independently verified predecessors, never a cached vote."""
     from .industry_observation import _reading
+    from .fire_thermal import consecutive_pair
     from .observation_integrity import CHECK_ERRORS
     interval = timedelta(minutes=10)
     query = select(HimawariReceipt, Observation).join(
@@ -221,8 +222,9 @@ def prior_run(db, p, grant, slot, pixel, stamp, *, support=None, lock=False):
         query = query.with_for_update()
     count = 0
     for receipt, previous in db.execute(query):
+        previous13 = receipt.data.get('observed13_at')
         if (receipt.slot != slot-interval or receipt.data.get('pixel') != pixel
-                or abs((stamp-previous.observed_at)-interval) > timedelta(minutes=1)):
+                or not consecutive_pair(previous.observed_at, previous13, stamp, stamp13)):
             break
         try:
             reading = _reading(db, p, grant, previous, predecessor=True)
@@ -233,7 +235,7 @@ def prior_run(db, p, grant, slot, pixel, stamp, *, support=None, lock=False):
         count += 1
         if support is not None:
             support.append((receipt, previous))
-        slot, stamp = receipt.slot, previous.observed_at
+        slot, stamp, stamp13 = receipt.slot, previous.observed_at, previous13
     return count
 
 

@@ -423,7 +423,8 @@ def _reading(db, p, grant, obs, *, checking=False, predecessor=False, with_pixel
         if proof:
             context['satellite_received_at'] = obs.created_at.astimezone(timezone.utc).isoformat()
             if facts and facts.get('persistent') and not predecessor:
-                if ahi.prior_run(db, p, grant, proof['slot'], proof['pixel'], obs.observed_at) != 2:
+                if ahi.prior_run(db, p, grant, proof['slot'], proof['pixel'], obs.observed_at,
+                                 stamp13=proof.get('observed13_at')) != 2:
                     facts.update(persistent=False, text='热异常待复测')
         if not facts and not checking:
             return None

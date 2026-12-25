@@ -52,7 +52,7 @@ YOLOv8s 的事件响应最多，零点前和新干扰的触发也偏多。ViT �
 
 - [YOLO11n 主模型](https://huggingface.co/TianchenGuan/FireSmockDetect-models/tree/72fa71650cdaced5b9fd712e7df8a0ff4dc846ec/v6A_y11n)、[YOLOv8s 辅助模型](https://huggingface.co/pyronear/yolov8s/tree/0f0be985bee96c4cb2320cf753c818cf7e4025be)、[YOLO11s 候选](https://huggingface.co/pyronear/yolov11s/tree/de398b5192b2c1d5f8963aef56bf8df1f13c159e) 的模型页均标注 AGPL-3.0。候选文件来自 onnx_cpu.tar.gz 内的 best.onnx，运行脚本核对 SHA-256。
 - [时序模型 ONNX 0.6.1](https://huggingface.co/pyronear/temporal-model/tree/419a057edc0cc189de6f4b932d952816455f8821) 配合[对应推理代码版本](https://github.com/pyronear/temporal-model/tree/51a9faf785699f8b989cf9feb916ef19df040ae8/core)。输入为每帧最高分框，分值至少 0.1；模型分类采用原包校准、填充与阈值，每帧只回看当前与此前最多 19 帧。每个镜头重新开始，不将回溯的早期框作为报警时间。模型卡和仓库许可证文件存在不一致，部署前须澄清。
-- RT-DETR 烟雾专用权重未获得可核验的 ONNX 或 safetensors 版本，未实测、未排名。未加载未知 PyTorch pickle。
+- 本次未获得可核验的 RT-DETR 烟雾专用 ONNX 或 safetensors 版本。后续单独核验了 [FireViewer LiteRT 版及两段无人机初烟](FIRE_EARLY_RTDETR.md)，未并入本表或独立验收。
 - [档案许可与署名](https://www.hpwren.ucsd.edu/cc.html)。Data courtesy of HPWREN, University of California San Diego. Copyright © The Regents of the University of California. 仅本机离线评估。数据、模型及第三方依赖均不随仓库分发。重新使用前须按用途核对各自许可。
 
 在仓库根目录，使用包含 NumPy、Pillow、OpenCV 和 ONNX Runtime 的本地 Python 3.12 解释器。运行时配置提供两个已固定权重路径。时序复算需要经审查的上游推理源码、PyYAML 和 Pydantic。下面的 DATA 为本地清单目录，RESULTS 为私有结果目录。新一轮更换数据、代码或并行度时使用新目录。
