@@ -90,12 +90,7 @@ def changes(out,pin,cases,areas,token):
 
 
 def score(root,work,out,pin,change_pin=None):
-    from scripts import fire_peak_capture as cap
     cases,jobs,banks,areas,seconds = rank.read(root,work,out,pin)
-    tables = clock.opened(root/'首烟与连续值守实测-0130/人工核验')
-    refs = clock.annotations(root/'同机位连续观测与火场时延-0213/端点标注',tables)
-    first = clock.verified_json(root/'固定机位位移与烟雾时序-0207/早期对比/expert-summary.json',clock.FIRST)
-    joins = clock.verified_json(root/'火场反查与同刻前序-0204/joins.json',clock.JOINS)
     prior = preceding(cases,areas)
     # Do not assign an arrival time or a history to unrelated hard negatives.
     chosen = {mode:{key:v for key,options in areas.items()
@@ -103,6 +98,23 @@ def score(root,work,out,pin,change_pin=None):
     if change_pin:
         chosen['rise'] = changes(out,pin,cases,areas,change_pin)
         chosen['supplement'] = {**chosen['rise'],**chosen['three']}
+    results,limits,eligible = measure(root,cases,jobs,banks,areas,chosen,{'new_area','rise','supplement'})
+    print('oracle',limits,'eligible',eligible)
+    return store(out/('relative.json' if change_pin else 'results.json'),
+                 dict(code=digest(Path(__file__).read_bytes()),scores=pin,changes=change_pin,
+                 limits=limits,eligible=eligible,policies=REQUIREMENTS,results=results,
+                 region_seconds=seconds,proposed=sum(map(len,areas.values())),calls=len(areas)))
+
+
+def measure(root,cases,jobs,banks,areas,chosen,history_required):
+    """Compare alternatives on identical cameras, first prompts, clocks and event ties."""
+    from scripts import fire_peak_capture as cap
+    tables = clock.opened(root/'首烟与连续值守实测-0130/人工核验')
+    refs = clock.annotations(root/'同机位连续观测与火场时延-0213/端点标注',tables)
+    first = clock.verified_json(root/'固定机位位移与烟雾时序-0207/早期对比/expert-summary.json',clock.FIRST)
+    joins = clock.verified_json(root/'火场反查与同刻前序-0204/joins.json',clock.JOINS)
+    require(not chosen['existing'] and all(picks.keys()<=areas.keys() for picks in chosen.values()),
+            'Unplanned camera exposure or changed baseline')
     for name,rows in cases.items():
         for i,row in enumerate(rows):
             require((f'{name}/{i}' in areas)==cap.enabled(row),'Eligibility drift')
@@ -159,7 +171,7 @@ def score(root,work,out,pin,change_pin=None):
         require(len(days)==2880 and all(0<b[0]-a[0]<=90 for a,b in zip(days,days[1:])),
                 'Missing day history')
         burden = previous.timing([v[0] for v in days],[v[1] for v in days])
-        hard = None if mode in ('new_area','rise','supplement') else sum(
+        hard = None if mode in history_required else sum(
             r['primary']>=.5 or f'hard/clear/{i}' in picks for i,r in enumerate(cases['hard/clear']))
         results[mode] = dict(views=scores,summary=totals,events=events,linked=metrics,
                              clear=dict(clear),days=burden,hard=hard,extra=picks)
@@ -175,11 +187,7 @@ def score(root,work,out,pin,change_pin=None):
     for data in results.values():
         require(all(not old['response'] or data['views'][k]['response'] for k,old in base['views'].items()),
                 'An existing response was lost')
-    print('oracle',dict(limits),'eligible',dict(eligible))
-    return store(out/('relative.json' if change_pin else 'results.json'),
-                 dict(code=digest(Path(__file__).read_bytes()),scores=pin,changes=change_pin,
-                 limits=dict(limits),eligible=dict(eligible),policies=REQUIREMENTS,results=results,
-                 region_seconds=seconds,proposed=sum(map(len,areas.values())),calls=len(areas)))
+    return results,dict(limits),dict(eligible)
 
 
 if __name__=='__main__':
