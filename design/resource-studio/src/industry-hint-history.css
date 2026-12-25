@@ -1,4 +1,4 @@
-.ivh-stamp,.ivh-head,.ivh-images figcaption {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.ivh-stamp,.ivh-head,.ivh-tools,.ivh-switch,.ivh-images figcaption {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .ivh-stamp {justify-content:space-between}
 .ivh-alarm {justify-self:start}
 :is(.ivr-frame,.ivh-alarm) dialog.ivh-dialog {
@@ -9,26 +9,32 @@
 dialog.ivh-dialog:not(:has(.ivh-images)) {max-width:min(96vw,420px)}
 .ivh-head {position:sticky;top:-14px;z-index:1;background:white;margin-top:-10px;padding-block:10px}
 .ivh-head h3 {margin:0 auto 0 0;font-size:1.08rem}
+.ivh-switch {justify-content:center;margin-bottom:10px}
+.ia-desk .ivh-switch button[aria-pressed=true] {background:#175da8;color:white;border-color:#175da8}
 .ivh-dialog p {margin:10px 0;line-height:1.6}
 .ivh-dialog small {display:block;margin-top:8px;color:#805214}
 .ivh-images {display:grid;gap:12px;grid-template-columns:repeat(var(--ivh-count),minmax(0,1fr))}
 .ivh-images figure {min-width:0;margin:0}
 .ivh-images figcaption {font-size:15px;line-height:1.4;margin-bottom:5px;row-gap:0}
 .ivh-images b {color:#405e73}
-.ivh-images figure:first-child b {color:#855007}
+.ivh-images figure[data-current=true] b {color:#855007}
 .ivh-images time {font-variant-numeric:tabular-nums;color:#425c73;font-size:.86rem;line-height:1.5}
-.ivh-image {position:relative;overflow:hidden;margin:auto;background:#102133;
-  width:min(100%,calc((96dvh - 145px) * var(--ivh-ratio)))}
+.ivh-scene {display:grid;grid-template-columns:minmax(0,1fr);place-items:center;overflow:hidden;
+  background:#102133;aspect-ratio:var(--ivh-ratio);width:100%}
+.ivh-images figure {margin-inline:auto;width:min(100%,calc((96dvh - 150px) * var(--ivh-ratio)))}
+.ivh-images[data-stacked=true] figure {width:min(100%,calc((96dvh - 196px) * var(--ivh-ratio)))}
+.ivh-image {position:relative;overflow:hidden}
 .ivh-dialog .ivh-image img {display:block;width:100%;height:auto;margin:0;transform-origin:0 0;image-orientation:none}
 .ivh-image span {position:absolute;box-sizing:border-box;border:2px solid #ffcf58;
   box-shadow:0 0 0 1px #261b00aa;pointer-events:none}
 @media (max-width:720px){
   :is(.ivr-frame,.ivh-alarm) dialog.ivh-dialog {padding:10px}
   .ivh-head {top:-10px}
-  .ia-desk .ivh-dialog .ivh-head button {padding:0 8px;font-size:14px}
+  .ivh-tools {order:1;flex-basis:100%;justify-content:flex-end}
+  .ia-desk .ivh-dialog :is(.ivh-head,.ivh-switch) button {padding:0 8px;font-size:14px}
   .ivh-images {grid-template-columns:1fr;gap:9px}
   .ivh-images figure {margin:auto;width:min(100%,max(190px,calc(
-    ((96dvh - 108px) / var(--ivh-count) - 36px) * var(--ivh-ratio))))}
-  .ivh-image {width:100%}
+    ((96dvh - 153px) / var(--ivh-count) - 36px) * var(--ivh-ratio))))}
+  .ivh-images[data-stacked=true] figure {width:min(100%,max(190px,calc((96dvh - 238px) * var(--ivh-ratio))))}
   .ivh-images figcaption {font-size:14px}
 }

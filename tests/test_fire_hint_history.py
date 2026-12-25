@@ -123,12 +123,12 @@ def sample_overlap(wid,raw):
         return sample.id
 
 
-def exercise(active,client,account,monkeypatch,clock,photos,*,real=False):
+def exercise(active,client,account,monkeypatch,clock,photos,*,real=False,new_smoke=False):
     wid,url,current,change,_ = active
     path = _endpoint(url,current)
     ids = []
     for n,raw in enumerate(photos):
-        clock.offset = (-176879,-95498,0)[n]
+        clock.offset = (-602525,-521144,0)[n] if new_smoke else (-176879,-95498,0)[n]
 
         def capture(gateway,channel,validate,seconds):
             validate()
@@ -143,7 +143,7 @@ def exercise(active,client,account,monkeypatch,clock,photos,*,real=False):
             monkeypatch.setattr(worker,'infer',infer)
         assert worker.watch_once(wid)
         process(wid)
-        if n<2:
+        if n<2 or new_smoke:
             assert current()['latest']['alarm']
             task, = (t for t in _ok(client.get(url+'/tasks'))['items'] if t['status']!='completed')
             route = url+'/tasks/'+task['id']
@@ -156,14 +156,30 @@ def exercise(active,client,account,monkeypatch,clock,photos,*,real=False):
             assert len(prior['matches'])==n and not prior['limited']
             if n:
                 first_photo = endpoint+'/'+prior['matches'][0]['image']
-                assert client.get(first_photo).content==photos[0]
+                assert client.get(first_photo).content==photos[n-1]
                 assert current.staff.get(first_photo).status_code in (403,404)
                 if not real:
                     sample = sample_overlap(wid,raw)
                     assert client.get(first_photo).status_code==404
                     with Session(engine()) as db,db.begin():
                         db.delete(db.get(SpotFrame,sample))
-            if real and os.getenv('GA_HISTORY_ALARM'):
+            if n==2:
+                assert real and new_smoke
+                assert len(_ok(client.get(url+'/tasks'))['items'])==3
+                assert [item['label'] for item in prior['matches']]==['clear','clear']
+                for item,old in zip(prior['matches'],photos[1::-1],strict=True):
+                    assert client.get(endpoint+'/'+item['image']).content==old
+                if os.getenv('GA_HISTORY_ALARM'):
+                    browser(active,monkeypatch,account,sha256(raw).hexdigest(),list(KEYS[1::-1]),
+                            active_frame['smoke_regions'][0]['box'],task['id'])
+                engine().dispose()
+                after = _ok(client.get(route))
+                assert after['incident_evidence']['token']==evidence['token']
+                assert after['status']!='completed' and current()['latest']['alarm']
+                assert prior==_ok(client.get(endpoint))
+                assert _ok(client.get(path))['frames']==[]
+                return
+            if real and os.getenv('GA_HISTORY_ALARM') and not new_smoke:
                 browser(active,monkeypatch,account,KEYS[n],list(KEYS[:n]),
                         active_frame['smoke_regions'][0]['box'],task['id'])
                 assert evidence['token']==_ok(client.get(route))['incident_evidence']['token']
@@ -235,6 +251,70 @@ def test_sdis_same_position_across_days(clock,client,account,monkeypatch):
     assert tuple(sha256(p).hexdigest() for p in photos)==KEYS
     for active in _station(client,account):
         exercise(active,client,account,monkeypatch,clock,photos,real=True)
+
+
+@pytest.fixture()
+def week(clock,monkeypatch):
+    monkeypatch.setattr(settings(),'session_hours',240)
+    clock.offset = -602525
+    return clock
+
+
+@pytest.mark.skipif(not os.getenv('GA_SDIS_CURRENT'),reason='Requires the opened public same-view sequence')
+def test_same_site_replay(week,client,account,monkeypatch):
+    root = Path(os.environ['GA_SDIS_ORIGINALS'])
+    photos = [(root/f'force-06_valbonne-67_2023-10-{time}.jpg').read_bytes()
+              for time in ('16T08-47-33','17T07-23-54')]
+    photos.append(Path(os.environ['GA_SDIS_CURRENT']).read_bytes())
+    assert tuple(sha256(p).hexdigest() for p in photos)==KEYS[:2]+(
+        'c26c0b86b562ba4ff2d6c4600421a717e0c0d044e7fd6f0e1c74d4e4eba2cb20',)
+    for active in _station(client,account):
+        exercise(active,client,account,monkeypatch,week,photos,real=True,new_smoke=True)
+
+
+def test_opposite_history(week,station,client,account,monkeypatch):
+    wid,url,current,_,_ = station
+    path = _endpoint(url,current)
+    photos = [jpeg(scene(i)) for i in range(4)]
+    def infer(*args):
+        return [dict(smoke_probability=.3,secondary_score=.81,box=BOX,secondary_box=BOX,
+                     follow_up=False,support_count=1,alarm=False,visibility='detail',category='weak',
+                     reason='烟雾疑点')]
+    monkeypatch.setattr(worker,'infer',infer)
+    for i,raw in enumerate(photos):
+        week.offset = (i-3)*86400
+        monkeypatch.setattr(worker,'capture',lambda *args:[(models.now(),raw)])
+        assert worker.watch_once(wid)
+        process(wid)
+        item, = _ok(client.get(path+'?view=hints'))['frames']
+        if i==0:
+            first = item['id']
+        if i<3:
+            _change(client,path,'hint_label',label='clear',frame_id=item['id'])
+    history = path+'/hint/'+item['id']+'/history'
+    def images():
+        result = _ok(client.get(history))
+        return [(row['label'],history+'/'+row['image']) for row in result['matches']]
+    before = images()
+    assert [client.get(link).content for _,link in before]==photos[2:0:-1]
+    for region in ({},{'region':[.12,.11,.24,.22]}):
+        _change(client,path,'hint_label',label='smoke',frame_id=first,**region)
+        assert images()==before
+    _change(client,path,'hint_label',label='smoke',frame_id=first,region=BOX)
+    engine().dispose()
+    recent,opposite = images()
+    assert recent==before[0] and opposite[0]=='smoke'
+    assert client.get(opposite[1]).content==photos[0]
+    assert current.staff.get(opposite[1]).status_code==403
+    assert client.get(before[1][1]).status_code==404
+    if os.getenv('GA_HISTORY_MIXED'):
+        browser(station,monkeypatch,account,sha256(photos[3]).hexdigest(),
+                [sha256(photos[i]).hexdigest() for i in (2,0)],BOX)
+    with Session(engine()) as db,db.begin():
+        record = db.get(FireFrame,first)
+        record.data = dict(record.data,region=[.45,.4,.54,.51])
+    assert client.get(opposite[1]).status_code==404
+    assert images()==before and _ok(client.get(history))['limited']
 
 
 def _reopen_history():

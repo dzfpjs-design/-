@@ -265,7 +265,7 @@ def recover(target):
             print(stem, fetch_part(target, stem, recovery=True)['status'], flush=True)
 
 
-def media_inventory(target, data, blocked_media):
+def media_inventory(target, data, blocked_media, *, include_recovery=True):
     from scripts.fire_blind_archive import Clip
     refs, clips, recovered = {}, {}, {}
     seen = set(blocked_media)
@@ -273,7 +273,7 @@ def media_inventory(target, data, blocked_media):
         ref = validated(target, stem)
         refs[stem] = ref
         recovery = receipt_for(target, stem, recovery=True)
-        if recovery.exists():
+        if include_recovery and recovery.exists():
             check(ref['status'] == 'clock_rejected')
             extra = validated(target, stem, recovery=True)
             check(extra['files']['txt'] == ref['files']['txt'])

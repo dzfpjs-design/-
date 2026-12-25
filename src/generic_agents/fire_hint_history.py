@@ -24,10 +24,13 @@ _ERRORS = CHECK_ERRORS + (AttributeError, OverflowError)
 
 def _matches_review(db, p, watch, book, old, kind):
     revision = old.data.get('label_revision')
-    if (old.label != 'clear' or not book or type(revision) is not int or not 1 <= revision <= book.version
-            or old.data.get('region') or not old.data.get('reviewer')):
+    region = old.data.get('region')
+    if (old.label not in ('smoke','clear') or not book or type(revision) is not int
+            or not 1 <= revision <= book.version or not old.data.get('reviewer')
+            or (old.label=='smoke' and not compact(region))
+            or (old.label=='clear' and region is not None)):
         return False
-    # A later correction supersedes any earlier "clear", including on a stale image link.
+    # A later correction supersedes the prior verdict and any image links bound to it.
     receipt = db.scalar(select(Audit).where(
         Audit.workspace_id == p.workspace_id, Audit.action == 'industry.fire.review',
         Audit.data['frame'].as_string() == old.id,
@@ -35,9 +38,12 @@ def _matches_review(db, p, watch, book, old, kind):
         .order_by(Audit.created_at.desc(), Audit.id.desc()).limit(1))
     if not receipt or receipt.actor_id != old.data['reviewer']:
         return False
-    fields = dict(action=kind,request_id=receipt.object_id,frame_id=old.id,label='clear',version=revision-1)
+    fields = dict(action=kind,request_id=receipt.object_id,frame_id=old.id,label=old.label,version=revision-1)
+    if region is not None:
+        fields['region'] = region
     return (receipt.data.get('watch') == watch.id and receipt.data.get('version') == revision
-            and receipt.data.get('label') == 'clear' and receipt.data.get('action') == kind
+            and receipt.data.get('label') == old.label and receipt.data.get('action') == kind
+            and receipt.data.get('region') == region
             and receipt.data.get('signature') == digest([watch.id,old.scope,fields]))
 
 
@@ -63,6 +69,10 @@ def _original(db,p,watch,grant,frame,*,alarm=False):
 
 
 def _point(old):
+    # A whole-photo "smoke" does not say which location the person confirmed.
+    # Never fill in a missing human location from the detector's own output.
+    if old.label == 'smoke':
+        return compact(old.data.get('region'))
     f = old.data['features']
     if _unit(f['smoke_probability']) and f['smoke_probability'] >= f['threshold']:
         return compact(f['box'])
@@ -96,7 +106,7 @@ def _prior(db,p,watch,grant,current):
     archived = _closed(p,grant,watch).with_only_columns(f.id)
     hints = fire_hints._frames(watch,grant).with_only_columns(f.id)
     return db.scalars(select(f).where(
-        f.workspace_id == p.workspace_id, f.scope == current.scope, f.label == 'clear',
+        f.workspace_id == p.workspace_id, f.scope == current.scope, f.label.in_(('clear','smoke')),
         f.observed >= start, f.observed < end, f.id.in_(archived.union(hints)))
         .order_by(f.observed.desc(),f.id).limit(_MAX_ROWS+1)).all()
 
@@ -171,11 +181,16 @@ def _compare(db,p,watch,grant,book,current,raw,cue,basis,image):
     history = _prior(db,p,watch,grant,current)
     limited = len(history)>_MAX_ROWS
     dates,seen,items = set(),{current.data['sha']},[]
+    requested = None
     backgrounds = set()
     remaining = _MAX_PHOTOS
     for old in history[:_MAX_ROWS]:
         day = old.observed.astimezone(_DAY).date()
-        if day in dates:
+        # Keep the most recent picture. Prefer a different human judgement for
+        # the second picture, even when both were recorded on the same day.
+        if items and old.observed >= items[0]['at']:
+            continue
+        if items and old.label == items[0]['label'] and (day in dates or len(items)==2):
             continue
         try:
             if old.data['sha'] in seen:
@@ -198,18 +213,24 @@ def _compare(db,p,watch,grant,book,current,raw,cue,basis,image):
             other = descriptor(prior)
             if not comparable(scene,other,cue,box) or other[2] in backgrounds:
                 continue
-            token = digest(['hint-history-1',p.workspace_id,p.user_id,marker(watch,grant),
-                            current.id,basis,old.id,old.data['sha'],old.data['label_revision'],box])
+            token = digest(['hint-history-2',p.workspace_id,p.user_id,marker(watch,grant),
+                            current.id,basis,old.id,old.data['sha'],old.data['label_revision'],old.label,box])
             if image == token:
-                return prior
-            items.append(dict(at=old.observed,box=box,image=token))
+                requested = prior
+            entry = dict(at=old.observed,box=box,image=token,label=old.label)
+            if len(items)==2:
+                items[1] = entry
+            else:
+                items.append(entry)
             backgrounds.add(other[2])
             dates.add(day)
             seen.add(old.data['sha'])
-            if len(items) == 2:
+            if len(items)==2 and items[0]['label']!=items[1]['label']:
                 break
         except _ERRORS:
             limited = True
     if image is not None:
+        if requested is not None and any(item['image']==image for item in items):
+            return requested
         raise HTTPException(404,'对照画面已变化，请重新查看。')
     return dict(matches=items,limited=limited)

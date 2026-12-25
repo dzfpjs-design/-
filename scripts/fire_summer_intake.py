@@ -104,7 +104,7 @@ def eligible_identity(x, numbers):
                 x['InitialLatitude'] and x['InitialLongitude'])
 
 
-def make_plan(root, folder):
+def make_plan(root, folder, *, alternates=None):
     from pyproj import Geod
     sites,days,used,_,exposed,prior = exclusions(root)
     geod = Geod(ellps='WGS84')
@@ -172,6 +172,10 @@ def make_plan(root, folder):
             for row in candidates:
                 row.update(initial_cover=covers[0],mapped_cover=covers[1])
             by_day[day].append(min(candidates,key=rank))
+    if alternates is not None:
+        # Keep the original best view for each registration, including days
+        # already represented. Never substitute a different view after refusal.
+        alternates.extend(row for day in sorted(by_day) for row in by_day[day])
     rows = [min(choices,key=rank) for _,choices in sorted(by_day.items())]
     skipped['same_day'] = sum(len(choices)-1 for choices in by_day.values())
     check(len(rows)+sum(skipped.values())==len(registry) and rows)

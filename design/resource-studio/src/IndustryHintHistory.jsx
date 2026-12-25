@@ -1,6 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {crop} from './IndustrySmokeFocus';
-import {viewport} from './industry-review-viewport.mjs';
 import './industry-hint-history.css';
 
 function validBox(box){
@@ -11,39 +10,74 @@ function validBox(box){
 function entries(response,observedAt,cue){
   const {matches,limited}=response;
   if(!Array.isArray(matches)||matches.length>2||typeof limited!=='boolean')throw Error();
-  const seen=new Set();
-  let last=Date.parse(observedAt);
-  for(const {at,box,image} of matches){
-    if(typeof at!=='string'||!(Date.parse(at)<last)||!validBox(box)||
-       typeof image!=='string'||!/^[a-f0-9]{64}$/.test(image)||seen.has(image))throw Error();
+  const seen=new Set(),rows=[];
+  for(const {at,box,image,label} of matches){
+    if(typeof at!=='string'||!(Date.parse(at)<Date.parse(observedAt))||!validBox(box)||
+       !['smoke','clear'].includes(label)||typeof image!=='string'||
+       !/^[a-f0-9]{64}$/.test(image)||seen.has(image))throw Error();
     seen.add(image);
-    last=Date.parse(at);
+    rows.push({at,box,image,label});
   }
-  return matches.length?[{at:observedAt,box:cue},...matches]:[];
+  rows.sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
+  return rows.length?[{at:observedAt,box:cue},...rows]:[];
 }
 
 const percent=n=>100*n+'%';
 
-function Picture({item,current,alarm,scale,stamp,failed}){
-  const {src,at,box,ratio}=item;
+function Picture({item,current,alarm,view,stamp,failed,revealed,aspect}){
+  const {src,at,box,ratio,label}=item;
   const [l,t,r,b]=box;
-  const {x,y}=viewport(scale,.5-(l+r)*scale/2,.5-(t+b)*scale/2);
-  return <figure style={{'--ivh-ratio':ratio}}>
+  const {x,y,scale}=view;
+  const past=revealed?(label==='smoke'?'当次有烟':'当次未见烟'):'往日画面';
+  return <figure data-current={current}>
     <figcaption>
-      <b>{current?(alarm?'本次报警':'本次待复核'):'当次未见烟'}</b>
+      <b>{current?(alarm?'本次报警':'本次待复核'):past}</b>
       <time dateTime={at}>{stamp(at,true)}</time>
     </figcaption>
-    <div className="ivh-image">
-      <img src={src} alt={current?'本次画面':'往日画面'} onError={failed} draggable={false}
-        style={{transform:'translate('+percent(x)+','+percent(y)+') scale('+scale+')'}}/>
-      <span aria-hidden="true" style={{left:percent(x+l*scale),top:percent(y+t*scale),
-        width:percent((r-l)*scale),height:percent((b-t)*scale)}}/>
+    <div className="ivh-scene">
+      <div className="ivh-image" style={{width:percent(Math.min(1,ratio/aspect))}}>
+        <img src={src} alt={current?'本次画面':'往日画面'} onError={failed} draggable={false}
+          style={{transform:'translate('+percent(x)+','+percent(y)+') scale('+scale+')'}}/>
+        <span aria-hidden="true" style={{left:percent(x+l*scale),top:percent(y+t*scale),
+          width:percent((r-l)*scale),height:percent((b-t)*scale)}}/>
+      </div>
     </div>
   </figure>;
 }
 
+function Viewer({items,alarm,stamp,close,failed}){
+  const [zoom,magnify]=useState(true),[revealed,reveal]=useState(false);
+  const [selected,select]=useState(null);
+  const stacked=selected!==null;
+  // One camera viewport for the whole set. Recentering each observation on
+  // its own box would make a moving plume appear stationary.
+  const bounds=[0,1,2,3].map(i=>(i<2?Math.min:Math.max)(...items.map(item=>item.box[i])));
+  const focus=crop(bounds,true),view=zoom?focus:crop(bounds,false);
+  const aspect=items[0].ratio;
+  return <>
+    <div className="ivh-head">
+      <h3>往日对照</h3>
+      <div className="ivh-tools">
+        <button type="button" onClick={()=>reveal(!revealed)}>{revealed?'隐藏结论':'查看当时结论'}</button>
+        {focus.scale>1&&<button type="button" onClick={()=>magnify(!zoom)}>{zoom?'查看全图':'放大疑点'}</button>}
+      </div>
+      <button type="button" onClick={()=>select(stacked?null:0)}>{stacked?'并排对照':'叠放对照'}</button>
+      <button type="button" onClick={close}>关闭对照</button>
+    </div>
+    {stacked&&<div className="ivh-switch" role="group" aria-label="选择对照画面">
+      {items.map((item,i)=><button key={item.src} type="button" aria-pressed={i===selected}
+        onClick={()=>select(i)}>{i?'往日 '+i:'本次'}</button>)}
+    </div>}
+    <div className="ivh-images" data-stacked={stacked}
+      style={{'--ivh-count':stacked?1:items.length,'--ivh-ratio':aspect}}>
+      {items.map((item,i)=>(!stacked||i===selected)&&<Picture key={item.src} current={!i}
+        {...{item,stamp,alarm,view,failed,revealed,aspect}}/>)}
+    </div>
+  </>;
+}
+
 function Comparison({current,at,box,alarm,requestJSON,requestFile,stamp,again,close}){
-  const [data,show]=useState(null),[zoom,magnify]=useState(true);
+  const [data,show]=useState(null);
   // Polling a task can replace the frame object without changing the picture.
   const [left,top,right,bottom]=box;
   useEffect(()=>{
@@ -70,7 +104,7 @@ function Comparison({current,at,box,alarm,requestJSON,requestFile,stamp,again,cl
       // The opaque image keys belong to this frame and this lookup only.
       // Publish all images together, never reuse a previous lookup on retry.
       const rows=entries(response,at,[left,top,right,bottom]);
-      const items=await Promise.all(rows.map(async ({at,box,image})=>{
+      const items=await Promise.all(rows.map(async ({at,box,image,label})=>{
         const reply=await requestFile(image?current+'/history/'+image:current,options);
         if(!reply.ok)throw Error();
         const blob=await reply.blob();
@@ -79,7 +113,7 @@ function Comparison({current,at,box,alarm,requestJSON,requestFile,stamp,again,cl
         photo.src=URL.createObjectURL(blob);
         sources.push(photo.src);
         await photo.decode();
-        return {at,box,src:photo.src,ratio:photo.naturalWidth/photo.naturalHeight};
+        return {at,box,label,src:photo.src,ratio:photo.naturalWidth/photo.naturalHeight};
       }));
       if(controller.signal.aborted)return;
       clearTimeout(timer);
@@ -103,22 +137,17 @@ function Comparison({current,at,box,alarm,requestJSON,requestFile,stamp,again,cl
     load().catch(failed);
     return dispose;
   },[current,at,left,top,right,bottom,requestJSON,requestFile]);
-  const count=data?.items?.length||0;
-  const scale=count?Math.min(...data.items.map(item=>crop(item.box,true).scale)):1;
+  const items=data?.items;
   return <>
-    <div className="ivh-head">
+    {items?.length?<Viewer key={items[0].src} {...{items,alarm,stamp,close}}
+      failed={()=>show({failed:true})}/>:<div className="ivh-head">
       <h3>往日对照</h3>
-      {scale>1&&<button type="button" onClick={()=>magnify(!zoom)}>{zoom?'查看全图':'放大疑点'}</button>}
       <button type="button" onClick={close}>关闭对照</button>
-    </div>
+    </div>}
     {!data?<p role="status">正在读取画面…</p>:data.changed?
       <p role="alert">对照记录已变化 <button type="button" onClick={again}>重新查看</button></p>:data.failed?
       <p role="alert">无法读取对照画面 <button type="button" onClick={again}>重试</button></p>:
-      !count?<p role="status">未找到可对照的往日画面</p>:
-      <div className="ivh-images" style={{'--ivh-count':count}}>
-        {data.items.map((item,i)=><Picture key={item.src} current={!i} scale={zoom?scale:1}
-          {...{item,stamp,alarm}} failed={()=>show({failed:true})}/>)}
-      </div>}
+      !items?.length&&<p role="status">未找到可对照的往日画面</p>}
     {data?.limited&&<small>仅核对了部分往日记录</small>}
   </>;
 }
