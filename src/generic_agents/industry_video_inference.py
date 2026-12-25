@@ -9,7 +9,7 @@ import threading
 import time
 
 from .fire_adjacent import ReviewBusy
-from .fire_inference_worker import _MAX_CHILDREN
+from .fire_inference_worker import _MAX_CHILDREN, recovery_provider
 
 # The decoder may be waiting on network or permission checks. Reserve scarce
 # inference workers only for the batch being processed, never for a whole read.
@@ -53,6 +53,8 @@ def runtime():
     config['GA_SMOKE_PROVIDER']=env.get('GA_SMOKE_PROVIDER','cpu')
     if config['GA_SMOKE_PROVIDER'] not in ('cpu','coreml','cpu_parallel'):
         raise ValueError('invalid smoke processor')
+    if 'GA_SMOKE_RECOVERY_PROVIDER' in env:
+        config['GA_SMOKE_RECOVERY_PROVIDER'] = recovery_provider(env)
     return python, decoder, config
 
 

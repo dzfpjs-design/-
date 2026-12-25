@@ -105,11 +105,16 @@ class Controlled:
 
 
 @pytest.mark.parametrize('accelerated',[.500001,.499999,'fault'])
-def test_reference_recheck_near_boundary_or_on_fault(monkeypatch,accelerated):
+@pytest.mark.parametrize('recovery',['cpu','cpu_parallel'])
+def test_reference_recheck_near_boundary_or_on_fault(monkeypatch,accelerated,recovery):
     fast,cpu=Controlled(accelerated),Controlled(.54)
-    monkeypatch.setattr(fire_compute,'load_detector',lambda name:cpu if name=='cpu' else fast)
+    monkeypatch.setenv('GA_SMOKE_RECOVERY_PROVIDER',recovery)
+    calls=[]
+    monkeypatch.setattr(fire_compute,'load_detector',lambda name:calls.append(name) or cpu)
     for _ in range(2):
         detector,result=resident._infer(fast,packet(),'coreml')
+        assert calls==[recovery if accelerated=='fault' else 'cpu']
+        calls.clear()
         assert not fast._history and not cpu._history
         assert [r['sequence'] for r in result]==[1,2,3,4,5]
         assert all(r['smoke_probability']==.54 for r in result)
@@ -202,7 +207,8 @@ def test_real_worker_reuse_isolation_crash_and_recovery():
         resident.close_workers()
 
 
-def test_native_failure_checks_permission_and_cools_down_only_one_scope(monkeypatch):
+@pytest.mark.parametrize('fallback',['cpu','cpu_parallel'])
+def test_native_failure_checks_permission_and_cools_down_only_one_scope(monkeypatch,fallback):
     def identity(scope, python, config):
         return scope,config['GA_SMOKE_PROVIDER'],python,()
     monkeypatch.setattr(resident,'_identity',identity)
@@ -215,6 +221,8 @@ def test_native_failure_checks_permission_and_cools_down_only_one_scope(monkeypa
     monkeypatch.setattr(resident,'_execute',call)
     monkeypatch.setattr(resident,'_cooldowns',{})
     pins={'GA_SMOKE_PROVIDER':'coreml'}
+    if fallback!='cpu':
+        pins['GA_SMOKE_RECOVERY_PROVIDER']=fallback
     def invoke(scope,check):
         return resident.analyze('python',pins,capture(),{'scope_id':scope},check)
     def deny():
@@ -224,9 +232,9 @@ def test_native_failure_checks_permission_and_cools_down_only_one_scope(monkeypa
     assert seen==[('one','coreml')]
     rows=invoke('two',lambda:seen.append('allowed'))
     assert all(r['compute_recovered'] for r in rows)
-    assert seen[1:]==[('two','coreml'),'allowed',('two','cpu')]
+    assert seen[1:]==[('two','coreml'),'allowed',('two',fallback)]
     invoke('one',None)
-    assert seen[-1]==('one','cpu')
+    assert seen[-1]==('one',fallback)
     for key in resident._cooldowns:
         resident._cooldowns[key]=0
     with pytest.raises(BrokenPipeError):
@@ -334,7 +342,8 @@ def test_prepare_failure_releases_every_model_and_never_retries_changed_files(mo
     assert closed == [(c, False) for c in checked]
 
 
-def test_prepare_accelerator_failure_keeps_cpu_recovery_scoped(monkeypatch):
+@pytest.mark.parametrize('fallback',['cpu','cpu_parallel'])
+def test_prepare_accelerator_failure_keeps_cpu_recovery_scoped(monkeypatch,fallback):
     attempts, cooling = [], []
     def identify(scope, python, config):
         return (scope, config['GA_SMOKE_PROVIDER'], python, 'files')
@@ -347,6 +356,82 @@ def test_prepare_accelerator_failure_keeps_cpu_recovery_scoped(monkeypatch):
     monkeypatch.setattr(resident, '_identity', identify)
     monkeypatch.setattr(resident, '_prepare', prepare)
     monkeypatch.setattr(resident, '_cool_down', lambda k: cooling.append(k[:2]))
-    resident.prepare_readers('forest', None, {'GA_SMOKE_PROVIDER':'coreml'})
-    assert attempts == [('forest', 'coreml'), ('forest', 'cpu')]
+    config = {'GA_SMOKE_PROVIDER':'coreml'}
+    if fallback!='cpu':
+        config['GA_SMOKE_RECOVERY_PROVIDER']=fallback
+    resident.prepare_readers('forest', None, config)
+    assert attempts == [('forest', 'coreml'), ('forest', fallback)]
     assert cooling == [('forest', 'coreml')]
+
+
+def test_recovery_selection_respects_owner_configuration(monkeypatch,tmp_path):
+    import json
+    from pathlib import Path
+    from generic_agents import config, industry_video_inference as video
+    values = {'GA_SMOKE_PYTHON':sys.executable, 'GA_SMOKE_PROVIDER':'coreml',
+              'GA_SPECIALIST_PYTHON':sys.executable, 'storage':str(tmp_path.resolve()),
+              **{k:sys.executable for k in video._MODELS},
+              **{k:str(i)*64 for i,k in enumerate(video._PINS)}}
+    monkeypatch.setattr(config,'settings',lambda:SimpleNamespace(
+        storage_dir=tmp_path,specialist_python=Path(sys.executable)))
+    for key,val in values.items():
+        monkeypatch.setenv(key,val)
+    option = 'GA_SMOKE_RECOVERY_PROVIDER'
+    monkeypatch.delenv(option, raising=False)
+    assert resident.recovery_provider(video.runtime()[2])=='cpu'
+    monkeypatch.setenv(option,'cpu_parallel')
+    assert video.runtime()[2][option]=='cpu_parallel'
+    for bad in ('','coreml','gpu','CPU'):
+        monkeypatch.setenv(option,bad)
+        with pytest.raises(ValueError,match='recovery'):
+            video.runtime()
+    for key in values:
+        monkeypatch.delenv(key)
+    monkeypatch.setattr(Path,'home',lambda:tmp_path)
+    file = tmp_path/'.config'/'generic-agents'/'smoke-runtime.json'
+    file.parent.mkdir(parents=True)
+    file.write_text(json.dumps({**values,option:'cpu_parallel'}))
+    file.chmod(0o600)
+    assert video.runtime()[2][option]=='cpu_parallel'
+    file.write_text(json.dumps(values))
+    assert resident.recovery_provider(video.runtime()[2])=='cpu'
+
+
+@pytest.mark.skipif(os.getenv('GA_VERIFY_RESIDENT')!='1' or not os.getenv('GA_FIRE_TEMPORAL')
+                    or os.getenv('GA_SMOKE_PROVIDER')!='coreml', reason='Requires local Core ML and pinned imagery')
+def test_positive_photo_survives_real_process_exit(monkeypatch):
+    import json
+    from pathlib import Path
+    from generic_agents.industry_video_inference import runtime, infer
+    from scripts.fire_alert_video import checked
+    from tests.test_fire_interval_wire import LEDGER
+    root = Path(os.environ['GA_FIRE_TEMPORAL'])/'网关逐帧复核/pos03/relay'
+    rows = json.loads(checked(root/'result.json',LEDGER))['rows'][154:159]
+    batch = [(stamp,checked(root/f"{r['frame']:06d}.jpg",r['jpeg']))
+             for (stamp,_),r in zip(capture(),rows,strict=True)]
+    monkeypatch.setenv('GA_SMOKE_RECOVERY_PROVIDER','cpu_parallel')
+    _,_,cfg = runtime()
+    pins = [cfg['GA_SMOKE_'+k+'_SHA256'] for k in ('PRIMARY','SECONDARY')]
+    info = dict(scope_id='isolated',source_id='cam',view_id='view',threshold=.5)
+    resident.close_workers()
+    try:
+        first = infer(batch,info,pins)
+        assert first[3]['alarm'] and not any(r.get('compute_recovered') for r in first)
+        original = resident._Child.request
+        attempts = []
+
+        def crash(child,packet):
+            attempts.append((packet['id'],dict(child.key[1])['GA_SMOKE_PROVIDER']))
+            if len(attempts)==1:
+                child.process.kill()
+                child.process.wait(timeout=3)
+            return original(child,packet)
+
+        monkeypatch.setattr(resident._Child,'request',crash)
+        approvals = []
+        second = infer(batch,info,pins,lambda:approvals.append(True))
+        assert approvals==[True] and attempts==[(attempts[0][0],p) for p in ('coreml','cpu_parallel')]
+        assert all(r.get('compute_recovered') for r in second)
+        assert [r['alarm'] for r in first]==[r['alarm'] for r in second]
+    finally:
+        resident.close_workers()

@@ -26,6 +26,14 @@ _cooldowns = {}
 _RETRY_AFTER = 120.
 
 
+def recovery_provider(config):
+    # Keep serial CPU as the default on machines without measured spare capacity.
+    provider = config.get('GA_SMOKE_RECOVERY_PROVIDER','cpu')
+    if provider not in ('cpu','cpu_parallel'):
+        raise ValueError('Invalid smoke recovery processor')
+    return provider
+
+
 def _identity(workspace, python, config):
     # Changing either file (even at the same path) requires a fresh hash check.
     paths = [python, config['GA_SMOKE_PRIMARY_ONNX'], config['GA_SMOKE_SECONDARY_ONNX']]
@@ -161,7 +169,7 @@ def analyze(python, config, batch, context, validate=None):
             if any(row.get('compute_recovered') for row in rows):
                 _cool_down(key)
             return rows
-    cpu = {**config, 'GA_SMOKE_PROVIDER': 'cpu'}
+    cpu = {**config, 'GA_SMOKE_PROVIDER': recovery_provider(config)}
     cpu_key = _identity(context['scope_id'], python, cpu)
     if cpu_key[3] != key[3]:
         raise ValueError('Smoke runtime changed')
@@ -185,7 +193,7 @@ def prepare_readers(workspace, python, config):
         # Same fallback and recovery marker as a failure on a real batch.
         if config['GA_SMOKE_PROVIDER'] != 'coreml':
             raise
-        cpu = {**config, 'GA_SMOKE_PROVIDER': 'cpu'}
+        cpu = {**config, 'GA_SMOKE_PROVIDER': recovery_provider(config)}
         fallback = _identity(workspace, python, cpu)
         if key[3] != fallback[3]:
             raise ValueError('Smoke runtime changed')
@@ -299,7 +307,7 @@ def _infer(detector, packet, provider):
     except Exception:
         if provider!='coreml':
             raise
-        rows=_score(load_detector('cpu'),frames,context)
+        rows=_score(load_detector(recovery_provider(os.environ)),frames,context)
         for row in rows:
             row['compute_recovered']=True
         detector=None

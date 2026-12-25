@@ -46,9 +46,56 @@ def trace(path):
         os.close(descriptor)
 
 
+@contextmanager
+def _interrupt_once(workspace, folder):
+    """Called only inside trace() after its disposable database checks."""
+    if os.getenv('GA_TEST_FIRE_SINGLE_PASS_FAULT') != '1' or not os.getenv('GA_FIRE_SINGLE_PASS'):
+        yield
+        return
+    import base64
+    import threading
+    import time
+    from unittest.mock import patch
+    from generic_agents import fire_inference_worker as resident
+
+    guards = set(json.loads(os.environ['GA_TEST_FIRE_GUARDS']))
+    lock = threading.Lock()
+    original = resident._Child.request
+    interrupted = False
+    completed = 0
+    with (folder/'recovery.jsonl').open('x') as log:
+        def record(stage, packet, provider):
+            print(json.dumps(dict(stage=stage, request=packet['id'], provider=provider,
+                                  when=time.monotonic())), file=log, flush=True)
+
+        def request(child, packet):
+            nonlocal interrupted, completed
+            conf = dict(child.key[1])
+            provider = conf['GA_SMOKE_PROVIDER']
+            if (child.key[0] != workspace or packet['context'].get('scope_id') != workspace
+                    or conf.get('GA_SMOKE_RECOVERY_PROVIDER') != 'cpu_parallel'):
+                raise ValueError('Unexpected test worker')
+            with lock:
+                if (not interrupted and completed >= 8 and provider == 'coreml'
+                        and (not guards or any(sha256(base64.b64decode(data)).hexdigest() not in guards
+                                               for _, data in packet['frames']))):
+                    interrupted = True
+                    child.process.kill()
+                    child.process.wait(timeout=3)
+                    record('interrupted', packet, provider)
+            reply = original(child, packet)
+            with lock:
+                completed += 1
+                record('completed', packet, provider)
+            return reply
+
+        with patch.object(resident._Child, 'request', request):
+            yield
+
+
 def run(workspace,folder):
     from generic_agents import industry_worker
-    with trace(folder/'committed.jsonl'):
+    with trace(folder/'committed.jsonl'), _interrupt_once(workspace, folder):
         industry_worker.run(workspace)
 
 
