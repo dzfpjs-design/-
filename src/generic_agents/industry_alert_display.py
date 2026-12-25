@@ -101,14 +101,17 @@ def _token(p, app_id, task_id, origin, issued):
     return f'{issued}.' + hmac.digest(p.session_id.encode(), value.encode(), 'sha256').hex()
 
 
-def offer_displays(db, p, app_id, feed, allowed):
+def offer_displays(db, p, app, feed, allowed):
     # Several cameras may open tasks between polls. Only pinning the newest
     # hides its siblings behind the older queue, even on the first page.
     page = {v['id']: v for v in allowed if v['alert']['stage'] == 'intake'}
     if not page:
         return feed
+    app_id = app['id']
     origins = _openings(db, p.workspace_id, app_id, page.keys())
     if origins:
+        from .fire_camera_pairs import pending_intervals
+        pending_intervals(db,p,app,page,origins)
         recorded = first_displays(db, p.workspace_id, app_id, page, origins=origins)
         issued = int(now().timestamp())
         for task, origin in origins.items():

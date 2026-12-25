@@ -1,4 +1,5 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
+import {ReviewInfrared} from './IndustryInfrared';
 import './industry-heat-review.css';
 
 const choices={verify:'需现场核查',known:'已知热源',uncertain:'暂无法判断'};
@@ -188,6 +189,9 @@ export default function HeatReview({base,requestJSON,locked}){
           <Scans rows={item.scans} label="上次热异常观测"/>
           {item.decision&&<div className="ih-meta"><strong>上次意见　{choices[item.decision]} · {clock(item.reviewed_at)}</strong></div>}
         </section>:<>
+          {item.infrared&&<ReviewInfrared key={item.infrared} requestJSON={requestJSON}
+            name={item.subject} point={item} observedAt={item.observed_at} scans={item.scans}
+            path={base+'/observation-grants/himawari/'+encodeURIComponent(item.infrared)+'/images'}/>}
           <Scans rows={item.scans} label={item.recent?'待复测观测':'最近三次卫星观测'}/>
           <div className="ih-meta">接收时间 {clock(item.received_at)}（北京时间）{item.decision&&
             <strong>上次意见　{choices[item.decision]} · {clock(item.reviewed_at)}</strong>}</div>

@@ -168,6 +168,15 @@ function alertCaption(item){
   return item.title+(item.subject&&!item.title.includes(item.subject)?' · '+item.subject:'');
 }
 
+function cameraInterval(item){
+  const seconds=item.camera_gap_seconds;
+  if(!Number.isInteger(seconds)||seconds<0)return '';
+  if(item.capture_reversed)return '同机位较早画面后到';
+  const gap=seconds===0?'不足 1 秒':seconds<60?' '+seconds+' 秒':
+    ' '+Math.floor(seconds/60)+' 分'+(seconds%60?' '+seconds%60+' 秒':'钟');
+  return '同机位画面相隔'+gap;
+}
+
 // Include the latest alert outside the displayed page. Keep a high-water
 // mark when items leave the queue so going back a page cannot replay them.
 function arrivals(tracker,items,latest){
@@ -296,8 +305,8 @@ export function IncidentBell({path,requestJSON,currentId,version,locked,open,qui
     if(currentId!==item.id)open(item.id);
   }
   const entry=item=><button key={item.id} className="ia-alert-item" disabled={locked} onClick={()=>view(item)}>
-    <AlertTitle as="b" item={item} show={show}>{item.title}</AlertTitle>
-    <small>{exactTime(item.alert.started_at)} {item.subject} · {item.alert.restored_at&&'恢复独立处置 · '}{item.can_handle?'待我签收':item.current_step_name}</small>
+    <AlertTitle as="b" item={item} show={show}>{alertCaption(item)}</AlertTitle>
+    <small>{exactTime(item.alert.started_at)} {cameraInterval(item)} · {item.alert.restored_at&&'恢复独立处置 · '}{item.can_handle?'待我签收':item.current_step_name}</small>
     <AckStatus alert={item.alert}/>
   </button>;
   return <div ref={root} className="ia-alerts">

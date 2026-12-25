@@ -6,7 +6,8 @@ from sqlalchemy import select
 
 from .contracts import digest
 from .industry_automation import settings_for
-from .industry_himawari import HimawariReceipt as Receipt, HimawariWatch as Watch, interruption, prior_run, suitable
+from .industry_himawari import (HimawariReceipt as Receipt, HimawariWatch as Watch, interruption,
+                               prior_run, status, suitable)
 from .industry_observation import IndustryObservationGrant as Grant, _grants, _reading, _recipients, _valid
 from .models import Audit, Observation, now
 from .observation_integrity import CHECK_ERRORS
@@ -254,6 +255,18 @@ def reviews(db, p, app, episode=None, body=None, *, include_recent=False, includ
                                    observed_at=triple['scans'][-1]['observed_at'])
                 interrupted.append({**history, **(gap or {})})
                 continue
+            # The episode can outlive several scans. Link only to the exact
+            # processed observation on the current card, never the stored vote.
+            if (extra and recent_id and recent_id == triple['ids'][-1] and watch.data.get('images')
+                    and 'interrupted_at' not in triple and 'follow_up' not in triple):
+                try:
+                    state = status(db, p, grant, True)
+                    if (state.get('infrared') == recent_id
+                            and state.get('observed_at') == triple['scans'][-1]['observed_at']):
+                        triple['infrared'] = recent_id
+                except CHECK_ERRORS + (AttributeError, IndexError, OverflowError):
+                    # A damaged optional image must not hide the heat evidence.
+                    pass
             if len(triple['scans']) < 3:
                 limited = 'interrupted_at' in triple
                 if recent_id and not lock and (limited or triple['id'] == recent_id):

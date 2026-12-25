@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 def exercise():
     from playwright.sync_api import sync_playwright, expect
-    url, user, password, phase, directory = json.load(sys.stdin)
+    url, user, password, phase, directory, archive = json.load(sys.stdin)
     errors = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
@@ -48,6 +48,38 @@ def exercise():
                 expect(lines.last).to_contain_text('2024/12/26')
             assert target.evaluate('document.documentElement.scrollWidth <= innerWidth')
         dest = Path(directory)
+        def check_images(rows):
+            from decimal import Decimal
+            preview=button(page,'查看红外影像')
+            count=1 if phase==-1 else 2
+            expect(preview.locator('canvas')).to_have_count(count)
+            times=preview.locator('time').all_text_contents()
+            assert len(times)==count
+            for i,t in enumerate(times):
+                expect(rows.nth(rows.count()-count+i)).to_contain_text(t.split()[-1])
+            if count==2:
+                def delta(index):
+                    cell=rows.nth(index).locator('td').last.inner_text()
+                    return Decimal(cell.removesuffix(' K'))
+                change=delta(rows.count()-1)-delta(rows.count()-2)
+                trend=('增大' if change>0 else '减小')+f' {abs(change):.1f} K' if change else '与上次持平'
+                expect(preview).to_contain_text(trend)
+            else:
+                expect(preview).to_contain_text('仅本次影像')
+            assert preview.evaluate('e=>e.scrollWidth<=e.clientWidth')
+            box(page).screenshot(path=dest/f'paired-{phase}.png')
+            preview.click()
+            dialog=page.get_by_role('dialog',name='葵花九号红外影像')
+            expect(dialog.locator('canvas')).to_have_count(count)
+            expect(dialog.locator('.ihi-verdict').last).to_have_text('检出热异常')
+            for label in ('中红外 B07','热红外 B13','双波段温差'):
+                band=dialog.get_by_role('button',name=label,exact=True)
+                band.click()
+                expect(band).to_have_attribute('aria-pressed','true')
+            assert dialog.evaluate('e=>e.scrollWidth<=e.clientWidth')
+            dialog.screenshot(path=dest/f'infrared-{phase}.png')
+            dialog.get_by_role('button',name='关闭',exact=True).click()
+            expect(dialog).to_have_count(0)
         if phase in (-3, -4):
             for size in (1240, 390):
                 page.set_viewport_size(dict(width=size, height=840))
@@ -68,6 +100,7 @@ def exercise():
                     expect(box(page).get_by_role('table',name='上次复核依据')).to_be_visible()
                 expect(box(page).locator('fieldset')).to_have_count(0)
                 expect(button(page,'保存意见')).to_have_count(0)
+                expect(button(page,'查看红外影像')).to_have_count(0)
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 box(page).screenshot(path=dest/f'interrupted-{phase}-{size}.png')
             assert not errors
@@ -86,15 +119,25 @@ def exercise():
                 expect(box(page).locator('fieldset')).to_have_count(0)
                 expect(button(page,'保存意见')).to_have_count(0)
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            if archive:
+                check_images(rows)
             box(page).screenshot(path=dest/f'recent{-phase}.png')
             assert not errors
             browser.close()
             return
+        if archive and phase==0:
+            page.route('**/himawari/*/images',lambda route:route.abort(),times=1)
         expand(page)
+        latest=box(page).get_by_role('table',name='最近三次卫星观测').locator('tbody tr')
         if phase == 0:
             expect(box(page)).to_contain_text('1 处待复核')
             expect(button(page,'保存意见')).to_be_disabled()
             button(page,'需现场核查').click()
+            if archive:
+                button(page,'重新加载影像').click()
+                check_images(latest)
+                expect(button(page,'需现场核查')).to_have_attribute('aria-pressed','true')
+                expect(button(page,'保存意见')).to_be_enabled()
             page.screenshot(path=dest/'review-wide.png')
             # A parallel operator must not overwrite a more recent judgement.
             other=context.new_page()
@@ -117,6 +160,9 @@ def exercise():
             expect(box(page)).to_contain_text('上次意见　需现场核查')
             box(page).locator('summary').click()
             expect(box(page).get_by_role('table',name='上次复核依据').locator('tbody tr')).to_have_count(3)
+            if archive:
+                expect(box(page).locator('details canvas')).to_have_count(0)
+                check_images(latest)
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             page.screenshot(path=dest/'review-mobile.png')
             button(page,'暂无法判断').click()
@@ -172,6 +218,7 @@ else:
         from sqlalchemy import select
         from sqlalchemy.orm import Session
         from generic_agents import industry_himawari_reviews as reviews
+        from generic_agents import industry_himawari as ahi
         from tests import test_fire_himawari as origin
         from tests.test_setup_trial import _ok
 
@@ -192,11 +239,13 @@ else:
         _ok(client.put(url,json=dict(pair,entity_id=site['id'],source='satellite',metric='thermal_anomaly',
                                     max_age_seconds=1800,bound=True,version=0,himawari=point)))
         clock=[None]
-        for module in (origin.worker,reviews):
+        for module in (origin.worker,reviews,ahi):
             monkeypatch.setattr(module,'now',lambda:clock[0])
         def read():
             return _ok(client.get(url+'/himawari/reviews'))
         def scan(i):
+            card_url=url+'/himawari/reviews?include_recent=true&include_interrupted=true'
+            old=_ok(client.get(card_url))['items'] if i>=3 and case!='nannup-nearby' else []
             pair=manifest['scans'][i]
             slot=datetime.fromisoformat(pair['slot'])
             clock[0]=slot+timedelta(minutes=20 if case=='grampians' else 15)
@@ -212,10 +261,17 @@ else:
             monkeypatch.setattr(origin.worker,'fetch',archive)
             origin.due(ws)
             assert origin.worker.watch_once(ws)
+            if old:
+                # The old decision stays visible while the new scan processes.
+                # Neither its old image nor the unprocessed image is offered.
+                while_pending,=_ok(client.get(card_url))['items']
+                assert 'infrared' not in while_pending
+                assert client.get(url+'/himawari/'+old[0]['infrared']+'/images').status_code==404
             with Session(engine()) as db:
                 receipt=db.scalar(select(origin.Receipt).filter_by(workspace_id=ws,slot=slot))
                 assert receipt and receipt.data['segment']==9 and receipt.data['pixel']==manifest['pixel']
                 obs=db.get(origin.Observation,receipt.observation_id)
+                observed_id=obs.id
                 fields=obs.data['attributes']
                 for key in ('observed_at','bt07_k','bt13_k','delta_k','quality','persistent','anomaly'):
                     assert fields[key]==pair[key]
@@ -223,6 +279,18 @@ else:
             assert origin.process_once(job,workspace_id=ws,deliver=False)
             engine().dispose()
             data=read()
+            if case!='nannup-nearby':
+                card,=_ok(client.get(card_url))['recent' if i<2 else 'items']
+                assert card['infrared']==observed_id
+                image=_ok(client.get(url+'/himawari/'+observed_id+'/images'))
+                for key,idx in [('current',i),('previous',i-1)]:
+                    if idx<0:
+                        assert image[key] is None
+                    else:
+                        assert image[key]['observed_at']==manifest['scans'][idx]['observed_at']
+                        scan_values=card['scans'][idx-i-1]
+                        values=[scan_values[k] for k in ('bt07_k','bt13_k')]
+                        assert image[key]['grid'][220]==pytest.approx(values,abs=.006)
             if case=='nannup-nearby':
                 assert fields['quality']=='usable' and fields['anomaly'] is False
                 assert data==dict(pending=0,items=[])
@@ -233,7 +301,7 @@ else:
                 assert [s['observed_at'] for s in recent['scans']]==[
                     s['observed_at'] for s in manifest['scans'][:i+1]]
                 if case=='grampians':
-                    browser_rounds(app,account,monkeypatch,tmp_path,read,None,early=i+1)
+                    browser_rounds(app,account,monkeypatch,tmp_path,read,None,early=i+1,archive=True)
             else:
                 item,=data['items']
                 assert _ok(client.get(url+'/himawari/reviews?include_recent=true'))['recent']==[]
@@ -248,11 +316,11 @@ else:
         if case=='nannup-nearby':
             more()
         else:
-            browser_rounds(app,account,monkeypatch,tmp_path,read,more)
+            browser_rounds(app,account,monkeypatch,tmp_path,read,more,archive=True)
         assert not origin.process_app(ws,app['id'])
         assert _ok(client.get(origin.URL+'/'+app['id']+'/tasks'))['items']==[]
 
-    def browser_rounds(app,account,monkeypatch,tmp_path,read,more,early=None):
+    def browser_rounds(app,account,monkeypatch,tmp_path,read,more,early=None,archive=False):
         for phase,decision in ([(-early,None)] if early else enumerate(('verify','uncertain'))):
             if phase>0:
                 more()
@@ -269,7 +337,7 @@ else:
                 host='http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
                 monkeypatch.setattr(settings(),'allowed_origins',host)
                 url=f"{host}/setup/?view=industry&instance={app['id']}&workspace={account[2]}"
-                payload=[url,account[0],account[1],phase,str(tmp_path)]
+                payload=[url,account[0],account[1],phase,str(tmp_path),archive]
                 subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'],__file__],input=json.dumps(payload),
                                text=True,check=True,timeout=70)
             finally:

@@ -32,6 +32,48 @@ def pair(stream, station, client):
     return duty, other, path, older, newer, first, second
 
 
+def test_inbox_distinguishes_pending_frames_without_linking_or_accepting(pair, station):
+    duty, _, _, older, newer, _, _ = pair
+    endpoint = station[1]+'/alerts'
+    for _ in range(2):
+        engine().dispose()
+        feed = _ok(duty.get(endpoint))
+        items = {item['id']:item for item in feed['items']}
+        assert feed['total']==2 and set(items)=={older,newer}
+        assert 'camera_gap_seconds' not in items[older]
+        assert 35<=items[newer]['camera_gap_seconds']<40
+        assert all('display_token' in i for i in items.values())
+    _ok(station[3]('stop'))
+    assert not any('camera_gap_seconds' in i for i in _ok(duty.get(endpoint))['items'])
+
+
+def test_signed_opening_is_not_skipped_to_make_new_inbox_pair(pair,stream,station):
+    duty, _, path, oldest, middle, _, _ = pair
+    wid, observe = stream
+    last = observe(70,box=(.18,.1,.29,.25))
+    newest = alarms(wid)[last]
+    endpoint = station[1]+'/alerts'
+    shown = {i['id']:i for i in _ok(duty.get(endpoint))['items']}
+    assert len(shown)==3 and shown[newest]['camera_gap_seconds']>=35
+    _post(duty, path+middle, _ok(duty.get(path+middle)), 'accept')
+    engine().dispose()
+    after = {i['id']:i for i in _ok(duty.get(endpoint))['items']}
+    assert set(after)=={oldest,newest} and not any('camera_gap_seconds' in i for i in after.values())
+
+
+def test_inbox_uses_intake_order_for_out_of_order_captures(pair,stream,station):
+    from datetime import timedelta
+    from generic_agents.industry_task_models import IndustryTask
+    duty, _, path, older, newer, _, _ = pair
+    with Session(engine()) as db,db.begin():
+        db.get(IndustryTask,older).created_at = db.get(IndustryTask,newer).created_at+timedelta(milliseconds=50)
+    feed = {i['id']:i for i in _ok(duty.get(station[1]+'/alerts'))['items']}
+    comparison, = _ok(duty.get(path+older))['incident_evidence']['camera_pairs']
+    assert comparison['capture_reversed'] and feed[older]['capture_reversed']
+    assert feed[older]['camera_gap_seconds']==comparison['seconds']
+    assert 'camera_gap_seconds' not in feed[newer]
+
+
 def test_unconfirmed_picture_stays_marked_on_both_comparisons(pair,stream):
     duty, _, path, older, newer, first, _ = pair
     wid, _ = stream
@@ -108,6 +150,7 @@ def test_old_receipt_and_new_authorization_never_form_a_pair(stream, station, cl
     _ok(change('start'))
     second = observe(35)
     task = url+'/tasks/'+alarms(wid)[second]
+    assert not any('camera_gap_seconds' in i for i in _ok(client.get(url+'/alerts'))['items'])
     assert not _ok(client.get(task))['incident_evidence'].get('camera_pairs')
     assert client.get(task+'/camera-pairs/'+alarms(wid)[first]).status_code == 404
 
@@ -118,6 +161,7 @@ def test_expired_opening_hides_new_comparison(stream, station, client):
     second = observe(400, box=(.63,.3,.81,.55))
     tasks = alarms(wid)
     path = station[1]+'/tasks/'+tasks[second]
+    assert not any('camera_gap_seconds' in i for i in _ok(client.get(station[1]+'/alerts'))['items'])
     assert tasks[second] != tasks[first]
     assert not _ok(client.get(path))['incident_evidence'].get('camera_pairs')
     assert not _ok(client.get(path+'/camera-pairs/'+tasks[first]))['items']

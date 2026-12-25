@@ -1,12 +1,13 @@
 """A human comparison between two alarm openings, independent of dispatch and fusion."""
+from collections import Counter, defaultdict
 from datetime import timedelta, timezone
 from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException
 from pydantic import Field
-from sqlalchemy import select, tuple_
-from sqlalchemy.orm import aliased
+from sqlalchemy import func, select, tuple_
+from sqlalchemy.orm import aliased, load_only
 
 from .contracts import Contract, digest
 from . import fire_joint_dispatch as joint
@@ -30,7 +31,7 @@ class CameraComparison(Contract):
     decision: Literal['same', 'different', 'undo', 'join', 'split']
 
 
-def _openings(p, row):
+def _camera_openings(p, app_id, release_id):
     # Match only the automatic camera receipt that actually opened each case.
     # A site name, subsequent assistance photo or operator attachment cannot qualify.
     kind, opening = aliased(Audit), aliased(Audit)
@@ -39,16 +40,33 @@ def _openings(p, row):
             .join(Observation, Observation.id == IndustryAlarm.signal_id)
             .join(opening, opening.object_id == IndustryTask.id)
             .join(kind, kind.object_id == Observation.id)
-            .where(IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == row.app_id,
-                   IndustryTask.release_id == row.release_id, IndustryTask.business_key == row.business_key,
-                   IndustryTask.subject == row.subject, IndustryTask.urgent.is_(True), live_case(IndustryTask),
-                   IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == row.release_id,
+            .where(IndustryTask.workspace_id == p.workspace_id, IndustryTask.app_id == app_id,
+                   IndustryTask.release_id == release_id, IndustryTask.urgent.is_(True), live_case(IndustryTask),
+                   IndustryAlarm.workspace_id == p.workspace_id, IndustryAlarm.release_id == release_id,
                    Observation.workspace_id == p.workspace_id, Observation.status == 'processed',
                    opening.workspace_id == p.workspace_id, opening.action == 'industry.alert.created',
-                   opening.data['app_id'].as_string() == row.app_id,
+                   opening.data['app_id'].as_string() == app_id,
                    opening.data['signal_id'].as_string() == Observation.id,
                    kind.workspace_id == p.workspace_id, kind.action == 'industry.video.frame',
                    kind.data['alarm_watch'].as_string().is_not(None)))
+
+
+def _openings(p, row):
+    return _camera_openings(p,row.app_id,row.release_id).where(
+        IndustryTask.business_key==row.business_key, IndustryTask.subject==row.subject)
+
+
+def _same_watch(first, second):
+    a, b = first.video, second.video
+    delta = abs(second[1].observed_at-first[1].observed_at)
+    return (not a.get('signal_missing') and not b.get('signal_missing')
+            and all(a.get(k) and a[k]==b.get(k) for k in ('alarm_watch','watch','alarm_grant'))
+            and timedelta(0)<delta<=MERGE_WINDOW)
+
+
+def _seconds(first, second):
+    seconds = abs(second[1].observed_at-first[1].observed_at).total_seconds()
+    return round(seconds) if seconds>=1 else 0
 
 
 def _neighbours(db, p, app, row):
@@ -73,13 +91,8 @@ def _neighbours(db, p, app, row):
                            IndustryTask.id).limit(2)).all()
         if not other or (len(other) > 1 and other[0][0].created_at == other[1][0].created_at):
             continue
-        video = other[0].video
-        if (video.get('signal_missing') or any(not frame.get(k) or frame[k] != video.get(k)
-                for k in ('alarm_watch', 'watch', 'alarm_grant'))):
-            continue
         earlier, later = (other[0], own[0]) if previous else (own[0], other[0])
-        delta = abs(later[1].observed_at - earlier[1].observed_at)
-        if timedelta(0) < delta <= MERGE_WINDOW:
+        if _same_watch(earlier,later):
             yield earlier, later
 
     # Also offer adjacent, independent camera intakes. Use intake order for
@@ -123,17 +136,19 @@ def _decision(record):
         return record.data['decision']
 
 
-def _available(db, p, app, first, second):
+def _available(db, p, app, first, second, *, active=None):
     """Light check for the shortcut. Reading and writing both recheck the actual pictures."""
     from .industry_video import _row
 
     if first[0].status == 'completed' or second[0].status == 'completed':
         return False
     at = now()
-    checked = {}
+    checked = {} if active is None else active
     for _,obs,frame in (first,second):
         grant_id = frame['alarm_grant']
         if grant_id not in checked:
+            if active is not None:
+                return False
             grant = db.scalar(_grants(p, app).filter_by(id=grant_id,bound=True))
             if not grant:
                 return False
@@ -146,6 +161,52 @@ def _available(db, p, app, first, second):
                 and at-obs.observed_at<=timedelta(seconds=grant.data['max_age_seconds'])):
             return False
     return True
+
+
+def pending_intervals(db,p,app,page,origins):
+    """Batch the comparison shortcut. Never skip a signed or hidden opening."""
+    from .industry_video import IndustryVideoWatch as Watch
+    wanted = {task:origin[2] for task,origin in origins.items() if origin
+              and origin[1]==app['release_id'] and page[task]['version']==origin[0]}
+    subjects = Counter(page[t]['subject'] for t in wanted)
+    names = [s for s,n in subjects.items() if n>1]
+    if not names:
+        return
+    try:
+        require_evidence(db,p,None)
+    except HTTPException:
+        return
+    task = IndustryTask
+    earliest = select(func.min(task.created_at)).where(
+        task.workspace_id==p.workspace_id,task.id.in_(wanted)).scalar_subquery()
+    query = _camera_openings(p,app['id'],app['release_id']).where(
+        task.subject.in_(names),task.created_at>=earliest
+    ).options(load_only(task.created_at,task.status,task.business_key,task.subject),
+              load_only(Observation.source_id,Observation.entity_id,Observation.observed_at))
+    groups = defaultdict(list)
+    for entry in db.execute(query.order_by(task.created_at,task.id)):
+        row,obs,_ = entry
+        if is_smoke(app,row.business_key):
+            groups[row.business_key,row.subject,obs.source_id,obs.entity_id].append(entry)
+    if not groups:
+        return
+    grant = IndustryObservationGrant
+    active = {g.id:(g,w) for g,w in db.execute(_grants(p,app).add_columns(Watch)
+              .join(Watch,Watch.grant_id==grant.id)
+              .where(grant.bound.is_(True),Watch.workspace_id==p.workspace_id,Watch.enabled.is_(True)))}
+    for entries in groups.values():
+        times = Counter(r.created_at for r,_,_ in entries)
+        for first,second in zip(entries,entries[1:]):
+            older,newer = first[0],second[0]
+            if (wanted.get(older.id)!=first[1].id or wanted.get(newer.id)!=second[1].id
+                    or times[older.created_at]!=1 or times[newer.created_at]!=1
+                    or newer.created_at-older.created_at>MERGE_WINDOW):
+                continue
+            try:
+                if _same_watch(first,second) and _available(db,p,app,first,second,active=active):
+                    page[newer.id].update(camera_gap_seconds=_seconds(first,second),**_ordering(first,second))
+            except CHECK_ERRORS + (AttributeError,OverflowError):
+                continue
 
 
 def attach_pairs(db, p, app, row, result, has_picture):
@@ -162,7 +223,7 @@ def attach_pairs(db, p, app, row, result, has_picture):
                               direction='previous' if previous else 'next', decision=saved,
                               **_ordering(first, second),
                               **({'cross_camera':True} if first[1].source_id!=second[1].source_id else {}),
-                              seconds=round(abs(second[1].observed_at-first[1].observed_at).total_seconds())))
+                              seconds=_seconds(first,second)))
     except HTTPException as exc:
         if exc.status_code != 403:
             raise

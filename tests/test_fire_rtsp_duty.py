@@ -37,6 +37,9 @@ def observe():
         expect(cards.first).to_be_visible(timeout=12000)
         total = int((folder/'stop').read_text())
         expect(page.locator('.ia-alert-toggle')).to_contain_text('待签收 '+str(total),timeout=8000)
+        if os.getenv('GA_FIRE_SINGLE_SMOKE'):
+            times = cards.locator('small').filter(has_text='同机位')
+            (folder/'same-camera').write_text(str(times.count()))
         page.locator('.ia-inbox').screenshot(path=folder/'delivery.png')
         # No clicks, artificial scrolling or acknowledgements before this snapshot.
         (folder/'visible').write_text(str(cards.count()))

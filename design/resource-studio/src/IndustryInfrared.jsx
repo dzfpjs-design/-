@@ -57,15 +57,19 @@ function move(index,key){
   return index;
 }
 
+function draw(ctx,frame,band){
+  frame.grid.forEach((pair,i)=>{
+    ctx.fillStyle=shade(pair,band);
+    ctx.fillRect(i%side*cell,Math.floor(i/side)*cell,cell,cell);
+  });
+  mark(ctx,center,'#fff');
+}
+
 function ImageFrame({label,frame,band,index,select,eventCell}){
   const canvas=useRef(null);
   useLayoutEffect(()=>{
     const ctx=canvas.current.getContext('2d');
-    frame.grid.forEach((pair,i)=>{
-      ctx.fillStyle=shade(pair,band);
-      ctx.fillRect(i%side*cell,Math.floor(i/side)*cell,cell,cell);
-    });
-    mark(ctx,center,'#fff');
+    draw(ctx,frame,band);
     if(index!==center)mark(ctx,index,'#ffdb34');
     if(Number.isInteger(eventCell)&&eventCell>=0&&eventCell<side*side&&eventCell!==center){
       ctx.beginPath();
@@ -143,7 +147,74 @@ function Comparison({current,previous,incident,eventCell}){
   </>;
 }
 
-function Viewer({name,point,requestJSON,path,observedAt,close,taskBase,taskId,taskVersion,evidenceToken}){
+function reviewPair(data,scans){
+  // The grid is recorded in hundredths of a kelvin and the table in thousandths.
+  const matches=(frame,scan)=>scan&&valid(frame)&&frame.quality==='usable'&&frame.anomaly===true&&
+    micros(frame.observed_at)===micros(scan.observed_at)&&frame.grid[center]&&
+    Math.abs(frame.grid[center][0]-scan.bt07_k)<=.006&&Math.abs(frame.grid[center][1]-scan.bt13_k)<=.006;
+  if(!matches(data?.current,scans.at(-1)))throw Error();
+  return {current:data.current,previous:matches(data.previous,scans.at(-2))?data.previous:null};
+}
+
+function Preview({frame,label}){
+  const canvas=useRef(null);
+  useLayoutEffect(()=>draw(canvas.current.getContext('2d'),frame,2),[frame]);
+  return <span className="ih-scan">
+    <canvas aria-hidden="true" ref={canvas} width={cell*side} height={cell*side}/>
+    <time dateTime={frame.observed_at}>{label} {clock.format(new Date(frame.observed_at))}</time>
+  </span>;
+}
+
+export function ReviewInfrared(props){
+  const {requestJSON,path,scans}=props;
+  const [pair,show]=useState(null),[open,toggle]=useState(false),[attempt,retry]=useState(0);
+  useEffect(()=>{
+    let controller,timer;
+    function clear(){
+      controller?.abort();
+      clearTimeout(timer);
+    }
+    async function load(){
+      clear();
+      if(document.hidden){show(null);return;}
+      controller=new AbortController();
+      const {signal}=controller;
+      timer=setTimeout(()=>{controller.abort();show(false);},10000);
+      try{
+        const data=await requestJSON(path,{cache:'no-store',signal});
+        if(!signal.aborted)show(reviewPair(data,scans));
+      }catch{
+        if(!signal.aborted)show(false);
+      }finally{
+        if(!signal.aborted)clearTimeout(timer);
+      }
+    }
+    load();
+    document.addEventListener('visibilitychange',load);
+    return ()=>{clear();document.removeEventListener('visibilitychange',load);};
+  },[path,requestJSON,scans,attempt]);
+  if(pair===null)return <div className="ih-meta" role="status">正在加载红外影像…</div>;
+  if(pair===false)return <div className="ih-meta" role="status">红外影像暂不可用
+    <button type="button" onClick={()=>{show(null);retry(n=>n+1);}}>重新加载影像</button></div>;
+  // Compare the values the operator can read in the table. Keep the original
+  // measurements for the pixel viewer and all thermal decisions.
+  const tenths=row=>Math.round(Number(row.delta_k.toFixed(1))*10);
+  const difference=pair.previous?(tenths(scans.at(-1))-tenths(scans.at(-2)))/10:0;
+  return <>
+    <button type="button" className="ih-images" aria-label="查看红外影像" aria-haspopup="dialog"
+      onClick={()=>toggle(true)}>
+      {pair.previous&&<Preview label="上次" frame={pair.previous}/>}
+      <Preview label="本次" frame={pair.current}/>
+      <span className="ih-trend"><b>双波段温差</b>
+        {pair.previous?<span>{difference===0?'与上次持平':(difference>0?'增大 ':'减小 ')+Math.abs(difference).toFixed(1)+' K'}</span>:
+          <span>仅本次影像</span>}
+        <strong>放大查看</strong></span>
+    </button>
+    {open&&<Viewer {...props} close={()=>toggle(false)}/>}
+  </>;
+}
+
+function Viewer({name,point,requestJSON,path,observedAt,close,taskBase,taskId,taskVersion,evidenceToken,scans}){
   const modal=useRef(null);
   const [result,show]=useState(null),[attempt,retry]=useState(0);
   useLayoutEffect(()=>{
@@ -182,7 +253,7 @@ function Viewer({name,point,requestJSON,path,observedAt,close,taskBase,taskId,ta
           if(taskBase&&data.evidence!==evidenceToken){show({error:unavailable});return;}
           if(!valid(data.current)||(observedAt&&micros(observedAt)!==micros(data.current.observed_at))||
             (data.previous!==null&&(!valid(data.previous)||micros(data.previous.observed_at)>=micros(data.current.observed_at))))throw Error();
-          show({pair:data});
+          show({pair:scans?reviewPair(data,scans):data});
         }
         if(taskBase)timer=setTimeout(()=>read(true),20000);
       }catch(error){
@@ -196,7 +267,7 @@ function Viewer({name,point,requestJSON,path,observedAt,close,taskBase,taskId,ta
     refresh();
     document.addEventListener('visibilitychange',refresh);
     return ()=>{clear();document.removeEventListener('visibilitychange',refresh);};
-  },[path,observedAt,requestJSON,attempt,taskBase,taskId,taskVersion,evidenceToken,point.key,point.latitude,point.longitude,point.event_cell]);
+  },[path,observedAt,requestJSON,attempt,taskBase,taskId,taskVersion,evidenceToken,point.key,point.latitude,point.longitude,point.event_cell,scans]);
   return createPortal(<dialog className="ihi-dialog" aria-label="葵花九号红外影像" ref={modal}
     onCancel={e=>e.stopPropagation()} onClose={e=>{if(!e.currentTarget.open)close();}}>
     <div className="ihi-head">

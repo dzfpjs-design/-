@@ -459,8 +459,9 @@ def tasks(app_id: str, p: P, db: DB, response: Response,
 @router.get('/{app_id}/alerts')
 def alerts(app_id: str, p: P, db: DB, response: Response, offset: Annotated[int, Query(ge=0)] = 0):
     response.headers['Cache-Control'] = 'no-store'
-    feed, allowed = pending_alerts(db, p, load_app(db, p, app_id), _responsible, offset)
-    return offer_displays(db, p, app_id, feed, allowed)
+    app = load_app(db, p, app_id)
+    feed, allowed = pending_alerts(db, p, app, _responsible, offset)
+    return offer_displays(db, p, app, feed, allowed)
 
 
 @router.post('/{app_id}/alerts/shown')

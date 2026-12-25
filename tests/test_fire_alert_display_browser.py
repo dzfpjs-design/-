@@ -80,6 +80,10 @@ def _browser():
             expect(titles).to_have_count(burst)
             expect(titles.nth(1)).to_be_in_viewport()
             expect(titles.last).not_to_be_in_viewport()
+            hint = page.locator('.ia-inbox .ia-alert-item small').filter(has_text='同机位画面相隔')
+            expect(hint).to_have_count(1)
+            expect(hint).to_contain_text('3 分')
+            assert hint.evaluate('el=>el.scrollWidth<=el.clientWidth')
             if out:=os.getenv('GA_FIRE_BURST_SCREENSHOT'):
                 page.screenshot(path=out)
             # Keep the page untouched. Unseen titles should pass through
