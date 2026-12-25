@@ -37,13 +37,18 @@ def _read(text):
     return np.unpackbits(np.frombuffer(raw, np.uint8)).reshape(60, 256, 4).view(bool)
 
 
+def obstructed(before, now):
+    """Reject a large blank area even with stationary peripheral landmarks."""
+    return ((before >= 48) & (now < 12)).sum() >= 9
+
+
 def _matching(base, current):
     import numpy as np
 
     # Require strong overlap in *both* directions. Forbid a large blank
     # obstruction even if stationary edges remain along the periphery.
     before, now = base.sum((1, 2)), current.sum((1, 2))
-    if ((before >= 48) & (now < 12)).sum() >= 9:
+    if obstructed(before, now):
         return np.zeros(60, dtype=bool)
     common = (base & current).sum(1)
     dice = 2 * common.sum(1) / np.maximum(1, before + now)

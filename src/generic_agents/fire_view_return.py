@@ -44,27 +44,65 @@ def aligned(points, pairs, view, good):
     The transform can veto a recovery. It never changes coordinates for
     evidence. A small zoom may keep many central matches within five pixels.
     """
+    if len(good) < 18:
+        return []
+    return _registered(points, pairs, view, good, distance=40, minimum=.55, movement=4)
+
+
+def _registered(points, pairs, view, good, *, distance, minimum, movement):
     import cv2
     import numpy as np
 
-    if len(good) < 18:
-        return []
-    matches = [(m.queryIdx, m.trainIdx) for m in pairs if m.distance <= 40]
+    matches = [(m.queryIdx, m.trainIdx) for m in pairs if m.distance <= distance]
     if len(matches) < 18:
         return []
     src, dst = zip(*matches)
     source, target = points[list(src)], view.points[list(dst)]
     transform, mask = cv2.estimateAffinePartial2D(
         source, target, method=cv2.RANSAC, ransacReprojThreshold=2., maxIters=150)
-    if transform is None or not np.isfinite(transform).all() or mask.sum() < .55 * len(src):
+    if transform is None or not np.isfinite(transform).all() or mask.sum() < minimum * len(src):
         return []
     corners = np.array([[0,0], [579,0], [0,309], [579,309]], dtype=float)
     moved = corners @ transform[:,:2].T + transform[:,2]
-    if np.max(np.linalg.norm(moved - corners, axis=1)) > 4:
+    if np.max(np.linalg.norm(moved - corners, axis=1)) > movement:
         return []
     aligned_ids = {src[i] for i in np.flatnonzero(mask)}
     keep = sorted(aligned_ids.intersection(good))
     return keep if _spread(points[keep]) else []
+
+
+def stationary(state, points, pairs, view, good, jpeg):
+    """Corroborate a borderline lock against its unmodified initial reference.
+
+    Never use this path to clear a pending movement, establish a new reference,
+    or recover after loss. Both geometry and signed edges must agree.
+    """
+    import numpy as np
+
+    reference = state.get('return_origin')
+    if (not reference or not state.get('ready') or len(good) < 12 or
+            any(state.get(k) for k in ('transition', 'guarded', 'lost', 'aligning', 'reentry'))):
+        return False
+    close = []
+    for m in pairs:
+        if m.distance <= 50:
+            delta = points[m.queryIdx] - view.points[m.trainIdx]
+            if delta @ delta <= 9:
+                close.append(m.queryIdx)
+    if len(close) < 24:
+        return False
+    anchors = _registered(points, pairs, view, close, distance=50, minimum=.70, movement=2.5)
+    if len(anchors) < 20 or len(set(anchors).intersection(good)) < 12:
+        return False
+    initial = np.asarray(reference['cells'])
+    if initial.shape != (60,) or initial.dtype != bool:
+        return False
+    base, current = grid._read(reference['base']), grid._signature(jpeg)
+    if grid.obstructed(base.sum((1, 2)), current.sum((1, 2))):
+        return False
+    overlap = initial & _cells(base, current)
+    return bool(overlap.sum() >= max(18, .45 * initial.sum()) and grid._distributed(overlap)
+                and overlap.reshape(6,10)[1:5,2:8].sum() >= 6)
 
 
 def recover(state, points, pairs, view, good, now, jpeg):

@@ -236,6 +236,10 @@ def _step(state, view, row, now, jpeg, starting):
 
     switching = (len(good) <= min(16, .12 * len(points))
                  and not (detailed and _structure_remains(state['edges'], jpeg)))
+    if (switching and detailed and not row.get('observation_issue') and not row.get('view_check')
+            and fire_view_return.stationary(state, points, matches, view, good, jpeg)):
+        row['view_corroborated'] = True
+        switching = False
     return _transition(state, now, switching)
 
 

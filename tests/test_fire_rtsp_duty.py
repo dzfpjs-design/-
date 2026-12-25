@@ -83,7 +83,8 @@ def sources(root, extended=False):
     return [clips[i] for i in (0,3,1,4,2,5)] + clips[6:]
 
 
-def gateway(stack, clips, directory, *, encoded=False, passthrough=False, verified_inputs=None):
+def gateway(stack, clips, directory, *, encoded=False, passthrough=False, verified_inputs=None,
+            repeat=True):
     media = list(clips)
     if encoded:
         from scripts.fire_wire_probe import encode
@@ -130,7 +131,7 @@ def gateway(stack, clips, directory, *, encoded=False, passthrough=False, verifi
     from scripts.fire_wire_probe import ENCODER
     codec = ('-an','-c:v','copy') if encoded or passthrough else ENCODER
     senders = [launch([os.environ['GA_FIRE_ENCODER'],'-nostdin','-loglevel','error','-re',
-        '-stream_loop','-1','-i',str(source),*codec,'-f','rtsp',
+        *(['-stream_loop','-1'] if repeat else []),'-i',str(source),*codec,'-f','rtsp',
         '-rtsp_transport','tcp',rtsp+'/'+name]) for name,source in zip(names,media,strict=True)]
     time.sleep(1.8)
     assert all(p.poll() is None for p in senders)

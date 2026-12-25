@@ -274,6 +274,51 @@ def test_unchanged_peer_keeps_its_deadline_even_when_head_disappears(station, wa
     assert len(_read(wid, observe, 185, (6, RIGHT, .85))) == 3
 
 
+@pytest.mark.parametrize('case', ['left-due', 'right-still-fresh', 'right-due', 'missing', 'corrupt'])
+def test_reminder_uses_its_own_photo_time_not_the_stronger_preview(
+        client, station, watch, monkeypatch, case):  # noqa: F811
+    from itertools import count
+    from generic_agents import industry_video_worker as worker, models
+
+    wid, url, current, _, _ = station
+    observe, clock = watch
+    # Give each clock read a distinct millisecond, then anchor subsequent
+    # polls to the two actual saved observations, independent of CPU speed.
+    origin, ticks = models.now(), count()
+    monkeypatch.setattr(clock, 'now', classmethod(
+        lambda cls, tz=None: origin.astimezone(tz) + timedelta(milliseconds=next(ticks))))
+    first = _read(wid, observe, 0, (1, LEFT, .97), (2, RIGHT, .85))
+    assert len(first) == len(set(first.values())) == 2
+    with Session(engine()) as db:
+        (left, a), (right, b) = db.execute(select(models.Observation.id, models.Observation.observed_at)
+            .where(models.Observation.id.in_(first)).order_by(models.Observation.observed_at)).all()
+    assert a < b and current()['frame']['signal'] == left
+    assert _original(client, url, first[right], right) == _media(2)
+    monkeypatch.setattr(clock, 'now', classmethod(
+        lambda cls, tz=None: a.astimezone(tz) + timedelta(seconds=cls.elapsed)))
+    assert _read(wid, observe, 120, (3, LEFT, .95), (4, RIGHT, .84)) == first
+    if case in ('missing', 'corrupt'):
+        with Session(engine()) as db, db.begin():
+            row = db.scalars(select(worker.Watch).filter_by(workspace_id=wid)).one()
+            data = dict(row.data)
+            peers = data.pop('alarm_peers')
+            if case == 'corrupt':
+                data['alarm_peers'] = dict(peers, key='invalid')
+            row.data = data
+        engine().dispose()
+    box = LEFT if case == 'left-due' else RIGHT
+    when = 180 + ((b-a).total_seconds() if case == 'right-due' else 0)
+    after = _read(wid, observe, when, (5, box, .91))
+    if case == 'right-still-fresh':
+        # A's deadline cannot trigger B. Seeing B again must not postpone B's
+        # own reminder to the next 180-second window either.
+        assert after == first
+        after = _read(wid, observe, 195, (6, RIGHT, .92))
+    assert first.items() <= after.items()
+    (signal, task), = after.items() - first.items()
+    assert _original(client, url, task, signal) == _media(6 if case == 'right-still-fresh' else 5)
+
+
 @pytest.mark.parametrize('head,return_score', [(LEFT, .97), (LEFT, .78), (RIGHT, .78)],
                          ids=['preview-strongest', 'preview-weaker', 'other-weaker'])
 def test_returning_independent_alarm_gets_new_original_without_repeating_survivor(

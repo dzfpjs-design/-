@@ -6,7 +6,7 @@ from itertools import combinations
 from .contracts import digest
 from .fire_alarm_areas import distinct, same_photo
 from .fire_visibility import breaks_view
-from .smoke_sequence import _aligned, _box
+from .smoke_sequence import _aligned, _box, _unit
 
 
 def primary(result):
@@ -43,6 +43,49 @@ def _tracked(data, last, marker):
 def _usable(result):
     return (not breaks_view(result) and result.get('observation_issue') not in ('stale', 'frozen')
             and ('adjacent' not in result or result.get('view_stable')))
+
+
+def supported_dip(batch, results, previous, last, threshold):
+    """A single brief score dip may preserve, but never start, a small smoke track."""
+    if (not previous or not last or not last.get('alarm') or not previous.get('last')
+            or previous['last'] != last.get('signal') or last.get('view_unverified')
+            or last.get('view_changed') or last.get('signal_missing') or len(results) < 3):
+        return None
+    weak = [i for i, r in enumerate(results) if not r['alarm']]
+    if len(weak) != 1 or not 0 < weak[0] < len(results)-1:
+        return None
+    i = weak[0]
+    middle = results[i]
+    if (middle.get('category') != 'persistent' or not middle.get('follow_up')
+            or middle.get('support_count') != 2 or not _unit(middle.get('smoke_probability'))
+            or not max(.4, threshold-.05) <= middle['smoke_probability'] < threshold):
+        return None
+    media = getattr(batch, 'media', None)
+    if not media or len(media) != len(batch) or len({raw for _, raw in batch}) != len(batch):
+        return None
+    before, after = i-1, i+1
+    elapsed = (batch[after][0]-batch[before][0]).total_seconds()
+    span = media[after][0]-media[before][0]
+    if (not 0 < elapsed <= 1 or not 0 < span <= 1_000_000
+            or abs(span-1_000_000*elapsed) > 250_000):
+        return None
+    origin = _box(previous.get('origin'))
+    if not origin:
+        return None
+    for result in results:
+        box = _box(result.get('box'))
+        second = _box(result.get('secondary_box'))
+        if (result.get('view_stable') is not True or result.get('view_check')
+                or not _usable(result) or result.get('visibility') != 'detail'
+                or result.get('signal_missing') or result.get('needs_observation')
+                or result.get('observation_issue') or result.get('other_primary')
+                or result.get('adjacent') or not box or not second
+                or not _unit(result.get('secondary_score'))
+                or result['secondary_score'] < max(.5, threshold)
+                or box != _box(result.get('follow_up_box'))
+                or not _aligned(origin, box, .65) or not _aligned(box, second, .5)):
+            return None
+    return middle
 
 
 def boundary_repeat(data, last, results, stamp, window):

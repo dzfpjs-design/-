@@ -283,7 +283,7 @@ def _claim(workspace, node=None):
         return _Authority(workspace, row.actor_id), row.id, token, extra
 
 
-def _sequence(row, stamp, results, chosen, extra):
+def _sequence(row, stamp, results, chosen, extra, *, dip=None):
     """Track uninterrupted small plumes even between published observations."""
     from .smoke_sequence import _aligned, _box
     from .industry_incidents import VIDEO_GAP
@@ -295,6 +295,8 @@ def _sequence(row, stamp, results, chosen, extra):
             or (box[2]-box[0]) * (box[3]-box[1]) >= .15):
         return None
     for result in results:
+        if result is dip:
+            continue
         other = _box(result.get('follow_up_box'))
         if (not result['alarm'] or result['category'] != 'alert' or not other
                 or result.get('secondary_score') is None or not _aligned(box, other, .5)):
@@ -306,7 +308,8 @@ def _sequence(row, stamp, results, chosen, extra):
             return {**prior, 'box': list(box), 'at': stamp.isoformat()}
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         pass  # A damaged continuity hint must never block the next alarm.
-    return dict(origin=list(box), box=list(box), at=stamp.isoformat())
+    if dip is None:
+        return dict(origin=list(box), box=list(box), at=stamp.isoformat())
 
 
 def _temporal(result):
@@ -709,7 +712,11 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     # Only the uninterrupted prefix can repeat a previous alarm. A later
     # break closes that track for the next read, not for this earlier photo.
     comparable = results[:groups.count(0)] if groups else results
-    plume = (_sequence(row, stamp, comparable, result, extra)
+    dip = None
+    if (alarm and sequence is not None and stable and not cuts and not manual and not checking
+            and not others and not positions and not row.data.get('alarm_peers')):
+        dip = locations.supported_dip(batch, results, row.data.get('plume'), last, grant.data['threshold'])
+    plume = (_sequence(row, stamp, comparable, result, extra, dip=dip)
              if alarm and not gap_before and index < len(comparable) else None)
     # The last published photo can predate a quiet interval. Keep it viewable
     # without treating a later alarm as a repeat, even without a usable box.
@@ -727,7 +734,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     returning = (stable and data.get('alarm_peers') and
                  locations.returning_preview(data, last, result, marker(row, grant), stamp, window))
     restarted = alarm and (interrupted or new_plume or returning or _new_location(last,result))
-    if (len(known) > 1 or data.get('alarm_peers')) and locations.present(_alarm_box(result), known):
+    already_sent = (bool(len(known) > 1 or data.get('alarm_peers'))
+                    and locations.present(_alarm_box(result), known))
+    if already_sent:
         # A surviving small region has no single-plume predecessor. Its own
         # unexpired multi-location receipt still proves it was delivered.
         restarted = False
@@ -741,7 +750,12 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     if missing and alarm:
         restarted = not (last and last.get('signal_missing') and
                          last.get('since') == data.get('signal_outage', {}).get('since'))
-    publish = restarted or extra or row.data.get('requested') or (needs and (
+    # A different position's preview can expire while this one is still fresh.
+    # Only its own verified receipt may hold the normal reminder back.
+    fresh_peer = (already_sent and stable and not cuts and not interrupted
+                  and not (manual or checking or issue or changed or missing or others)
+                  and not additions.get(index))
+    publish = restarted or extra or row.data.get('requested') or (needs and not fresh_peer and (
         not last or (alarm and not last['alarm']) or
         (stamp-datetime.fromisoformat(last['at'])).total_seconds() >= window))
     if matched:
