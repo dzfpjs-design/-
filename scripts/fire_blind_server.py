@@ -321,11 +321,17 @@ def main():
         "action", choices=("check", "init", "serve", "backup", "export")
     )
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--collection", choices=("hpwren", "projectx", "projectx-followup"), default="hpwren")
+    parser.add_argument("--collection", choices=("hpwren", "projectx", "projectx-followup",
+                                                "projectx-supplement"), default="hpwren")
     parser.add_argument("--state", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--provenance", type=Path,
+                        help="仅供保管人导出第二批及补录录像的来源、地形与过火范围核对记录")
     parser.add_argument("--port", type=int, default=0)
     opt = parser.parse_args()
+    if opt.provenance and (opt.action != "export"
+                           or opt.collection not in ("projectx-followup", "projectx-supplement")):
+        parser.error("来源核对仅适用于第二批及补录录像的离线导出")
     os.umask(0o077)
     state = opt.state
     if opt.action not in ("init", "check"):
@@ -337,8 +343,9 @@ def main():
         key = secrets.token_bytes(32)
     loader = load_pack
     if opt.collection != "hpwren":
-        from scripts.fire_projectx_review import load_views, load_followup
-        loader = load_views if opt.collection == "projectx" else load_followup
+        from scripts.fire_projectx_review import load_views, load_followup, load_supplement
+        loader = {"projectx": load_views, "projectx-followup": load_followup,
+                  "projectx-supplement": load_supplement}[opt.collection]
     verify = opt.action != "serve" and not (opt.collection != "hpwren" and opt.action == "export")
     archive = loader(opt.root, key, verify_bytes=verify)
     if opt.action == "check":
@@ -360,11 +367,17 @@ def main():
         )
     elif opt.action == "export":
         data = archive.snapshot(store)
+        if opt.provenance:
+            from scripts.fire_projectx_exposure import append_evidence
+            data = append_evidence(data, opt.provenance)
         publish(
             opt.output, json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
         )
         completed = sum(c["answer"] is not None for c in data["cases"])
         print(f"已导出 {len(data['cases'])} 条，已定稿 {completed} 条。")
+        if opt.provenance:
+            held = sum(c["provenance"]["eligibility"] == "hold" for c in data["cases"])
+            print(f"{held} 条与已有资料交叉，其余 {len(data['cases'])-held} 条独立性待核。")
     else:
         from importlib.util import find_spec
 

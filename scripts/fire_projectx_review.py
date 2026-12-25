@@ -15,6 +15,7 @@ from scripts.fire_blind_time import difference
 
 VIEWS = "5399e3adc1f5af76a308eba6024d1ae300b9ed2535fb99b0f9a36871af26dd78"
 FOLLOWUP = "a964348c3a739517c51535ec446e4d86c333d4fb80edad3528b202a9159af18a"
+SUPPLEMENT = "218367ce730f0f608fe1ae32deea203b18f7c12ed317aae925b6452ca6f26b6a"
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,14 @@ class FollowupViews(ReviewViews):
     view_id = FOLLOWUP
 
 
+class SupplementViews(ReviewViews):
+    view_id = SUPPLEMENT
+
+
+def load_supplement(root, key, verify_bytes=True):
+    return _load(root, key, verify_bytes, SupplementViews)
+
+
 def load_followup(root, key, verify_bytes=True):
     return _load(root, key, verify_bytes, FollowupViews)
 
@@ -85,7 +94,13 @@ def _load(root, key, verify_bytes, collection):
     check(not path.is_symlink() and isinstance(key, bytes) and len(key) == 32)
     pin = collection.view_id
     data = json.loads(read(path, pin))
-    if collection is FollowupViews:
+    if collection is SupplementViews:
+        from scripts.fire_projectx_supplement import CLOCKS, EXPOSURE, PLAN, ORIGINALS
+        check(data["archive"] == ORIGINALS and data["clocks"] == CLOCKS)
+        check(data["plan"] == PLAN and data["training"] is False and data["exposure"] == EXPOSURE)
+        check(len({entry["group"] for entry in data["clips"].values()}) == 2)
+        count, frames = 3, 243
+    elif collection is FollowupViews:
         from scripts.fire_projectx_followup_views import POSES, PLAN
         from scripts.fire_projectx_followup import ORIGINALS
         check(data["archive"] == ORIGINALS and data["ptz"] == POSES)

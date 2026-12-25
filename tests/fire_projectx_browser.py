@@ -37,7 +37,7 @@ def service(python, root, state, collection):
 
 
 def run(python, root, collection="projectx"):
-    expected = {"projectx": 25, "projectx-followup": 9}[collection]
+    expected = {"projectx": 25, "projectx-followup": 9, "projectx-supplement": 3}[collection]
     from playwright.sync_api import sync_playwright, expect
 
     os.umask(0o077)
@@ -78,6 +78,9 @@ def run(python, root, collection="projectx"):
                 stdout=subprocess.DEVNULL,
             )
             clips = {row["id"]: row for row in json.loads(export.read_bytes())["cases"]}
+            if collection == "projectx-supplement":
+                assert len({row["group"] for row in clips.values()}) == 2
+                assert sum(len(row["times"]) for row in clips.values()) == 243
             page = login(url, "a")
             expect(page.locator("#count")).to_have_text(f"已完成 0 / {expected}")
             options = page.evaluate("queue.items.map(item=>item.id)")

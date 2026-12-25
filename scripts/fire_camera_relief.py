@@ -48,10 +48,16 @@ def tile_name(south,west):
 
 
 class Surface:
+    latitudes = (31, 39)
+
+    def manifest(self, root):
+        pins = json.loads(read(root/'tiles.json',TILES))
+        require(len(pins)==12)
+        return pins
+
     def __init__(self,root):
         self.root = root
-        self.pins = json.loads(read(root/'tiles.json',TILES))
-        require(len(self.pins)==12)
+        self.pins = self.manifest(root)
         self.used = set()
         self.tile = lru_cache(maxsize=7)(self._load)
 
@@ -91,7 +97,8 @@ class Surface:
     def heights(self,x,y):
         import numpy as np
         require(np.isfinite(x).all() and np.isfinite(y).all()
-                and x.min()>=-124 and x.max()<=-115 and y.min()>=31 and y.max()<=39)
+                and x.min()>=-124 and x.max()<=-115
+                and y.min()>=self.latitudes[0] and y.max()<=self.latitudes[1])
         a,b = x*GRID,y*GRID
         gx,gy = np.floor(a).astype('int64'),np.floor(b).astype('int64')
         u,v = a-gx,b-gy
