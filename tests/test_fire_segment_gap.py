@@ -206,3 +206,42 @@ def test_same_batch_lower_score_after_missing_clock_and_reset(client,station,mon
     monkeypatch.setattr(video,'read_segment',read)
     assert video.watch_once(wid)
     _confirm(client,station,[red,new])
+
+
+@pytest.mark.parametrize("stalled", [False, True])
+def test_read_rotation_retains_pipe_break_after_database_reload(client, station, monkeypatch, stalled):
+    from generic_agents.industry_video import IndustryVideoWatch
+
+    wid, current, _ = start(client, station)
+    red, amber, _, _ = _frames(monkeypatch)
+    seen = []
+
+    def read(gateway, channel, deadline, permit, submit):
+        stamp = permit.stamp()
+        receipt = stamp
+        if seen:
+            assert timedelta(0) < stamp-seen[0] < timedelta(seconds=2)
+            if stalled:
+                time.sleep(max(0, 2.1 - (stamp-seen[0]).total_seconds()))
+                receipt = permit.stamp()
+                assert receipt-seen[0] > timedelta(seconds=2)
+        batch = Capture()
+        batch.append((stamp, amber if seen else red))
+        batch.deliveries.append(receipt)
+        batch.media.append((0, 1))
+        permit()
+        submit(batch)
+        seen.append(stamp)
+        engine().dispose()
+        with Session(engine()) as db:
+            data = db.scalars(select(IndustryVideoWatch).filter_by(workspace_id=wid)).one().data
+            assert data["analyzed_through"] == stamp.isoformat()
+            assert data["received_through"] == receipt.isoformat()
+
+    monkeypatch.setattr(video, "read_segment", read)
+    assert video.watch_once(wid)
+    first = current()["frame"]["signal"]
+    assert video.watch_once(wid)
+    assert len(seen) == 2 and not current()['issue']
+    assert (current()["frame"]["signal"] != first) is stalled
+    _confirm(client, station, [red, amber] if stalled else [red])

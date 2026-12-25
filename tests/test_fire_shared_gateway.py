@@ -44,6 +44,10 @@ def _sampling(wid, channels, workers, *, long_only):
             assert ticket.source_key == row.data['endpoint']
             captured = datetime.fromisoformat(info['first'])
             assert checked(ticket).created_at <= captured <= at
+            assert info["decode_samples"] == info["samples"]
+            assert 0 <= info["max_decode_wait_us"] <= info["decode_wait_us"]
+            assert captured <= datetime.fromisoformat(info["last"]) <= datetime.fromisoformat(
+                info["last_received_at"]) <= at
             assert row.channel_id not in seen
             seen[row.channel_id] = (ticket.data['reader'], ticket.id, info['samples'],
                                     row.data['stream_until'], ticket.created_at, captured, at)

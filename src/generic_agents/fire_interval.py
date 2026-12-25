@@ -155,9 +155,7 @@ def recover(plan, batch, results, context, pins, validate, infer):
         best['adjacent']=dict(side=side,trigger_ordinal=anchor.ordinal,trigger_pts_us=anchor.pts,
             trigger_sha=sha256(anchor.raw).hexdigest(),
             trigger_probability=anchor.result['smoke_probability'])
-        batch.insert(i,(at,raw))
-        batch.media.insert(i,(pts,n))
-        results.insert(i,best)
+        batch.insert_recovered(i, (at,raw,pts,n), results, best)
     stats = dict(interval_checked=checked, interval_confirmed=len(found)) if checked else {}
     if checked < len(choices):
         stats['busy'] = 1

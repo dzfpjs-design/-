@@ -478,6 +478,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
         **(sparse_sample(signal,data['receipt'],sequence,result,sha) if single else {}),
         **(dict(segment_batch=sequence) if sequence is not None else {}),
         **(dict(media_clock=result['media_clock']) if 'media_clock' in result else {}),
+        **(dict(reader_received_at=result['reader_received_at']) if 'reader_received_at' in result else {}),
         **(dict(adjacent=result['adjacent']) if 'adjacent' in result else {}),
         continuity=continuity,
         category=result['category'], models=data['models'], receipt=data['receipt'],
@@ -1033,8 +1034,9 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     data['alarm_interrupted'] = gap_after or not alarm or (
         (interrupted or bool(returning and not known)) and 'signal' not in item)
     if sequence is not None:
+        deliveries = getattr(batch, 'deliveries', ())
         row.data = {**data, 'lease':row.data['lease'], 'segment_batch':sequence,
-                    'received_through':batch[-1][0].isoformat()}
+                    'received_through':(deliveries[-1] if deliveries else batch[-1][0]).isoformat()}
         return
     interruption = getattr(batch,'interruption',None)
     if interruption:
@@ -1328,8 +1330,11 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                     row,grant,app,_,_ = _authorized_read(db,p,identity,lease,receipt,node)
                     if row.data.get('segment_batch') != serial:
                         raise HTTPException(409)
-                    if connection and any(stamp.timestamp() >= row.data['stream_until'] for stamp, _ in batch):
-                        raise HTTPException(409)
+                    if connection:
+                        end = row.data['stream_until']
+                        if (any(stamp.timestamp() >= end for stamp, _ in batch)
+                                or any(t.timestamp() >= end for t in getattr(batch, 'deliveries', ()))):
+                            raise HTTPException(409)
                     supplement = _supplement(db,p,grant,row.data)
                     kwargs = {'before':before} if before is not None and isinstance(batch,Capture) and not timeline.broken else {}
                     if isinstance(batch,Capture) and not timeline.broken:
@@ -1385,7 +1390,8 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                 serial += 1
                 stage = 'capture'
             def submit(batch):
-                if not batch or len(batch)>5 or any(not began <= stamp < until for stamp,_ in batch):
+                if (not batch or len(batch)>5 or any(not began <= stamp < until for stamp,_ in batch)
+                        or any(not began <= stamp < until for stamp in getattr(batch, 'deliveries', ()))):
                     raise HTTPException(409)
                 for section in timeline.sections(batch):
                     score_section(section)

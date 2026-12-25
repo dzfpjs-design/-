@@ -35,19 +35,25 @@ class ReadPermit:
 def arrival_breaks(data, batch):
     """Indices starting a new stretch of video. Device PTS restart with each read."""
     cuts = set(getattr(batch, 'cuts', ()))
+    deliveries = getattr(batch, 'deliveries', ())
     try:
-        previous = datetime.fromisoformat(data['received_through'])
-        if previous.utcoffset() is None:
+        prior = datetime.fromisoformat(data['received_through'])
+        previous = datetime.fromisoformat(data['analyzed_through']) if deliveries and 'analyzed_through' in data else prior
+        if previous.utcoffset() is None or prior.utcoffset() is None or previous > prior:
             raise ValueError
     except (KeyError, TypeError, ValueError, OverflowError):
         # Old watches do not have a reliable last frame timestamp. Their
         # selected alarm photo may have preceded the end of a batch.
-        previous = None
+        previous = prior = None
         if data.get('sent') or data.get('review_photo') or data.get('plume'):
             cuts.add(0)
     for i,(stamp,_) in enumerate(batch):
         if previous is not None and not timedelta(0) < stamp-previous <= MAX_INTERVAL:
             cuts.add(i)
+        if deliveries:
+            if prior is not None and not timedelta(0) <= deliveries[i]-prior <= MAX_INTERVAL:
+                cuts.add(i)
+            prior = deliveries[i]
         previous = stamp
     return cuts
 
@@ -56,8 +62,26 @@ class Capture(list):
     def __init__(self):
         super().__init__()
         self.media=[]
+        # With a timed decoder, the list itself holds the local decode times.
+        # Retain complete pipe receipts separately for fencing and delay checks.
+        self.deliveries=[]
+        self.lookback_deliveries={}
         self.adjacent={}
         self.interval={}
+
+    def insert_recovered(self, index, frame, results, result):
+        """Supplemental analysis runs after the primary timeline is counted."""
+        stamp, raw, pts, ordinal = frame
+        if self.deliveries:
+            received = self.lookback_deliveries.get((stamp, ordinal))
+            if (received is None or not stamp <= received <= self.deliveries[index]
+                    or (index and received < self.deliveries[index-1])):
+                raise ValueError('Missing or invalid prior frame receipt')
+            result['reader_received_at'] = received.isoformat()
+            self.deliveries.insert(index, received)
+        self.insert(index, (stamp, raw))
+        self.media.insert(index, (pts, ordinal))
+        results.insert(index, result)
 
 
 class Timeline:
@@ -66,19 +90,28 @@ class Timeline:
                        max_media_ms=0, withheld=0)
         self.recent=deque(maxlen=32)
         self.previous=None
+        self.delivered=None
         self.last_pts=None
 
     def _changes(self,batch):
         prior,known = self.previous,self.last_pts
+        delivered = self.delivered
+        if batch.deliveries and len(batch.deliveries) != len(batch):
+            raise ValueError('Incomplete camera receipt times')
         changes = {}
         for i,((stamp,_),(pts,ordinal)) in enumerate(zip(batch,batch.media,strict=True)):
+            arrival = batch.deliveries[i] if batch.deliveries else stamp
+            if arrival < stamp:
+                raise ValueError('Camera receipt precedes local decode')
             if prior:
                 prev,_,num = prior
                 delta = pts-known if pts!=UNKNOWN and known is not None else None
-                if ordinal<=num or stamp<=prev or (delta is not None and delta<=0):
+                if ordinal<=num or stamp<=prev or (delta is not None and delta<=0) or arrival < delivered:
                     changes[i] = 'resets'
-                elif stamp-prev>MAX_INTERVAL or (delta is not None and delta>MAX_INTERVAL_US):
+                elif (stamp-prev>MAX_INTERVAL or arrival-delivered>MAX_INTERVAL
+                      or (delta is not None and delta>MAX_INTERVAL_US)):
                     changes[i] = 'gaps'
+            delivered = arrival
             if pts!=UNKNOWN:
                 known=pts
             prior=stamp,pts,ordinal
@@ -104,6 +137,8 @@ class Timeline:
                 part=Capture()
                 part.extend(batch[start:end])
                 part.media=batch.media[start:end]
+                part.deliveries=batch.deliveries[start:end]
+                part.lookback_deliveries=batch.lookback_deliveries
                 part.adjacent={n:batch.adjacent[n] for _,n in part.media if n in batch.adjacent}
                 part.interval={n:batch.interval[n] for _,n in part.media if n in batch.interval}
                 yield part
@@ -119,6 +154,13 @@ class Timeline:
         batch.cuts = set(changes)
         for i,((stamp,_),(pts,ordinal)) in enumerate(zip(batch,batch.media,strict=True)):
             at=stamp.isoformat()
+            arrival = batch.deliveries[i] if batch.deliveries else stamp
+            if batch.deliveries:
+                delay = (arrival-stamp)//timedelta(microseconds=1)
+                data['decode_samples'] = data.get('decode_samples', 0) + 1
+                data['decode_wait_us'] = data.get('decode_wait_us', 0) + delay
+                data['max_decode_wait_us'] = max(data.get('max_decode_wait_us', 0), delay)
+                data['last_received_at'] = arrival.isoformat()
             if not data['samples']:
                 data.update(first=at,first_pts_us=None if pts==UNKNOWN else pts)
             data.update(last=at,last_pts_us=None if pts==UNKNOWN else pts,
@@ -132,12 +174,16 @@ class Timeline:
                 self.last_pts=pts
             if self.previous:
                 prev,_,_=self.previous
-                elapsed=round((stamp-prev).total_seconds()*1000000)
+                elapsed=(arrival-self.delivered)//timedelta(microseconds=1)
                 data['max_receive_ms']=max(data['max_receive_ms'],round(elapsed/1000))
+                if batch.deliveries:
+                    data['max_decode_ms'] = max(data.get('max_decode_ms', 0),
+                                                 round((stamp-prev).total_seconds()*1000))
                 if i in changes:
                     self.broken=True
                     data[changes[i]]+=1
             self.previous=stamp,pts,ordinal
+            self.delivered=arrival
         if self.broken:
             self.recent.clear()
             window.pop('history',None)
@@ -158,7 +204,9 @@ class Timeline:
                 from .fire_area_guard import withhold
                 window['area']['reconnecting'] = True
                 withhold(results)
-        for (stamp,jpeg),(pts,ordinal),result in zip(batch,batch.media,results,strict=True):
+        for i,((stamp,jpeg),(pts,ordinal),result) in enumerate(zip(batch,batch.media,results,strict=True)):
+            if batch.deliveries:
+                result['reader_received_at'] = batch.deliveries[i].isoformat()
             result['media_clock']=dict(pts_us=None if pts==UNKNOWN else pts,ordinal=ordinal)
             match=result.get('temporal_review')
             if match:

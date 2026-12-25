@@ -72,6 +72,9 @@ def browser_case():
                 captions = dialog.locator('.ia-pair-caption')
                 expect(captions.nth(0)).to_contain_text('先接警')
                 expect(captions.nth(1)).to_contain_text('后接警')
+                expect(dialog).to_contain_text('画面相隔')
+                for i in (0, 1):
+                    expect(captions.nth(i).locator('time')).to_contain_text('采集')
                 times = captions.locator('time').evaluate_all('els=>els.map(el=>Date.parse(el.dateTime))')
                 assert times[0] > times[1]
                 if times[0]-times[1] < 1000:

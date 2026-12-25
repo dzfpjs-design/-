@@ -1,6 +1,7 @@
 """Three actual H.264 streams in a disposable local workspace, never a field channel."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import datetime
 from hashlib import sha256
 from itertools import islice
 import json
@@ -65,6 +66,11 @@ def verify(wid, sources, channels, clips, traces):
             entries = traces[channel]
             frames = [f for batch in entries for f in batch["frames"]]
             assert capture["samples"] == len(frames) > 50
+            waits = [f["received_us"] - f["decoded_us"] for f in frames]
+            assert min(waits) >= 0 and capture["decode_samples"] == len(waits)
+            assert capture["decode_wait_us"] == sum(waits)
+            assert capture["max_decode_wait_us"] == max(waits)
+            assert _us(datetime.fromisoformat(capture["last_received_at"])) == frames[-1]["received_us"]
             # A camera joining between packets can lack the opening PTS.
             # Account for it separately and prove no valid exposure was invented.
             missing = [f["ordinal"] for f in frames if f["pts"] == UNKNOWN]
@@ -100,6 +106,12 @@ def verify(wid, sources, channels, clips, traces):
                              Audit.data['signal_id'].as_string() == signal.id))
                 assert receipt is not None
                 frame = proof.data
+                delivered = datetime.fromisoformat(frame["reader_received_at"])
+                assert signal.observed_at <= delivered <= alert.created_at
+                if not frame.get("adjacent"):
+                    sample, = [x for x in frames if x["ordinal"] == frame["media_clock"]["ordinal"]]
+                    assert _us(signal.observed_at) == sample["decoded_us"]
+                    assert _us(delivered) == sample["received_us"]
                 decisions.append(dict(association=receipt.data.get('association'),
                     created=receipt.action=='industry.alert.created', category=frame.get('category'),
                     clock=frame.get('media_clock'), issue=frame.get('picture_issue'), box=frame.get('box'),
@@ -154,11 +166,11 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
         values = infer(batch, context, *args)
         finished = now()
         frames = []
-        for (stamp, raw), clock, result in zip(batch, batch.media, values, strict=True):
+        for (stamp, raw), received, clock, result in zip(batch, batch.deliveries, batch.media, values, strict=True):
             key = sha256(raw).hexdigest()
             captured[cid, stamp] = key
             frames.append(dict(pts=clock[0], ordinal=clock[1], digest=key, size=len(raw),
-                               received=_ms(stamp), received_us=_ms(stamp)*1000 + stamp.microsecond%1000,
+                               received=_ms(received), received_us=_us(received), decoded_us=_us(stamp),
                                view=result.get("view_check"), changed=result.get("view_changed", False),
                                quality=expected[clips[cid], key], alarm=result["alarm"],
                                weak=result["category"] == "weak",
@@ -293,6 +305,10 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
                 assert seq[0]["quality"] == 72 and status["requests"] <= 5
                 if name == "pos07":
                     assert status["requests"] and 0 < high < len(seq)
+
+def _us(stamp):
+    return _ms(stamp)*1000 + stamp.microsecond%1000
+
 
 def slow_repeat(movies, directory, rate):
     """Diagnostic cadence only. Replay the opened GOPs at a controlled rate, preserving encoded bytes."""

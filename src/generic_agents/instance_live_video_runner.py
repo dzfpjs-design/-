@@ -228,7 +228,15 @@ def main():
                     through, opening = pts, None
                     skipped.clear()
                     unbroken = pts != -(1<<63)
-                sys.stdout.buffer.write(struct.pack('>qI',pts,ordinal))
+                if request.get('decode_clock') is True:
+                    # The time of local decode, before JPEG compression or a
+                    # blocked pipe. This is not the camera's wall clock.
+                    if ordinal >= 1 << 30:
+                        raise ValueError('Too many camera packets')
+                    sys.stdout.buffer.write(struct.pack('>qIq',pts,ordinal | (1<<30),
+                                                        round(clock*1_000_000)))
+                else:
+                    sys.stdout.buffer.write(struct.pack('>qI',pts,ordinal))
             sys.stdout.buffer.write(struct.pack('>I', len(data) | flag) + data)
             sys.stdout.buffer.flush()
             previous = clock

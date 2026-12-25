@@ -179,6 +179,8 @@ def records(wid, channels, sources_by_subject, start):
                               .order_by(Audit.created_at)).all()
         traces = []
         alerts = rows(IndustryAlarm)
+        proofs = {a.object_id: a.data for a in db.scalars(select(Audit).filter_by(
+            workspace_id=wid, action='industry.video.frame'))}
         hints = db.execute(select(FireFrame, Observation.source_id)
             .join(Observation,Observation.id==FireFrame.signal)
             .where(FireFrame.workspace_id==wid,Observation.workspace_id==wid,
@@ -196,8 +198,11 @@ def records(wid, channels, sources_by_subject, start):
                 assert receipt.channel_id == channel
                 first, last = (datetime.fromisoformat(data[k]) for k in ('first','last'))
                 assert receipt.created_at <= first <= last <= record.created_at
+                assert data['decode_samples'] == data['samples']
+                assert last <= datetime.fromisoformat(data["last_received_at"]) <= record.created_at
                 series.append(dict(request=elapsed(receipt.created_at),first=elapsed(first),last=elapsed(last),
                                    complete=elapsed(record.created_at),samples=data['samples'],
+                                   worst_pipe_ms=data['max_decode_wait_us']/1000,
                                    internal_gaps=data['gaps'],resets=data['resets'],missing=data['missing']))
             alarms = []
             for alarm in alerts:
@@ -209,9 +214,13 @@ def records(wid, channels, sources_by_subject, start):
                 opened = created.get(obs.id) == task.id
                 shown = shown_at(db,wid,task.id,obs.id) if opened else None
                 assert obs.observed_at <= obs.created_at <= alarm.created_at
+                proof = proofs[obs.id]
+                delivery = datetime.fromisoformat(proof['reader_received_at'])
+                assert obs.observed_at <= delivery <= obs.created_at
                 if shown:
                     assert opened and task.created_at <= shown
-                alarms.append(dict(captured=elapsed(obs.observed_at),persisted=elapsed(obs.created_at),
+                alarms.append(dict(captured=elapsed(obs.observed_at),received=elapsed(delivery),
+                                   persisted=elapsed(obs.created_at),
                                    alarm=elapsed(alarm.created_at),new=opened,shown=elapsed(shown)))
             leads = [f for f,source in hints if source==sources_by_subject[subject]['source_id']]
             traces.append(dict(segments=series,requests=sum(r.channel_id==channel for r in reservations),

@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import os
+import time
 from struct import Struct
 
 from .fire_media_clock import HEADER, UNKNOWN
@@ -12,6 +13,7 @@ from .smoke_sequence import _aligned
 _LENGTH = Struct('>I')
 _SKIPPED = Struct('>qI')
 _FLAG = 1 << 31
+_TIMED = 1 << 30
 
 
 class ReviewBusy(Exception):
@@ -20,7 +22,15 @@ class ReviewBusy(Exception):
 
 class CameraPipe:
     """Consume one bounded chunk per readiness signal so partial frames cannot block a flush."""
-    def __init__(self, adjacent=False, timestamp=None, *, interval_review=False, quality=None):
+    def __init__(self, adjacent=False, timestamp=None, *, interval_review=False, quality=None,
+                 opened_tick=None):
+        if opened_tick is not None and not timestamp:
+            raise ValueError('Missing camera time reference')
+        self.opened_tick = opened_tick
+        self.delivery = None
+        self.prior_us = None
+        self.pending_deliveries = {}
+        self.lookback_deliveries = {}
         self.quality = quality
         self.timestamp = timestamp
         self.enabled = adjacent
@@ -43,11 +53,14 @@ class CameraPipe:
         if self.header is None:
             pts, number = HEADER.unpack(self.buf)
             prior = bool(number & _FLAG)
-            number &= ~_FLAG
+            timed = bool(number & _TIMED)
+            if timed != (not prior and self.opened_tick is not None):
+                raise ValueError('Unexpected camera clock format')
+            number &= ~(_FLAG | _TIMED)
             if not number or (prior and not self.enabled):
                 raise ValueError('Unexpected camera packet')
             self.header = pts, number, prior
-            self.target += _SKIPPED.size if prior else _LENGTH.size
+            self.target += _SKIPPED.size if prior or timed else _LENGTH.size
             return None
         pts, number, prior = self.header
         if not self.payload:
@@ -61,14 +74,22 @@ class CameraPipe:
             self.target += size
             self.payload = True
             return None
-        start = HEADER.size + (_SKIPPED.size if prior else _LENGTH.size)
+        timed = self.opened_tick is not None
+        start = HEADER.size + (_SKIPPED.size if prior or timed else _LENGTH.size)
         raw = bytes(memoryview(self.buf)[start:])
         if not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):
             raise ValueError('invalid JPEG')
         if self.quality is not None:
             self.quality.record(self.flag, len(raw), prior)
-        if prior:
+        if prior or timed:
             epoch, _ = _SKIPPED.unpack_from(self.buf, HEADER.size)
+        if timed:
+            read_tick = time.monotonic()
+            if (not round(self.opened_tick*1_000_000) <= epoch <= round(read_tick*1_000_000)
+                    or (self.prior_us is not None and epoch <= self.prior_us)):
+                raise ValueError('Camera decode time outside the active read or out of order')
+            self.prior_us = epoch
+            delivered = self.timestamp(round(read_tick*1_000_000)/1_000_000)
         self.buf.clear()
         self.target, self.header, self.payload = HEADER.size, None, False
         if prior:
@@ -77,8 +98,15 @@ class CameraPipe:
             stamp = (self.timestamp(epoch/1_000_000) if self.timestamp else
                      datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(microseconds=epoch))
             self.skipped.append((stamp,raw,pts,number))
+            if timed:
+                self.pending_deliveries[stamp, number] = delivered
             return None
-        received = self.timestamp() if self.timestamp else datetime.now().astimezone()
+        if timed:
+            received = self.timestamp(epoch/1_000_000)
+            self.delivery = delivered
+            self.lookback_deliveries, self.pending_deliveries = self.pending_deliveries, {}
+        else:
+            received = self.timestamp() if self.timestamp else datetime.now().astimezone()
         skipped, self.skipped = self.skipped, []
         self.interval = ()
         if self.extended and self.last and skipped:
@@ -152,7 +180,5 @@ def recover(batch, results, context, pins, validate, infer):
     check['adjacent'] = dict(trigger_ordinal=hint_number, trigger_pts_us=hint_pts,
                               trigger_sha=sha256(batch[i][1]).hexdigest(),
                               trigger_probability=results[i]['smoke_probability'])
-    batch.insert(i, (at,raw))
-    batch.media.insert(i, (pts,n))
-    results.insert(i, check)
+    batch.insert_recovered(i, (at,raw,pts,n), results, check)
     return stats

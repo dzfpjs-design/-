@@ -160,7 +160,8 @@ def test_transport_rechecks_authority_before_extending_the_live_decoder(monkeypa
     body = _PRELUDE + """
 import struct
 for i in range(1, 300):
-    os.write(1, struct.pack('>qII', i*60000, i, 5) + bytes([255, 216, i%200, 255, 217]))
+    os.write(1, struct.pack('>qIqI', i*60000, i|(1<<30), round(time.monotonic()*1e6), 5)
+             + bytes([255, 216, i%200, 255, 217]))
     time.sleep(.06)
 """
     calls, frames, children = [], [], []

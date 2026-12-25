@@ -15,12 +15,13 @@ _MAX_BATCH_WAIT = 1.5
 
 
 def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=None, interval_review=False,
-            quality=None, pulse=None):
+            quality=None, pulse=None, opened_tick=None):
     """Watch the authority even while the camera stalls. Never silently skip a batch."""
     from .instance_live_video import _read_frame
     from .fire_media_clock import Capture
     from .fire_adjacent import CameraPipe
-    reader = CameraPipe(adjacent,timestamp,interval_review=interval_review,quality=quality) if clocked else None
+    reader = CameraPipe(adjacent,timestamp,interval_review=interval_review,quality=quality,
+                        opened_tick=opened_tick) if clocked else None
     pending, batch = [], Capture() if clocked else []
     flush_at = deadline
     expiry = time.monotonic()+8
@@ -80,6 +81,9 @@ def batches(proc, deadline, submit, *, clocked=False, adjacent=False, timestamp=
                 batch.append((received,raw))
                 if clocked:
                     batch.media.append(stamp)
+                    if reader.delivery is not None:
+                        batch.deliveries.append(reader.delivery)
+                        batch.lookback_deliveries.update(reader.lookback_deliveries)
                     if reader.interval:
                         batch.interval[stamp[1]] = reader.interval
                     if earlier:
@@ -122,6 +126,7 @@ def _decode(decoder, gateway, channel, deadline, permit, submit, quality, pipe, 
     fd = inspector.child.fileno() if inspector else None
     inherited = pipe.fileno() if pipe else fd
     control = dict(connection_fd=inherited, stop_before=pulse.until) if pulse else {}
+    opened_tick = time.monotonic()
     proc = subprocess.Popen([str(decoder),'-u',str(Path(__file__).with_name('instance_live_video_runner.py'))],
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,close_fds=True,
         env={'PATH':os.defpath,'LANG':'C.UTF-8'}, **({'pass_fds':(inherited,)} if inherited is not None else {}))
@@ -163,7 +168,7 @@ def _decode(decoder, gateway, channel, deadline, permit, submit, quality, pipe, 
                 proc.stdin.write(json.dumps(dict(url=stream_url(gateway,channel),adjacent=adjacent,
                                               interval_review=extended,
                                               parent_pid=os.getpid(),watch=True,deadline=deadline,
-                                              segmented=True,media_clock=True,**control,
+                                              segmented=True,media_clock=True,decode_clock=True,**control,
                                               **(dict(picture_mode=quality.mode, picture_fd=fd) if quality else {}))).encode()+b'\n')
                 if quality and quality.mode == 'adaptive':
                     proc.stdin.flush()
@@ -171,7 +176,8 @@ def _decode(decoder, gateway, channel, deadline, permit, submit, quality, pipe, 
                 else:
                     proc.stdin.close()
                 batches(proc,deadline,submit,clocked=True,adjacent=adjacent,timestamp=permit.stamp,
-                        interval_review=extended,quality=quality,**(dict(pulse=pulse) if pulse else {}))
+                        interval_review=extended,quality=quality,opened_tick=opened_tick,
+                        **(dict(pulse=pulse) if pulse else {}))
             finally:
                 stopped.set()
                 guard_task.result()

@@ -7,7 +7,7 @@ const time=(at,precise=false)=>new Date(at).toLocaleString('zh-CN',{timeZone:'As
   month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,
   ...(precise?{fractionalSecondDigits:3}:{})});
 const validDecision=value=>value===null||value==='same'||value==='different';
-const gap=seconds=>seconds===0?'拍摄相隔不足 1 秒':'拍摄相隔 '+seconds+' 秒';
+const gap=seconds=>seconds===0?'画面相隔不足 1 秒':'画面相隔 '+seconds+' 秒';
 
 function checked(result,taskId,pair){
   const {items,token,can_edit,decision,decided_at}=result;
@@ -152,7 +152,7 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     <div className="ia-pair-head">
       <div><h2>{cross?'跨机位报警对比':'报警画面对比'}</h2>
         <small>{subject}{reversed&&' · 较早画面后到'}
-          {Number.isInteger(pair.seconds)&&' · '+(precise?'拍摄相隔 '+interval+' 毫秒':gap(pair.seconds))}</small>
+          {Number.isInteger(pair.seconds)&&' · '+(precise?'画面相隔 '+interval+' 毫秒':gap(pair.seconds))}</small>
       </div>
       <button type="button" disabled={saving} onClick={()=>dialog.current.close()}>关闭对比</button>
     </div>
@@ -164,7 +164,7 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
         return <section className="ia-pair-pane" key={task+frame}>
           <div className="ia-pair-caption"><b>{name}</b>{!cross&&task===taskId&&<span>当前</span>}
             {view_changed&&<strong>视野待核</strong>}
-            <time dateTime={observed_at}>{(cross||reversed)&&'拍摄 '}{time(observed_at,precise)}</time>
+            <time dateTime={observed_at}>{(cross||reversed)&&'采集 '}{time(observed_at,precise)}</time>
             {cross&&typeof camera_name==='string'&&camera_name.trim()&&
               <small className="ia-pair-camera">{camera_name}</small>}
           </div>
@@ -182,7 +182,7 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     {confirming?<div className="ia-pair-confirm" role="group" aria-label={joined?'恢复独立处置':'合并处置'}>
       <div>{joined?'恢复后，两条报警将分别办理。':<>
         保留较早接警的任务{items.length===2&&<>（{cross&&(items[0].task===taskId?'当前报警，':'其他机位报警，')}
-          <time dateTime={items[0].observed_at}>{time(items[0].observed_at,precise)} 拍摄</time>）</>}，仅派单一次。两条报警记录均保留。
+          <time dateTime={items[0].observed_at}>{time(items[0].observed_at,precise)} 采集</time>）</>}，仅派单一次。两条报警记录均保留。
       </>}</div>
       <div className="ia-actions">
         <button type="button" disabled={saving} onClick={()=>ask(null)}>取消</button>
