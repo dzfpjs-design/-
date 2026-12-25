@@ -564,6 +564,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
           area_window=None):
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
+    relocking = row.data.get('area_bound') and not row.data.get('area_hold')
     if sequence is not None or row.data.get('area_hold'):
         fire_area_guard.persist(db, row, results, area_window)
     from .fire_review import boost
@@ -1052,6 +1053,10 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
     # the receipt clock separate from the evidence and scheduler clocks.
     data['analyzed_through'] = batch[-1][0].isoformat()
     data['latest'] = item
+    if (checking and relocking and sequence is not None and not available and not request
+            and not item.get('signal') and not item.get('duplicate')
+            and recheck.aligning(row.data,area_window,results)):
+        checking = False
     if checking:
         # An optional operator receipt must not roll back an alarm.
         try:

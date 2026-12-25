@@ -425,15 +425,25 @@ else:
         photos = {}
         for row in records['rows']:
             n = row['frame']
-            if 14 <= n <= 28 or n==34:
+            if 14 <= n <= 34:
                 assert times[n] == row['at']
                 photos[n] = checked(images/f'{n:06d}.jpg', row['sha'])
+        from fractions import Fraction
+        ledger = json.loads(checked(images/'result.json',
+                           '872e98c11f49ff05065da1c7fe6ab349c18753b1e10d490bc1e26c20608c758d'))
+        assert ledger['key']==entry['sha256']
+        for n in (29,31,33,35):
+            row = ledger['rows'][n]
+            assert row['frame']==n and row['pts']==pts[n]
+            times[n] = float((pts[n]-pts[0])*Fraction(entry['time_base']))
+            photos[n] = checked(images/f'{n:06d}.jpg',row['jpeg'])
         return times, photos
 
     @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_TEMPORAL','GA_PLAYWRIGHT_PYTHON',
                                                        'GA_SMOKE_PYTHON')),
                         reason='Needs private recording, browser, models and built workbench')
-    def test_timed_smoke_comparison_and_decision(client, account, monkeypatch, tmp_path):
+    @pytest.mark.parametrize('reopened',[((30,),(32,),(34,)),((29,31,33),(35,))],ids=['single','batch'])
+    def test_timed_smoke_comparison_and_decision(client, account, monkeypatch, tmp_path, reopened):
         """Isolated replay at the recording cadence. Only replace the camera transport."""
         from generic_agents.fire_media_clock import Capture
         from tests.test_fire_continuous_watch import start
@@ -490,10 +500,11 @@ else:
             assert current()['pending_hints']==1
             # On the next authorised read the operator can request a new
             # image while the decoder is already open, without another lease.
+            answer = photos[reopened[-1][-1]]
             def recheck(gateway, channel, duration, validate, submit):
                 assert current()['streaming']
                 with _workbench(active,monkeypatch) as desk:
-                    payload = [desk, account[0], account[1], [sha256(photos[34]).hexdigest()],
+                    payload = [desk, account[0], account[1], [sha256(answer).hexdigest()],
                                None, str(tmp_path), None, None, False, None]
                     with subprocess.Popen([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__, '--stream'],
                                           stdin=subprocess.PIPE,text=True) as browser:
@@ -506,12 +517,25 @@ else:
                                     break
                                 time.sleep(.1)
                             assert current()['requested']
-                            validate()
-                            part = Capture()
-                            part.append((validate.stamp(), photos[34]))
-                            part.media.append((round(times[34]*1e6),35))
-                            submit(part)
-                            assert current()['recheck']['state']=='ready'
+                            # A reopened fixed camera must match its previous view before
+                            # the operator receives a photograph. Keep the source cadence.
+                            start_at = time.monotonic()
+                            requested = current()['recheck']['at']
+                            for group in reopened:
+                                part = Capture()
+                                for n in group:
+                                    delay = times[n]-times[reopened[0][0]]
+                                    time.sleep(max(0,start_at+delay-time.monotonic()))
+                                    validate()
+                                    part.append((validate.stamp(), photos[n]))
+                                    part.media.append((round(times[n]*1e6),n+1))
+                                submit(part)
+                                if group!=reopened[-1]:
+                                    waiting = current()['recheck']
+                                    assert waiting['state']=='pending',waiting.get('reason')
+                                    assert waiting['at']==requested and not waiting.get('signal')
+                            status = current()['recheck']
+                            assert status['state']=='ready',status.get('reason')
                             assert browser.wait(timeout=30)==0
                         finally:
                             if browser.poll() is None:
@@ -522,7 +546,7 @@ else:
             engine().dispose()
             result = current()['recheck']
             links.append(url+'/video-watch/'+row['grant_id']+'/frame/'+result['signal'])
-            assert client.get(links[-1]).content == photos[34]
+            assert client.get(links[-1]).content == answer
             assert current.staff.get(links[-1]).status_code==403
             assert current()['pending_hints']==1
             assert _ok(client.get(url+'/alerts'))['total']==0

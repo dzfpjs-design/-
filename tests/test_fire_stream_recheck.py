@@ -16,6 +16,37 @@ from tests.test_industry_video import process, station
 from tests.test_setup_trial import _ok
 
 
+def test_relocking_cannot_extend_the_deadline_or_hide_invalid_frames():
+    from generic_agents import fire_stream_recheck as receipt
+    t = now()
+    data = receipt.begin(dict(continuous=True,fixed_area=True,area_bound=True),t)
+    pose = dict(ready=True,aligning=True,lost=True)
+    view = dict(segment='session',batch=1,area=dict(origin={'shape':[640,360]}),
+                history=dict(batch=1,backdrop=pose))
+    row = dict(visibility='detail',view_check='unconfirmed',alarm=False)
+    assert receipt.aligning(data,view,[row])
+    for change in (dict(area_hold='reset'),dict(requested=True),dict(fixed_area=False),
+                   dict(area_bound=False),dict(continuous=False)):
+        assert not receipt.aligning(dict(data,**change),view,[row])
+    for change in (dict(alarm=True),dict(view_changed=True),dict(view_check='transition'),
+                   dict(signal_missing=True),dict(comparison_failed=True),dict(visibility='limited'),
+                   dict(observation_issue='stale'),dict(observation_issue='frozen'),
+                   dict(observation_issue='auxiliary_unavailable')):
+        assert not receipt.aligning(data,view,[row,dict(row,**change)])
+    assert not receipt.aligning(data,dict(view,batch=2),[row])
+    assert not receipt.aligning(data,dict(view,area={}),[row])
+    ready = dict(visibility='detail',view_stable=True,alarm=False)
+    assert not receipt.aligning(data,view,[row,ready])
+    view['history'] = dict(batch=1,backdrop=dict(ready=True,lost=False),stable_tail='last')
+    assert receipt.aligning(data,view,[row,ready])
+    assert not receipt.aligning(data,view,[ready,row])
+    assert not receipt.aligning(data,view,[row,ready,row])
+    assert not receipt.aligning(data,view,[row])
+    assert receipt.status(data,t+timedelta(seconds=59))['state']=='pending'
+    assert receipt.status(data,t+timedelta(minutes=1))['state']=='failed'
+    assert receipt.status(data,t,lost=True)['state']=='failed'
+
+
 def _reader(monkeypatch,stream,*,interrupt=False):
     # Exercise normal ranking, commits, deduplication, evidence access and alert dispatch.
     # Only the camera transport and the score at each input are controlled.

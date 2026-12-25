@@ -61,11 +61,59 @@ def _browser():
             board = page.get_by_role('dialog',name='多图核对',exact=True)
             cards = board.locator('.ihb-card')
             expect(cards).to_have_count(2)
+            assert box[0] and len(box)==2
             for width in (807,390):
                 page.set_viewport_size(dict(width=width,height=760))
                 assert [displayed(cards.nth(i).locator('.ia-thumb img')) for i in range(2)]==checksum
+                expect(board.locator('.ihb-zoom')).to_have_count(0)
+                for i,cue in enumerate(box):
+                    tile = cards.nth(i)
+                    toggle = button('放大疑点',tile)
+                    if cue is None:
+                        expect(toggle).to_have_count(0)
+                        continue
+                    expect(toggle).to_have_attribute('aria-pressed','false')
+                    toggle.click()
+                    expect(button('恢复全图',tile)).to_have_attribute('aria-pressed','true')
+                    expect(board.locator('.ihb-zoom')).to_have_count(i+1)
+                    overlay = tile.locator('.ia-thumb .ihb-zoom')
+                    expect(overlay).to_be_visible()
+                    assert overlay.evaluate("""(svg,cue)=>{
+                        const image=svg.parentElement.querySelector('img');
+                        const [w,h]=[image.naturalWidth,image.naturalHeight];
+                        const [l,t,r,b]=cue, v=svg.viewBox.baseVal;
+                        const mark=svg.querySelector('rect').getBBox();
+                        return image.currentSrc.startsWith('blob:')&&
+                            svg.querySelector('image').getAttribute('href')===image.currentSrc&&
+                            v.width<w&&v.height<h&&Math.abs(v.width/w-v.height/h)<.0001&&
+                            v.x<=l*w&&v.y<=t*h&&v.x+v.width>=r*w&&v.y+v.height>=b*h&&
+                            [mark.x-l*w,mark.y-t*h,mark.width-(r-l)*w,mark.height-(b-t)*h]
+                               .every(delta=>Math.abs(delta)<.001);
+                    }""",cue)
+                expect(cards.locator('.ivr-vote')).to_have_count(2)
+                expect(cards.locator('.ivr-vote [aria-pressed=true]')).to_have_count(0)
                 assert board.evaluate('el=>el.scrollWidth<=el.clientWidth+1')
                 page.screenshot(path=output+'-'+str(width)+'.png')
+                for i,cue in enumerate(box):
+                    if cue:
+                        button('恢复全图',cards.nth(i)).click()
+                        expect(cards.nth(i).locator('.ihb-zoom')).to_have_count(0)
+                    assert displayed(cards.nth(i).locator('.ia-thumb img'))==checksum[i]
+            button('放大疑点',cards.first).click()
+            cards.first.locator('.ia-thumb').click()
+            large = cards.first.locator('dialog[open]')
+            assert displayed(large.locator('img'))==checksum[0]
+            expect(large.locator('.ivr-cue')).to_have_count(0)
+            page.keyboard.press('Escape')
+            expect(board).to_be_visible()
+            expect(button('恢复全图',cards.first)).to_be_visible()
+            with page.expect_response(lambda r:r.request.method=='POST' and r.url.endswith('/review')) as saved:
+                button('看不清',cards.first).click()
+            decision = saved.value.request.post_data_json
+            assert saved.value.ok and decision['label']=='uncertain' and 'region' not in decision
+            expect(cards.first.locator('[data-label=uncertain]')).to_be_visible()
+            expect(cards.first.locator('.ihb-top button, .ihb-zoom')).to_have_count(0)
+            expect(board).to_contain_text('待核对 1 张')
             assert not errors
             browser.close()
             return
@@ -331,8 +379,16 @@ else:
                         assert ImageStat.Stat(ImageChops.difference(a,b)).rms[0]<7
                 assert not _ok(client.get(url+'/alerts'))['total']
                 with _workbench(active,monkeypatch) as desk:
-                    args = [desk,*account[:2],None,None,'pair',digests,str(tmp_path/'board')]
+                    args = [desk,*account[:2],None,[f.get('review_cue') for f in frames],
+                            'pair',digests,str(tmp_path/'board')]
                     subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'],__file__],
                                    input=json.dumps(args),text=True,check=True,timeout=50)
+                engine().dispose()
+                pending = _ok(client.get(path+'?view=hints'))['frames']
+                assert [f['id'] for f in pending]==[frames[1]['id']]
+                checked = _ok(client.get(path+'?view=examined'))['frames']
+                assert [f['id'] for f in checked]==[frames[0]['id']]
+                assert checked[0]['label']=='uncertain' and not checked[0].get('region')
+                assert not checked[0].get('review_cue') and not _ok(client.get(url+'/alerts'))['total']
                 _ok(change('stop'))
                 assert all(client.get(path+'/hint/'+f['id']).status_code in (403,404,409) for f in frames)

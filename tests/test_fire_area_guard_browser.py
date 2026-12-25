@@ -1,5 +1,5 @@
 """Reopen a displaced FIRESENSE camera, then show the original area again."""
-from datetime import timedelta
+from datetime import datetime,timedelta
 from hashlib import sha256
 import json
 import os
@@ -12,7 +12,7 @@ from time import sleep
 def browser_check():
     from playwright.sync_api import expect, sync_playwright
 
-    link, user, password, folder, phase = json.load(sys.stdin)
+    link, user, password, folder, phase, expected = json.load(sys.stdin)
     with sync_playwright() as driver:
         browser = driver.chromium.launch(headless=True)
         for width in (807,390):
@@ -36,11 +36,22 @@ def browser_check():
             page.get_by_role('button',name='视频值守',exact=True).click()
             card = page.locator('.iv-camera').first
             expect(card.locator('.iv-alarm')).to_contain_text('疑似烟雾')
-            if phase=='blocked':
+            if phase in ('blocked','fresh'):
                 expect(card.get_by_text('视野待核',exact=True)).to_be_visible()
                 expect(card).to_contain_text('请将镜头转回原监测区域')
-                expect(card.get_by_role('button',name='放大查看上次留图')).to_be_visible()
-                expect(card).to_contain_text('上次报警画面')
+                if phase=='blocked':
+                    opener = card.get_by_role('button',name='放大查看上次留图')
+                    expect(card).to_contain_text('上次报警画面')
+                else:
+                    opener = card.get_by_role('button',name='放大查看值守画面')
+                    expect(card).not_to_contain_text('上次报警画面')
+                expect(opener).to_be_visible()
+                assert opener.locator('img').evaluate("""async img=>{
+                    await img.decode()
+                    const raw=await (await fetch(img.currentSrc)).arrayBuffer()
+                    return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',raw)),
+                        b=>b.toString(16).padStart(2,'0')).join('')
+                }""")==expected
             else:
                 expect(card).not_to_contain_text('请将镜头转回原监测区域')
                 expect(card.get_by_text('视野待核',exact=True)).to_have_count(0)
@@ -77,19 +88,21 @@ else:
         for active in _station(client, account):
             wid, current, change = start(client,active)
             attempts = []
+            exposures = {}
             def replay(gateway, channel, deadline, validate, submit):
-                # Two reads at the original relative PTS. A separate final
-                # input presents the old view again under a controlled clock.
+                # A single repeated exposure cannot be replaced by a
+                # different, previously unpublished frame in the same burst.
                 starts = attempts[-1]
                 began = now()
                 for step, first in enumerate(starts):
                     batch = Capture()
-                    for i in range(5):
-                        frame = first+8*i
+                    selected = first if isinstance(first,tuple) else range(first,first+40,8)
+                    for i,frame in enumerate(selected):
                         image = (base/f'{frame:06d}.jpg').read_bytes()
                         assert sha256(image).hexdigest()==rows[frame]['jpeg']
                         dt = round((step*5+i)*8*100100/3)
                         batch.append((began+timedelta(microseconds=dt),image))
+                        exposures[batch[-1][0]] = rows[frame]['jpeg']
                         batch.media.append((dt,(step*5+i)*8+1))
                     sleep(max(0,(batch[-1][0]-now()).total_seconds()))
                     validate()
@@ -114,8 +127,13 @@ else:
                 with Session(engine()) as db:
                     return db.scalar(select(IndustryVideoOrigin.data).filter_by(workspace_id=wid))
 
-            def inspect(link,phase):
-                args = [link,*account[:2],str(tmp_path),phase]
+            def inspect(link,phase,record=None):
+                expected = None
+                if record:
+                    assert record['frame']['alarm']
+                    assert (record['frame']['signal']==record['latest'].get('signal'))==(phase=='fresh')
+                    expected = exposures[datetime.fromisoformat(record['frame']['at'])]
+                args = [link,*account[:2],str(tmp_path),phase,expected]
                 subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'],__file__],input=json.dumps(args),
                                text=True,check=True,timeout=40)
 
@@ -136,7 +154,19 @@ else:
                 assert origin()==reference
                 feed, = [v for v in _ok(client.get(active[1]+'/operations'))['feeds'] if v['source']=='camera']
                 assert feed['state']=='view_changed'
-                inspect(link,'blocked')
+                # A new smoke exposure may be published even while the camera
+                # is displaced. An identical replay must never pass for a new one.
+                if second['latest'].get('signal'):
+                    inspect(link,'fresh',second)
+                    image = exposures[datetime.fromisoformat(second['frame']['at'])]
+                    shot, = [j for j in range(803,843,8) if rows[j]['jpeg']==image]
+                    repeated = read([(shot,)])
+                    assert repeated['frame']['signal']==second['frame']['signal']
+                    assert repeated['area_check']=='reconnecting'
+                    assert repeated['coverage']['today']['clear_ms']==baseline
+                    inspect(link,'blocked',repeated)
+                else:
+                    inspect(link,'blocked',second)
 
                 close_workers()
                 recovered = read([523,563])

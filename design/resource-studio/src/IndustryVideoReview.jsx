@@ -283,7 +283,7 @@ function RegionPreview({src,label,close,region,votes,locked,choose,cue,highUrl,r
   </>;
 }
 
-function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy,withdraw,focused=false}){
+function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false,saved=null,openTask,setBusy,withdraw,focused=false,renderOverlay,onImageState}){
   const [ready,allow]=useState(false);
   const region=frame.label==='smoke'&&frame.region?.length===4?frame.region:null;
   const highUrl=!tile&&frame.detail_id&&(frame.hint||frame.detail)&&!frame.spot?
@@ -308,7 +308,7 @@ function Frame({frame,url,requestFile,requestJSON,Photo,locked,submit,tile=false
       }}>
       <Photo onUnavailable={highUrl||focused?withdraw:undefined} url={url+(frame.detail?'/detail/':frame.spot?'/spot/':frame.hint?'/hint/':'/')+frame.id} requestFile={requestFile}
         label={frame.detail?'高清复核画面':frame.spot?'未报警画面':frame.hint?'补查画面':'归档画面'}
-        markThumbnail smoke={(frame.hint||frame.detail)&&!tile&&region?[{kind:'primary',box:region}]:undefined}
+        markThumbnail {...{renderOverlay,onImageState}} smoke={(frame.hint||frame.detail)&&!tile&&region?[{kind:'primary',box:region}]:undefined}
         renderPreview={props=><RegionPreview key={props.src+':'+highUrl+':'+!!frame.detail_lossless}
           lossless={!!frame.detail_lossless} {...props}
           {...{region,votes,locked,choose,cue,highUrl,requestFile,withdraw}}/>}/>

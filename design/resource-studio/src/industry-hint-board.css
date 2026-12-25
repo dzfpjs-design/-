@@ -23,9 +23,16 @@
 .ihb-top span[data-label]{color:#006143;background:#dff5eb}
 .ihb-top span[data-label=smoke]{color:#a02a0c;background:#fff0e7}
 .ihb-top span[data-label=uncertain]{color:#694504;background:#fff5d8}
+.ia-desk .ihb-top button{
+  min-height:24px;padding:2px 9px;font-size:13px;line-height:18px;border-radius:5px;
+  background:#edf5ff;border-color:#c7def9;color:#0f56ae
+}
+.ia-desk .ihb-card .ihb-top button[aria-pressed=true]{background:#1858a9;color:white;border-color:#1858a9}
+.ihb-zoom{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;background:#112337}
+.ihb-zoom rect{fill:none;stroke:#ffdf63;stroke-width:1.5;stroke-dasharray:5 4;filter:drop-shadow(0 0 1px #091e32)}
 .ia-desk .ihb-card .ivr-frame{grid-template-columns:minmax(0,1fr);gap:7px}
 .ia-desk .ihb-card .ivr-frame .ia-photo button.ia-thumb{
-  aspect-ratio:auto;height:var(--photo-height);background:#112337
+  position:relative;aspect-ratio:auto;height:var(--photo-height);background:#112337
 }
 .ia-desk .ihb-card .ivr-frame>.ivr-vote button,.ia-desk .ihb-card .ivr-frame>button{
   min-height:36px;height:36px;font-size:14px;padding:2px 4px

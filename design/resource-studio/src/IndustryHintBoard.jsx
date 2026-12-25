@@ -1,7 +1,43 @@
 import React,{useEffect,useRef,useState} from 'react';
+import {crop} from './IndustrySmokeFocus';
 import './industry-hint-board.css';
 
 const conditions={limited:'视野受限',wide:'大范围疑点',local:'局部疑点'};
+
+function magnifier(frame){
+  const box=frame.review_cue;
+  if(!frame.hint||frame.spot||frame.label||frame.region||frame.unavailable||
+      !Array.isArray(box)||box.length!==4||!box.every(Number.isFinite))return null;
+  const [l,t,r,b]=box;
+  if(!(0<=l&&l<r&&r<=1&&0<=t&&t<b&&b<=1))return null;
+  const {x,y,scale}=crop(box,true);
+  if(scale<=1)return null;
+  return (src,[w,h],onError)=><svg className="ihb-zoom" aria-hidden="true"
+      viewBox={[-x*w/scale,-y*h/scale,w/scale,h/scale].join(' ')} preserveAspectRatio="xMidYMid meet">
+    <image href={src} width={w} height={h} onError={onError}/>
+    <rect x={l*w} y={t*h} width={(r-l)*w} height={(b-t)*h} vectorEffect="non-scaling-stroke"/>
+  </svg>;
+}
+
+function HintCard({Frame,frame,time,labels,locked,saved,...rest}){
+  const [image,display]=useState('loading');
+  const focus=magnifier(frame),zoomed=!locked&&image==='zoomed';
+  useEffect(()=>{if(locked)display(value=>value==='zoomed'?'ready':value);},[locked]);
+  return <section className="ihb-card" aria-label={time}>
+    <div className="ihb-top">
+      <time dateTime={frame.at}>{time}</time>
+      {frame.label?<span data-label={frame.label}>{labels[frame.label]}</span>:
+        focus&&!locked&&(zoomed||image==='ready')?
+          <button type="button" aria-pressed={zoomed} onClick={()=>display(zoomed?'ready':'zoomed')}>
+            {zoomed?'恢复全图':'放大疑点'}
+          </button>:conditions[frame.condition]&&<span>{conditions[frame.condition]}</span>}
+    </div>
+    {frame.unavailable?<p role="alert">原图记录异常</p>:
+      <Frame {...rest} frame={frame} tile locked={locked||!!saved} saved={saved}
+        onImageState={display} renderOverlay={focus&&((src,size)=>
+          zoomed&&focus(src,size,()=>display('failed')))}/>}
+  </section>;
+}
 
 export default function HintBoard({endpoint,anchor,requestJSON,requestFile,Photo,Frame,close,stamp,labels,canCheck}){
   const dialog=useRef(null),sequence=useRef(0),writing=useRef(false);
@@ -92,17 +128,9 @@ export default function HintBoard({endpoint,anchor,requestJSON,requestFile,Photo
     {!!frames.length&&<div className="ihb-grid" aria-busy={busy}>
       {frames.map(frame=>{
         const saved=frame.label&&edit!==frame.id;
-        return <section className="ihb-card" key={frame.id} aria-label={stamp(frame.at)}>
-          <div className="ihb-top">
-            <time dateTime={frame.at}>{stamp(frame.at)}</time>
-            {frame.label?<span data-label={frame.label}>{labels[frame.label]}</span>:
-              conditions[frame.condition]&&<span>{conditions[frame.condition]}</span>}
-          </div>
-          {frame.unavailable?<p role="alert">原图记录异常</p>:
-            <Frame {...{frame,Photo,requestFile,requestJSON,submit}} url={endpoint} tile
-              locked={locked||!!saved} saved={saved&&<button type="button" disabled={locked}
-                onClick={()=>change(frame.id)}>更正判断</button>}/>}
-        </section>;
+        return <HintCard key={frame.id} {...{Frame,frame,Photo,labels,locked,requestFile,requestJSON,submit}}
+          time={stamp(frame.at)} url={endpoint} saved={saved&&<button type="button" disabled={locked}
+            onClick={()=>change(frame.id)}>更正判断</button>}/>;
       })}
     </div>}
     <footer>

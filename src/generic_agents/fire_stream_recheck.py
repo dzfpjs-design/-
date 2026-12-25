@@ -61,6 +61,39 @@ def due(data, batch, at, *, poll=False):
     return data, all(stamp > start for stamp,_ in batch)
 
 
+def aligning(data, window, results):
+    """Keep the same live request during the fixed-view guard's short relock.
+
+    The guard controls the alignment deadline. Do not restart the operator's
+    clock or turn the pending request into a new poll on another lease.
+    """
+    if (not pending(data) or not data.get('continuous') or data.get('requested')
+            or not data.get('fixed_area') or not data.get('area_bound')
+            or data.get('area_hold') or not window or not results):
+        return False
+    history = window.get('history') or {}
+    pose = history.get('backdrop') or {}
+    if (not window.get('segment') or not window.get('batch') or history.get('batch')!=window['batch']
+            or not (window.get('area') or {}).get('origin') or not pose.get('ready')
+            or results[0].get('view_check')!='unconfirmed'):
+        return False
+    stable = False
+    for r in results:
+        if (r.get('visibility')!='detail' or r.get('alarm') is not False or r.get('view_changed')
+                or r.get('signal_missing') or r.get('comparison_failed')
+                or r.get('observation_issue') not in (None,'single_frame','secondary_repeat')):
+            return False
+        if r.get('view_stable') is True and not r.get('view_check'):
+            stable = True
+        elif stable or r.get('view_check')!='unconfirmed':
+            return False
+    # A batch containing both the last unverified image and the recovered
+    # view must never supply an answer. Wait for a wholly fresh batch.
+    if stable:
+        return bool(history.get('stable_tail') and not pose.get('lost'))
+    return bool(pose.get('aligning') and pose.get('lost'))
+
+
 def finish(db, p, row, grant, data, item, available, issue):
     if not available or not item.get('signal'):
         reason = ('疑似烟雾，请核对值守画面。' if item['alarm'] else

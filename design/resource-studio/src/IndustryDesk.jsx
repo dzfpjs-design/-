@@ -102,7 +102,7 @@ function pictureZone([l,t,r,b]){
     horizontal?horizontal+'侧':vertical?vertical+'方':'中部');
 }
 
-function AlarmThumbnail({src,label,regions,failed,onLoaded,neighbor}){
+function AlarmThumbnail({src,label,regions,failed,onLoaded,neighbor,renderOverlay}){
   const [size,measure]=useState(null);
   return <>
     <img src={src} alt={label} onError={failed} onLoad={e=>{
@@ -110,7 +110,8 @@ function AlarmThumbnail({src,label,regions,failed,onLoaded,neighbor}){
       measure([img.naturalWidth,img.naturalHeight]);
       onLoaded?.(e);
     }}/>
-    {size&&<svg className="ia-thumb-regions" aria-hidden="true"
+    {size&&renderOverlay?.(src,size)}
+    {size&&regions.length>0&&<svg className="ia-thumb-regions" aria-hidden="true"
         viewBox={`0 0 ${size[0]} ${size[1]}`} preserveAspectRatio="xMidYMid meet">
       {neighbor&&regions.map(({box:[l,t,r,b]},i)=>{
         const unit=Math.min(...size);
@@ -125,7 +126,7 @@ function AlarmThumbnail({src,label,regions,failed,onLoaded,neighbor}){
   </>;
 }
 
-function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState,primaryLabel,initialFocus=null,areaAction}){
+function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markThumbnail=false,renderPreview:custom,onLoaded,onUnavailable,neighbor=false,onImageState,primaryLabel,initialFocus=null,areaAction,renderOverlay}){
   const regions=smokeRegions(smoke,neighbor);
   const renderPreview=custom||(regions.length?props=><SmokePreview key={props.src} {...props} regions={regions}
     {...{neighbor,primaryLabel,initialFocus,areaAction}}/>:null);
@@ -159,8 +160,8 @@ function Photo({url,requestFile,onRemove,locked,label='现场照片',smoke,markT
         if(renderPreview)openPreview(true);
         modal.current.showModal();
       }} aria-label={'放大查看'+label}>
-        {markThumbnail&&regions.length>0?
-          <AlarmThumbnail key={src} {...{src,label,regions,neighbor}} onLoaded={decoded} failed={unreadable}/>:
+        {(markThumbnail&&regions.length>0)||renderOverlay?
+          <AlarmThumbnail key={src} {...{src,label,regions,neighbor,renderOverlay}} onLoaded={decoded} failed={unreadable}/>:
           <img src={src} alt={label} onLoad={decoded} onError={unreadable}/>}
       </button>:<span>读取中…</span>}
     {onRemove&&<button disabled={locked} onClick={onRemove}>移除</button>}

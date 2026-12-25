@@ -5,7 +5,7 @@ import './industry-smoke-focus.css';
 const full=viewport(1,0,0);
 const maxScale=8;
 
-function crop([l,t,r,b],zoom){
+export function crop([l,t,r,b],zoom){
   if(!zoom)return full;
   const k=Math.max(1,Math.min(maxScale,.6/Math.max(r-l,b-t)));
   return viewport(k,.5-(l+r)*k/2,.5-(t+b)*k/2);
