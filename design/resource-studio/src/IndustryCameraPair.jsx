@@ -7,7 +7,10 @@ const time=(at,precise=false)=>new Date(at).toLocaleString('zh-CN',{timeZone:'As
   month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,
   ...(precise?{fractionalSecondDigits:3}:{})});
 const validDecision=value=>value===null||value==='same'||value==='different';
-const gap=seconds=>seconds===0?'画面相隔不足 1 秒':'画面相隔 '+seconds+' 秒';
+const milliseconds=ms=>Number.isInteger(ms)&&ms>=0&&ms<1000;
+const gap=(seconds,ms)=>seconds===0?
+  milliseconds(ms)?ms===0?'画面相隔不足 1 毫秒':'画面相隔 '+ms+' 毫秒':'画面相隔不足 1 秒':
+  '画面相隔 '+seconds+' 秒';
 
 function checked(result,taskId,pair){
   const {items,token,can_edit,decision,decided_at}=result;
@@ -25,8 +28,13 @@ function checked(result,taskId,pair){
     !['joined','available'].includes(group.state)||typeof group.can_change!=='boolean'||decision!=='same'))throw Error();
   if(items.length){
     if(items[0].frame===items[1].frame||items.some((item,i)=>item.task!==order[i]||!uuid.test(item.frame)||
-       typeof item.view_changed!=='boolean'||!Number.isFinite(Date.parse(item.observed_at)))||
+       typeof item.view_changed!=='boolean'||!Number.isFinite(Date.parse(item.observed_at))||
+       (item.view_reason!=null&&(!item.view_changed||!['changed','unverified'].includes(item.view_reason))))||
        (!cross&&Date.parse(items[reversed?1:0].observed_at)>Date.parse(items[reversed?0:1].observed_at)))throw Error();
+    // JS truncates to milliseconds, while the camera receipts retain microseconds.
+    if(result.camera_gap_ms!=null&&(cross||!milliseconds(result.camera_gap_ms)||
+        Math.abs(Math.abs(Date.parse(items[0].observed_at)-Date.parse(items[1].observed_at))-result.camera_gap_ms)>1))
+      throw Error();
   }
   return result;
 }
@@ -160,13 +168,15 @@ function PairReview({pair,subject,base,taskId,requestJSON,requestFile,locked,ope
     if(!confirming){ask({action,token:data.token});tell('');return;}
     request({request_id:crypto.randomUUID(),token:confirm.token,decision:action});
   }
-  // The API returns intake order. Keep the selected case on the left even
-  // when the two cameras captured their frames in the opposite order.
+  // Sort photos from a single camera by capture time. Keep the original intake
+  // order in items for confirmation, ownership, deadlines and audit.
   const items=data?.items||[];
   const reversed=data?data.capture_reversed===true:pair.capture_reversed===true;
   const interval=items.length===2?Math.abs(Date.parse(items[0].observed_at)-Date.parse(items[1].observed_at)):null;
   const precise=!cross&&interval!==null&&interval<2000;
-  const views=cross&&items[0]?.task===pair.peer?[...items].reverse():items;
+  const views=(cross?items[0]?.task===pair.peer:reversed)?[...items].reverse():items;
+  const elapsed=milliseconds(data?.camera_gap_ms)?gap(0,data.camera_gap_ms):
+    precise?interval===0?'画面相隔不足 1 毫秒':'画面相隔 '+interval+' 毫秒':gap(pair.seconds,pair.camera_gap_ms);
   function mark(decision){
     if(locked||saving||retry||!data?.can_edit||(!ready&&decision!=='undo'))return;
     request({request_id:crypto.randomUUID(),token:data.token,decision});
@@ -175,7 +185,7 @@ function PairReview({pair,subject,base,taskId,requestJSON,requestFile,locked,ope
     <div className="ia-pair-head">
       <div><h2>{cross?'跨机位报警对比':'报警画面对比'}</h2>
         <small>{subject}{reversed&&' · 较早画面后到'}
-          {Number.isInteger(pair.seconds)&&' · '+(precise?'画面相隔 '+interval+' 毫秒':gap(pair.seconds))}</small>
+          {Number.isInteger(pair.seconds)&&' · '+elapsed}</small>
       </div>
       {adjacent&&<nav className="ia-pair-switch" aria-label="同机位连续报警">
         {adjacent.map(item=><button key={item.peer} type="button" aria-pressed={pair.peer===item.peer}
@@ -186,13 +196,15 @@ function PairReview({pair,subject,base,taskId,requestJSON,requestFile,locked,ope
     </div>
     {!data&&!error&&<div role="status">正在读取画面…</div>}
     {data&&(data.items.length?<div className="ia-pair-grid">
-      {views.map(({task,frame,observed_at,view_changed,camera_name,smoke_regions},i)=>{
+      {views.map(({task,frame,observed_at,view_changed,view_reason,camera_name,smoke_regions},i)=>{
         const name=cross?(task===taskId?'当前报警':'其他机位报警'):
-          reversed?(i?'后接警':'先接警'):(i?'较晚报警':'较早报警');
+          reversed?(i?'先接警':'后接警'):(i?'较晚报警':'较早报警');
         return <section className="ia-pair-pane" key={task+frame}>
           <div className="ia-pair-caption"><b>{name}</b>{!cross&&task===taskId&&<span>当前</span>}
-            {view_changed&&<strong>视野待核</strong>}
-            <time dateTime={observed_at}>{(cross||reversed)&&'采集 '}{time(observed_at,precise)}</time>
+            {view_changed&&<strong data-view={view_reason}>
+              {view_reason==='changed'?'视角已变化':'视野待核'}
+            </strong>}
+            <time dateTime={observed_at}>采集 {time(observed_at,precise)}</time>
             {cross&&typeof camera_name==='string'&&camera_name.trim()&&
               <small className="ia-pair-camera">{camera_name}</small>}
           </div>
@@ -286,7 +298,7 @@ export default function IndustryCameraPair({incident,taskId,base,locked,finished
         pair.capture_reversed?(pair.direction==='previous'?'对比先接警画面':'对比后接警画面'):
         pair.direction==='previous'?'对比上次报警':'对比下次报警'}
       <span>{pair.cross_camera?(decision||'待核')+' · '+gap(pair.seconds):
-        decision||(pair.capture_reversed?'较早画面后到':gap(pair.seconds))}</span>
+        decision||(pair.capture_reversed?'较早画面后到':gap(pair.seconds,pair.camera_gap_ms))}</span>
     </button>;
   }
   return <div className="ia-pair-links">

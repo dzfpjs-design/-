@@ -119,10 +119,16 @@ def _neighbours(db, p, app, row):
         yield (other,own[0]) if previous else (own[0],other)
 
 
-def _ordering(first, second):
-    if first[1].source_id == second[1].source_id and first[1].observed_at > second[1].observed_at:
-        return {"capture_reversed": True}
-    return {}
+def _ordering(first, second, *, precise=True):
+    # Compare capture clocks only on one camera. Task creation order continues
+    # to govern the dispatch primary and the response deadline.
+    if first[1].source_id != second[1].source_id:
+        return {}
+    delta = second[1].observed_at - first[1].observed_at
+    details = {'capture_reversed':True} if delta < timedelta(0) else {}
+    if precise and timedelta(0) < abs(delta) < timedelta(seconds=1):
+        details['camera_gap_ms'] = abs(delta).microseconds // 1000
+    return details
 
 
 def _last(db, p, earlier, later):
@@ -221,7 +227,7 @@ def attach_pairs(db, p, app, row, result, has_picture):
                 continue
             pairs.append(dict(peer=(first if previous else second)[0].id,
                               direction='previous' if previous else 'next', decision=saved,
-                              **_ordering(first, second),
+                              **_ordering(first, second, precise=not saved),
                               **({'cross_camera':True} if first[1].source_id!=second[1].source_id else {}),
                               seconds=_seconds(first,second)))
     except HTTPException as exc:
@@ -256,9 +262,12 @@ def _picture(db, p, app, entry):
     from .industry_video import _row
     watch = _row(db,p,grant)
     regions = checked(watch,grant,obs.id,photo,video) if watch and watch.enabled else []
+    uncertain = bool(_uncertain_view(video))
     return (dict(task=task.id, frame=obs.id, observed_at=item['observed_at'],
                  **({'smoke_regions':regions} if regions else {}),
-                 view_changed=bool(_uncertain_view(video))), photo['sha'])
+                 view_changed=uncertain,
+                 **({'view_reason':'changed' if video.get('view_changed') else 'unverified'}
+                    if uncertain else {})), photo['sha'])
 
 
 def _view(db, p, app, first, second, current, pictures=None):
@@ -290,7 +299,7 @@ def _view(db, p, app, first, second, current, pictures=None):
     token = digest([p.workspace_id, p.user_id, app['id'], newer.release_id, older.id, newer.id,
                     older.version, newer.version, first[1].id, second[1].id, items, hashes, last.id if last else None])
     result = dict(items=items, token=token, decision=decision, can_edit=editable,
-                  **_ordering(first, second),
+                  **_ordering(first, second, precise=bool(items)),
                   **({'cross_camera':True} if cross else {}),
                   decided_at=last.created_at.astimezone(timezone.utc).isoformat() if decision else None)
     if decision == 'same':

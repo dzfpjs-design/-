@@ -22,7 +22,8 @@
 .ia-pair-caption span,.ia-pair-caption strong{padding:2px 6px;border-radius:5px;
   font-size:13px;font-weight:500;background:#e0eeff;color:#184c97}
 .ia-pair-caption strong{background:#fff0d9;color:#863700}
-.ia-pair-caption time{margin-left:auto;color:#48617c;font-variant-numeric:tabular-nums}
+.ia-pair-caption strong[data-view=changed]{background:#ffebeb;color:#972719}
+.ia-pair-caption time{margin-left:auto;color:#48617c;font-variant-numeric:tabular-nums;white-space:nowrap}
 .ia-pair-caption .ia-pair-camera{flex-basis:100%;overflow-wrap:anywhere;color:#155953;font-weight:600}
 .ia-pair-tools .ia-pair-pending{color:#885009}
 .ia-pair-pane>.ia-photo{height:clamp(145px,min(32vw,55dvh),330px);border-radius:9px;background:#12273c;

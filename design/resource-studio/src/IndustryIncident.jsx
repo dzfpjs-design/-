@@ -171,6 +171,11 @@ function alertCaption(item){
 function cameraInterval(item){
   const seconds=item.camera_gap_seconds;
   if(!Number.isInteger(seconds)||seconds<0)return '';
+  const ms=item.camera_gap_ms;
+  if(seconds===0&&Number.isInteger(ms)&&ms>=0&&ms<1000){
+    const elapsed=ms?' '+ms+' 毫秒':'不足 1 毫秒';
+    return '同机位画面相隔'+elapsed+(item.capture_reversed?' · 较早画面后到':'');
+  }
   if(item.capture_reversed)return '同机位较早画面后到';
   const gap=seconds===0?'不足 1 秒':seconds<60?' '+seconds+' 秒':
     ' '+Math.floor(seconds/60)+' 分'+(seconds%60?' '+seconds%60+' 秒':'钟');

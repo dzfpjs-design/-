@@ -83,6 +83,80 @@ def test_unconfirmed_picture_stays_marked_on_both_comparisons(pair,stream):
     for task,peer in ((newer,older),(older,newer)):
         view = _ok(duty.get(path+task+'/camera-pairs/'+peer))
         assert [item['frame'] for item in view['items'] if item['view_changed']]==[first]
+        assert view['items'][0]['view_reason']=='unverified'
+        assert 'view_reason' not in view['items'][1]
+
+
+@pytest.fixture
+def rapid_pair(client,station,monkeypatch):
+    """The capture interval is independent of processing speed and queue delays."""
+    from datetime import timedelta
+    from hashlib import sha256
+    import time
+    from generic_agents import industry_video_worker as worker
+    from generic_agents.models import now
+    from tests.test_fire_continuous_watch import picture,start
+    from tests.test_industry_video import process
+
+    wid,current,_ = start(client,station)
+    samples = [picture('red')[0][1],picture('blue')[0][1]]
+    def capture(g,c,deadline,validate,submit):
+        begin = now()
+        second = begin+timedelta(milliseconds=267)
+        time.sleep(.27)
+        for t,raw in zip((begin,second),samples,strict=True):
+            validate()
+            submit([(t,raw)])
+            process(wid)
+
+    def infer(batch,*args):
+        initial = batch[0][1]==samples[0]
+        box = [.1,.1,.5,.6] if initial else [.54,.1,.99,.6]
+        return [dict(smoke_probability=.72,secondary_score=.66,alarm=True,follow_up=True,
+                     category='broad',reason='疑似烟雾',box=box,follow_up_box=box,
+                     **({'view_check':'unconfirmed'} if initial else {'view_changed':True}))]
+
+    monkeypatch.setattr(worker,'read_segment',capture)
+    monkeypatch.setattr(worker,'infer',infer)
+    assert worker.watch_once(wid)
+    engine().dispose()
+    with Session(engine()) as db:
+        events = db.scalars(select(Audit).filter_by(workspace_id=wid,action='industry.alert.created')
+                            .order_by(Audit.created_at)).all()
+        first, second = events
+    path = station[1]+'/tasks/'
+    older,newer = first.object_id,second.object_id
+    duty = client if _ok(client.get(path+newer))['can_handle'] else current.staff
+    return ((duty,None,path,older,newer,first.data['signal_id'],second.data['signal_id']),
+            [sha256(v).hexdigest() for v in samples])
+
+
+def test_subsecond_interval_is_not_a_dispatch_decision(rapid_pair,station):
+    (duty,_,path,older,newer,first,second),_ = rapid_pair
+    feed = {item['id']:item for item in _ok(duty.get(station[1]+'/alerts'))['items']}
+    assert set(feed)=={older,newer} and 'camera_gap_ms' not in feed[older]
+    assert feed[newer]['camera_gap_ms']==267 and feed[newer]['camera_gap_seconds']==0
+    for task,peer in ((older,newer),(newer,older)):
+        hint, = _ok(duty.get(path+task))['incident_evidence']['camera_pairs']
+        assert hint['seconds']==0 and hint['camera_gap_ms']==267
+        view = _ok(duty.get(path+task+'/camera-pairs/'+peer))
+        assert view['camera_gap_ms']==267 and not view['decision'] and 'dispatch' not in view
+        assert [(f['frame'],f['view_reason']) for f in view['items']]==[(first,'unverified'),(second,'changed')]
+    assert _ok(duty.get(station[1]+'/alerts'))['total']==2
+
+
+def test_subsecond_comparison_skips_different_cameras_and_unavailable_photos():
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from generic_agents.fire_camera_pairs import _ordering
+    from generic_agents.models import now
+    t = now()
+    a = (None,SimpleNamespace(source_id='a',observed_at=t))
+    b = (None,SimpleNamespace(source_id='a',observed_at=t+timedelta(microseconds=999)))
+    assert _ordering(b,a)=={'capture_reversed':True,'camera_gap_ms':0}
+    assert not _ordering(a,b,precise=False)
+    b[1].source_id='b'
+    assert not _ordering(b,a)
 
 
 def test_paired_review_persists_without_borrowing_or_signing(pair, stream, station):

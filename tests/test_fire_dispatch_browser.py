@@ -13,7 +13,7 @@ import time
 def browser_case():
     from playwright.sync_api import expect, sync_playwright
     (site, workspace, base, cookies, older, newer, originals, width,
-     review_only, stopped, late, untouched) = json.load(sys.stdin)
+     review_only, stopped, late, untouched, rapid) = json.load(sys.stdin)
     app = base.removesuffix('/tasks/')
     desk = f"{site}/setup/?view=industry&instance={app.split('/')[-1]}&workspace={workspace}"
     output = os.getenv('GA_DISPATCH_OUTPUT')
@@ -66,18 +66,24 @@ def browser_case():
                 const hash = await crypto.subtle.digest('SHA-256',bytes);
                 return Array.from(new Uint8Array(hash), n=>n.toString(16).padStart(2,'0')).join('');
             }))""")
-            assert digests == [item[1] for item in originals[start:start+2]]
+            expected = [item[1] for item in originals[start:start+2]]
+            assert digests == (expected[::-1] if late else expected)
+            captions = dialog.locator('.ia-pair-caption')
             if late:
                 expect(dialog).to_contain_text('较早画面后到')
-                captions = dialog.locator('.ia-pair-caption')
-                expect(captions.nth(0)).to_contain_text('先接警')
-                expect(captions.nth(1)).to_contain_text('后接警')
+                expect(captions.nth(0)).to_contain_text('后接警')
+                expect(captions.nth(1)).to_contain_text('先接警')
+            if rapid:
+                expect(dialog).to_contain_text('画面相隔 267 毫秒')
+                expect(captions.nth(0)).to_contain_text('视野待核')
+                expect(captions.nth(1)).to_contain_text('视角已变化')
+            if late or rapid:
                 expect(dialog).to_contain_text('画面相隔')
                 for i in (0, 1):
                     expect(captions.nth(i).locator('time')).to_contain_text('采集')
                 times = captions.locator('time').evaluate_all('els=>els.map(el=>Date.parse(el.dateTime))')
-                assert times[0] > times[1]
-                if times[0]-times[1] < 1000:
+                assert times[0] < times[1]
+                if times[1]-times[0] < 1000:
                     expect(dialog).to_contain_text('毫秒')
 
         def read(path):
@@ -141,6 +147,14 @@ def browser_case():
             browser.close()
             return
         queue(2)
+        if rapid:
+            bell.click()
+            hint = page.locator('.ia-inbox .ia-alert-item small').filter(has_text='同机位画面相隔 267 毫秒')
+            expect(hint).to_have_count(1)
+            expect(hint).to_be_visible()
+            page.keyboard.press('Escape')
+            expect(bell).to_have_attribute('aria-expanded','false')
+            expect(launch).to_contain_text('画面相隔 267 毫秒')
         if triple:
             expect(launch).to_have_count(2)
             launch = launch.filter(has_text='对比上次报警')
@@ -150,7 +164,7 @@ def browser_case():
         if late:
             snapshot(dialog, 'late')
         if review_only:
-            snapshot(dialog, '报警原图')
+            snapshot(dialog, 'rapid' if rapid else '报警原图')
             expect(button('合并处置')).to_have_count(0)
             button('关闭对比').click()
             expect(dialog).not_to_be_visible()
@@ -254,6 +268,7 @@ else:
     from tests.test_setup_trial import _ok
 
     station, stream, pair = camera.station, camera.stream, camera.pair
+    rapid_pair = camera.rapid_pair
 
     @pytest.mark.skipif(os.getenv('GA_DISPATCH_DESK') != '1', reason='Requires isolated workbench and Chromium')
     @pytest.mark.parametrize('width', [1280, 390])
@@ -264,6 +279,12 @@ else:
     @pytest.mark.parametrize('width', [390, 1280])
     def test_late_capture_keeps_first_intake(late_pair, station, monkeypatch, width):
         exercise(late_pair, station, monkeypatch, width, late=True)
+
+    @pytest.mark.skipif(os.getenv('GA_DISPATCH_DESK') != '1', reason='Requires isolated workbench and Chromium')
+    @pytest.mark.parametrize('width', [390, 1280])
+    def test_rapid_captures_stay_separate(rapid_pair, station, monkeypatch, width):
+        pair,pins = rapid_pair
+        exercise(pair, station, monkeypatch, width, pins=pins, rapid=True)
 
     def isolated():
         database = make_url(os.environ['GA_DATABASE_URL'])
@@ -282,7 +303,7 @@ else:
         assert task not in pair[3:5]
         exercise(pair,station,monkeypatch,width,unaffected={frame:task},triple=True)
 
-    def exercise(pair, station, monkeypatch, width, pins=None, revoke=None, *, late=False, unaffected=None, triple=False):
+    def exercise(pair, station, monkeypatch, width, pins=None, revoke=None, *, late=False, unaffected=None, triple=False, rapid=False):
         isolated()
         stopped = revoke is not None
         duty, _, base, older, newer, first, second = pair
@@ -324,7 +345,7 @@ else:
             site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
             monkeypatch.setattr(settings(), 'allowed_origins', site)
             payload = [site, workspace, base, dict(duty.cookies), older, newer, originals, width,
-                       bool(pins), stopped, late, list((unaffected or {}).values())]
+                       bool(pins), stopped, late, list((unaffected or {}).values()), rapid]
             subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__], input=json.dumps(payload),
                            text=True, check=True, timeout=100)
         finally:
