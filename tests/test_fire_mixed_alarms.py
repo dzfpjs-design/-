@@ -31,7 +31,7 @@ def _break(kind):
                 category='insufficient', visibility='detail', view_changed=True, reason='镜头转向')
 
 
-def _read(wid, monkeypatch, frames, *following):
+def _read(wid, monkeypatch, frames, *following, verified=False):
     def batch(items):
         return [(now(), _media(serial)) for serial, _ in items]
 
@@ -41,7 +41,21 @@ def _read(wid, monkeypatch, frames, *following):
             submit(batch(items))
 
     predictions = {_media(serial): result for items in (frames, *following) for serial, result in items}
-    monkeypatch.setattr(video, 'infer', lambda pictures, *args: [dict(predictions[raw]) for _, raw in pictures])
+
+    def infer(pictures, context, *args):
+        results = [dict(predictions[raw]) for _, raw in pictures]
+        if verified:
+            from generic_agents.fire_area_guard import observe
+            from tests.test_fire_area_guard import ORIGIN
+            window = context['_segment']
+            window['area_checked'] = True
+            for result in results:
+                if not result.get('view_changed') and not result.get('signal_missing'):
+                    result['view_stable'] = True
+                observe(window['area'], ORIGIN, result)
+        return results
+
+    monkeypatch.setattr(video, 'infer', infer)
     if following:
         monkeypatch.setattr(video, 'read_segment', segment)
     else:
@@ -80,19 +94,34 @@ def test_two_alarms_keep_separate_originals_across_a_broken_read(
         assert all(not a.data.get('signal_missing') and not a.data.get('continuity') for a in frames)
 
 
+@pytest.mark.parametrize('verified, expected', [
+    pytest.param(True, {2, 4, 7}, id='verified-return'),
+    pytest.param(False, {2, 4, 5, 7}, id='missing-reference'),
+])
 def test_interrupted_segment_only_last_view_keeps_its_own_deadline(
-        client, station, monkeypatch):  # noqa: F811
+        client, station, monkeypatch, verified, expected):  # noqa: F811
+    from generic_agents.fire_area_guard import read
+    from tests.test_fire_area_guard import ORIGIN
     from tests.test_fire_continuous_watch import start
     wid, url, _, _, _ = station
     start(client, station)
     left, right = _alarm(SMALL_LEFT, .95), _alarm(SMALL_RIGHT, .88)
-    # A repeated frame at the left is redundant. The right side belongs to
-    # another scene and is the only location allowed to suppress the next read.
+    # Only a verified return lets frame 4 suppress frame 5. Without a
+    # reference, retain that first unconfirmed photo after the pan.
     received = _read(wid, monkeypatch, [(1, left), (2, left), (3, _break('pan')), (4, right)],
-                     [(5, right)], [(6, right), (7, left)])
-    assert len(received) == len(set(received.values())) == 3
+                     [(5, right)], [(6, right), (7, left)], verified=verified)
+    assert len(received) == len(set(received.values())) == len(expected)
     photos = {_original(client, url, task, signal) for signal, task in received.items()}
-    assert photos == {_media(2), _media(4), _media(7)}
+    assert photos == {_media(i) for i in expected}
+    with Session(engine()) as db:
+        watch = db.scalar(select(IndustryVideoWatch).filter_by(workspace_id=wid))
+        if verified:
+            assert read(db, watch)['origin'] == ORIGIN
+            assert 'area_hold' not in watch.data
+            assert not watch.data['latest'].get('view_changed')
+        else:
+            assert watch.data['area_hold'] == 'reset'
+            assert watch.data['latest']['view_changed'] and watch.data['latest']['last_view_changed']
 
 
 def test_prefix_repeat_and_replayed_bytes_do_not_issue_duplicate_tasks(

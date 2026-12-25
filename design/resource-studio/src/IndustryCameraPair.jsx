@@ -3,15 +3,19 @@ import './industry-camera-pair.css';
 
 const uuid=/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/;
 const label={same:'同一火情',different:'不同火情'};
-const time=at=>new Date(at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',
-  month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+const time=(at,precise=false)=>new Date(at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',
+  month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,
+  ...(precise?{fractionalSecondDigits:3}:{})});
 const validDecision=value=>value===null||value==='same'||value==='different';
 const gap=seconds=>seconds===0?'拍摄相隔不足 1 秒':'拍摄相隔 '+seconds+' 秒';
 
 function checked(result,taskId,pair){
   const {items,token,can_edit,decision,decided_at}=result;
   const cross=result.cross_camera===true;
+  const reversed=result.capture_reversed===true;
   if((!pair.restoreOnly&&(pair.cross_camera===true)!==cross)||
+     (!pair.restoreOnly&&(pair.capture_reversed===true)!==reversed)||
+     (reversed&&cross)||(result.capture_reversed!==undefined&&typeof result.capture_reversed!=='boolean')||
      !Array.isArray(items)||![0,2].includes(items.length)||typeof can_edit!=='boolean'||
      !validDecision(decision)||typeof token!=='string'||!/^[a-f\d]{64}$/.test(token)||
      (decided_at!=null&&!Number.isFinite(Date.parse(decided_at))))throw Error();
@@ -22,7 +26,7 @@ function checked(result,taskId,pair){
   if(items.length){
     if(items[0].frame===items[1].frame||items.some((item,i)=>item.task!==order[i]||!uuid.test(item.frame)||
        typeof item.view_changed!=='boolean'||!Number.isFinite(Date.parse(item.observed_at)))||
-       (!cross&&Date.parse(items[0].observed_at)>Date.parse(items[1].observed_at)))throw Error();
+       (!cross&&Date.parse(items[reversed?1:0].observed_at)>Date.parse(items[reversed?0:1].observed_at)))throw Error();
   }
   return result;
 }
@@ -134,6 +138,9 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
   // The API returns intake order. Keep the selected case on the left even
   // when the two cameras captured their frames in the opposite order.
   const items=data?.items||[];
+  const reversed=data?data.capture_reversed===true:pair.capture_reversed===true;
+  const interval=items.length===2?Math.abs(Date.parse(items[0].observed_at)-Date.parse(items[1].observed_at)):null;
+  const precise=!cross&&interval!==null&&interval<2000;
   const views=cross&&items[0]?.task===pair.peer?[...items].reverse():items;
   function mark(decision){
     if(locked||saving||retry||!data?.can_edit||(!ready&&decision!=='undo'))return;
@@ -144,18 +151,20 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     onClose={e=>{if(e.target===e.currentTarget&&!e.currentTarget.open)close();}}>
     <div className="ia-pair-head">
       <div><h2>{cross?'跨机位报警对比':'报警画面对比'}</h2>
-        <small>{subject}{Number.isInteger(pair.seconds)&&' · '+(cross?gap(pair.seconds):'相隔 '+pair.seconds+' 秒')}</small>
+        <small>{subject}{reversed&&' · 较早画面后到'}
+          {Number.isInteger(pair.seconds)&&' · '+(precise?'拍摄相隔 '+interval+' 毫秒':gap(pair.seconds))}</small>
       </div>
       <button type="button" disabled={saving} onClick={()=>dialog.current.close()}>关闭对比</button>
     </div>
     {!data&&!error&&<div role="status">正在读取画面…</div>}
     {data&&(data.items.length?<div className="ia-pair-grid">
       {views.map(({task,frame,observed_at,view_changed,camera_name,smoke_regions},i)=>{
-        const name=cross?(task===taskId?'当前报警':'其他机位报警'):(i?'较晚报警':'较早报警');
+        const name=cross?(task===taskId?'当前报警':'其他机位报警'):
+          reversed?(i?'后接警':'先接警'):(i?'较晚报警':'较早报警');
         return <section className="ia-pair-pane" key={task+frame}>
           <div className="ia-pair-caption"><b>{name}</b>{!cross&&task===taskId&&<span>当前</span>}
             {view_changed&&<strong>视野待核</strong>}
-            <time dateTime={observed_at}>{cross&&'拍摄 '}{time(observed_at)}</time>
+            <time dateTime={observed_at}>{(cross||reversed)&&'拍摄 '}{time(observed_at,precise)}</time>
             {cross&&typeof camera_name==='string'&&camera_name.trim()&&
               <small className="ia-pair-camera">{camera_name}</small>}
           </div>
@@ -173,7 +182,7 @@ function Compare({pair,subject,base,taskId,requestJSON,requestFile,locked,open,d
     {confirming?<div className="ia-pair-confirm" role="group" aria-label={joined?'恢复独立处置':'合并处置'}>
       <div>{joined?'恢复后，两条报警将分别办理。':<>
         保留较早接警的任务{items.length===2&&<>（{cross&&(items[0].task===taskId?'当前报警，':'其他机位报警，')}
-          <time dateTime={items[0].observed_at}>{time(items[0].observed_at)} 拍摄</time>）</>}，仅派单一次。两条报警记录均保留。
+          <time dateTime={items[0].observed_at}>{time(items[0].observed_at,precise)} 拍摄</time>）</>}，仅派单一次。两条报警记录均保留。
       </>}</div>
       <div className="ia-actions">
         <button type="button" disabled={saving} onClick={()=>ask(null)}>取消</button>
@@ -226,6 +235,8 @@ export default function IndustryCameraPair({incident,taskId,base,locked,finished
   if(!Array.isArray(pairs)||!uuid.test(taskId)||!base.endsWith('/tasks/'+taskId))return null;
   const options=pairs.filter(pair=>uuid.test(pair?.peer)&&pair.peer!==taskId&&
     (pair.cross_camera===undefined||typeof pair.cross_camera==='boolean')&&
+    (pair.capture_reversed===undefined||typeof pair.capture_reversed==='boolean')&&
+    !(pair.cross_camera&&pair.capture_reversed)&&
     ['previous','next'].includes(pair.direction)&&Number.isInteger(pair.seconds)&&pair.seconds>=0&&validDecision(pair.decision));
   const local=options.filter(pair=>!pair.cross_camera);
   const other=options.filter(pair=>pair.cross_camera);
@@ -242,8 +253,10 @@ export default function IndustryCameraPair({incident,taskId,base,locked,finished
       data-cross-camera={pair.cross_camera||undefined} disabled={locked} aria-haspopup="dialog"
       onClick={()=>select(pair.peer)}>
       {pair.cross_camera?'对比其他机位报警'+(other.length>1?' '+(index+1):''):
+        pair.capture_reversed?(pair.direction==='previous'?'对比先接警画面':'对比后接警画面'):
         pair.direction==='previous'?'对比上次报警':'对比下次报警'}
-      <span>{pair.cross_camera?(decision||'待核')+' · '+gap(pair.seconds):decision||'相隔 '+pair.seconds+' 秒'}</span>
+      <span>{pair.cross_camera?(decision||'待核')+' · '+gap(pair.seconds):
+        decision||(pair.capture_reversed?'较早画面后到':gap(pair.seconds))}</span>
     </button>;
   }
   return <div className="ia-pair-links">

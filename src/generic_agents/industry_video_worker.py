@@ -495,7 +495,10 @@ def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, p
                        *, request=None, target=None):
     """A damaged image cannot undo other primary alarms, regardless of score order."""
     saved = {}
-    for i in picks:
+    # All chosen reports commit together. Enqueue them in capture order, so
+    # the highest score cannot make a sibling look like a late arrival.
+    ordered = sorted(picks, key=lambda i: (batch[i][0], i))
+    for i in ordered:
         try:
             for attempt in range(2):
                 try:
@@ -513,13 +516,14 @@ def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, p
         except HTTPException:
             raise
         except Exception as exc:
-            if i == picks[-1] and not saved:
+            if i == ordered[-1] and not saved:
                 raise  # The normal camera retry path handles a completely failed read.
             audit(db,p,'industry.video.photo_failed',row.id,
                   dict(grant=grant.id, receipt=data['receipt'], at=batch[i][0].isoformat(),
                        error=type(exc).__name__))
             logger.warning('Separate camera photo unavailable (%s)',type(exc).__name__)
-    return saved
+    # The first surviving priority pick still represents the camera status.
+    return {i: saved[i] for i in picks if i in saved}
 
 
 def _request_index(batch, results, picks, groups, reported):

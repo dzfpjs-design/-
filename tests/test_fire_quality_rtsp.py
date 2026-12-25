@@ -88,7 +88,8 @@ def verify(wid, sources, channels, clips, traces):
             assert all(photo.data["sha"] in hashes for photo in images)
             signals, decisions = [], []
             alerts = list(db.scalars(select(IndustryAlarm).join(Observation, Observation.id == IndustryAlarm.signal_id)
-                                     .where(Observation.source_id == sid, IndustryAlarm.workspace_id == wid)))
+                                     .where(Observation.source_id == sid, IndustryAlarm.workspace_id == wid)
+                                     .order_by(IndustryAlarm.created_at, IndustryAlarm.id)))
             for alert in alerts:
                 signal = db.get(Observation, alert.signal_id)
                 proof = db.scalar(select(Audit).filter_by(workspace_id=wid,
@@ -157,7 +158,8 @@ def test_continuous_quality_roundtrip(client, account, monkeypatch, tmp_path, mo
             key = sha256(raw).hexdigest()
             captured[cid, stamp] = key
             frames.append(dict(pts=clock[0], ordinal=clock[1], digest=key, size=len(raw),
-                               received=_ms(stamp),
+                               received=_ms(stamp), received_us=_ms(stamp)*1000 + stamp.microsecond%1000,
+                               view=result.get("view_check"), changed=result.get("view_changed", False),
                                quality=expected[clips[cid], key], alarm=result["alarm"],
                                weak=result["category"] == "weak",
                                ready_ms=round((finished-stamp).total_seconds()*1000, 2)))

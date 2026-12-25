@@ -64,7 +64,8 @@ def _neighbours(db, p, app, row):
         return
     same = query.where(Observation.source_id == signal.source_id, Observation.entity_id == signal.entity_id,
                        IndustryTask.created_at.between(row.created_at-MERGE_WINDOW, row.created_at+MERGE_WINDOW))
-    # Use intake order. A late arrival or a different camera session is a boundary.
+    # The first intake owns the dispatch even when the earlier picture arrives
+    # second. Never skip a neighbour or bridge two different watch activations.
     for previous in (True, False):
         at = IndustryTask.created_at
         before = at < row.created_at if previous else at > row.created_at
@@ -77,7 +78,7 @@ def _neighbours(db, p, app, row):
                 for k in ('alarm_watch', 'watch', 'alarm_grant'))):
             continue
         earlier, later = (other[0], own[0]) if previous else (own[0], other[0])
-        delta = later[1].observed_at - earlier[1].observed_at
+        delta = abs(later[1].observed_at - earlier[1].observed_at)
         if timedelta(0) < delta <= MERGE_WINDOW:
             yield earlier, later
 
@@ -103,6 +104,12 @@ def _neighbours(db, p, app, row):
                        for k in ('endpoint','watch','alarm_grant'))):
             continue
         yield (other,own[0]) if previous else (own[0],other)
+
+
+def _ordering(first, second):
+    if first[1].source_id == second[1].source_id and first[1].observed_at > second[1].observed_at:
+        return {"capture_reversed": True}
+    return {}
 
 
 def _last(db, p, earlier, later):
@@ -153,6 +160,7 @@ def attach_pairs(db, p, app, row, result, has_picture):
                 continue
             pairs.append(dict(peer=(first if previous else second)[0].id,
                               direction='previous' if previous else 'next', decision=saved,
+                              **_ordering(first, second),
                               **({'cross_camera':True} if first[1].source_id!=second[1].source_id else {}),
                               seconds=round(abs(second[1].observed_at-first[1].observed_at).total_seconds())))
     except HTTPException as exc:
@@ -221,6 +229,7 @@ def _view(db, p, app, first, second, current, pictures=None):
     token = digest([p.workspace_id, p.user_id, app['id'], newer.release_id, older.id, newer.id,
                     older.version, newer.version, first[1].id, second[1].id, items, hashes, last.id if last else None])
     result = dict(items=items, token=token, decision=decision, can_edit=editable,
+                  **_ordering(first, second),
                   **({'cross_camera':True} if cross else {}),
                   decided_at=last.created_at.astimezone(timezone.utc).isoformat() if decision else None)
     if decision == 'same':

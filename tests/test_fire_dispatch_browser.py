@@ -12,7 +12,8 @@ import time
 
 def browser_case():
     from playwright.sync_api import expect, sync_playwright
-    site, workspace, base, cookies, older, newer, originals, width, review_only, stopped = json.load(sys.stdin)
+    (site, workspace, base, cookies, older, newer, originals, width,
+     review_only, stopped, late, untouched) = json.load(sys.stdin)
     app = base.removesuffix('/tasks/')
     desk = f"{site}/setup/?view=industry&instance={app.split('/')[-1]}&workspace={workspace}"
     output = os.getenv('GA_DISPATCH_OUTPUT')
@@ -37,7 +38,7 @@ def browser_case():
             expect(page).to_have_url(re.compile(r'[?&]task='+re.escape(task)+r'(?:&|$)'))
 
         def queue(count):
-            pending = '待签收 '+str(count)
+            pending = '待签收 '+str(count+len(untouched))
             expect(bell).to_contain_text(pending, timeout=15000)
             inbox = page.locator('.ia-inbox[aria-label="紧急告警"]')
             # A task change can close the old inbox while the next one opens.
@@ -66,6 +67,15 @@ def browser_case():
                 return Array.from(new Uint8Array(hash), n=>n.toString(16).padStart(2,'0')).join('');
             }))""")
             assert digests == [item[1] for item in originals]
+            if late:
+                expect(dialog).to_contain_text('较早画面后到')
+                captions = dialog.locator('.ia-pair-caption')
+                expect(captions.nth(0)).to_contain_text('先接警')
+                expect(captions.nth(1)).to_contain_text('后接警')
+                times = captions.locator('time').evaluate_all('els=>els.map(el=>Date.parse(el.dateTime))')
+                assert times[0] > times[1]
+                if times[0]-times[1] < 1000:
+                    expect(dialog).to_contain_text('毫秒')
 
         def read(path):
             response = page.request.get(site+path, headers={'X-Workspace-ID': workspace})
@@ -74,8 +84,9 @@ def browser_case():
 
         def verify_saved(joined):
             pending = read(app+'/alerts')
-            assert pending['total'] == (1 if joined else 2)
-            assert {task['id'] for task in pending['items']} == ({older} if joined else {older, newer})
+            remaining = set(untouched) | ({older} if joined else {older, newer})
+            assert pending['total'] == len(remaining)
+            assert {task['id'] for task in pending['items']} == remaining
             for task, role in ((older, 'primary'), (newer, 'secondary')):
                 detail = read(base+task)
                 if joined:
@@ -117,9 +128,11 @@ def browser_case():
             browser.close()
             return
         queue(2)
-        expect(launch).to_contain_text('对比上次报警')
+        expect(launch).to_contain_text('对比先接警画面' if late else '对比上次报警')
         launch.click()
         verify_pictures()
+        if late:
+            snapshot(dialog, 'late')
         if review_only:
             snapshot(dialog, '报警原图')
             expect(button('合并处置')).to_have_count(0)
@@ -182,6 +195,7 @@ else:
     from generic_agents.db import engine
     from tests import test_fire_camera_pairs as camera
     from tests.test_fire_continuity import alarms
+    from tests.test_fire_late_comparison import late_pair
     from tests.test_setup_trial import _ok
 
     station, stream, pair = camera.station, camera.stream, camera.pair
@@ -191,6 +205,11 @@ else:
     def test_compare_join_reopen_and_restore(pair, station, monkeypatch, width):
         exercise(pair, station, monkeypatch, width)
 
+    @pytest.mark.skipif(os.getenv('GA_DISPATCH_DESK') != '1', reason='Requires isolated workbench and Chromium')
+    @pytest.mark.parametrize('width', [390, 1280])
+    def test_late_capture_keeps_first_intake(late_pair, station, monkeypatch, width):
+        exercise(late_pair, station, monkeypatch, width, late=True)
+
     def isolated():
         database = make_url(os.environ['GA_DATABASE_URL'])
         assert database.host == '127.0.0.1' and re.fullmatch('ga_test_[a-f0-9]{12}', database.database)
@@ -199,7 +218,7 @@ else:
     def test_duty_restores_a_group_after_camera_stops(pair, station, monkeypatch, client):
         exercise(pair, station, monkeypatch, 390, revoke=client)
 
-    def exercise(pair, station, monkeypatch, width, pins=None, revoke=None):
+    def exercise(pair, station, monkeypatch, width, pins=None, revoke=None, *, late=False, unaffected=None):
         isolated()
         stopped = revoke is not None
         duty, _, base, older, newer, first, second = pair
@@ -237,7 +256,8 @@ else:
             assert server.started
             site = 'http://127.0.0.1:'+str(server.servers[0].sockets[0].getsockname()[1])
             monkeypatch.setattr(settings(), 'allowed_origins', site)
-            payload = [site, workspace, base, dict(duty.cookies), older, newer, originals, width, bool(pins), stopped]
+            payload = [site, workspace, base, dict(duty.cookies), older, newer, originals, width,
+                       bool(pins), stopped, late, list((unaffected or {}).values())]
             subprocess.run([os.environ['GA_PLAYWRIGHT_PYTHON'], __file__], input=json.dumps(payload),
                            text=True, check=True, timeout=100)
         finally:
@@ -245,8 +265,8 @@ else:
             thread.join(5)
         assert not thread.is_alive()
         engine().dispose()
-        assert alarms(workspace) == {first: older, second: newer}
-        assert _ok(duty.get(station[1]+'/alerts'))['total'] == 2
+        assert alarms(workspace) == {**(unaffected or {}), first: older, second: newer}
+        assert _ok(duty.get(station[1]+'/alerts'))['total'] == 2 + len(unaffected or {})
         for task, (frame, digest) in zip((older, newer), originals, strict=True):
             detail = _ok(duty.get(base+task))
             assert detail['status'] == 'pending' and not detail.get('dispatch_group')
@@ -260,7 +280,7 @@ else:
     @pytest.mark.skipif(not os.getenv('GA_DISPATCH_REPLAY') or os.getenv('GA_DISPATCH_DESK') != '1',
                         reason='Requires archived development stream, models and isolated browser')
     def test_changed_view_stays_separate_in_workbench(client, account, monkeypatch):
-        """Retain both openings. A camera move is not a ground-truth smoke-source label."""
+        """Keep uncertain views independent, including other intakes on the same camera."""
         from datetime import timedelta
         from sqlalchemy import select
         from sqlalchemy.orm import Session
@@ -274,14 +294,17 @@ else:
         isolated()
         root = Path(os.environ['GA_WIRE_ORIGINAL'])/'pos04'/'relay'
         files = {x['jpeg']: int(x['index']) for x in json.loads((root/'frames.json').read_bytes())}
-        batches = json.loads(Path(os.environ['GA_DISPATCH_REPLAY']).read_bytes())['data']['pos04']['batches']
+        archived = Path(os.environ['GA_DISPATCH_REPLAY']).read_bytes()
+        assert sha256(archived).hexdigest() == 'c0baeb5272edb95b401ae13db93a49d8e7c624bfc4c4d8f000bfe9a1509dee0d'
+        batches = json.loads(archived)['data']['pos04']['batches']
         t0 = batches[0]['frames'][0]['received']
-        pins = ['ffa88ed08c85d8dd506fcc997ef83b57da058af0620763b0b4438e28666a0726',
-                '520c4d202f98f39a9fe36bbc6afe3bb5e3a974a23deb408c78ae3e0e636c3cf3']
-        assert [files[d] for d in pins] == [72, 926]
+        # The two historical reference frames remain in the open stream.
+        # With location tracking, 7b8c5a3 already opens six independent tasks.
+        assert [(files[f['digest']], f['received']-t0) for b in batches[:26] for f in b['frames']
+                if files[f['digest']] in (72, 926)] == [(72, 0), (926, 34100)]
         for live in _station(client, account):
             wid, current, _ = start(client, live)
-            seen = []
+            seen = {}
 
             def replay(gateway, channel, deadline, permit, submit):
                 stamp, started = permit.stamp(), time.monotonic()
@@ -302,24 +325,32 @@ else:
                             .where(Audit.data['segment_batch'].as_integer() == step)))
                     for event in events:
                         sample = next(f for f in source['frames'] if f['ordinal'] == event.data['media_clock']['ordinal'])
-                        seen.append((sample['digest'], sample['received']-t0, bool(event.data.get('view_changed'))))
+                        assert not event.data.get('view_changed')
+                        seen[event.object_id] = (sample['digest'], bool(event.data.get('view_unverified')))
                         process(wid)
 
             monkeypatch.setattr(worker, 'read_segment', replay)
             monkeypatch.setattr(worker, '_blocked', fail)
             assert worker.watch_once(wid)
-            assert seen == [(pins[0], 0, False), (pins[1], 34100, True)]
             with Session(engine()) as db:
                 opened = list(db.scalars(select(Audit).filter_by(workspace_id=wid, action='industry.alert.created')
                                          .order_by(Audit.created_at)))
-            first, second = opened
-            assert second.data['association'] == 'changed_view'
+            receipts = {a.data['signal_id']: a.object_id for a in opened}
+            assert len(opened) == len(set(receipts.values())) == len(seen) == 6
+            assert set(receipts) == set(seen)
+            assert [(files[seen[s][0]], seen[s][1]) for s in receipts] == [
+                (72, False), (136, True), (248, False), (269, True), (884, False), (898, True)]
+            assert [a.data.get('association') for a in opened] == [
+                None, 'changed_view', 'separate', 'changed_view', 'separate', 'changed_view']
+            first, second = opened[-2:]
+            pins = [seen[a.data['signal_id']][0] for a in (first, second)]
+            remaining = {a.data['signal_id']: a.object_id for a in opened[:-2]}
             base = live[1]+'/tasks/'
             older, newer = first.object_id, second.object_id
             duty = client if _ok(client.get(base+newer))['can_handle'] else current.staff
             calls = (duty, None, base, older, newer, first.data['signal_id'], second.data['signal_id'])
             for width in (1280, 390):
-                exercise(calls, live, monkeypatch, width, pins)
+                exercise(calls, live, monkeypatch, width, pins, unaffected=remaining)
             with Session(engine()) as db:
                 assert not db.scalar(select(Audit.id).filter_by(workspace_id=wid).where(
                     Audit.action.in_(['industry.camera.compared', 'industry.fire.joined'])))
