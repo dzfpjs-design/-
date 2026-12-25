@@ -429,11 +429,32 @@ def _select_frame(db, p, batch, results, requested, last=None, *, threshold=None
     return next((i for i, sha in candidates.items() if sha not in old), first)
 
 
+def _save_original(db, p, row, grant, stamp, image, alarm, node):
+    from .evidence import save_camera_alarm, save_evidence
+    if not alarm:
+        return save_evidence(db, p, image, 'image/jpeg')
+    # Isolate even a failure after the Evidence row was flushed. Only retry
+    # local storage, never capture, inference, authorization or receive().
+    lease, receipt = row.data['lease'], row.data['receipt']
+    with db.begin_nested() as savepoint:
+        try:
+            return save_camera_alarm(db, p, image)
+        except (InterruptedError, BlockingIOError, TimeoutError):
+            if not lease or not receipt:
+                raise
+            savepoint.rollback()
+    # Reuse this transaction's locks. A new session would wait for our own
+    # watch lock. Verify the original ticket, node and deadline once more.
+    _authorized_read(db, p, row.id, lease, receipt, node)
+    if stamp < now() - timedelta(seconds=grant.data['max_age_seconds']):
+        raise HTTPException(422, '画面已超出监测有效期。')
+    return save_camera_alarm(db, p, image)
+
+
 def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence, *,
                    multiple=False, plume=None, matched=False, extra=None, requested_view=None, single=False,
-                   separate_area=False):
+                   separate_area=False, node=None):
     """Keep each alarm on the same authenticated path, including its original and review."""
-    from .evidence import save_evidence
     from .fire_repeat import advance
     from .fire_review import register, _features
     alarm = result['alarm']
@@ -442,7 +463,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
     issue = picture_issue(result)
     sha = hashlib.sha256(image).hexdigest()
     try:
-        photo = save_evidence(db, p, image, 'image/jpeg')
+        photo = _save_original(db, p, row, grant, stamp, image, alarm, node)
     except HTTPException as exc:
         # Only a local image format/size rejection belongs to this photo.
         # Never isolate or downgrade an authorization or receipt failure.
@@ -496,7 +517,7 @@ def _publish_photo(db, p, row, grant, app, data, stamp, image, result, sequence,
 
 
 def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, picks,
-                       *, request=None, target=None):
+                       *, request=None, target=None, node=None):
     """A damaged image cannot undo other primary alarms, regardless of score order."""
     saved = {}
     # All chosen reports commit together. Enqueue them in capture order, so
@@ -504,19 +525,11 @@ def _publish_locations(db, p, row, grant, app, data, batch, results, sequence, p
     ordered = sorted(picks, key=lambda i: (batch[i][0], i))
     for i in ordered:
         try:
-            for attempt in range(2):
-                try:
-                    with db.begin_nested():
-                        extra = request if i==target else None
-                        signal = _publish_photo(db,p,row,grant,app,data,*batch[i],results[i],sequence,
-                                                multiple=True,extra=extra,requested_view=extra)
-                    saved[i] = signal
-                    break
-                except (InterruptedError, BlockingIOError, TimeoutError):
-                    # Retry only the same locally held original under the same
-                    # locked grant. Never retry a permission or receipt error.
-                    if attempt:
-                        raise
+            with db.begin_nested():
+                extra = request if i==target else None
+                signal = _publish_photo(db,p,row,grant,app,data,*batch[i],results[i],sequence,
+                                        multiple=True,extra=extra,requested_view=extra,node=node)
+            saved[i] = signal
         except HTTPException:
             raise
         except Exception as exc:
@@ -561,7 +574,7 @@ def _settle_request(data, request, stamp, *, duplicate=False):
 
 
 def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, before=None, neighbors=None,
-          area_window=None):
+          area_window=None, node=None):
     if extra and extra != _supplement(db, p, grant, row.data):
         raise HTTPException(409)
     relocking = row.data.get('area_bound') and not row.data.get('area_hold')
@@ -810,7 +823,7 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
         data.pop('repeat_track', None)
         plume = None
         signals = _publish_locations(db,p,row,grant,app,data,batch,results,sequence,picks,
-                                     request=request,target=target)
+                                     request=request,target=target,node=node)
         failed = len(signals) < len(picks)
         index = next(iter(signals))
         stamp, image = batch[index]
@@ -860,7 +873,8 @@ def _post(db, p, row, grant, app, batch, results, extra, *, sequence=None, befor
                         wide = context(batch,results,index) if stable and not cuts else None
                         result = dict(result, wide_hint=wide or dict(count=1))
                 signals[index] = _publish_photo(db,p,row,grant,app,data,stamp,image,result,sequence,
-                    plume=plume, matched=matched, extra=extra, requested_view=requested_view, separate_area=separate_area,
+                    plume=plume, matched=matched, extra=extra, requested_view=requested_view,
+                    separate_area=separate_area, node=node,
                     single=bool(sequence and len(batch)==1 and not (manual or checking or others or requested_view)))
             item['signal'] = signal = signals[index]
             if result.get('learned') and not alarm:
@@ -1388,7 +1402,7 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
                         from .fire_notice import marker
                         detail_activation = marker(row, grant)
                     _post(db,p,row,grant,app,batch,results,supplement,sequence=serial+1,
-                          area_window=context['_segment'],**kwargs)
+                          area_window=context['_segment'],node=node,**kwargs)
                     if isinstance(batch,Capture):
                         # A failed counter must never abort an alarm. The next
                         # frame starts a new pair with the missed time uncovered.
@@ -1471,7 +1485,7 @@ def watch_once(workspace, *, yield_at=None, node=None, review_lane=None, picture
         stage = 'save'
         with Session(engine()) as db, db.begin():
             row, grant, app, _, _ = _authorized_read(db, p, identity, lease, receipt, node)
-            _post(db, p, row, grant, app, batch, results, extra)
+            _post(db, p, row, grant, app, batch, results, extra, node=node)
     except Exception as exc:
         _blocked(p, identity, lease, stage, exc)
     return True

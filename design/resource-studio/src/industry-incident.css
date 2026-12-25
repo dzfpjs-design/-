@@ -51,6 +51,19 @@
   color:#19324d;background:#f3f7fb
 }
 .ia-flight-compare>.ia-bar{grid-column:1/-1}
+.ia-desk .ia-flight-compare .ia-locate{margin-left:auto}
+.ia-desk .ia-flight-compare .ia-locate[aria-pressed=true]{background:#165aaf;color:white;border-color:#165aaf}
+.ia-flight-compare .ia-outside{flex-basis:100%;text-align:center;font-size:13px;color:#8d3f07}
+.ia-flight-frame .iv-focus[data-locating=true]{cursor:crosshair}
+.ia-flight-point{position:absolute;pointer-events:none;width:18px;height:18px;transform:translate(-50%,-50%);
+  color:#6affff;border:2px solid currentColor;border-radius:50%;filter:drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000)}
+.ia-flight-point::before,.ia-flight-point::after{content:"";position:absolute;top:50%;left:50%;
+  width:30px;height:2px;background:linear-gradient(to right,currentColor 37%,transparent 37% 63%,currentColor 63%);
+  transform:translate(-50%,-50%)}
+.ia-flight-point::after{transform:translate(-50%,-50%) rotate(90deg)}
+.ia-flight-point[data-kind=estimated]{color:#ffe252;border-style:dashed}
+.ia-point-label{margin-left:6px;font-size:12px;padding:2px 5px;color:#006060;background:#c9f3f2;border-radius:4px}
+.ia-point-label[data-kind=estimated]{color:#704600;background:#ffedab}
 .ia-flight-compare figure{display:grid;grid-template-rows:auto minmax(0,1fr);min-width:0}
 .ia-flight-compare figure>button,.ia-flight-compare figure>span{place-self:center}
 .ia-flight-frame{position:relative;display:grid;place-items:center;container-type:size;margin-top:52px;background:#101c27}

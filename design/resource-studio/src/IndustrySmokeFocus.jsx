@@ -11,7 +11,7 @@ export function crop([l,t,r,b],zoom){
   return viewport(k,.5-(l+r)*k/2,.5-(t+b)*k/2);
 }
 
-function Detail({src,label,box,view,marked,onError,controls}){
+function Detail({src,label,box,view,marked,onError,controls,point}){
   const [l,t,r,b]=box||[];
   const {x,y,scale:k}=view;
   const pct=n=>n*100+'%';
@@ -21,6 +21,9 @@ function Detail({src,label,box,view,marked,onError,controls}){
     {box&&marked&&<div className="iv-focus-box" aria-hidden="true" style={{
       left:pct(x+k*l),top:pct(y+k*t),width:pct(k*(r-l)),height:pct(k*(b-t))
     }}/>}
+    {point&&<span role="img" className="ia-flight-point" data-kind={point.kind}
+      aria-label={label+(point.kind==='picked'?'选定位置':'估计位置')}
+      style={{left:pct(x+k*point.x),top:pct(y+k*point.y)}}/>}
   </div>;
 }
 
@@ -33,14 +36,20 @@ function Tools({zoom,marked,show,mark,area}){
   </div>;
 }
 
-export function WatchFocus({src,label,box,caption,onError}){
+export function WatchFocus({src,label,box,caption,onError,point,onPick}){
   const [view,move]=useState(full),[marked,mark]=useState(true);
   const drag=useRef(null);
   const {scale,x,y}=view;
   const target=box&&crop(box,true);
+  const see=(p,v)=>p&&p.x*v.scale+v.x>=0&&p.x*v.scale+v.x<=1&&p.y*v.scale+v.y>=0&&p.y*v.scale+v.y<=1;
+  const inView=see(point,view);
+  useEffect(()=>{
+    if(point)move(v=>see(point,v)?v:viewport(v.scale,.5-v.scale*point.x,.5-v.scale*point.y));
+  },[point]);
   function zoom(next,u=.5,v=.5){
     const k=Math.max(1,Math.min(maxScale,next));
-    move(viewport(k,.5-(u-x)*k/scale,.5-(v-y)*k/scale));
+    if(inView)move(viewport(k,.5-point.x*k,.5-point.y*k));
+    else move(viewport(k,.5-(u-x)*k/scale,.5-(v-y)*k/scale));
   }
   function start(e){
     if(drag.current||!e.isPrimary||e.button!==0)return;
@@ -62,7 +71,11 @@ export function WatchFocus({src,label,box,caption,onError}){
     if(d?.id!==e.pointerId)return;
     if(e.type==='pointerup'){
       pan(e);
-      if(!d.moved&&scale<maxScale){
+      if(!d.moved&&onPick){
+        const u=((d.left-d.rect.left)/d.rect.width-d.view.x)/d.view.scale;
+        const v=((d.top-d.rect.top)/d.rect.height-d.view.y)/d.view.scale;
+        if(u>=0&&u<=1&&v>=0&&v<=1)onPick(u,v);
+      }else if(!d.moved&&scale<maxScale){
         zoom(scale*2,(d.left-d.rect.left)/d.rect.width,(d.top-d.rect.top)/d.rect.height);
       }
     }
@@ -71,7 +84,12 @@ export function WatchFocus({src,label,box,caption,onError}){
   function key(e){
     if(e.ctrlKey||e.metaKey||e.altKey)return;
     const delta={ArrowLeft:[1,0],ArrowRight:[-1,0],ArrowUp:[0,1],ArrowDown:[0,-1]}[e.key];
-    if(delta&&scale>1)move(viewport(scale,x+delta[0]/5,y+delta[1]/5));
+    if(onPick&&(e.key==='Enter'||e.key===' '))onPick((.5-x)/scale,(.5-y)/scale);
+    else if(onPick&&delta&&!e.shiftKey){
+      const from=inView?point:{x:(.5-x)/scale,y:(.5-y)/scale};
+      const clamp=n=>Math.max(0,Math.min(1,n));
+      onPick(clamp(from.x-delta[0]*.01/scale),clamp(from.y-delta[1]*.01/scale));
+    }else if(delta&&scale>1)move(viewport(scale,x+delta[0]/5,y+delta[1]/5));
     else if(e.key==='+'||e.key==='=')zoom(scale*2);
     else if(e.key==='-')zoom(scale/2);
     else if(e.key==='Home')move(full);
@@ -92,8 +110,10 @@ export function WatchFocus({src,label,box,caption,onError}){
           {marked?'隐藏标记':'显示标记'}</button>
       </div>}
     </div>
-    <Detail {...{src,label,box,view,marked,onError}} controls={{
+    <Detail {...{src,label,box,view,marked,onError}} point={inView?point:null} controls={{
       tabIndex:0,role:'group','aria-label':label+'缩放区域','data-scale':scale,
+      'data-locating':onPick?'true':undefined,
+      'aria-keyshortcuts':onPick?'Enter Space ArrowUp ArrowDown ArrowLeft ArrowRight':undefined,
       onPointerDown:start,onPointerMove:pan,onPointerUp:finish,onPointerCancel:finish,
       onLostPointerCapture:finish,onKeyDown:key
     }}/>

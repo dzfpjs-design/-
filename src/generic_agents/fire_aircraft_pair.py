@@ -14,6 +14,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .contracts import Contract, digest
 from .models import Base, Row, Scoped, now
 from . import fire_radiometry as radiometry
+from . import fire_pair_registration as alignment
 
 MAX_IMAGE = 1_048_576
 MAX_BODY = 2_830_000
@@ -35,6 +36,7 @@ class Images(Contract):
     visible: str = Field(max_length=1_398_104, repr=False)
     thermal: str = Field(max_length=1_398_104, repr=False)
     thermal_format: radiometry.ThermalFormat | None = None
+    registration: alignment.Exposure | None = None
 
     @field_validator('visible_at', 'thermal_at', mode='before')
     @classmethod
@@ -54,8 +56,12 @@ class Images(Contract):
             visible = _pixels(raw[0])
             if self.thermal_format:
                 radiometry.raster(raw[1])
-            elif visible.tobytes() == _pixels(raw[1]).tobytes():
-                raise ValueError
+                thermal_size = radiometry.SIZE
+            else:
+                thermal = _pixels(raw[1])
+                thermal_size = thermal.size
+                if visible.tobytes() == thermal.tobytes():
+                    raise ValueError
         except (ValueError, OverflowError):
             raise HTTPException(422, '请核对同次拍摄的可见光和热红外画面。') from None
         details = dict(visible_at=times[0].isoformat(), thermal_at=times[1].isoformat(),
@@ -63,6 +69,9 @@ class Images(Contract):
                        thermal_sha=hashlib.sha256(raw[1]).hexdigest())
         if self.thermal_format:
             details['thermal_format'] = self.thermal_format
+        if self.registration:
+            details.update(registration=self.registration.model_dump(mode='json'),
+                           dimensions=[list(visible.size), list(thermal_size)])
         return raw, times, details
 
 
@@ -89,7 +98,19 @@ def evidence_digest(receipt, details):
                    receipt.device_id, receipt.route_digest, receipt.finding, details])
 
 
-def save(db, order, signature, decoded):
+def registration(profile, details):
+    if profile is None or 'registration' not in details:
+        return None
+    try:
+        exposure = alignment.Exposure.model_validate(details['registration'])
+        sizes = [tuple(size) for size in details['dimensions']]
+        skew = datetime.fromisoformat(details['visible_at']) - datetime.fromisoformat(details['thermal_at'])
+        return profile.map_pair(exposure, sizes, skew)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
+
+
+def save(db, order, signature, decoded, *, receipt=None):
     raw, times, details = decoded
     data = order.data
     flight = data['flight_observation']
@@ -117,7 +138,10 @@ def save(db, order, signature, decoded):
                         visible=raw[0], thermal=raw[1])
     db.add(item)
     db.flush()
-    order.data = dict(data, flight_observation=dict(flight, images=dict(id=item.id, **details)))
+    updated = dict(flight, images=dict(id=item.id, **details))
+    if 'registration' in details:
+        updated['registration_receipt'] = receipt.model_dump(mode='json')
+    order.data = dict(data, flight_observation=updated)
     return True
 
 
@@ -129,9 +153,33 @@ def _raw(db, order, channel):
         return raw
 
 
+def _verified_mapping(order, service):
+    from .industry_aircraft_gateway import AirborneObservation, ServiceReceipt
+
+    flight = order.data['flight_observation']
+    receipt = flight.get('registration_receipt')
+    if not isinstance(receipt, dict) or digest(receipt) != flight['receipt']:
+        return None
+    try:
+        schema = AirborneObservation if receipt.get('status') == 'observed' else ServiceReceipt
+        body = schema.model_validate(receipt)
+    except ValueError:
+        return None
+    details = {k:v for k,v in flight['images'].items() if k != 'id'}
+    if (body.device_id != service.device_id or str(body.task_id) != order.task_id
+            or body.route_digest != flight['route'] or body.finding != flight['finding']
+            or evidence_digest(body, details) != body.evidence_digest):
+        return None
+    return registration(service.registration, details)
+
+
 def summary(db, order, service):
     images = order.data['flight_observation']['images']
     result = {k: images[k] for k in ('id', 'visible_at', 'thermal_at')}
+    if 'registration' in images:
+        mapping = _verified_mapping(order, service)
+        if mapping and _raw(db, order, 'visible') and _raw(db, order, 'thermal'):
+            result['registration'] = mapping
     if images.get('thermal_format') and images['thermal_format'] == service.thermal_format:
         # Never reuse an old number if the underlying exposure has been lost.
         if raw := _raw(db, order, 'thermal'):

@@ -54,6 +54,77 @@ def save_evidence(db, p, content, media_type, cloud_model_id=None):
     return save_immutable(db, p, content, media_type, metadata, cloud_model_id)
 
 
+def save_camera_alarm(db, p, content):
+    """Allow only an authenticated fresh exposure to heal its identical, damaged blob."""
+    require(p, "admin", "operator")
+    key = hashlib.sha256(content).hexdigest() + ".bin"
+    directory = settings().storage_dir / p.workspace_id
+    try:
+        folder = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        pass  # First observation in this workspace.
+    else:
+        try:
+            _check_camera_copy(folder, key, content)
+        finally:
+            os.close(folder)
+    return save_evidence(db, p, content, "image/jpeg")
+
+
+def _check_camera_copy(folder, key, content):
+    from uuid import uuid4
+
+    try:
+        old = os.open(key, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=folder)
+    except FileNotFoundError:
+        return
+    with os.fdopen(old, "rb") as file:
+        first = os.fstat(file.fileno())
+        if (not stat.S_ISREG(first.st_mode) or first.st_nlink != 1 or first.st_uid != os.getuid()
+                or first.st_size > settings().max_upload_bytes):
+            raise HTTPException(409, "报警原图存储异常，请检查存储目录。")
+        if first.st_size == len(content) and file.read(len(content) + 1) == content:
+            return
+        # Never repair using an invalid, resized, or merely similar image.
+        inspect_content(content, "image/jpeg")
+        if key != hashlib.sha256(content).hexdigest() + ".bin":
+            raise HTTPException(409, "报警原图与存档不一致。")
+        token = uuid4().hex
+        name, quarantine = ".incoming-" + token, ".damaged-" + token
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                target.write(content)
+                target.flush()
+                os.fsync(target.fileno())
+            current = os.stat(key, dir_fd=folder, follow_symlinks=False)
+            if not os.path.samestat(first, current) or current.st_ctime_ns != first.st_ctime_ns:
+                raise BlockingIOError("Camera evidence changed during recovery")
+            # A separate private copy leaves the original recoverable even
+            # after process death between quarantine and the atomic rename.
+            file.seek(0)
+            archived = os.open(quarantine, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                               0o600, dir_fd=folder)
+            try:
+                with os.fdopen(archived, "wb") as backup:
+                    backup.write(file.read(first.st_size))
+                    backup.flush()
+                    os.fsync(backup.fileno())
+                current = os.stat(key, dir_fd=folder, follow_symlinks=False)
+                if not os.path.samestat(first, current) or current.st_ctime_ns != first.st_ctime_ns:
+                    raise BlockingIOError("Camera evidence changed during recovery")
+                os.replace(name, key, src_dir_fd=folder, dst_dir_fd=folder)
+            except BaseException:
+                os.unlink(quarantine, dir_fd=folder)
+                raise
+            os.fsync(folder)
+        finally:
+            try:
+                os.unlink(name, dir_fd=folder)
+            except FileNotFoundError:
+                pass
+
+
 def _existing_generated_blob(p, content, sha, directory_fd):
     """Server-only metadata registration; no path creation or file writes."""
     from uuid import UUID

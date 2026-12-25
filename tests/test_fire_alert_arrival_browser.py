@@ -173,18 +173,20 @@ else:
 
     @pytest.mark.skipif(not all(os.getenv(k) for k in ('GA_FIRE_TEMPORAL','GA_PLAYWRIGHT_PYTHON')),
                         reason='Requires pinned public video frames, smoke runtime and browser')
-    @pytest.mark.parametrize('name,ledger,period,groups,trigger,recovered',[
+    @pytest.mark.parametrize('name,ledger,period,groups,trigger,recovered,damage',[
         ('pos13','ff9cfc4e2ef9789066b2cce03c50e530500b77dc09e4d3d3b4a9f750cd946d8e',
-         '100/2997', ((2,), (10,)), 2, 3),
+         '100/2997', ((2,), (10,)), 2, 3, False),
+        ('pos13','ff9cfc4e2ef9789066b2cce03c50e530500b77dc09e4d3d3b4a9f750cd946d8e',
+         '100/2997', ((2,), (10,)), 2, 3, True),
         ('pos07','08be03a2c35ec389e80e19a2df9ae3d4671c40d290484a38421ef2effa6c386c',
-         '1/10', ((420,423,426,429,432), (435,438,441,444,447)), 447, 446),
+         '1/10', ((420,423,426,429,432), (435,438,441,444,447)), 447, 446, False),
         # A deliberately longer 500 ms sample gap. The last three skipped
         # pictures do not include the genuine first successor, frame 446.
         ('pos07','08be03a2c35ec389e80e19a2df9ae3d4671c40d290484a38421ef2effa6c386c',
-         '1/10', ((433,436,439,442,445), (450,)), 445, 446),
-    ],ids=['opening','previous','later'])
+         '1/10', ((433,436,439,442,445), (450,)), 445, 446, False),
+    ],ids=['opening','interrupted','previous','later'])
     def test_camera_opening_straddles_batches(client,account,monkeypatch,tmp_path,
-                                             name,ledger,period,groups,trigger,recovered):
+                                             name,ledger,period,groups,trigger,recovered,damage):
         """Replay pinned short peaks with a controlled sample phase and real inference."""
         from fractions import Fraction
         from generic_agents.evidence import evidence_bytes
@@ -203,6 +205,22 @@ else:
         monkeypatch.setattr(settings(),'video_watch_interval_review',True)
         for station in _station(client,account):
             wid,current,_ = start(client,station)
+            if damage:
+                from generic_agents import evidence
+                original = evidence.save_evidence
+                attempts = []
+
+                def fault(db, p, content, *args, **kwargs):
+                    photo = original(db,p,content,*args,**kwargs)
+                    if content == frames[recovered]:
+                        attempts.append(photo.id)
+                        if len(attempts) == 1:
+                            # Only in the isolated test store; an interrupted
+                            # flush leaves a partial blob but no committed row.
+                            (settings().storage_dir/photo.storage_key).write_bytes(content[:25])
+                            raise TimeoutError('interrupted alarm image')
+                    return photo
+                monkeypatch.setattr(evidence,'save_evidence',fault)
 
             def replay(gateway,channel,deadline,validate,submit):
                 began = now()
@@ -241,6 +259,10 @@ else:
                     pytest.fail('No alarm for the recovered frame')
             engine().dispose()
             with Session(engine()) as db:
+                if damage:
+                    from generic_agents.models import Evidence
+                    assert len(attempts)==2 and db.get(Evidence,attempts[0]) is None
+                    assert db.get(Evidence,attempts[1]).sha256 == rows[recovered]['jpeg']
                 event, = db.scalars(select(IndustryAlarm).filter_by(workspace_id=wid))
                 task = db.get(IndustryTask,event.task_id)
                 assert task.status=='in_progress' and task.accepted_by==actor

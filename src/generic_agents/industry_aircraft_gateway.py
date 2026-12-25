@@ -78,6 +78,7 @@ class Service(Contract):
     corridor: Corridor | None = None
     paired_images: StrictBool | None = None
     thermal_format: pairs.radiometry.ThermalFormat | None = None
+    registration: pairs.alignment.Profile | None = None
 
     @property
     def pin(self):
@@ -644,6 +645,10 @@ def _save_images(db, request, service_id, content):
            '当前服务未获画面回传授权。', 403)
     _check(not upload.images.thermal_format or service.thermal_format == upload.images.thermal_format,
            '当前服务未获测温数据回传授权。', 403)
+    if upload.images.registration:
+        _check(service.registration is not None, '当前服务未配置双光标定。', 403)
+        _check(pairs.registration(service.registration, decoded[2]) is not None,
+               '双光标定、拍摄时差、距离或画面尺寸不匹配。', 422)
     order = db.scalar(_orders(link).filter_by(task_id=str(body.task_id)).with_for_update())
     _check(order and order.data['pin'] == service.pin and body.device_id == service.device_id
            and order.data.get('airborne_automation') == settings_for(db, app, link.workspace_id).revision)
@@ -671,7 +676,7 @@ def _save_images(db, request, service_id, content):
                            receipt=signature, revision=link.revision)
         order.data = dict(order.data, flight_observation=observation, finding=body.finding,
                           receipts=[*order.data['receipts'], signature])
-    if pairs.save(db, order, signature, decoded):
+    if pairs.save(db, order, signature, decoded, receipt=body):
         _event(db, link, order, 'flight_images', proof=body.evidence_digest)
         db.commit()
     return {'saved': True}

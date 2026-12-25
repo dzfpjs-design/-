@@ -464,6 +464,87 @@ def test_retry_one_interrupted_photo_within_the_same_read(client, station, watch
     assert {_original(client, url, task, key) for key, task in first.items()} == {_media(1), _media(2)}
 
 
+@pytest.mark.parametrize('failure', [InterruptedError, BlockingIOError, TimeoutError])
+def test_single_first_alarm_retries_only_its_original(client, station, watch, monkeypatch, failure):  # noqa: F811
+    from hashlib import sha256
+    from generic_agents.models import Evidence
+
+    wid, url, current, _, _ = station
+    observe, _ = watch
+    original = _media(2)
+    save = evidence.save_evidence
+    attempts = []
+
+    def interrupt(db, p, content, *args, **kwargs):
+        attempts.append(content)
+        if len(attempts) == 1:
+            if failure is TimeoutError:
+                # The bytes and the evidence row already exist at failure.
+                save(db, p, content, *args, **kwargs)
+                db.flush()
+            raise failure('temporary write failure')
+        return save(db, p, content, *args, **kwargs)
+
+    monkeypatch.setattr(evidence, 'save_evidence', interrupt)
+    first = _read(wid, observe, 0, (2, RIGHT, .85))
+    assert attempts == [original, original]
+    (signal, task), = first.items()
+    assert current()['latest']['signal'] == signal
+    assert _original(client, url, task, signal) == original
+    with Session(engine()) as db:
+        photo, = db.scalars(select(Evidence.id).filter_by(
+            workspace_id=wid, sha256=sha256(original).hexdigest())).all()
+        assert db.scalars(select(Audit.object_id).filter_by(
+            workspace_id=wid, object_id=photo, action='evidence.upload')).all() == [photo]
+        assert not db.scalar(select(Audit.id).filter_by(workspace_id=wid, action='industry.video.interrupted'))
+
+
+@pytest.mark.parametrize('issue,expected', [
+    ('revoked', 1), ('expired', 1), ('stale', 1), ('denied', 1), ('invalid', 1), ('unavailable', 2),
+])
+def test_alarm_retry_rechecks_ticket_and_stops_on_failure(station, monkeypatch, issue, expected):  # noqa: F811
+    from fastapi import HTTPException
+    from generic_agents import industry_video_worker as worker
+
+    wid, _, _, _, _ = station
+    calls = []
+    checks = []
+    guard = worker.guard
+
+    def ticket(db, p, identity):
+        checks.append(identity)
+        if calls and issue == 'revoked':
+            raise HTTPException(403)
+        return guard(db, p, identity)
+
+    def fail(db, p, content, *args, **kwargs):
+        calls.append(content)
+        if issue in ('denied', 'invalid'):
+            raise HTTPException(403 if issue == 'denied' else 415)
+        if issue == 'expired':
+            late = worker.media_monitor.clock(db) + timedelta(minutes=5)
+            monkeypatch.setattr(worker.media_monitor, 'clock', lambda db: late)
+        if issue == 'stale':
+            late = worker.now() + timedelta(days=2)
+            monkeypatch.setattr(worker, 'now', lambda: late)
+        raise InterruptedError('temporary write failure')
+
+    monkeypatch.setattr(worker, 'guard', ticket)
+    monkeypatch.setattr(evidence, 'save_evidence', fail)
+    assert worker.watch_once(wid)
+    engine().dispose()
+    assert len(calls) == expected
+    if issue == 'revoked':
+        assert len(checks) >= 2 and len(set(checks)) == 1
+    assert not alarms(wid)
+    with Session(engine()) as db:
+        assert not db.scalar(select(Audit.id).filter_by(workspace_id=wid, action='industry.video.frame'))
+        blocked, = db.scalars(select(Audit).filter_by(
+            workspace_id=wid, action='industry.video.interrupted')).all()
+        assert blocked.data['stage'] == 'save'
+        assert blocked.data['error'] == ('InterruptedError' if issue == 'unavailable' else 'HTTPException')
+
+
 def test_small_dominant_plume_surviving_a_pair_keeps_its_deadline(station, watch):  # noqa: F811
     wid, _, _, _, _ = station
     observe, _ = watch

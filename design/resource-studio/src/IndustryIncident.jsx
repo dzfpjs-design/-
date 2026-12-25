@@ -500,6 +500,22 @@ function FlightPair({pair,base,Photo,requestFile}){
   const [open,setOpen]=useState(false);
   const [previewHeat,setPreviewHeat]=useState('loading');
   const [largeHeat,setLargeHeat]=useState('loading');
+  const [largeVisible,setLargeVisible]=useState('loading');
+  const [locating,setLocating]=useState(false),[points,setPoints]=useState(null);
+  const aligned=open&&largeHeat==='ready'&&largeVisible==='ready'&&
+    [pair.registration?.forward,pair.registration?.reverse].every(matrix=>
+      Array.isArray(matrix)&&matrix.length===6&&matrix.every(Number.isFinite));
+  useEffect(()=>{
+    if(!aligned){setLocating(false);setPoints(null);}
+  },[aligned]);
+  function pick(channel,u,v){
+    const visible=channel==='visible';
+    const [a,b,c,d,e,f]=pair.registration[visible?'forward':'reverse'];
+    const x=a*u+b*v+c,y=d*u+e*v+f;
+    const paired=x>=0&&x<=1&&y>=0&&y<=1;
+    setPoints({[channel]:{x:u,y:v,kind:'picked'},
+      [visible?'thermal':'visible']:paired?{x,y,kind:'estimated'}:null});
+  }
   const [denied,setDenied]=useState(false);
   const unavailable=useCallback(status=>{
     if(status===401||status===403){modal.current?.close();setDenied(true);}
@@ -522,14 +538,18 @@ function FlightPair({pair,base,Photo,requestFile}){
       reading.pixels_80c.toLocaleString('zh-CN')+' 个像素达到 80 °C':'未见 80 °C 以上区域'):null;
   const pictures=[['visible','可见光',pair.visible_at],['thermal','热红外',pair.thermal_at]].map(([channel,label,at])=>({
     channel,photo:{label,requestFile,onUnavailable:unavailable,url:base+'/flight-images/'+encodeURIComponent(pair.id)+'/'+channel},
-    caption:state=><figcaption>{label}<time dateTime={at}>{cameraClock.format(new Date(at))}</time>
+    caption:(state,point)=><figcaption><span>{label}{point&&<span className="ia-point-label" data-kind={point.kind}>
+      {point.kind==='picked'?'选定':'估计'}</span>}</span><time dateTime={at}>{cameraClock.format(new Date(at))}</time>
       {channel==='thermal'&&state==='ready'&&temperature&&
         <small className={reading.pixels_80c?'ia-hot-reading':''}>{temperature}</small>}
     </figcaption>
   }));
   return <section className="ia-flight-pair" aria-label="无人机回传">
     <div className="ia-bar"><b>无人机回传</b><small>北京时间</small>
-      <button type="button" aria-haspopup="dialog" onClick={()=>{setLargeHeat('loading');setOpen(true);modal.current.showModal();}}>同屏对照</button>
+      <button type="button" aria-haspopup="dialog" onClick={()=>{
+        setLargeHeat('loading');setLargeVisible('loading');setLocating(false);setPoints(null);
+        setOpen(true);modal.current.showModal();
+      }}>同屏对照</button>
     </div>
     {pictures.map(({channel,photo,caption})=><figure key={channel}>
       <Photo {...photo} onImageState={channel==='thermal'?setPreviewHeat:undefined}/>{caption(previewHeat)}
@@ -538,17 +558,22 @@ function FlightPair({pair,base,Photo,requestFile}){
       onCancel={e=>e.stopPropagation()} onClose={e=>{if(!e.currentTarget.open)setOpen(false);}}>
       {open&&<>
         <div className="ia-bar"><b>无人机同屏对照</b><small>北京时间</small>
+          {aligned&&<button type="button" className="ia-locate" aria-pressed={locating}
+            onClick={()=>{setLocating(!locating);setPoints(null);}}>对照定位</button>}
           <button type="button" onClick={()=>modal.current.close()}>关闭对照</button>
+          {aligned&&locating&&points&&(!points.visible||!points.thermal)&&
+            <span className="ia-outside" role="status">超出另一画面范围</span>}
         </div>
         {pictures.map(({channel,photo,caption})=><figure key={channel}>
-          {caption(largeHeat)}
-          <Photo {...photo} onImageState={channel==='thermal'?setLargeHeat:undefined}
+          {caption(largeHeat,aligned&&points?.[channel])}
+          <Photo {...photo} onImageState={channel==='thermal'?setLargeHeat:setLargeVisible}
             renderInline={props=><div key={props.src} className="ia-flight-frame"
             onLoadCapture={({currentTarget,target})=>{
               currentTarget.style.setProperty('--ratio',target.naturalWidth/target.naturalHeight);
-              if(channel==='thermal')setLargeHeat('ready');
+              (channel==='thermal'?setLargeHeat:setLargeVisible)('ready');
             }}>
-            <WatchFocus {...props}/>
+            <WatchFocus {...props} point={aligned?points?.[channel]:null}
+              onPick={aligned&&locating?(x,y)=>pick(channel,x,y):undefined}/>
           </div>}/>
         </figure>)}
       </>}
@@ -593,7 +618,7 @@ export function IncidentEvidence({incident,locked,base,requestFile,Photo}){
     {!stale&&!error&&!entries.length&&!reports.length&&!showPair&&!evidence?.message&&!evidence?.fusion&&<small>暂无可核对的观测</small>}
     {!stale&&!error&&evidence?.message&&<p className={evidence.conflict||evidence.changed?'ia-incident-conflict':''}>{evidence.message}</p>}
     {!stale&&!error&&evidence?.conflict&&!evidence.message&&<p className="ia-incident-conflict">观测结果有分歧，需核对原始记录。</p>}
-    {showPair&&<FlightPair key={JSON.stringify([base,taskId,taskVersion,evidence.token,pair.id,pair.visible_at,pair.thermal_at])}
+    {showPair&&<FlightPair key={JSON.stringify([base,taskId,taskVersion,evidence.token,pair.id,pair.visible_at,pair.thermal_at,pair.registration])}
       {...{pair,base,Photo,requestFile}}/>}
     {reports.length>0&&<details open={reports.length===1}>
       <summary>人工上报 · {reports.length} 条</summary>

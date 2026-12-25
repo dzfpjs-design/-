@@ -96,6 +96,7 @@ def run():
             pair.get_by_role('button', name='同屏对照', exact=True).click()
             dialog = page.get_by_role('dialog', name='无人机同屏对照')
             expect(dialog).to_be_visible()
+            expect(dialog.get_by_role('button', name='对照定位')).to_have_count(0)
             panes = dialog.locator('figure')
             first, second = panes.nth(0), panes.nth(1)
             zoom = first.locator('.iv-focus')
